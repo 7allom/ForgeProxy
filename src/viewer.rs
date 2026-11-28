@@ -52,6 +52,7 @@ pub fn de_view_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<MessageVie
 pub enum BodyKind {
     Json,
     Markup,
+    GraphQl,
     Other,
 }
 
@@ -230,6 +231,7 @@ pub fn pretty_job(p: &Palette, text: &str, kind: BodyKind, size: f32) -> LayoutJ
     match kind {
         BodyKind::Json => json_spans(&mut job, p, body, size),
         BodyKind::Markup => markup_spans(&mut job, p, body, size),
+        BodyKind::GraphQl => graphql_spans(&mut job, p, body, size),
         BodyKind::Other => job.append(body, 0.0, fmt(p.ed_text, size)),
     }
     for s in &mut job.sections {
@@ -241,33 +243,80 @@ pub fn pretty_job(p: &Palette, text: &str, kind: BodyKind, size: f32) -> LayoutJ
     job
 }
 
-/// JSON colours: keys, string values, numbers, true/false/null, punctuation in plain text.
-fn json_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
-    let b = s.as_bytes();
+/// GraphQL colours: operation/schema keywords, `$variables`, strings, numbers, comments,
+/// and JSON variables sections.
+fn graphql_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
+    // formatted GraphQL puts `# Variables\n{...}` at the bottom; colour that JSON properly
+    if let Some(var_at) = s.find("\n# Variables\n") {
+        graphql_doc_spans(job, p, &s[..var_at + 1], size);
+        job.append("# Variables\n", 0.0, fmt(p.ed_line_numbers, size));
+        json_spans(job, p, &s[var_at + "\n# Variables\n".len()..], size);
+    } else {
+        graphql_doc_spans(job, p, s, size);
+    }
+}
+
+fn graphql_doc_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
+    const KEYWORDS: &[&str] = &["query", "mutation", "subscription", "fragment", "on", "true", "false", "null"];
     let mut i = 0;
-    let mut plain = 0; // start of the uncoloured run
-    let flush = |job: &mut LayoutJob, from: usize, to: usize| if to > from { job.append(&s[from..to], 0.0, fmt(p.ed_text, size)); };
-    while i < b.len() {
-        let c = b[i];
-        let (end, col) = if c == b'"' {
+    let mut plain = 0;
+    let flush = |job: &mut LayoutJob, from: usize, to: usize| {
+        if to > from {
+            job.append(&s[from..to], 0.0, fmt(p.ed_text, size));
+        }
+    };
+    while i < s.len() {
+        let rest = &s[i..];
+        let ch = rest.chars().next().unwrap();
+        let (end, col) = if ch == '#' {
+            let e = rest.find('\n').map_or(s.len(), |k| i + k);
+            (e, p.ed_line_numbers)
+        } else if ch == '"' {
             let mut j = i + 1;
-            while j < b.len() && b[j] != b'"' {
-                j += if b[j] == b'\\' { 2 } else { 1 };
+            let mut esc = false;
+            while j < s.len() {
+                let c = s[j..].chars().next().unwrap();
+                j += c.len_utf8();
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    break;
+                }
             }
-            let end = (j + 1).min(b.len());
-            // a key is a string followed by ':'
-            let key = s[end..].trim_start().starts_with(':');
-            (end, if key { p.syn_key } else { p.syn_string })
-        } else if c == b'-' || c.is_ascii_digit() {
-            let mut j = i + 1;
-            while j < b.len() && (b[j].is_ascii_digit() || matches!(b[j], b'.' | b'e' | b'E' | b'+' | b'-')) {
-                j += 1;
+            (j, p.syn_string)
+        } else if ch == '$' || ch == '@' {
+            let mut j = i + ch.len_utf8();
+            while j < s.len() {
+                let c = s[j..].chars().next().unwrap();
+                if c.is_ascii_alphanumeric() || c == '_' { j += c.len_utf8(); } else { break; }
+            }
+            (j, if ch == '$' { p.ed_param_name } else { p.syn_literal })
+        } else if ch == '-' || ch.is_ascii_digit() {
+            let mut j = i + ch.len_utf8();
+            while j < s.len() {
+                let c = s[j..].chars().next().unwrap();
+                if c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-') { j += 1; } else { break; }
             }
             (j, p.syn_number)
-        } else if let Some(w) = ["true", "false", "null"].iter().find(|w| s[i..].starts_with(**w)) {
-            (i + w.len(), p.syn_literal)
+        } else if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut j = i + 1;
+            while j < s.len() {
+                let c = s[j..].chars().next().unwrap();
+                if c.is_ascii_alphanumeric() || c == '_' { j += 1; } else { break; }
+            }
+            let word = &s[i..j];
+            if KEYWORDS.contains(&word) {
+                (j, p.syn_literal)
+            } else if s[j..].trim_start().starts_with(':') {
+                (j, p.syn_key)
+            } else {
+                i = j;
+                continue;
+            }
         } else {
-            i += 1;
+            i += ch.len_utf8();
             continue;
         };
         flush(job, plain, i);
@@ -275,7 +324,57 @@ fn json_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
         i = end;
         plain = end;
     }
-    flush(job, plain, b.len());
+    flush(job, plain, s.len());
+}
+
+/// JSON colours: keys, string values, numbers, true/false/null, punctuation in plain text.
+fn json_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
+    let mut i = 0;
+    let mut plain = 0; // start of the uncoloured run
+    let flush = |job: &mut LayoutJob, from: usize, to: usize| {
+        if to > from {
+            job.append(&s[from..to], 0.0, fmt(p.ed_text, size));
+        }
+    };
+    while i < s.len() {
+        let rest = &s[i..];
+        let ch = rest.chars().next().unwrap();
+        let (end, col) = if ch == '"' {
+            let mut j = i + 1;
+            let mut esc = false;
+            while j < s.len() {
+                let c = s[j..].chars().next().unwrap();
+                j += c.len_utf8();
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    break;
+                }
+            }
+            // a key is a string followed by ':'
+            let key = s[j..].trim_start().starts_with(':');
+            (j, if key { p.syn_key } else { p.syn_string })
+        } else if ch == '-' || ch.is_ascii_digit() {
+            let mut j = i + 1;
+            while j < s.len() {
+                let c = s[j..].chars().next().unwrap();
+                if c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-') { j += 1; } else { break; }
+            }
+            (j, p.syn_number)
+        } else if let Some(w) = ["true", "false", "null"].iter().find(|w| rest.starts_with(**w)) {
+            (i + w.len(), p.syn_literal)
+        } else {
+            i += ch.len_utf8();
+            continue;
+        };
+        flush(job, plain, i);
+        job.append(&s[i..end], 0.0, fmt(col, size));
+        i = end;
+        plain = end;
+    }
+    flush(job, plain, s.len());
 }
 
 /// Markup colours: tag names, attribute names and values; text and brackets plain.
@@ -287,7 +386,24 @@ fn markup_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
             break;
         };
         job.append(&rest[..open], 0.0, fmt(p.ed_text, size));
-        let close = rest[open..].find('>').map_or(rest.len(), |k| open + k + 1);
+        let tag_src = &rest[open..];
+        // comments run to "-->"; tags run to the first '>' outside quotes
+        let close_rel = if tag_src.starts_with("<!--") {
+            tag_src.find("-->").map_or(tag_src.len(), |k| k + 3)
+        } else {
+            let mut q: Option<char> = None;
+            let mut end = tag_src.len();
+            for (idx, ch) in tag_src.char_indices().skip(1) {
+                match (q, ch) {
+                    (None, '"' | '\'') => q = Some(ch),
+                    (Some(c), x) if x == c => q = None,
+                    (None, '>') => { end = idx + 1; break; }
+                    _ => {}
+                }
+            }
+            end
+        };
+        let close = open + close_rel;
         let tag = &rest[open..close];
         if tag.starts_with("<!--") {
             job.append(tag, 0.0, fmt(p.ed_line_numbers, size));
@@ -325,7 +441,7 @@ fn markup_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
     }
 }
 
-/// Colours for the Hex view: offsets dim, bytes plain, the ASCII column like values.
+/// Colours for the Hex view: offsets and pipe delimiters dim, bytes plain, ASCII like values.
 pub fn hex_job(p: &Palette, text: &str, size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     for line in text.split_inclusive('\n') {
@@ -334,7 +450,21 @@ pub fn hex_job(p: &Palette, text: &str, size: f32) -> LayoutJob {
         match rest.find(" |") {
             Some(k) => {
                 job.append(&rest[..k + 1], 0.0, fmt(p.ed_text, size));
-                job.append(&rest[k + 1..], 0.0, fmt(p.ed_param_value, size));
+                let after = &rest[k + 1..]; // starts with '|'
+                let (body_part, nl) = match after.strip_suffix('\n') {
+                    Some(b) => (b, "\n"),
+                    None => (after, ""),
+                };
+                if body_part.starts_with('|') && body_part.ends_with('|') && body_part.len() >= 2 {
+                    job.append("|", 0.0, fmt(p.ed_line_numbers, size));
+                    job.append(&body_part[1..body_part.len() - 1], 0.0, fmt(p.ed_param_value, size));
+                    job.append("|", 0.0, fmt(p.ed_line_numbers, size));
+                } else {
+                    job.append(body_part, 0.0, fmt(p.ed_param_value, size));
+                }
+                if !nl.is_empty() {
+                    job.append(nl, 0.0, fmt(p.ed_text, size));
+                }
             }
             None => job.append(rest, 0.0, fmt(p.ed_text, size)),
         }
@@ -461,5 +591,44 @@ mod tests {
         };
         assert_eq!(colour_of("\"k\""), p.syn_key);
         assert_eq!(colour_of("\"v\""), p.syn_string);
+    }
+
+    #[test]
+    fn markup_spans_handles_quoted_gt_and_comments() {
+        let p = crate::theme::palette(crate::theme::ThemeMode::DarkWorkstation);
+        let html = "<a title=\"x > y\">ok</a><!-- a > b --><p>hi</p>";
+        let job = pretty_job(&p, html, BodyKind::Markup, 12.0);
+        assert_eq!(job.text, html);
+        let colour_of = |needle: &str| {
+            let at = job.text.find(needle).unwrap();
+            job.sections.iter().find(|s| s.byte_range.contains(&at)).unwrap().format.color
+        };
+        assert_eq!(colour_of("\"x > y\""), p.syn_string, "> inside quotes must stay part of the attribute value");
+        assert_eq!(colour_of("<!-- a > b -->"), p.ed_line_numbers, "comment containing > stays dimmed until -->");
+        assert_eq!(colour_of("ok"), p.ed_text);
+    }
+
+    #[test]
+    fn json_spans_handles_utf8_and_trailing_escape() {
+        let p = crate::theme::palette(crate::theme::ThemeMode::LightWorkstation);
+        for raw in ["{\"k\": \"héllo — café\"}", "{\"unterminated\\", "{\"a\": 1, \"b\": true, \"c\": null}"] {
+            let job = pretty_job(&p, raw, BodyKind::Json, 12.0);
+            assert_eq!(job.text, raw);
+        }
+    }
+
+    #[test]
+    fn graphql_job_highlights_keywords_vars_and_strings() {
+        let p = crate::theme::palette(crate::theme::ThemeMode::DarkWorkstation);
+        let doc = "query GetUser($id: ID!) {\n  user(name: \"alice\") {\n    id\n  }\n}";
+        let job = pretty_job(&p, doc, BodyKind::GraphQl, 12.0);
+        assert_eq!(job.text, doc);
+        let colour_of = |needle: &str| {
+            let at = job.text.find(needle).unwrap();
+            job.sections.iter().find(|s| s.byte_range.contains(&at)).unwrap().format.color
+        };
+        assert_eq!(colour_of("query"), p.syn_literal);
+        assert_eq!(colour_of("$id"), p.ed_param_name);
+        assert_eq!(colour_of("\"alice\""), p.syn_string);
     }
 }

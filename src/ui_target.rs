@@ -29,9 +29,10 @@ fn first_id(node: &SiteMapNode) -> Option<usize> {
 
 /// The node's right-click menu. Returns the choice; `apply_node_action` carries it out.
 /// `tools` is the registered programs on offer, from `crate::ui_tools::menu_external_tools`.
-fn node_menu(ui: &mut Ui, node: &SiteMapNode, tools: &[(usize, String)]) -> Option<NodeAction> {
+fn node_menu(ui: &mut Ui, p: &Palette, node: &SiteMapNode, tools: &[(usize, String)]) -> Option<NodeAction> {
     let mut pick = None;
-    ui.label(RichText::new(&node.full_url).monospace().size(11.5));
+    ui.set_max_width(320.0);
+    ui.add(egui::Label::new(RichText::new(&node.full_url).monospace().size(theme::FONT_CAPTION).color(p.disabled)).truncate());
     ui.separator();
     if let Some(id) = first_id(node) {
         if ui.button("Add host to scope").clicked() {
@@ -39,9 +40,6 @@ fn node_menu(ui: &mut Ui, node: &SiteMapNode, tools: &[(usize, String)]) -> Opti
         }
         ui.separator();
         for (label, to) in crate::ui_tools::traffic_context_menu_targets(crate::state::Tab::Target) {
-            if ui.button(label).clicked() {
-                pick = Some(NodeAction::Send(id, to));
-            }
             if to == actions::SendTo::Comparer {
                 if ui.button("Send request to Comparer").clicked() {
                     pick = Some(NodeAction::Send(id, actions::SendTo::ComparerRequest));
@@ -49,6 +47,8 @@ fn node_menu(ui: &mut Ui, node: &SiteMapNode, tools: &[(usize, String)]) -> Opti
                 if ui.button("Send response to Comparer").clicked() {
                     pick = Some(NodeAction::Send(id, actions::SendTo::Comparer));
                 }
+            } else if ui.button(label).clicked() {
+                pick = Some(NodeAction::Send(id, to));
             }
         }
         ui.separator();
@@ -56,8 +56,6 @@ fn node_menu(ui: &mut Ui, node: &SiteMapNode, tools: &[(usize, String)]) -> Opti
     if ui.button("Copy URL").clicked() {
         pick = Some(NodeAction::CopyUrl(node.full_url.clone()));
     }
-    // a program is given a message to work on, so it is offered only for a node that has one
-    // recorded under it -- the same condition the "Send to" entries above are drawn under
     if let Some(id) = first_id(node) {
         if let Some(t) = crate::ui_tools::external_tools_menu_pick(ui, tools) {
             pick = Some(NodeAction::Send(id, actions::SendTo::External(t)));
@@ -103,73 +101,85 @@ fn draw_node(
     if !filter.keeps(node) {
         return;
     }
-    // everything under a node that matched the search text is shown, so searching for a host
-    // does not then hide that host's own paths
     let below = if filter.hits(node) { filter.below_a_match() } else { filter };
-    let col = if filter.scope.is_in_scope(&node.full_url) { p.strong } else { p.disabled };
     let is_sel = selected.as_deref() == Some(node.full_url.as_str());
-    let label = RichText::new(&node.name).size(12.5).color(col).monospace();
+    let col = if is_sel {
+        p.selection_text
+    } else if filter.scope.is_in_scope(&node.full_url) {
+        p.text
+    } else {
+        p.disabled
+    };
+    let label = RichText::new(&node.name).size(theme::FONT_UI).color(col).monospace();
     if node.children.is_empty() {
         let resp = ui.selectable_label(is_sel, label);
         if resp.clicked() {
             *pick = Some(node.full_url.clone());
         }
         resp.context_menu(|ui| {
-            if let Some(a) = node_menu(ui, node, tools) {
+            if let Some(a) = node_menu(ui, p, node, tools) {
                 *menu = Some(a);
             }
         });
     } else {
-        let header = egui::CollapsingHeader::new(label)
-            .id_salt(&node.full_url)
-            .default_open(default_open)
-            .show(ui, |ui| {
-                for child in node.children.values() {
-                    draw_node(ui, p, child, below, selected, false, pick, menu, tools);
+        let id = ui.make_persistent_id(&node.full_url);
+        let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
+        let header = state.show_header(ui, |ui| {
+            let resp = ui.selectable_label(is_sel, label);
+            if resp.clicked() {
+                *pick = Some(node.full_url.clone());
+            }
+            resp.context_menu(|ui| {
+                if let Some(a) = node_menu(ui, p, node, tools) {
+                    *menu = Some(a);
                 }
             });
-        if header.header_response.clicked() {
-            *pick = Some(node.full_url.clone());
-        }
-        header.header_response.context_menu(|ui| {
-            if let Some(a) = node_menu(ui, node, tools) {
-                *menu = Some(a);
+            resp
+        });
+        header.body(|ui| {
+            for child in node.children.values() {
+                draw_node(ui, p, child, below, selected, false, pick, menu, tools);
             }
         });
     }
 }
 
 /// The site map's filter bar: a search box with a clear button, and a "Scope only" toggle.
-/// Both narrow the tree and the requests listed beside it; neither touches what has been
-/// recorded, and folders keep whatever expansion state they had.
 fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
-    egui::Frame::new().fill(p.header).corner_radius(4.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add(
-                egui::TextEdit::singleline(&mut app.site_map_search)
-                    .id_salt("site_map_search")
-                    .hint_text("Filter site map...")
-                    .desired_width(230.0),
-            )
-            .on_hover_text("Matches a host or path segment, and the full address, ignoring case");
-            if ui
-                .add_enabled(!app.site_map_search.is_empty(), egui::Button::new("×").frame(false))
-                .on_hover_text("Clear the filter")
-                .clicked()
-            {
-                app.site_map_search.clear();
-            }
-            ui.separator();
-            if theme::pill(ui, p, "Scope only", app.site_map_scope_only)
-                .on_hover_text("Hide hosts and folders with nothing inside Target > Scope under them")
-                .clicked()
-            {
-                app.site_map_scope_only = !app.site_map_scope_only;
-            }
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let search_w = ui.available_width().min(220.0).max(110.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.site_map_search)
+                        .id_salt("site_map_search")
+                        .hint_text("Filter site map...")
+                        .desired_width(search_w),
+                )
+                .on_hover_text("Matches host, path segment, or full address (case-insensitive)");
+                if !app.site_map_search.is_empty()
+                    && ui
+                        .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
+                        .on_hover_text("Clear filter")
+                        .clicked()
+                {
+                    app.site_map_search.clear();
+                }
+                theme::chrome_divider(ui, p);
+                if theme::pill(ui, p, "Scope only", app.site_map_scope_only)
+                    .on_hover_text("Hide items outside Target > Scope")
+                    .clicked()
+                {
+                    app.site_map_scope_only = !app.site_map_scope_only;
+                }
+            });
         });
-    });
     ui.add_space(4.0);
 }
 
@@ -202,27 +212,26 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     let tree_narrowest = 180.0_f32.min(tree_widest);
     egui::SidePanel::left("site_map_tree")
         .resizable(true)
-        .default_width(300.0)
+        .default_width(280.0)
         .width_range(tree_narrowest..=tree_widest.max(tree_narrowest))
-        .frame(egui::Frame::new().fill(p.deep).inner_margin(egui::Margin::same(6)))
+        .frame(egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(8)))
+        .show_separator_line(false)
         .show_inside(ui, |ui| {
-            ui.label(bold("Site map", 13.0).color(p.strong));
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().id_salt("site_map_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::both().id_salt("site_map_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 if app.site_map.roots.is_empty() {
-                    ui.label(RichText::new("No requests recorded yet.").size(12.0).color(p.disabled));
+                    ui.label(RichText::new("No requests recorded yet.").size(theme::FONT_UI).color(p.disabled));
                 }
                 let shown = app.site_map.roots.values().filter(|r| filter.keeps(r)).count();
                 for root in app.site_map.roots.values() {
                     draw_node(ui, p, root, filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools);
                 }
                 if shown == 0 && !app.site_map.roots.is_empty() {
-                    ui.label(RichText::new("Nothing here matches the filter.").size(12.0).color(p.disabled));
+                    ui.label(RichText::new("Nothing here matches the filter.").size(theme::FONT_UI).color(p.disabled));
                 }
             });
         });
 
-    egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
         // the requests filed under the selected branch
         let ids = app
             .target_selected_node
@@ -242,14 +251,6 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             .and_then(|id| all.iter().find(|e| e.id == id))
             .cloned();
         if let Some(e) = detail {
-            // Same again downwards: the viewer takes at most 70% of the height on offer, so
-            // the table above it never ends up with less than no room.
-            //
-            // Measured from the region this panel was given, not from the height still
-            // unspent in it. The unspent height falls as the panel grows, so bounds taken
-            // from it move with the panel they are meant to bound: every frame the ceiling
-            // rose a little, the panel rose to meet it, and the viewer walked down the screen
-            // on its own after the pointer was let go.
             let container_h = ui.max_rect().height().max(0.0);
             let detail_tallest = (container_h * 0.7).max(0.0);
             let detail_shortest = 100.0_f32.min(detail_tallest);
@@ -257,64 +258,65 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .resizable(true)
                 .default_height(260.0)
                 .height_range(detail_shortest..=detail_tallest.max(detail_shortest))
-                .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(6)))
+                .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, left: 2, right: 2, bottom: 2 }))
                 .show_inside(ui, |ui| {
-                    // A panel keeps the height of its *contents*, so the viewers below have
-                    // to be held to the height the panel actually has: given the run of the
-                    // place they ask for more every frame and the panel grows to match,
-                    // which is a drag that never settles. Anything over scrolls instead.
-                    egui::ScrollArea::vertical().id_salt("site_map_detail_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                    // the address on its own line, truncated rather than pushing the buttons
-                    // off the edge of a narrow window
+                    // pinned header bar: URL, concise actions, and Inspector toggle
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("#{} ", e.id)).color(p.text));
-                        ui.add(egui::Label::new(RichText::new(actions::entry_url(&e)).monospace().size(11.5).color(p.disabled)).truncate());
-                    });
-                    // and the buttons wrapped, so a narrow window gets more rows of them
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::plain_button(ui, p, "Send to Repeater", true).clicked() {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
+                        if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() {
                             actions::send_to(app, &e, actions::SendTo::Repeater);
                         }
-                        if theme::plain_button(ui, p, "Send to Intruder", true).clicked() {
+                        if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() {
                             actions::send_to(app, &e, actions::SendTo::Intruder);
                         }
-                        if theme::plain_button(ui, p, "Send to Sequencer", true).clicked() {
-                            actions::send_to(app, &e, actions::SendTo::Sequencer);
+                        ui.menu_button("Send to…", |ui| {
+                            if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); ui.close_menu(); }
+                            if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); ui.close_menu(); }
+                            if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); ui.close_menu(); }
+                            if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); ui.close_menu(); }
+                            if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); ui.close_menu(); }
+                        });
+                        if theme::plain_button(ui, p, "Copy cURL", true).clicked() {
+                            ui.ctx().copy_text(actions::entry_as_curl(&e));
                         }
-                        if theme::plain_button(ui, p, "Send to Comparer", true).clicked() {
-                            actions::send_to(app, &e, actions::SendTo::Comparer);
-                        }
-                        if theme::plain_button(ui, p, "Send to Decoder", true).clicked() {
-                            actions::send_to(app, &e, actions::SendTo::Decoder);
-                        }
-                        if theme::plain_button(ui, p, "Send to Organizer", true).clicked() {
-                            actions::send_to(app, &e, actions::SendTo::Organizer);
-                        }
+                        let url = actions::entry_url(&e);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                            let room = (ui.available_width() - 8.0).max(0.0);
+                            if room > 40.0 {
+                                ui.allocate_ui_with_layout(egui::vec2(room, theme::TOOLBAR_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&url).monospace().size(theme::FONT_CAPTION).color(p.disabled)).truncate())
+                                        .on_hover_text(&url);
+                                });
+                            }
+                        });
                     });
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
+                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "sitemap", &e.id.to_string(), &e.request, Some(&e.response));
                     let name = format!("{} #{}", actions::history_name(&e), e.id);
-                    // the viewers fill the panel as the user drags it, instead of standing at
-                    // a fixed height that a short panel would have to cut off
-                    let view_h = (ui.available_height() - 2.0).max(40.0);
-                    let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
-                        cols[0].label(bold("Request", 13.0).color(p.strong));
-                        let req_v = editor::message_view(&mut cols[0], p, "sm_req", &e.request, view_h);
-                        cols[1].label(bold("Response", 13.0).color(p.strong));
-                        let resp_v = editor::message_view(&mut cols[1], p, "sm_resp", &e.response, view_h);
-                        (req_v, resp_v)
-                    });
-                    let e_url = actions::entry_url(&e);
-                    let e_req = actions::raw_request(&e);
-                    crate::ui_tools::attach_view_context_menu(&out_req, &e.request, app, crate::state::Tab::Target, &e_url, &e_req, Some(&e.response), &format!("{name} request"));
-                    crate::ui_tools::attach_view_context_menu(&out_resp, &e.response, app, crate::state::Tab::Target, &e_url, &e_req, Some(&e.response), &format!("{name} response"));
+                    // Bound the message columns inside a vertical ScrollArea so the TopBottomPanel
+                    // holds whatever height it was dragged to without content-driven drift.
+                    egui::ScrollArea::vertical().id_salt("site_map_detail_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        let view_h = (ui.available_height() - 24.0).max(60.0);
+                        let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
+                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                            let req_v = editor::message_view(&mut cols[0], p, "sm_req", &e.request, view_h);
+                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                            let resp_v = editor::message_view(&mut cols[1], p, "sm_resp", &e.response, view_h);
+                            (req_v, resp_v)
+                        });
+                        let e_url = actions::entry_url(&e);
+                        let e_req = actions::raw_request(&e);
+                        crate::ui_tools::attach_view_context_menu(&out_req, &e.request, app, crate::state::Tab::Target, &e_url, &e_req, Some(&e.response), &format!("{name} request"));
+                        crate::ui_tools::attach_view_context_menu(&out_resp, &e.response, app, crate::state::Tab::Target, &e_url, &e_req, Some(&e.response), &format!("{name} response"));
                     });
                 });
         }
 
         egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
             if app.target_selected_node.is_none() {
-                ui.add_space(8.0);
-                ui.label(RichText::new("Select a node in the tree to see its requests.").size(12.5).color(p.disabled));
+                let _ = theme::empty_state(ui, p, theme::EmptyIcon::SiteMap, "Select a branch", "Choose a host or path on the left to inspect its requests.", None);
                 return;
             }
             // as tall as the space the viewer below has left, never taller
@@ -323,30 +325,40 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                 use crate::history::time_of_day;
                 theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Method", w[2]), ("Host", w[3]), ("Path", w[4]),
                     ("Operation", w[5]), ("Status code", w[6]), ("Length", w[7])]);
+                if rows.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                    });
+                    return;
+                }
                 let sel = app.target_selected_history_id;
                 let mut clicked = None;
-                egui::ScrollArea::vertical().id_salt("site_map_rows").show_rows(ui, 19.0, rows.len(), |ui, range| {
+                let mut right_clicked = None;
+                egui::ScrollArea::vertical().id_salt("site_map_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
                     for (i, e) in rows.iter().enumerate().skip(range.start).take(range.len()) {
-                        let cells = [
-                            (e.id.to_string(), w[0], None),
-                            (time_of_day(e.time), w[1], Some(p.disabled)),
-                            (e.method.clone(), w[2], Some(method_color(p, &e.method))),
-                            (e.host.clone(), w[3], None),
-                            (e.path.clone(), w[4], None),
-                            (e.graphql.clone(), w[5], Some(p.badge_info)),
-                            (e.status.clone(), w[6], None),
-                            (e.length.to_string(), w[7], None),
-                        ];
-                        let row = theme::table_row(ui, p, &cells, sel == Some(e.id), i % 2 == 1);
+                        let (row, cells) = theme::table_row_cells(ui, p, ("sm_row", e.id), w, theme::ROW_HEIGHT, sel == Some(e.id), i % 2 == 1, None);
+                        let text_col = if sel == Some(e.id) { p.selection_text } else { p.text };
+                        theme::cell_text(ui, cells[0], &e.id.to_string(), text_col);
+                        theme::cell_text(ui, cells[1], &time_of_day(e.time), p.disabled);
+                        theme::cell_text(ui, cells[2], &e.method, method_color(p, &e.method));
+                        theme::cell_text(ui, cells[3], &e.host, text_col);
+                        theme::cell_text(ui, cells[4], &e.path, text_col);
+                        theme::cell_text(ui, cells[5], &e.graphql, p.badge_info);
+                        theme::cell_text(ui, cells[6], &e.status, crate::ui_core::status_color(p, &e.status));
+                        theme::cell_text(ui, cells[7], &e.length.to_string(), text_col);
                         if row.clicked() {
                             clicked = Some(e.id);
                         }
+                        if row.secondary_clicked() {
+                            right_clicked = Some(e.id);
+                        }
                         row.context_menu(|ui| {
+                            if ui.button("Add host to scope").clicked() {
+                                menu = Some(NodeAction::AddHostToScope(e.id));
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             for (label, to) in crate::ui_tools::traffic_context_menu_targets(crate::state::Tab::Target) {
-                                if ui.button(label).clicked() {
-                                    menu = Some(NodeAction::Send(e.id, to));
-                                    ui.close_menu();
-                                }
                                 if to == actions::SendTo::Comparer {
                                     if ui.button("Send request to Comparer").clicked() {
                                         menu = Some(NodeAction::Send(e.id, actions::SendTo::ComparerRequest));
@@ -356,6 +368,9 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                         menu = Some(NodeAction::Send(e.id, actions::SendTo::Comparer));
                                         ui.close_menu();
                                     }
+                                } else if ui.button(label).clicked() {
+                                    menu = Some(NodeAction::Send(e.id, to));
+                                    ui.close_menu();
                                 }
                             }
                             ui.separator();
@@ -367,8 +382,6 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 ui.ctx().copy_text(actions::entry_url(e));
                                 ui.close_menu();
                             }
-                            // the programs the user registered, offered here as they are on
-                            // every other traffic row
                             crate::ui_tools::append_external_tools_menu(
                                 ui,
                                 app,
@@ -379,7 +392,9 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     }
                 });
-                if let Some(id) = clicked {
+                if let Some(id) = right_clicked {
+                    app.target_selected_history_id = Some(id);
+                } else if let Some(id) = clicked {
                     app.target_selected_history_id = if sel == Some(id) { None } else { Some(id) };
                 }
             });

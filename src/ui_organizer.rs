@@ -43,7 +43,7 @@ pub fn organizer(app: &mut App, ui: &mut Ui, p: &Palette) {
     collections_sidebar(app, ui, p);
     detail_pane(app, ui, p, &mut action);
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(10)))
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 0, top: 0, bottom: 0 }))
         .show_inside(ui, |ui| {
             let rows = organizer::rows(&app.organizer, app.org_collection, &app.org_view);
             let held = organizer::count_in(&app.organizer, app.org_collection);
@@ -51,7 +51,7 @@ pub fn organizer(app: &mut App, ui: &mut Ui, p: &Palette) {
             if held == 0 {
                 let title = if app.org_collection == organizer::INBOX { "Organizer inbox is empty" } else { "This collection is empty" };
                 let _ = theme::empty_state(ui, p, EmptyIcon::Organizer, title,
-                    "To get started, send a message to Organizer from anywhere in the suite. Ctrl+O sends the message you are looking at.", None);
+                    "Send a message to Organizer from anywhere in the suite, or press Ctrl+O.", None);
                 return;
             }
             table(app, ui, p, &rows, &mut action);
@@ -64,10 +64,20 @@ pub fn organizer(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// The collections, their counts, and the making, renaming and deleting of them.
 fn collections_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let avail_w = ui.available_width().max(0.0);
+    let widest = (avail_w * 0.4).max(160.0);
+    let narrowest = 160.0_f32.min(widest);
     egui::SidePanel::left("org_collections")
         .resizable(true)
-        .default_width(248.0)
-        .frame(egui::Frame::new().fill(p.deep).inner_margin(egui::Margin::same(8)))
+        .default_width(236.0)
+        .width_range(narrowest..=widest)
+        .frame(
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(p.corner)
+                .inner_margin(egui::Margin::same(8)),
+        )
         .show_inside(ui, |ui| {
             // the title on the left, the button hard against the right edge, and a gap
             // between them that holds however narrow the panel is dragged: the button is
@@ -78,25 +88,34 @@ fn collections_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                     if theme::plain_button(ui, p, "+ New collection", app.org_new_collection.is_none()).clicked() {
                         app.org_new_collection = Some(String::new());
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(bold("Collections", 14.0).color(p.strong)).truncate());
+                        ui.add(egui::Label::new(bold("Collections", theme::FONT_TITLE).color(p.strong)).truncate());
                     });
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.separator();
-            ui.add_space(2.0);
+            ui.add_space(4.0);
 
-            // the name being typed for a new collection: Enter or Add makes it, Escape or
-            // Cancel leaves things as they were
+            // Focus the inline input only on the frame it opens so clicking elsewhere isn't stolen back.
+            let new_focus_id = egui::Id::new("org_new_col_focused");
+            let was_new_open: bool = ui.ctx().data(|d| d.get_temp(new_focus_id)).unwrap_or(false);
             if let Some(mut name) = app.org_new_collection.clone() {
-                let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY).hint_text("Collection name"));
-                edit.request_focus();
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut name)
+                        .id_salt("org_new_collection_input")
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Collection name"),
+                );
+                if !was_new_open {
+                    edit.request_focus();
+                }
                 app.org_new_collection = Some(name.clone());
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let valid = !name.trim().is_empty();
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid;
                 ui.horizontal(|ui| {
-                    if theme::plain_button(ui, p, "Add", true).clicked() || enter {
+                    if theme::plain_button(ui, p, "Add", valid).clicked() || enter {
                         let id = organizer::add_collection(&mut app.org_collections, &name);
                         app.org_collection = id;
                         app.org_new_collection = None;
@@ -107,66 +126,115 @@ fn collections_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 });
                 ui.add_space(6.0);
             }
+            ui.ctx().data_mut(|d| d.insert_temp(new_focus_id, app.org_new_collection.is_some()));
+
+            let rename_focus_id = egui::Id::new("org_rename_col_focused");
+            let prev_renaming: Option<usize> = ui.ctx().data(|d| d.get_temp(rename_focus_id)).unwrap_or(None);
+            let cur_renaming = app.org_renaming.as_ref().map(|(id, _)| *id);
 
             let collections = app.org_collections.clone();
-            for c in &collections {
-                if let Some((id, mut name)) = app.org_renaming.clone().filter(|(id, _)| *id == c.id) {
-                    let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY));
-                    edit.request_focus();
-                    app.org_renaming = Some((id, name.clone()));
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    ui.horizontal(|ui| {
-                        if theme::plain_button(ui, p, "Rename", true).clicked() || enter {
-                            organizer::rename_collection(&mut app.org_collections, id, &name);
-                            app.org_renaming = None;
-                        }
-                        if theme::plain_button(ui, p, "Cancel", true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            app.org_renaming = None;
-                        }
-                    });
-                    continue;
-                }
-                let count = organizer::count_in(&app.organizer, c.id);
-                let selected = app.org_collection == c.id;
-                let (row, cells) = theme::table_row_cells(ui, p, ("org_collection", c.id), &[ui.available_width() - 44.0, 40.0], theme::WIDGET_ROW_HEIGHT, selected, false, None);
-                theme::cell_text(ui, cells[0], &c.name, if selected { p.selection_text } else { p.text });
-                theme::cell_text(ui, cells[1], &count.to_string(), p.disabled);
-                row.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, format!("{} ({count})", c.name)));
-                if row.clicked() {
-                    app.org_collection = c.id;
-                }
-                // the inbox is where everything arrives: it is not ours to rename or delete
-                if c.id != organizer::INBOX {
-                    row.context_menu(|ui| {
-                        if ui.button("Rename collection").clicked() {
-                            app.org_renaming = Some((c.id, c.name.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Delete collection").on_hover_text("Its items go back to the inbox").clicked() {
-                            if let Some(moved) = organizer::delete_collection(&mut app.organizer, &mut app.org_collections, c.id) {
-                                app.org_message = match moved {
-                                    0 => format!("Deleted \u{201c}{}\u{201d}.", c.name),
-                                    1 => format!("Deleted \u{201c}{}\u{201d}; its item is back in the inbox.", c.name),
-                                    n => format!("Deleted \u{201c}{}\u{201d}; its {n} items are back in the inbox.", c.name),
-                                };
-                                if app.org_collection == c.id {
-                                    app.org_collection = organizer::INBOX;
-                                }
+            egui::ScrollArea::vertical()
+                .id_salt("org_collections_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for c in &collections {
+                        if let Some((id, mut name)) = app.org_renaming.clone().filter(|(id, _)| *id == c.id) {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut name)
+                                    .id_salt(("org_rename_input", id))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if prev_renaming != Some(id) {
+                                edit.request_focus();
                             }
-                            ui.close_menu();
+                            app.org_renaming = Some((id, name.clone()));
+                            let valid = !name.trim().is_empty();
+                            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid;
+                            ui.horizontal(|ui| {
+                                if theme::plain_button(ui, p, "Rename", valid).clicked() || enter {
+                                    organizer::rename_collection(&mut app.org_collections, id, &name);
+                                    app.org_renaming = None;
+                                }
+                                if theme::plain_button(ui, p, "Cancel", true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    app.org_renaming = None;
+                                }
+                            });
+                            continue;
                         }
-                    });
-                }
-            }
-            if !app.org_message.is_empty() {
-                ui.add_space(8.0);
-                ui.label(RichText::new(&app.org_message).size(11.5).color(p.disabled));
-                if theme::plain_button(ui, p, "Dismiss", true).clicked() {
-                    app.org_message.clear();
-                }
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Right-click a collection to rename or delete it.").size(11.0).color(p.disabled));
+                        let count = organizer::count_in(&app.organizer, c.id);
+                        let selected = app.org_collection == c.id;
+                        let row_w = ui.available_width().max(60.0);
+                        let (rect, row) = ui.allocate_exact_size(egui::vec2(row_w, theme::WIDGET_ROW_HEIGHT), egui::Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            if selected {
+                                ui.painter().rect_filled(rect, p.corner as f32, p.selection_soft);
+                                let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + 2.5, rect.bottom()));
+                                ui.painter().rect_filled(bar, 1.0, p.accent);
+                            } else if row.hovered() {
+                                ui.painter().rect_filled(rect, p.corner as f32, p.hover);
+                            }
+                            let count_w = 34.0_f32.min(row_w * 0.3);
+                            let name_rect = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 8.0, rect.top()),
+                                egui::pos2((rect.right() - count_w - 6.0).max(rect.left() + 8.0), rect.bottom()),
+                            );
+                            let fg = if selected { p.strong } else { p.text };
+                            ui.painter().with_clip_rect(name_rect).text(
+                                egui::pos2(name_rect.left(), rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &c.name,
+                                egui::FontId::proportional(theme::FONT_UI),
+                                fg,
+                            );
+                            ui.painter().with_clip_rect(rect).text(
+                                egui::pos2(rect.right() - 8.0, rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                count.to_string(),
+                                egui::FontId::proportional(theme::FONT_CAPTION),
+                                if selected { p.text } else { p.disabled },
+                            );
+                        }
+                        row.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, format!("{} ({count})", c.name)));
+                        if row.clicked() {
+                            app.org_collection = c.id;
+                        }
+                        // the inbox is where everything arrives: it is not ours to rename or delete
+                        if c.id != organizer::INBOX {
+                            row.context_menu(|ui| {
+                                if ui.button("Rename collection").clicked() {
+                                    app.org_renaming = Some((c.id, c.name.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Delete collection").on_hover_text("Items return to the inbox").clicked() {
+                                    if let Some(moved) = organizer::delete_collection(&mut app.organizer, &mut app.org_collections, c.id) {
+                                        app.org_message = match moved {
+                                            0 => format!("Deleted \u{201c}{}\u{201d}.", c.name),
+                                            1 => format!("Deleted \u{201c}{}\u{201d}; its item is back in the inbox.", c.name),
+                                            n => format!("Deleted \u{201c}{}\u{201d}; its {n} items are back in the inbox.", c.name),
+                                        };
+                                        if app.org_collection == c.id {
+                                            app.org_collection = organizer::INBOX;
+                                        }
+                                    }
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                    }
+                    if !app.org_message.is_empty() {
+                        ui.add_space(8.0);
+                        theme::banner_frame(p).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(&app.org_message).size(theme::FONT_CAPTION).color(p.text)).wrap());
+                            ui.add_space(4.0);
+                            if theme::plain_button(ui, p, "Dismiss", true).clicked() {
+                                app.org_message.clear();
+                            }
+                        });
+                    }
+                });
+            ui.ctx().data_mut(|d| d.insert_temp(rename_focus_id, cur_renaming));
         });
 }
 
@@ -179,18 +247,27 @@ fn header_and_filters(app: &mut App, ui: &mut Ui, p: &Palette, showing: usize, h
         .map(|c| c.name.clone())
         .unwrap_or_else(|| organizer::INBOX_NAME.to_string());
     ui.horizontal(|ui| {
-        ui.label(bold(name, 14.0).color(p.strong));
-        ui.label(RichText::new(format!("Showing {showing} of {held} items")).size(11.5).color(p.disabled));
+        ui.label(bold(name, theme::FONT_TITLE).color(p.strong));
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Showing {showing} of {held} items")).size(theme::FONT_CAPTION).color(p.disabled));
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut app.org_view.search).desired_width(240.0).hint_text("Filter address or notes..."));
+        let search_w = ui.available_width().min(240.0).max(120.0);
+        ui.add(egui::TextEdit::singleline(&mut app.org_view.search).desired_width(search_w).hint_text("Filter address or notes..."));
+        if !app.org_view.search.is_empty()
+            && ui.add(egui::Button::new(RichText::new("×").size(theme::FONT_UI).color(p.disabled)).frame(false))
+                .on_hover_text("Clear search")
+                .clicked()
+        {
+            app.org_view.search.clear();
+        }
         ui.checkbox(&mut app.org_view.only_highlighted, "Only highlighted");
         ui.checkbox(&mut app.org_view.only_notes, "Only items with notes");
     });
-    ui.add_space(2.0);
+    ui.add_space(3.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Status").size(11.5).color(p.disabled));
+        ui.label(RichText::new("Status").size(theme::FONT_CAPTION).color(p.disabled));
         if theme::pill(ui, p, "All", app.org_view.status.is_none()).clicked() {
             app.org_view.status = None;
         }
@@ -201,16 +278,23 @@ fn header_and_filters(app: &mut App, ui: &mut Ui, p: &Palette, showing: usize, h
                 app.org_view.status = (app.org_view.status != Some(st)).then_some(st);
             }
         }
+        if app.org_view.is_filtering() && showing == 0 && held > 0 {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("No match ({held} hidden).")).size(theme::FONT_CAPTION).color(p.disabled));
+            if theme::plain_button(ui, p, "Clear filters", true).clicked() {
+                app.org_view.search.clear();
+                app.org_view.only_highlighted = false;
+                app.org_view.only_notes = false;
+                app.org_view.status = None;
+            }
+        }
     });
-    if showing == 0 && held > 0 && app.org_view.is_filtering() {
-        ui.label(RichText::new(format!("No item here matches the filters ({held} hidden).")).size(11.5).color(p.disabled));
-    }
     ui.add_space(6.0);
 }
 
 /// The table: a sortable header, then one row per item in view.
 fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut Option<RowAction>) {
-    let height = ui.available_height().max(120.0);
+    let height = ui.available_height().max(0.0);
     let sel = app.org_sel;
     let collections = app.org_collections.clone();
     let items = app.organizer.clone();
@@ -229,7 +313,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
             ("Length", w[7], Some(OrgSortColumn::Length)),
             ("Notes", w[8], None),
         ];
-        if let Some(Some(col)) = theme::sort_header(ui, p, cols, app.org_view.sort_column.map(Some), app.org_view.sort_ascending) {
+        if let Some(col) = theme::sort_header_optional(ui, p, cols, app.org_view.sort_column, app.org_view.sort_ascending) {
             sort_click = Some(col);
         }
         egui::ScrollArea::vertical().id_salt("org_rows").show_rows(ui, theme::WIDGET_ROW_HEIGHT, rows.len(), |ui, range| {
@@ -256,7 +340,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     let colour = it.status.color(p);
                     ui.painter().circle_filled(egui::pos2(area.left() + 4.0, area.center().y), 3.5, colour);
                     let text = egui::Rect::from_min_max(egui::pos2(area.left() + 13.0, area.top()), area.max);
-                    theme::cell_text(ui, text, it.status.label(), colour);
+                    theme::cell_text(ui, text, it.status.label(), if selected { p.selection_text } else { colour });
                 });
                 if status_cell.clicked() {
                     ui.memory_mut(|m| m.toggle_popup(status_id.with("popup")));
@@ -267,7 +351,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     &status_cell,
                     egui::popup::PopupCloseBehavior::CloseOnClick,
                     |ui| {
-                        ui.set_min_width(124.0);
+                        ui.set_min_width(132.0);
                         for st in OrgStatus::ALL {
                             if menu_entry(ui, p, Mark::Dot(st.color(p)), st.label(), st.color(p), st == it.status) {
                                 *action = Some(RowAction::Status(it.id, st));
@@ -279,7 +363,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                 let highlight_id = ui.id().with(("org_highlight", it.id));
                 let highlight_label = format!("Highlight of #{}: {}", it.id, organizer::highlight_name(it.highlight));
                 let highlight_cell = chooser(ui, p, cells[2], highlight_id, &highlight_label, |ui, area| {
-                    swatch(ui, p, egui::Rect::from_center_size(egui::pos2(area.left() + 9.0, area.center().y), egui::Vec2::splat(14.0)), tint);
+                    swatch(ui, p, egui::Rect::from_center_size(area.center(), egui::Vec2::splat(13.0)), tint);
                 })
                 .on_hover_text(organizer::highlight_name(it.highlight));
                 if highlight_cell.clicked() {
@@ -291,7 +375,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     &highlight_cell,
                     egui::popup::PopupCloseBehavior::CloseOnClick,
                     |ui| {
-                        ui.set_min_width(124.0);
+                        ui.set_min_width(132.0);
                         if menu_entry(ui, p, Mark::Swatch(None), "None", p.text, it.highlight.is_none()) {
                             *action = Some(RowAction::Highlight(it.id, None));
                         }
@@ -311,9 +395,15 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     theme::cell_text(ui, cells[8], &format!("{first} \u{2026}"), fg);
                 } else {
                     let mut note = it.note.clone();
+                    let note_rect = cells[8].shrink2(egui::vec2(2.0, 2.0));
                     let note_edit = ui.put(
-                        cells[8],
-                        egui::TextEdit::singleline(&mut note).id_salt(("org_note", it.id)).hint_text("Note").frame(false),
+                        note_rect,
+                        egui::TextEdit::singleline(&mut note)
+                            .id_salt(("org_note", it.id))
+                            .font(egui::FontId::proportional(theme::FONT_UI))
+                            .text_color(fg)
+                            .hint_text("Note")
+                            .frame(false),
                     );
                     if note_edit.changed() {
                         *action = Some(RowAction::Note(it.id, note.clone()));
@@ -332,20 +422,22 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     crate::ui_tools::show_traffic_context_menu(ui, app, Tab::Organizer, &url, &request, Some(&it.response), &request, None, &label);
                     ui.separator();
                     ui.menu_button("Status", |ui| {
+                        ui.set_min_width(132.0);
                         for st in OrgStatus::ALL {
-                            if ui.selectable_label(it.status == st, RichText::new(st.label()).color(st.color(p))).clicked() {
+                            if menu_entry(ui, p, Mark::Dot(st.color(p)), st.label(), st.color(p), it.status == st) {
                                 *action = Some(RowAction::Status(it.id, st));
                                 ui.close_menu();
                             }
                         }
                     });
                     ui.menu_button("Highlight", |ui| {
-                        if ui.selectable_label(it.highlight.is_none(), "None").clicked() {
+                        ui.set_min_width(132.0);
+                        if menu_entry(ui, p, Mark::Swatch(None), "None", p.text, it.highlight.is_none()) {
                             *action = Some(RowAction::Highlight(it.id, None));
                             ui.close_menu();
                         }
                         for (h, (name, col)) in HIGHLIGHTS.iter().enumerate() {
-                            if ui.selectable_label(it.highlight == Some(h), RichText::new(*name).background_color(*col).color(theme::text_on(*col))).clicked() {
+                            if menu_entry(ui, p, Mark::Swatch(Some(*col)), name, p.text, it.highlight == Some(h)) {
                                 *action = Some(RowAction::Highlight(it.id, Some(h)));
                                 ui.close_menu();
                             }
@@ -380,13 +472,14 @@ enum Mark {
 /// It is registered after the row it sits in, so the pointer finds it first and a click on it
 /// opens the chooser instead of selecting the row underneath.
 fn chooser(ui: &mut Ui, p: &Palette, cell: egui::Rect, id: egui::Id, label: &str, paint: impl FnOnce(&mut Ui, egui::Rect)) -> egui::Response {
-    let rect = cell.shrink2(egui::vec2(0.0, 3.0));
+    let rect = cell.shrink2(egui::vec2(0.0, 2.0));
     let r = ui.interact(rect, id, egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, label));
     if r.hovered() {
-        ui.painter().rect_filled(rect, 4.0, p.hover);
-        theme::caret(ui, egui::pos2(rect.right() - 7.0, rect.center().y), p.disabled);
+        ui.painter().rect_filled(rect, p.corner as f32, p.hover);
     }
+    let caret_col = if r.hovered() { p.text } else { p.disabled.gamma_multiply(0.6) };
+    theme::caret(ui, egui::pos2(rect.right() - 7.0, rect.center().y), caret_col);
     paint(ui, egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - 14.0).max(rect.left()), rect.max.y)));
     r
 }
@@ -395,15 +488,16 @@ fn chooser(ui: &mut Ui, p: &Palette, cell: egui::Rect, id: egui::Id, label: &str
 /// square with a dash through it -- an empty colour has to look deliberately empty rather
 /// than like a swatch that failed to draw.
 fn swatch(ui: &Ui, p: &Palette, rect: egui::Rect, colour: Option<Color32>) {
+    let r = p.corner as f32;
     match colour {
         Some(c) => {
-            ui.painter().rect_filled(rect, 3.0, c);
+            ui.painter().rect_filled(rect, r, c);
         }
         None => {
-            ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0_f32, p.disabled), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, r, egui::Stroke::new(1.0_f32, p.disabled), egui::StrokeKind::Inside);
             let y = rect.center().y;
             ui.painter().line_segment(
-                [egui::pos2(rect.left() + 3.5, y), egui::pos2(rect.right() - 3.5, y)],
+                [egui::pos2(rect.left() + 3.0, y), egui::pos2(rect.right() - 3.0, y)],
                 egui::Stroke::new(1.0_f32, p.disabled),
             );
         }
@@ -412,11 +506,11 @@ fn swatch(ui: &Ui, p: &Palette, rect: egui::Rect, colour: Option<Color32>) {
 
 /// One line of a chooser's menu: its mark, then its name. Returns whether it was picked.
 fn menu_entry(ui: &mut Ui, p: &Palette, mark: Mark, label: &str, colour: Color32, current: bool) -> bool {
-    let width = ui.available_width().max(110.0);
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::click());
+    let width = ui.available_width().max(116.0);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(width, theme::WIDGET_ROW_HEIGHT), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, current, label));
     if current || r.hovered() {
-        ui.painter().rect_filled(rect, 4.0, if current { p.selection_soft } else { p.hover });
+        ui.painter().rect_filled(rect, p.corner as f32, if current { p.selection_soft } else { p.hover });
     }
     match mark {
         Mark::Dot(c) => {
@@ -484,17 +578,21 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
     let response = it.response.clone();
     let collections = app.org_collections.clone();
     let name = format!("Organizer #{}", it.id);
-    let avail = ui.available_height();
+    let container_h = ui.max_rect().height().max(0.0);
+    let max_h = (container_h - 140.0).max(120.0);
     egui::TopBottomPanel::bottom("org_detail")
         .resizable(true)
         .default_height(300.0)
         .min_height(120.0)
         // as in the traffic tables: the pane can never grow over the table above it
-        .max_height((avail - 120.0).max(120.0))
+        .max_height(max_h)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
         .show_inside(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(bold(format!("{} {}{}", it.method, it.host, it.path), 12.5).color(p.strong));
+                ui.add(
+                    egui::Label::new(bold(format!("{} {}{}", it.method, it.host, it.path), theme::FONT_UI).color(p.strong))
+                        .truncate(),
+                );
                 if theme::plain_button(ui, p, "Send to Repeater", true).clicked() {
                     actions::send_to_repeater(app, &it.method, &url, &request);
                 }
@@ -515,7 +613,8 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                 if theme::plain_button(ui, p, "Send to Decoder", true).clicked() {
                     actions::send_text_to_decoder(app, request.clone());
                 }
-                ui.menu_button("Move to collection", |ui| {
+                theme::chrome_divider(ui, p);
+                ui.menu_button("Move to", |ui| {
                     let mut any = false;
                     for c in collections.iter().filter(|c| c.id != it.collection) {
                         any = true;
@@ -525,42 +624,70 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                         }
                     }
                     if !any {
-                        ui.label("No other collection yet");
+                        ui.label(RichText::new("No other collection yet").size(theme::FONT_CAPTION).color(p.disabled));
                     }
                 });
                 if theme::plain_button(ui, p, "Remove", true).clicked() {
                     *action = Some(RowAction::Remove(it.id));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    crate::ui_inspector::toggle_button(ui, &mut app.inspector)
+                    crate::ui_inspector::toggle_button(ui, &mut app.inspector);
                 });
             });
-            // the editors and the Inspector scroll inside the pane rather than pushing it
-            // taller than it was dragged
+            ui.add_space(4.0);
+            crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "organizer", &it.id.to_string(), &request, Some(&response));
             egui::ScrollArea::vertical().id_salt("org_detail_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "organizer", &it.id.to_string(), &request, Some(&response));
-                let h = (ui.available_height() - 22.0).max(100.0);
-                let (out_req, out_resp, note) = theme::columns(ui, 3, |cols| {
-                    cols[0].label(bold("Request", 12.5).color(p.strong));
-                    let req_v = editor::message_view(&mut cols[0], p, "org_req", &request, h);
-                    cols[1].label(bold("Response", 12.5).color(p.strong));
-                    let resp_v = editor::message_view(&mut cols[1], p, "org_resp", &response, h);
-                    cols[2].label(bold("Notes", 12.5).color(p.strong));
-                    let mut note = it.note.clone();
-                    let edit = cols[2].add(
-                        egui::TextEdit::multiline(&mut note)
-                            .id_salt("org_notes")
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(4)
-                            .hint_text("Note"),
-                    );
-                    (req_v, resp_v, edit.changed().then_some(note))
+                let avail = ui.available_size();
+                let gap = 8.0;
+                let notes_w = (avail.x * 0.22).clamp(150.0, 260.0).min((avail.x * 0.35).max(80.0));
+                let msg_w = ((avail.x - notes_w - gap * 2.0) * 0.5).max(60.0);
+                let h = (avail.y - 22.0).max(60.0);
+                let mut note_change = None;
+                let mut out_req = None;
+                let mut out_resp = None;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(egui::vec2(msg_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        ui.label(bold("Request", theme::FONT_UI).color(p.strong));
+                        out_req = Some(editor::message_view(ui, p, "org_req", &request, h));
+                    });
+                    ui.allocate_ui_with_layout(egui::vec2(msg_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        ui.label(bold("Response", theme::FONT_UI).color(p.strong));
+                        out_resp = Some(editor::message_view(ui, p, "org_resp", &response, h));
+                    });
+                    ui.allocate_ui_with_layout(egui::vec2(notes_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        ui.label(bold("Notes", theme::FONT_UI).color(p.strong));
+                        let mut note = it.note.clone();
+                        theme::input_frame(p).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("org_notes_scroll")
+                                .max_height((h - 10.0).max(32.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let edit = ui.add(
+                                        egui::TextEdit::multiline(&mut note)
+                                            .id_salt("org_notes")
+                                            .frame(false)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Notes"),
+                                    );
+                                    if edit.changed() {
+                                        note_change = Some(note);
+                                    }
+                                });
+                        });
+                    });
                 });
-                if let Some(note) = note {
+                if let Some(note) = note_change {
                     *action = Some(RowAction::Note(it.id, note));
                 }
-                crate::ui_tools::attach_view_context_menu(&out_req, &request, app, Tab::Organizer, &url, &request, Some(&response), &format!("{name} request"));
-                crate::ui_tools::attach_view_context_menu(&out_resp, &response, app, Tab::Organizer, &url, &request, Some(&response), &format!("{name} response"));
+                if let Some(out) = out_req {
+                    crate::ui_tools::attach_view_context_menu(&out, &request, app, Tab::Organizer, &url, &request, Some(&response), &format!("{name} request"));
+                }
+                if let Some(out) = out_resp {
+                    crate::ui_tools::attach_view_context_menu(&out, &response, app, Tab::Organizer, &url, &request, Some(&response), &format!("{name} response"));
+                }
             });
         });
 }

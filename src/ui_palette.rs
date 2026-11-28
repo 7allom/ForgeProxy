@@ -21,7 +21,7 @@ pub struct PaletteCommand {
 
 const SWITCH_TAB: &str = "Switch tab";
 const WIDTH: f32 = 520.0;
-const ROW_H: f32 = 22.0;
+const ROW_H: f32 = 26.0;
 const MAX_ROWS: usize = 14;
 
 fn always(_: &App) -> bool { true }
@@ -67,7 +67,7 @@ pub fn default_commands() -> Vec<PaletteCommand> {
         go("Go to Automation", Some("Ctrl+Shift+A"), |a| a.tab = Tab::Automation),
         cmd("Forward intercepted message", "Intercept", Some("Ctrl+F"), "→", ui_proxy::forward, has_held),
         cmd("Drop intercepted message", "Intercept", Some("Ctrl+D"), "↓", ui_proxy::drop_held, has_held),
-        cmd("Toggle interception on/off", "Intercept", Some("Ctrl+T"), "👁", ui_proxy::toggle_intercept, always),
+        cmd("Toggle interception on/off", "Intercept", Some("Ctrl+T"), "eye", ui_proxy::toggle_intercept, always),
         cmd("Send Repeater request", "Repeater", Some("Ctrl+Space"), "→",
             |a| { a.tab = Tab::Repeater; actions::send_repeater(a); },
             |a| a.rep().can_send()),
@@ -79,10 +79,10 @@ pub fn default_commands() -> Vec<PaletteCommand> {
         cmd("Clear § payload positions", "Intruder", None, "§",
             |a| { a.int_template = a.int_template.replace('§', ""); a.tab = Tab::Intruder; },
             |a| a.int_template.contains('§')),
-        cmd("Proxy listener", "Settings > Proxy", None, "⚙", |a| settings(a, 0), always),
-        cmd("Match and replace rules", "Settings > Proxy", None, "⚙", |a| settings(a, 1), always),
-        cmd("Display & scaling", "Settings > Display", None, "⚙", |a| settings(a, 2), always),
-        cmd("Hotkeys", "Settings > Hotkeys", None, "⚙", |a| settings(a, 3), always),
+        cmd("Proxy listener", "Settings > Proxy", None, "gear", |a| settings(a, 0), always),
+        cmd("Match and replace rules", "Settings > Proxy", None, "gear", |a| settings(a, 1), always),
+        cmd("Display & scaling", "Settings > Display", None, "gear", |a| settings(a, 2), always),
+        cmd("Hotkeys", "Settings > Hotkeys", None, "gear", |a| settings(a, 3), always),
         cmd("Compare last two items", "Comparer", None, "⇄",
             |a| {
                 let n = a.comparer_items.len();
@@ -92,14 +92,14 @@ pub fn default_commands() -> Vec<PaletteCommand> {
                 a.tab = Tab::Comparer;
             },
             |a| a.comparer_items.len() >= 2),
-        cmd("Open settings window", "Open", None, "⚙", |a| a.show_settings = true, always),
-        cmd("Open Event log panel", "Open", None, "📋", |a| a.drawer = Some(crate::state::DrawerTab::EventLog), always),
-        cmd("Open All issues panel", "Open", None, "⚠", |a| a.drawer = Some(crate::state::DrawerTab::AllIssues), always),
-        cmd("Toggle Inspector panel", "View", Some("Ctrl+Shift+N"), "☰",
+        cmd("Open settings window", "Open", None, "gear", |a| a.show_settings = true, always),
+        cmd("Open Event log panel", "Open", None, "log", |a| a.drawer = Some(crate::state::DrawerTab::EventLog), always),
+        cmd("Open All issues panel", "Open", None, "warn", |a| a.drawer = Some(crate::state::DrawerTab::AllIssues), always),
+        cmd("Toggle Inspector panel", "View", Some("Ctrl+Shift+N"), "bars",
             |a| a.inspector.show_inspector = !a.inspector.show_inspector, always),
-        cmd("Open browser", "Open in browser", None, "🌐", ui_proxy::open_browser, always),
+        cmd("Open browser", "Open in browser", None, "globe", ui_proxy::open_browser, always),
         cmd("New scan", "Scan", None, "+", |a| { a.tab = Tab::Dashboard; a.show_new_scan = true; }, always),
-        cmd("Audit captured traffic (passive)", "Scan", None, "⚠", crate::actions::audit_traffic_passively, |a| a.has_traffic()),
+        cmd("Audit captured traffic (passive)", "Scan", None, "warn", crate::actions::audit_traffic_passively, |a| a.has_traffic()),
     ]
 }
 
@@ -168,8 +168,9 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
     }
 
     let screen = ctx.screen_rect();
-    let top = ctx.available_rect().top(); // just under the menu and tab rows
-    let left = (screen.center().x - WIDTH / 2.0).max(screen.left());
+    let width = WIDTH.min((screen.width() - 24.0).max(260.0));
+    let top = ctx.available_rect().top() + 4.0; // cleanly below the command bar
+    let left = (screen.center().x - width / 2.0).max(screen.left() + 12.0);
     let mut run: Option<usize> = if enter { Some(app.palette_sel) } else { None };
     let mut close = escape;
 
@@ -179,16 +180,19 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(p.panel)
-                .stroke(egui::Stroke::new(1.0_f32, p.header))
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
                 .shadow(ui.visuals().popup_shadow)
                 .show(ui, |ui| {
-                    ui.set_width(WIDTH);
+                    ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    // search row: input, magnifier, close
-                    egui::Frame::new().fill(p.deep).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                    // search row: magnifier, input, close
+                    egui::Frame::new().fill(p.bg_input).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            let (mr, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+                            crate::theme::paint_search(ui.painter(), mr.center(), 5.5, p.disabled);
                             let edit = ui.add(egui::TextEdit::singleline(&mut app.palette_query)
-                                .desired_width(WIDTH - 60.0)
+                                .desired_width((width - 68.0).max(120.0))
                                 .frame(false)
                                 .hint_text("Type a command..."));
                             edit.request_focus();
@@ -199,18 +203,20 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                 run = None;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (xr, xs) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::click());
+                                let (xr, xs) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                                if xs.hovered() {
+                                    ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
+                                }
                                 let xcol = if xs.hovered() { p.strong } else { p.disabled };
-                                ui.painter().text(xr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(15.0), xcol);
+                                ui.painter().text(xr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(crate::theme::FONT_TITLE), xcol);
                                 if xs.on_hover_text("Close (Esc)").clicked() { close = true; }
-                                let (mr, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
-                                paint_magnifier(ui.painter(), mr.center(), p.text);
                             });
                         });
                     });
+                    ui.separator();
                     if commands.is_empty() {
-                        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                            ui.label(egui::RichText::new("No matching commands").size(12.5).color(p.disabled));
+                        egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                            ui.label(egui::RichText::new("No matching commands").size(crate::theme::FONT_UI).color(p.disabled));
                         });
                         return;
                     }
@@ -223,6 +229,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             let sel = i == app.palette_sel && avail[i];
                             if sel {
                                 ui.painter().rect_filled(rect, 0.0, p.selection);
+                                let bar = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.left() + 3.0, rect.bottom()));
+                                ui.painter().rect_filled(bar, 0.0, p.accent);
                                 if keyed { resp.scroll_to_me(None); }
                             }
                             draw_row(ui, p, rect, c, avail[i], sel);
@@ -250,22 +258,41 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
     }
 }
 
-/// Icon, title, shortcut right after the title, category right-aligned.
+/// Icon, title, shortcut badge right after the title, category right-aligned — each clipped
+/// to its own horizontal band so narrow viewports never overlap text.
 fn draw_row(ui: &egui::Ui, p: &Palette, rect: egui::Rect, c: &PaletteCommand, available: bool, selected: bool) {
     let painter = ui.painter();
     let y = rect.center().y;
     let main = if !available { p.disabled } else if selected { p.selection_text } else { p.text };
     let dim = if selected { p.text } else { p.disabled };
-    paint_icon(painter, egui::pos2(rect.left() + 16.0, y), c.icon, main);
-    let title = painter.text(egui::pos2(rect.left() + 32.0, y), Align2::LEFT_CENTER, c.title, FontId::proportional(13.0), main);
+    paint_icon(painter, egui::pos2(rect.left() + 17.0, y), c.icon, main);
+    let cat_galley = painter.layout_no_wrap(c.category.to_string(), FontId::proportional(crate::theme::FONT_CAPTION), dim);
+    let cat_left = (rect.right() - 10.0 - cat_galley.size().x).max(rect.left() + 140.0);
+    let left_clip = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 32.0, rect.top()),
+        egui::pos2((cat_left - 8.0).max(rect.left() + 32.0), rect.bottom()),
+    );
+    let title = painter.with_clip_rect(left_clip).text(
+        egui::pos2(rect.left() + 32.0, y),
+        Align2::LEFT_CENTER,
+        c.title,
+        FontId::proportional(crate::theme::FONT_UI),
+        main,
+    );
     if let Some(sc) = c.shortcut {
-        painter.text(egui::pos2(title.right() + 8.0, y), Align2::LEFT_CENTER, sc, FontId::proportional(11.5), dim);
+        let sc_galley = painter.layout_no_wrap(sc.to_string(), FontId::proportional(crate::theme::FONT_CAPTION), dim);
+        let badge_w = sc_galley.size().x + 8.0;
+        let bx = title.right() + 8.0;
+        if bx + badge_w <= left_clip.right() {
+            let badge = egui::Rect::from_min_max(egui::pos2(bx, y - 8.0), egui::pos2(bx + badge_w, y + 8.0));
+            painter.rect_filled(badge, egui::CornerRadius::same(2), if selected { p.deep } else { p.header });
+            painter.galley(Align2::CENTER_CENTER.anchor_size(badge.center(), sc_galley.size()).min, sc_galley, dim);
+        }
     }
-    painter.text(egui::pos2(rect.right() - 10.0, y), Align2::RIGHT_CENTER, c.category, FontId::proportional(12.0), dim);
+    painter.galley(Align2::RIGHT_CENTER.anchor_size(egui::pos2(rect.right() - 10.0, y), cat_galley.size()).min, cat_galley, dim);
 }
 
-/// The icon glyph, except arrows and the play triangle: the bundled fonts don't have
-/// them, so those are drawn as thin line icons.
+/// Vector icons for every command palette row (no raw emojis or missing Unicode glyphs).
 fn paint_icon(painter: &egui::Painter, c: egui::Pos2, icon: &str, col: egui::Color32) {
     let s = egui::Stroke::new(1.3_f32, col);
     let v = egui::vec2;
@@ -285,17 +312,17 @@ fn paint_icon(painter: &egui::Painter, c: egui::Pos2, icon: &str, col: egui::Col
             arrow(c + v(5.0, 2.5), c + v(-5.0, 2.5));
         }
         "▷" => {
-            painter.circle_stroke(c, 6.0, s);
-            painter.add(egui::Shape::closed_line(vec![c + v(-1.8, -3.0), c + v(3.0, 0.0), c + v(-1.8, 3.0)], s));
+            painter.circle_stroke(c, 5.5, s);
+            painter.add(egui::Shape::closed_line(vec![c + v(-1.6, -2.8), c + v(2.8, 0.0), c + v(-1.6, 2.8)], s));
         }
-        _ => { painter.text(c, Align2::CENTER_CENTER, icon, FontId::proportional(13.0), col); }
+        "gear" => crate::theme::paint_gear(painter, c, 5.5, col),
+        "globe" => crate::theme::paint_globe(painter, c, 5.5, col),
+        "eye" => crate::theme::paint_eye_icon(painter, c, col),
+        "log" => crate::theme::paint_log_icon(painter, c, col),
+        "warn" => crate::theme::paint_warning_icon(painter, c, col),
+        "bars" => crate::theme::paint_rail_handle(painter, c, col),
+        _ => { painter.text(c, Align2::CENTER_CENTER, icon, FontId::proportional(crate::theme::FONT_UI), col); }
     }
-}
-
-fn paint_magnifier(painter: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
-    let stroke = egui::Stroke::new(1.4_f32, col);
-    painter.circle_stroke(c + egui::vec2(-1.5, -1.5), 4.5, stroke);
-    painter.line_segment([c + egui::vec2(1.8, 1.8), c + egui::vec2(6.0, 6.0)], stroke);
 }
 
 #[cfg(test)]

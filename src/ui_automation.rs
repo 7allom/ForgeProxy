@@ -122,9 +122,9 @@ pub fn automation(app: &mut App, ui: &mut Ui, p: &Palette) {
     import_dialog(app, ui, p);
 }
 
-/// Column widths in the preview dialog's tables: name, program or steps, arguments, input,
-/// and whether that name is already registered.
-const PREVIEW_COLS: [f32; 5] = [150.0, 160.0, 180.0, 95.0, 70.0];
+/// Column minimums and flex weights in the preview dialog's tables.
+const PREVIEW_PROG_COLS: [(f32, f32); 5] = [(130.0, 0.2), (140.0, 0.25), (170.0, 0.4), (95.0, 0.15), (64.0, 0.0)];
+const PREVIEW_PLAN_COLS: [(f32, f32); 4] = [(140.0, 0.25), (90.0, 0.0), (240.0, 0.75), (64.0, 0.0)];
 /// What the dialog is called, and what its two buttons say.
 pub const IMPORT_TITLE: &str = "Import Automation Bundle";
 pub const IMPORT_CONFIRM: &str = "Import";
@@ -147,25 +147,25 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     let mut policy = preview.policy;
     let modal = egui::Modal::new(egui::Id::new("automation_import_preview")).show(ui.ctx(), |ui| {
-        ui.set_width(760.0);
-        ui.label(bold(IMPORT_TITLE, 15.0).color(p.strong));
-        ui.label(RichText::new(&preview.path).size(11.0).monospace().color(p.disabled));
+        ui.set_width(theme::modal_width(ui.ctx(), 760.0));
+        ui.label(bold(IMPORT_TITLE, theme::FONT_TITLE).color(p.strong));
+        ui.add(egui::Label::new(RichText::new(&preview.path).size(theme::FONT_CAPTION).monospace().color(p.disabled)).truncate());
         ui.add_space(6.0);
 
         // what the file says about itself
         let b = &preview.bundle;
-        egui::Grid::new("automation_import_about").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+        egui::Grid::new("automation_import_about").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
             for (label, text) in [
                 ("Bundle:", b.name.trim()),
                 ("Description:", b.description.trim()),
                 ("Author:", b.author.trim()),
             ] {
-                ui.label(RichText::new(label).size(11.5).color(p.disabled));
+                theme::grid_label(ui, p, label);
                 let (text, colour) = match text.is_empty() {
                     true => ("not given", p.disabled),
                     false => (text, p.text),
                 };
-                ui.add(egui::Label::new(RichText::new(text).size(11.5).color(colour)).wrap());
+                ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_CAPTION).color(colour)).wrap());
                 ui.end_row();
             }
         });
@@ -174,24 +174,25 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
         egui::Frame::new()
             .fill(p.banner)
             .stroke(egui::Stroke::new(1.0_f32, p.warning))
-            .corner_radius(theme::CORNER)
-            .inner_margin(egui::Margin::same(8))
+            .corner_radius(p.corner)
+            .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 16.0).max(0.0));
-                ui.add(egui::Label::new(RichText::new(IMPORT_WARNING).size(11.5).color(p.medium)).wrap());
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(IMPORT_WARNING).size(theme::FONT_CAPTION).color(p.text)).wrap());
             });
         ui.add_space(8.0);
 
-        let w = PREVIEW_COLS;
         let badge = |exists: bool| if exists { ("Exists", p.warning) } else { ("New", p.success) };
         egui::ScrollArea::vertical().id_salt("automation_import_rows").max_height(280.0).show(ui, |ui| {
             if !b.tools.is_empty() {
-                ui.label(bold("Programs", 12.5).color(p.strong));
-                theme::table_well(ui, p, ((b.tools.len() + 1) as f32) * theme::ROW_HEIGHT + 6.0, |ui| {
+                ui.label(bold("Programs", theme::FONT_UI).color(p.strong));
+                ui.add_space(2.0);
+                let h = 22.0 + (b.tools.len() as f32) * theme::ROW_HEIGHT + 4.0;
+                theme::fitted_table(ui, p, "import_preview_tools", h, &PREVIEW_PROG_COLS, |ui, w| {
                     theme::table_header(
                         ui,
                         p,
-                        &[("Name", w[0]), ("Program", w[1]), ("Arguments", w[2]), ("Given on input", w[3]), ("", w[4])],
+                        &[("Name", w[0]), ("Program", w[1]), ("Arguments", w[2]), ("Given on input", w[3]), ("Status", w[4])],
                     );
                     for (n, tool) in b.tools.iter().enumerate() {
                         let (word, colour) = badge(AutomationBundle::tool_is_registered(&app.settings, &tool.name));
@@ -202,19 +203,19 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
                             (tool.stdin_mode.label().to_string(), w[3], None),
                             (word.to_string(), w[4], Some(colour)),
                         ];
-                        // a painted row announces itself whole, so what is on offer can be
-                        // read out as well as looked at
                         let said = row_label(&cells);
                         theme::table_row(ui, p, &cells, false, n % 2 == 1)
                             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
             if !b.plans.is_empty() {
-                ui.label(bold("Pipelines", 12.5).color(p.strong));
-                theme::table_well(ui, p, ((b.plans.len() + 1) as f32) * theme::ROW_HEIGHT + 6.0, |ui| {
-                    theme::table_header(ui, p, &[("Name", w[0]), ("Steps", w[1]), ("Runs", w[2] + w[3]), ("", w[4])]);
+                ui.label(bold("Pipelines", theme::FONT_UI).color(p.strong));
+                ui.add_space(2.0);
+                let h = 22.0 + (b.plans.len() as f32) * theme::ROW_HEIGHT + 4.0;
+                theme::fitted_table(ui, p, "import_preview_plans", h, &PREVIEW_PLAN_COLS, |ui, w| {
+                    theme::table_header(ui, p, &[("Name", w[0]), ("Steps", w[1]), ("Runs", w[2]), ("Status", w[3])]);
                     for (n, plan) in b.plans.iter().enumerate() {
                         let (word, colour) = badge(AutomationBundle::plan_is_registered(&app.settings, &plan.name));
                         let steps = match plan.steps.len() {
@@ -225,8 +226,8 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
                         let cells = [
                             (plan.display_name(), w[0], None),
                             (steps, w[1], None),
-                            (runs.join(", "), w[2] + w[3], None),
-                            (word.to_string(), w[4], Some(colour)),
+                            (runs.join(", "), w[2], None),
+                            (word.to_string(), w[3], Some(colour)),
                         ];
                         let said = row_label(&cells);
                         theme::table_row(ui, p, &cells, false, n % 2 == 1)
@@ -238,7 +239,7 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
 
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("A name already registered:").size(11.5).color(p.text));
+            ui.label(RichText::new("If name exists:").size(theme::FONT_CAPTION).color(p.disabled));
             for choice in ConflictPolicy::ALL {
                 if theme::pill(ui, p, choice.label(), policy == choice).clicked() {
                     policy = choice;
@@ -290,9 +291,8 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.label(bold("Automation", theme::FONT_TITLE).color(p.strong));
         theme::icon_help(ui, p).on_hover_text(
             "Register a program, or chain several into a pipeline, and run it on a recorded \
-             exchange. A program is started directly with its arguments -- there is no shell \
-             between this and it. One that writes a findings document on its standard output \
-             can have what it reports taken straight into the issue store.",
+             exchange. Programs run directly with their arguments (no shell), and JSON findings \
+             written to stdout can be imported into the issue store.",
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let going = app.runs.running();
@@ -301,7 +301,7 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
                 1 => ("1 run in progress".to_string(), p.badge_info),
                 n => (format!("{n} runs in progress"), p.badge_info),
             };
-            theme::status_pill(ui, p, &badge, colour);
+            theme::status_badge(ui, p, &badge, colour);
         });
     });
     ui.add_space(4.0);
@@ -466,38 +466,33 @@ fn list_row(
     sub: &str,
     selected: bool,
     colour: egui::Color32,
-    index: usize,
+    _index: usize,
 ) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::click());
+    let width = ui.available_width().max(40.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 38.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if selected {
-            p.selection_soft
+        if selected {
+            ui.painter().rect_filled(rect, p.corner as f32, p.selection_soft);
+            let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + 2.5, rect.bottom()));
+            ui.painter().rect_filled(bar, 1.0, p.accent);
         } else if response.hovered() {
-            p.hover
-        } else if index % 2 == 1 {
-            p.panel
-        } else {
-            egui::Color32::TRANSPARENT
-        };
-        if fill != egui::Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, theme::CORNER as f32, fill);
+            ui.painter().rect_filled(rect, p.corner as f32, p.hover);
         }
-        let painter = ui.painter();
-        let left = rect.left() + 6.0;
-        painter.text(
-            egui::pos2(left, rect.top() + 9.0),
+        let clipped = ui.painter().with_clip_rect(rect.shrink2(egui::vec2(6.0, 0.0)));
+        let left = rect.left() + 8.0;
+        clipped.text(
+            egui::pos2(left, rect.top() + 11.0),
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(theme::FONT_UI),
-            colour,
+            if selected { p.strong } else { colour },
         );
-        painter.text(
-            egui::pos2(left, rect.top() + 24.0),
+        clipped.text(
+            egui::pos2(left, rect.top() + 27.0),
             egui::Align2::LEFT_CENTER,
             sub,
             egui::FontId::monospace(theme::FONT_CAPTION - 0.5),
-            p.disabled,
+            if selected { p.text } else { p.disabled },
         );
     }
     let label = name.to_string();
@@ -647,67 +642,69 @@ fn choose_bundle_to_import(app: &mut App) {
 // ---------------------------------------------------------------- editor
 
 fn editor(app: &mut App, ui: &mut Ui, p: &Palette) {
-    match app.automation_sel {
-        AutomationSel::Program(i) if i < app.settings.external_tools.len() => program_editor(app, ui, p, i),
-        AutomationSel::Pipeline(i) if i < app.settings.automation_plans.len() => pipeline_editor(app, ui, p, i),
-        _ => {
-            // an index left behind by a deletion counts as nothing selected
-            app.automation_sel = AutomationSel::None;
-            // a notice of its own height rather than one of the cards that claim the rest of
-            // the pane, so the target bar below it stays where it always is
-            egui::Frame::new()
-                .fill(p.deep)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(theme::CORNER * 2)
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width((ui.available_width() - 24.0).max(0.0));
-                    ui.label(bold("Nothing selected", theme::FONT_TITLE).color(p.strong));
-                    ui.label(
-                        RichText::new(
-                            "Choose a program or a pipeline on the left, or add one, to set it up and run it.",
-                        )
-                        .size(12.0)
-                        .color(p.disabled),
-                    );
-                });
+    egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 4 }).show(ui, |ui| {
+        match app.automation_sel {
+            AutomationSel::Program(i) if i < app.settings.external_tools.len() => program_editor(app, ui, p, i),
+            AutomationSel::Pipeline(i) if i < app.settings.automation_plans.len() => pipeline_editor(app, ui, p, i),
+            _ => {
+                // an index left behind by a deletion counts as nothing selected
+                app.automation_sel = AutomationSel::None;
+                // a notice of its own height rather than one of the cards that claim the rest of
+                // the pane, so the target bar below it stays where it always is
+                egui::Frame::new()
+                    .fill(p.deep)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                    .corner_radius(p.corner)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(bold("Nothing selected", theme::FONT_TITLE).color(p.strong));
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("Select a program or pipeline on the left, or add one to configure and run it.")
+                                .size(theme::FONT_CAPTION)
+                                .color(p.disabled),
+                        );
+                    });
+            }
         }
-    }
-    // the target bar stays whatever is selected, so the Run button is always where it was
-    // and says why it did nothing rather than disappearing
-    ui.add_space(6.0);
-    target_bar(app, ui, p);
+        // the target bar stays whatever is selected, so the Run button is always where it was
+        // and says why it did nothing rather than disappearing
+        ui.add_space(8.0);
+        target_bar(app, ui, p);
+    });
 }
 
 fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
     ui.label(bold("Program", theme::FONT_TITLE - 1.0).color(p.strong));
+    ui.add_space(4.0);
     let mut browse = false;
     let mut copy_schema = false;
+    let field_w = (ui.available_width() - 150.0).clamp(180.0, 420.0);
     // the name before this frame's editing, so a rename can be followed into the pipelines
     // whose steps name this program
     let was_called = app.settings.external_tools[index].name.clone();
     {
         let tool = &mut app.settings.external_tools[index];
         egui::Grid::new("automation_tool_edit").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label("Menu label:");
-            ui.add(egui::TextEdit::singleline(&mut tool.name).desired_width(320.0).hint_text("Inspect in script"));
+            theme::grid_label(ui, p, "Menu label:");
+            ui.add(egui::TextEdit::singleline(&mut tool.name).desired_width(field_w).hint_text("Inspect in script"));
             ui.end_row();
 
-            ui.label("Description:");
+            theme::grid_label(ui, p, "Description:");
             ui.add(
                 egui::TextEdit::singleline(&mut tool.description)
-                    .desired_width(400.0)
-                    .hint_text("what it does, for whoever you share it with"),
-            )
-            .on_hover_text("Carried in an exported bundle, so whoever receives it can see what it is for.");
+                    .desired_width(field_w)
+                    .hint_text("what it does, for exported bundles"),
+            );
             ui.end_row();
 
-            ui.label("Program:");
+            theme::grid_label(ui, p, "Program:");
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut tool.command)
-                        .desired_width(250.0)
-                        .hint_text("a name on the path, or a full path"),
+                        .desired_width((field_w - 78.0).max(120.0))
+                        .hint_text("name on PATH or full path"),
                 );
                 if theme::plain_button(ui, p, "Browse…", true).clicked() {
                     browse = true;
@@ -715,15 +712,15 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
             });
             ui.end_row();
 
-            ui.label("Arguments:");
+            theme::grid_label(ui, p, "Arguments:");
             ui.add(
                 egui::TextEdit::singleline(&mut tool.args)
-                    .desired_width(400.0)
+                    .desired_width(field_w)
                     .hint_text("-r --url {url} {req_file}"),
             );
             ui.end_row();
 
-            ui.label("Give it on input:");
+            theme::grid_label(ui, p, "Give it on input:");
             egui::ComboBox::from_id_salt("automation_tool_stdin")
                 .selected_text(tool.stdin_mode.label())
                 .show_ui(ui, |ui| {
@@ -733,21 +730,19 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                 });
             ui.end_row();
 
-            ui.label("Timeout (seconds):");
+            theme::grid_label(ui, p, "Timeout (seconds):");
             ui.add(egui::DragValue::new(&mut tool.timeout_secs).range(crate::tooling::TIMEOUT_RANGE).speed(1.0))
-                .on_hover_text("How long it is given before it is stopped.");
+                .on_hover_text("How long it runs before being stopped.");
             ui.end_row();
 
-            ui.label("Findings:");
+            theme::grid_label(ui, p, "Findings:");
             ui.checkbox(&mut tool.import_findings, "Import JSON findings from standard output")
-                .on_hover_text("Read what it writes as a findings document and add the issues it reports.");
+                .on_hover_text("Parse stdout as a findings document and add reported issues.");
             ui.end_row();
 
-            ui.label("Menus:");
+            theme::grid_label(ui, p, "Menus:");
             ui.checkbox(&mut tool.show_in_menu, MENU_VISIBILITY_LABEL).on_hover_text(
-                "Offer this program when a request or response is right-clicked. Turn it off \
-                 for a helper only meant to run as a pipeline step: it stays registered and \
-                 runnable from here, and leaves the traffic menus shorter.",
+                "Show in right-click menus on traffic items. Turn off for pipeline-only helpers.",
             );
             ui.end_row();
         });
@@ -764,11 +759,11 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
         crate::tooling::rename_in_steps(&mut app.settings.automation_plans, &was_called, &now_called);
     }
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Placeholders").size(11.5).color(p.strong));
+        ui.label(bold("Placeholders", theme::FONT_CAPTION).color(p.strong));
         if theme::plain_button(ui, p, "Copy sample JSON schema", true)
-            .on_hover_text("A findings document in the shape the import expects.")
+            .on_hover_text("Copy an example findings document to the clipboard.")
             .clicked()
         {
             copy_schema = true;
@@ -778,22 +773,14 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
         ui.ctx().copy_text(crate::tooling::SAMPLE_FINDINGS_JSON.to_string());
         app.automation_msg = "A sample findings document is on the clipboard.".into();
     }
+    ui.add_space(2.0);
     egui::Grid::new("automation_placeholders").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
         for (token, meaning) in crate::tooling::PLACEHOLDERS {
-            ui.label(RichText::new(token).size(11.0).monospace().color(p.badge_info));
-            ui.label(RichText::new(meaning).size(11.0).color(p.disabled));
+            ui.label(RichText::new(token).size(theme::FONT_CAPTION).monospace().color(p.badge_info));
+            ui.label(RichText::new(meaning).size(theme::FONT_CAPTION).color(p.disabled));
             ui.end_row();
         }
     });
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "The program is started directly, so an address carrying ; or $( ) reaches it as text and is \
-             never run. Temporary files are written for your account only and removed when the run ends.",
-        )
-        .size(11.5)
-        .color(p.disabled),
-    );
 }
 
 /// One change to a step list, carried out once the list has been drawn.
@@ -806,6 +793,8 @@ enum StepEdit {
 
 fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
     ui.label(bold("Pipeline", theme::FONT_TITLE - 1.0).color(p.strong));
+    ui.add_space(4.0);
+    let field_w = (ui.available_width() - 140.0).clamp(180.0, 420.0);
     let names: Vec<String> = app
         .settings
         .external_tools
@@ -819,39 +808,39 @@ fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
     let mut edit: Option<StepEdit> = None;
     {
         let plan = &mut app.settings.automation_plans[index];
-        ui.horizontal(|ui| {
-            ui.label("Pipeline name:");
-            ui.add(egui::TextEdit::singleline(&mut plan.name).desired_width(320.0).hint_text("Collect and report"));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Description:");
+        egui::Grid::new("automation_plan_meta").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            theme::grid_label(ui, p, "Pipeline name:");
+            ui.add(egui::TextEdit::singleline(&mut plan.name).desired_width(field_w).hint_text("Collect and report"));
+            ui.end_row();
+
+            theme::grid_label(ui, p, "Description:");
             ui.add(
                 egui::TextEdit::singleline(&mut plan.description)
-                    .desired_width(400.0)
+                    .desired_width(field_w)
                     .hint_text("what this pipeline is for"),
             )
-            .on_hover_text("Carried in an exported bundle, beside the programs its steps run.");
+            .on_hover_text("Included when exported as a bundle.");
+            ui.end_row();
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         if plan.steps.is_empty() {
             ui.label(
-                RichText::new("No steps yet. Each step runs one registered program, in order.")
-                    .size(11.5)
+                RichText::new("No steps yet. Each step runs one registered program in order.")
+                    .size(theme::FONT_CAPTION)
                     .color(p.disabled),
             );
         }
         let last = plan.steps.len().saturating_sub(1);
         for (n, step) in plan.steps.iter_mut().enumerate() {
             egui::Frame::new()
-                .fill(p.banner)
+                .fill(p.deep)
                 .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(theme::CORNER)
-                .inner_margin(egui::Margin::same(6))
+                .corner_radius(p.corner)
+                .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(bold(format!("Step {}", n + 1), 12.5).color(p.strong));
-                        // the step names its program, so what is showing is whichever entry
-                        // answers to that name, and the place is only the fallback
+                        ui.label(bold(format!("Step {}", n + 1), theme::FONT_UI).color(p.strong));
                         let at = raw_names
                             .iter()
                             .position(|known| !step.tool_name.trim().is_empty() && known == step.tool_name.trim())
@@ -866,8 +855,6 @@ fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                             .show_ui(ui, |ui| {
                                 for (i, name) in names.iter().enumerate() {
                                     if ui.selectable_label(at == Some(i), name).clicked() {
-                                        // both are set together: the name is what binds, the
-                                        // place is kept beside it and in step with it
                                         step.tool_index = i;
                                         step.tool_name = raw_names[i].clone();
                                     }
@@ -885,29 +872,34 @@ fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                             }
                         });
                     });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Arguments for this step:").size(11.5).color(p.text));
+                    ui.add_space(4.0);
+                    egui::Grid::new(("automation_step_grid", index, n)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                        theme::grid_label(ui, p, "Arguments:");
+                        let step_w = (ui.available_width() - 8.0).clamp(160.0, 360.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut step.args_override)
-                                .desired_width(300.0)
-                                .hint_text("blank: use the program's own template"),
+                                .desired_width(step_w)
+                                .hint_text("blank: use the program's template"),
                         );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("On failure:").size(11.5).color(p.text));
-                        for policy in StepFailurePolicy::ALL {
-                            if theme::pill(ui, p, policy.label(), step.on_failure == policy).clicked() {
-                                step.on_failure = policy;
+                        ui.end_row();
+
+                        theme::grid_label(ui, p, "On failure:");
+                        ui.horizontal_wrapped(|ui| {
+                            for policy in StepFailurePolicy::ALL {
+                                if theme::pill(ui, p, policy.label(), step.on_failure == policy).clicked() {
+                                    step.on_failure = policy;
+                                }
                             }
-                        }
-                        ui.add_space(10.0);
-                        ui.checkbox(&mut step.import_findings, "Import findings");
+                            ui.add_space(8.0);
+                            ui.checkbox(&mut step.import_findings, "Import findings");
+                        });
+                        ui.end_row();
                     });
                 });
             ui.add_space(4.0);
         }
         if theme::plain_button(ui, p, "+ Add step", !names.is_empty())
-            .on_hover_text("Register a program first; a step runs one of them.")
+            .on_disabled_hover_text("Register a program first; a step runs one of them.")
             .clicked()
         {
             edit = Some(StepEdit::Add);
@@ -932,12 +924,9 @@ fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
     crate::tooling::bind_steps(&tools, &mut app.settings.automation_plans);
     ui.add_space(4.0);
     ui.label(
-        RichText::new(
-            "Each step's output is written to a file only you can read, which the next step reaches through \
-             {prev_out_file}. Every one of those files is removed when the pipeline ends.",
-        )
-        .size(11.5)
-        .color(p.disabled),
+        RichText::new("Pass a step's stdout to the next step via {prev_out_file} (temp files are cleaned up when the run ends).")
+            .size(theme::FONT_CAPTION)
+            .color(p.disabled),
     );
 }
 
@@ -945,13 +934,15 @@ fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
 
 fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.separator();
+    ui.add_space(4.0);
     let recent = recent_targets(app);
     let mut run = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label(bold("Target", 12.5).color(p.strong));
+        ui.label(bold("Target", theme::FONT_UI).color(p.strong));
+        let target_w = (ui.available_width() * 0.42).clamp(160.0, 320.0);
         let typed = ui.add(
             egui::TextEdit::singleline(&mut app.automation_target)
-                .desired_width(300.0)
+                .desired_width(target_w)
                 .hint_text("https://shop.test/cart"),
         );
         if typed.changed() {
@@ -963,11 +954,12 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
             .find(|(id, _)| Some(*id) == app.automation_source)
             .map(|(_, label)| label.clone())
             .unwrap_or_else(|| "Recent exchanges…".to_string());
-        egui::ComboBox::from_id_salt("automation_quick_pick").selected_text(picked).width(260.0).show_ui(
-            ui,
-            |ui| {
+        egui::ComboBox::from_id_salt("automation_quick_pick")
+            .selected_text(picked)
+            .width(220.0)
+            .show_ui(ui, |ui| {
                 if recent.is_empty() {
-                    ui.label(RichText::new("Nothing recorded yet.").size(11.5).color(p.disabled));
+                    ui.label(RichText::new("Nothing recorded yet.").size(theme::FONT_CAPTION).color(p.disabled));
                 }
                 for (id, label) in &recent {
                     if ui.selectable_label(app.automation_source == Some(*id), label).clicked() {
@@ -977,14 +969,21 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                         }
                     }
                 }
-            },
-        );
+            });
         if theme::primary_button(ui, p, "Run").clicked() {
             run = true;
         }
     });
     if !app.automation_msg.is_empty() {
-        ui.label(RichText::new(&app.automation_msg).size(11.5).color(p.text));
+        ui.add_space(3.0);
+        let lower = app.automation_msg.to_ascii_lowercase();
+        let is_err = lower.starts_with("couldn't")
+            || lower.starts_with("cannot")
+            || lower.starts_with("failed")
+            || lower.contains("error")
+            || lower.starts_with("no ");
+        let col = if is_err { p.error } else { p.text };
+        ui.add(egui::Label::new(RichText::new(&app.automation_msg).size(theme::FONT_CAPTION).color(col)).wrap());
     }
     if run {
         crate::actions::run_automation_selection(app);
@@ -1082,7 +1081,9 @@ fn run_history(
             &[("Status", w[0]), ("What", w[1]), ("Target", w[2]), ("Took", w[3]), ("Issues", w[4])],
         );
         if rows.is_empty() {
-            ui.label(RichText::new("  Nothing has been run yet.").size(11.5).color(p.disabled));
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                ui.label(RichText::new("Nothing has been run yet.").size(theme::FONT_CAPTION).color(p.disabled));
+            });
             return;
         }
         egui::ScrollArea::vertical().id_salt("automation_runs_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -1114,48 +1115,47 @@ fn run_history(
 }
 
 fn output_pane(app: &mut App, ui: &mut Ui, p: &Palette, run: Option<&ToolRun>, height: f32) {
+    ui.spacing_mut().item_spacing.y = 0.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let items: Vec<(ConsoleTab, &str)> = ConsoleTab::ALL.iter().map(|t| (*t, t.label())).collect();
-        theme::underline_tabs(ui, p, &items, &mut app.automation_console, 24.0);
+        theme::underline_tabs(ui, p, &items, &mut app.automation_console, theme::TOOLBAR_H);
     });
-    let body_h = (height - 30.0).max(30.0);
-    let Some(run) = run else {
-        let _ = theme::empty_state_card(
-            ui,
-            None,
-            "No run selected",
-            "Run a program or a pipeline, and its output appears here as it arrives.",
-            None,
-        );
-        return;
-    };
-    let text = match app.automation_console {
-        ConsoleTab::Stdout => run.stdout.clone(),
-        ConsoleTab::Stderr => run.stderr.clone(),
-        ConsoleTab::Imported => {
-            if run.imported.is_empty() {
-                String::new()
-            } else {
-                run.imported.join("\n")
-            }
-        }
-    };
-    let empty = match app.automation_console {
-        ConsoleTab::Stdout => "Nothing on standard output yet.",
-        ConsoleTab::Stderr => "Nothing on standard error.",
-        ConsoleTab::Imported => "No issues were imported by this run.",
-    };
+    let body_h = (height - theme::TOOLBAR_H).max(30.0);
     theme::table_well(ui, p, body_h, |ui| {
-        egui::ScrollArea::both().id_salt("automation_output_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            if text.trim().is_empty() {
-                ui.label(RichText::new(empty).size(11.5).color(p.disabled));
-            } else {
-                ui.add(
-                    egui::Label::new(RichText::new(&text).size(theme::FONT_CODE - 1.0).monospace().color(p.ed_text))
-                        .wrap(),
-                );
+        let Some(run) = run else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("No run selected — run a program or pipeline to view its output.").size(theme::FONT_CAPTION).color(p.disabled));
+            });
+            return;
+        };
+        let text = match app.automation_console {
+            ConsoleTab::Stdout => run.stdout.clone(),
+            ConsoleTab::Stderr => run.stderr.clone(),
+            ConsoleTab::Imported => {
+                if run.imported.is_empty() {
+                    String::new()
+                } else {
+                    run.imported.join("\n")
+                }
             }
+        };
+        let empty = match app.automation_console {
+            ConsoleTab::Stdout => "Nothing on standard output yet.",
+            ConsoleTab::Stderr => "Nothing on standard error.",
+            ConsoleTab::Imported => "No issues were imported by this run.",
+        };
+        egui::ScrollArea::vertical().id_salt("automation_output_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                if text.trim().is_empty() {
+                    ui.label(RichText::new(empty).size(theme::FONT_CAPTION).color(p.disabled));
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(&text).size(theme::FONT_CODE - 0.5).monospace().color(p.ed_text))
+                            .wrap(),
+                    );
+                }
+            });
         });
     });
 }

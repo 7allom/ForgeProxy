@@ -3,19 +3,9 @@
 
 use crate::comparer::{self, Change, DiffMode, Row, BYTES_PER_ROW};
 use crate::state::App;
-use crate::theme::{self, bold, ThemeMode, Palette};
-use crate::ui_core::c;
+use crate::theme::{self, bold, Palette};
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Ui};
-
-/// Highlight backgrounds: (inserted, deleted, modified), and the text colour drawn on them.
-fn diff_colors(look: ThemeMode) -> ([Color32; 3], Color32) {
-    match look {
-        // green/cyan, red/orange, yellow/amber
-        ThemeMode::DarkWorkstation => ([c(0x1F7A63), c(0x9A3B2A), c(0x8C6B12)], Color32::WHITE),
-        ThemeMode::LightWorkstation => ([c(0xA6E8D0), c(0xF6B7A4), c(0xF5DA82)], Color32::BLACK),
-    }
-}
 
 fn background(change: Change, colors: [Color32; 3]) -> Color32 {
     match change {
@@ -27,71 +17,76 @@ fn background(change: Change, colors: [Color32; 3]) -> Color32 {
 }
 
 pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
+    theme::section_title(ui, p, "Comparer", "Compare two items word by word or byte by byte. Send requests, responses or selections here from Proxy history, Repeater or Intruder, or paste text below.");
     ui.add_space(6.0);
-    theme::section_title(ui, p, "Comparer", "Compare two items word by word or byte by byte. Send requests, responses or selections here from Proxy history, Repeater or Intruder (right-click), or add text below.");
-    ui.add_space(6.0);
-    let list_h = (ui.available_height() * 0.5).clamp(140.0, 360.0);
-    theme::columns(ui, 2, |cols| {
-        item_list(app, &mut cols[0], p, false, list_h);
-        item_list(app, &mut cols[1], p, true, list_h);
-    });
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let ready = matches!((app.comparer_sel_a, app.comparer_sel_b), (Some(a), Some(b)) if a != b);
-        let why = "Select two different items, one in each list";
-        if theme::action_button(ui, p, "Compare words", ready, egui::vec2(130.0, 26.0))
-            .on_disabled_hover_text(why).clicked() {
-            comparer::compare_selected(app, DiffMode::Words);
-        }
-        if theme::action_button(ui, p, "Compare bytes", ready, egui::vec2(130.0, 26.0))
-            .on_disabled_hover_text(why).clicked() {
-            comparer::compare_selected(app, DiffMode::Bytes);
-        }
-        ui.add_space(16.0);
-        let can_remove = app.comparer_sel_a.is_some() || app.comparer_sel_b.is_some();
-        if theme::plain_button(ui, p, "Remove", can_remove).on_hover_text("Remove the selected item").clicked() {
-            comparer::remove_selected(app);
-        }
-        if theme::plain_button(ui, p, "Clear", !app.comparer_items.is_empty()).clicked() {
-            app.comparer_items.clear();
-            app.comparer_sel_a = None;
-            app.comparer_sel_b = None;
-            app.comparer_active_pane = 0;
-        }
-    });
-    ui.add_space(10.0);
-    ui.label(bold("Add an item", 13.0).color(p.strong));
-    egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.header)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        egui::ScrollArea::vertical().id_salt("cmp_paste").max_height(110.0).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut app.comparer_paste).font(FontId::monospace(12.5)).frame(false)
-                .desired_width(f32::INFINITY).desired_rows(4).hint_text("Text to compare"));
+    egui::ScrollArea::vertical().id_salt("cmp_main_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        let list_h = (ui.available_height() * 0.48).clamp(130.0, 340.0);
+        theme::columns(ui, 2, |cols| {
+            item_list(app, &mut cols[0], p, false, list_h);
+            item_list(app, &mut cols[1], p, true, list_h);
         });
-    });
-    ui.horizontal(|ui| {
-        if theme::plain_button(ui, p, "Add", !app.comparer_paste.is_empty()).clicked() {
-            let text = std::mem::take(&mut app.comparer_paste);
-            let label = format!("Manual item ({} bytes)", text.len());
-            comparer::add_text(app, label, &text);
-        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            let ready = matches!((app.comparer_sel_a, app.comparer_sel_b), (Some(a), Some(b)) if a != b);
+            let why = "Select two different items, one in each list";
+            if theme::action_button(ui, p, "Compare words", ready, egui::vec2(126.0, theme::CONTROL_H))
+                .on_disabled_hover_text(why).clicked() {
+                comparer::compare_selected(app, DiffMode::Words);
+            }
+            if theme::action_button(ui, p, "Compare bytes", ready, egui::vec2(126.0, theme::CONTROL_H))
+                .on_disabled_hover_text(why).clicked() {
+                comparer::compare_selected(app, DiffMode::Bytes);
+            }
+            theme::chrome_divider(ui, p);
+            let can_remove = app.comparer_sel_a.is_some() || app.comparer_sel_b.is_some();
+            if theme::plain_button(ui, p, "Remove", can_remove).on_hover_text("Remove the selected item").clicked() {
+                comparer::remove_selected(app);
+            }
+            if theme::plain_button(ui, p, "Clear", !app.comparer_items.is_empty()).clicked() {
+                app.comparer_items.clear();
+                app.comparer_sel_a = None;
+                app.comparer_sel_b = None;
+                app.comparer_active_pane = 0;
+            }
+        });
+        ui.add_space(10.0);
+        ui.label(bold("Add an item", theme::FONT_UI).color(p.strong));
+        ui.add_space(3.0);
+        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("cmp_paste").max_height(110.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut app.comparer_paste).font(FontId::monospace(theme::FONT_CODE)).frame(false)
+                    .desired_width(f32::INFINITY).desired_rows(4).hint_text("Paste text to compare"));
+            });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if theme::plain_button(ui, p, "Add", !app.comparer_paste.is_empty()).clicked() {
+                let text = std::mem::take(&mut app.comparer_paste);
+                let label = format!("Manual item ({} bytes)", text.len());
+                comparer::add_text(app, label, &text);
+            }
+        });
     });
 }
 
 /// One of the two item lists (Item 1 on the left, Item 2 on the right).
 fn item_list(app: &mut App, ui: &mut Ui, p: &Palette, second: bool, h: f32) {
-    ui.label(bold(if second { "Item 2" } else { "Item 1" }, 13.0).color(p.strong));
+    ui.label(bold(if second { "Item 2" } else { "Item 1" }, theme::FONT_UI).color(p.strong));
+    ui.add_space(2.0);
     const COLS: [(f32, f32); 3] = [(40.0, 0.0), (160.0, 1.0), (70.0, 0.0)];
     theme::fitted_table(ui, p, ("cmp_items", second), h, &COLS, |ui, w| {
         theme::table_header(ui, p, &[("#", w[0]), ("Label", w[1]), ("Length", w[2])]);
         egui::ScrollArea::vertical().id_salt(("cmp_rows", second)).auto_shrink([false, true]).show(ui, |ui| {
             if app.comparer_items.is_empty() {
-                ui.add_space(6.0);
-                ui.label(RichText::new("  No items yet.").size(12.0).color(p.disabled));
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                    ui.label(RichText::new("No items yet.").size(theme::FONT_CAPTION).color(p.disabled));
+                });
             }
             for i in 0..app.comparer_items.len() {
                 let it = &app.comparer_items[i];
                 let sel = if second { app.comparer_sel_b } else { app.comparer_sel_a } == Some(i);
-                let kind = if it.is_text { "" } else { "  (binary)" };
+                let kind = if it.is_text { "" } else { " (binary)" };
                 let cells = [(it.id.to_string(), w[0], None), (format!("{}{kind}", it.label), w[1], None), (it.length.to_string(), w[2], None)];
                 let row = theme::table_row(ui, p, &cells, sel, i % 2 == 1);
                 if row.clicked() {
@@ -146,16 +141,16 @@ fn labelled(label: &str, length: usize) -> String {
 
 /// The comparison window: summary bar, mode switch, difference navigation and the two panes.
 pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
-    let theme = app.eff().theme;
     let Some(view) = app.comparer_active_diff.as_mut() else { return };
     // a word comparison runs in the background: keep repainting until it lands
     if view.poll() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
-    let (colors, on_color) = diff_colors(theme);
+    let colors = [p.diff_add, p.diff_del, p.diff_mod];
+    let on_color = p.diff_text;
     let mut open = true;
     let title = match view.mode { DiffMode::Words => "Word comparison", DiffMode::Bytes => "Byte comparison" };
-    theme::show_resizable_window(ctx, egui::Id::new("comparer_diff"), bold(format!("Comparer: {title}"), 14.0).color(p.strong), &mut open, |ui| {
+    theme::show_resizable_window(ctx, egui::Id::new("comparer_diff"), bold(format!("Comparer: {title}"), theme::FONT_TITLE).color(p.strong), &mut open, |ui| {
             // one row height for the whole window: every row -- content, modified or filler,
             // text or line number, in either pane -- is exactly this tall
             let font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -166,27 +161,27 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
             // the line to put in the middle of both panes, resolved to an offset below, once
             // the height left for them is known
             let mut centre_on: Option<f32> = None;
-            // summary bar
-            // truncating labels: an item with a long name shortens instead of holding the
-            // window open at the width of its own name
+            // summary bar: truncating labels so long names never force the window open wider
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("A:").color(p.disabled));
-                ui.add(egui::Label::new(RichText::new(labelled(&view.a.label, view.a.length)).color(p.strong)).truncate());
+                ui.label(RichText::new("A:").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add(egui::Label::new(RichText::new(labelled(&view.a.label, view.a.length)).size(theme::FONT_UI).color(p.strong)).truncate());
                 ui.add_space(10.0);
-                ui.label(RichText::new("B:").color(p.disabled));
-                ui.add(egui::Label::new(RichText::new(labelled(&view.b.label, view.b.length)).color(p.strong)).truncate());
+                ui.label(RichText::new("B:").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add(egui::Label::new(RichText::new(labelled(&view.b.label, view.b.length)).size(theme::FONT_UI).color(p.strong)).truncate());
             });
+            ui.add_space(2.0);
             // wrapped, so the strip folds onto a second line in a narrow window instead of
             // running under the legend on the right -- and so it can never be what decides
             // how narrow the window is allowed to get
             ui.horizontal_wrapped(|ui| {
-                for (mode, label) in [(DiffMode::Words, "Words"), (DiffMode::Bytes, "Bytes")] {
-                    if ui.selectable_label(view.mode == mode, label).clicked() && view.mode != mode {
-                        view.set_mode(mode);
-                        jump_to = Some(0.0);
-                    }
+                let mut mode_idx: u8 = if view.mode == DiffMode::Bytes { 1 } else { 0 };
+                let prev_idx = mode_idx;
+                theme::segmented(ui, p, &["Words", "Bytes"], &mut mode_idx);
+                if mode_idx != prev_idx {
+                    view.set_mode(if mode_idx == 1 { DiffMode::Bytes } else { DiffMode::Words });
+                    jump_to = Some(0.0);
                 }
-                ui.add_space(12.0);
+                theme::chrome_divider(ui, p);
                 let targets = view.jump_targets();
                 let any = !targets.is_empty();
                 // the differences are a ring: Next from the last one comes back to the first
@@ -222,7 +217,7 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     ui.ctx().data_mut(|d| d.insert_temp(jumped_id, key));
                 }
                 let n = view.difference_count();
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 // which difference the view is on, or how many there are when it is on none
                 let counter = match (active, view.mode) {
                     (Some(i), DiffMode::Words) => format!("Difference {} of {}", i + 1, targets.len()),
@@ -230,16 +225,18 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     (None, DiffMode::Words) => format!("{n} difference{}", if n == 1 { "" } else { "s" }),
                     (None, DiffMode::Bytes) => format!("{n} differing byte{}", if n == 1 { "" } else { "s" }),
                 };
-                ui.label(bold(counter, 13.0).color(if n == 0 { p.st_done } else { p.strong }));
+                ui.label(bold(counter, theme::FONT_UI).color(if n == 0 { p.st_done } else { p.strong }));
                 if let Some(note) = &view.fallback_note {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(note).size(12.0).color(p.medium));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(note).size(theme::FONT_CAPTION).color(p.medium));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for (name, col) in [("Modified", colors[2]), ("Deleted (A only)", colors[1]), ("Added (B only)", colors[0])] {
-                        ui.label(RichText::new(format!(" {name} ")).size(11.5).color(on_color).background_color(col));
-                    }
-                });
+                theme::chrome_divider(ui, p);
+                for (name, col) in [("Added (B)", colors[0]), ("Deleted (A)", colors[1]), ("Modified", colors[2])] {
+                    let galley = ui.painter().layout_no_wrap(name.to_string(), FontId::proportional(theme::FONT_CAPTION), on_color);
+                    let (rect, _) = ui.allocate_exact_size(galley.size() + egui::vec2(10.0, 4.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, p.corner as f32, col);
+                    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, on_color);
+                }
             });
             ui.separator();
             // the two panes share one vertical offset; whichever the user scrolled wins
@@ -248,7 +245,7 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
             // put the active difference in the middle of the panes rather than barely in view.
             // Their height is what is left here, less the "Item A" label above each of them.
             if let Some(row) = centre_on {
-                let pane_h = (ui.available_height() - PANE_TITLE_H).max(0.0);
+                let pane_h = (ui.available_height() - PANE_TITLE_H - 8.0).max(0.0);
                 shared = ((row + 0.5) * row_h - pane_h * 0.5).max(0.0);
             }
             let mut offsets = [shared, shared];
@@ -312,15 +309,15 @@ fn word_pane(ui: &mut Ui, p: &Palette, id: &str, title: &str, rows: &[Row], st: 
     // panes, which is what the jump arithmetic assumes when it centres a difference
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), PANE_TITLE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.label(bold(title, 12.5).color(p.strong));
+        ui.label(bold(title, theme::FONT_UI).color(p.strong));
     });
     let numbers = gutter_job(rows, st, p, mark);
     let text = text_job(rows, st, p, active);
-    let out = egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.header)).show(ui, |ui| {
+    let out = theme::input_frame(p).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).vertical_scroll_offset(offset).show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
                 ui.add(egui::Label::new(numbers).selectable(false));
                 ui.add(egui::Label::new(text).extend());
             });
@@ -373,11 +370,20 @@ fn text_job(rows: &[Row], st: &PaneStyle, p: &Palette, active: Option<usize>) ->
 fn gutter_job(rows: &[Row], st: &PaneStyle, p: &Palette, mark: Option<usize>) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
+    let digits = rows
+        .iter()
+        .filter_map(|r| r.line)
+        .max()
+        .map_or(1, |n| n + 1)
+        .to_string()
+        .len()
+        .max(4);
+    let blank = " ".repeat(digits);
     for (i, row) in rows.iter().enumerate() {
         let here = mark == Some(i);
         let number = match row.line {
-            Some(n) => format!("{:>4}", n + 1),
-            None => "    ".to_string(),
+            Some(n) => format!("{:>width$}", n + 1, width = digits),
+            None => blank.clone(),
         };
         let text = format!("{}{number}{}", if i == 0 { "" } else { "\n" }, if here { " >" } else { "  " });
         job.append(&text, 0.0, egui::TextFormat {
@@ -396,9 +402,9 @@ fn byte_pane(ui: &mut Ui, p: &Palette, id: &str, title: &str, data: &[u8], chang
              mark: Option<usize>, st: &PaneStyle, offset: f32) -> f32 {
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), PANE_TITLE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.label(bold(title, 12.5).color(p.strong));
+        ui.label(bold(title, theme::FONT_UI).color(p.strong));
     });
-    let out = egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.header)).show(ui, |ui| {
+    let out = theme::input_frame(p).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).vertical_scroll_offset(offset).show_rows(ui, st.row_h, rows, |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;

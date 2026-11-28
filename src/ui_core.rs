@@ -17,8 +17,6 @@ use crate::theme::{self, bold, Palette};
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Ui};
 
-pub fn c(hex: u32) -> Color32 { Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8) }
-
 /// How much of the navigation rail the window has room for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RailMode {
@@ -221,7 +219,7 @@ fn search_chip(app: &mut App, ui: &mut Ui, p: &Palette) {
             egui::pos2(rect.right() - 8.0 - badge_w, mid - 8.0),
             egui::pos2(rect.right() - 8.0, mid + 8.0),
         );
-        ui.painter().rect_filled(badge, egui::CornerRadius::same(3), p.header);
+        ui.painter().rect_filled(badge, egui::CornerRadius::same(2), p.header);
         ui.painter().galley(egui::Align2::CENTER_CENTER.anchor_size(badge.center(), keys.size()).min, keys, p.text);
     }
     if resp.on_hover_text(format!("Search or run a command ({chord})")).clicked() {
@@ -375,7 +373,7 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
     egui::TopBottomPanel::bottom("status")
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 3)))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_centered(|ui| {
                 // each pill opens its drawer tab, or closes the drawer if that tab is showing
                 for (tab, name) in [(DrawerTab::EventLog, "Event log"), (DrawerTab::AllIssues, "All issues")] {
                     let open = app.drawer == Some(tab);
@@ -391,30 +389,41 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 let (running, intercept) =
                     (app.proxy.running.load(Ordering::SeqCst), app.proxy.intercept.load(Ordering::SeqCst));
                 let (badge, colour, hint) = match (running, intercept) {
-                    (false, _) => ("Listener off".to_string(), p.error, "The proxy listener is not running. Proxy > Intercept starts it.".to_string()),
-                    (true, true) => (format!("Intercepting :{}", app.proxy_port), p.warning, "Requests are being held for review in Proxy > Intercept.".to_string()),
-                    (true, false) => (format!("Listening :{}", app.proxy_port), p.success, "The proxy is passing traffic and recording it.".to_string()),
+                    (false, _) => ("Listener off".to_string(), p.error, "Proxy listener stopped. Start it in Proxy > Intercept.".to_string()),
+                    (true, true) => (format!("Intercepting :{}", app.proxy_port), p.warning, "Holding requests for review in Proxy > Intercept.".to_string()),
+                    (true, false) => (format!("Listening :{}", app.proxy_port), p.success, "Passing and recording traffic.".to_string()),
                 };
                 if theme::status_pill(ui, p, &badge, colour).on_hover_text(hint).clicked() {
                     app.tab = Tab::Proxy;
                 }
                 theme::chrome_divider(ui, p);
 
+                let mem = memory_text();
+                let mem_w = ui.painter().layout_no_wrap(mem.clone(), FontId::monospace(theme::FONT_CAPTION), p.disabled).size().x + 12.0;
+
                 // the project this work belongs to, shortened from the left so the file shows
                 let project = match &app.project_path {
                     Some(path) => path.clone(),
                     None => "Temporary project".to_string(),
                 };
-                ui.label(RichText::new(ellipsize_left(&project, 52)).size(11.0).color(p.disabled))
-                    .on_hover_text(&project);
+                if ui.available_width() > mem_w + 60.0 {
+                    ui.label(RichText::new(ellipsize_left(&project, 44)).size(theme::FONT_CAPTION).color(p.disabled))
+                        .on_hover_text(&project);
+                }
 
                 if !app.project_msg.is_empty() {
-                    theme::chrome_divider(ui, p);
-                    ui.label(RichText::new(&app.project_msg).size(11.0).color(p.text));
+                    let room = (ui.available_width() - mem_w - 18.0).max(0.0);
+                    if room > 40.0 {
+                        theme::chrome_divider(ui, p);
+                        ui.allocate_ui_with_layout(egui::vec2(room, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&app.project_msg).size(theme::FONT_CAPTION).color(p.text)).truncate())
+                                .on_hover_text(&app.project_msg);
+                        });
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // monospace, so the figure does not jiggle as it changes
-                    ui.label(RichText::new(memory_text()).size(11.0).monospace().color(p.disabled));
+                    ui.label(RichText::new(mem).size(theme::FONT_CAPTION).monospace().color(p.disabled));
                 });
             });
         });
@@ -440,16 +449,23 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
         .resizable(true)
         .default_height(180.0)
         .height_range(120.0..=350.0)
-        .frame(egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.header)).inner_margin(egui::Margin::symmetric(10, 4)))
+        .frame(egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).inner_margin(egui::Margin::symmetric(10, 4)))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                theme::underline_tabs(ui, p, &[(DrawerTab::EventLog, "Event log"), (DrawerTab::AllIssues, "All issues")], &mut tab, 26.0);
+                theme::underline_tabs(ui, p, &[(DrawerTab::EventLog, "Event log"), (DrawerTab::AllIssues, "All issues")], &mut tab, theme::TOOLBAR_H);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("×").size(15.0).color(p.text)).frame(false)).on_hover_text("Close").clicked() {
+                    let (xr, xs) = ui.allocate_exact_size(egui::vec2(theme::TOOLBAR_H, theme::TOOLBAR_H), egui::Sense::click());
+                    xs.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+                    if xs.hovered() {
+                        ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
+                    }
+                    ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(theme::FONT_TITLE), if xs.hovered() { p.strong } else { p.text });
+                    if xs.on_hover_text("Close").clicked() {
                         close = true;
                     }
                     if tab == DrawerTab::EventLog {
+                        ui.add_space(6.0);
                         let n = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
                         if theme::plain_button(ui, p, "Clear", n > 0).clicked() {
                             app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -473,7 +489,7 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
 fn event_log(app: &mut App, ui: &mut Ui, p: &Palette) {
     let count = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
     if count == 0 {
-        let _ = theme::empty_state_card(ui, None, "No events yet", "Proxy listener starts and stops, browser launches and connection failures are logged here.", None);
+        let _ = theme::empty_state_card(ui, None, "No events yet", "Listener starts, browser launches and connection errors appear here.", None);
         return;
     }
     // (minimum width, share of the spare width): Time, Level, Message
@@ -484,7 +500,7 @@ fn event_log(app: &mut App, ui: &mut Ui, p: &Palette) {
     theme::fitted_table(ui, p, "event_log_table", h, &COLS, |ui, w| {
         theme::table_header(ui, p, &[("Time (UTC)", w[0]), ("Level", w[1]), ("Message", w[2])]);
         // only the rows in view are copied out of the log and drawn (it holds up to 10,000)
-        egui::ScrollArea::vertical().id_salt("event_rows").auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, 19.0, count, |ui, range| {
+        egui::ScrollArea::vertical().id_salt("event_rows").auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, theme::ROW_HEIGHT, count, |ui, range| {
             let first = range.start;
             let events: Vec<crate::proxy::Event> = {
                 let log = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
@@ -522,8 +538,8 @@ fn exit_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
         return;
     }
     let modal = egui::Modal::new(egui::Id::new("exit_save_dialog")).show(ctx, |ui| {
-        ui.set_width(440.0);
-        ui.label(bold("Save Project Before Exiting?", 15.0).color(p.strong));
+        ui.set_width(theme::modal_width(ctx, 440.0));
+        ui.label(bold("Save Project Before Exiting?", theme::FONT_TITLE).color(p.strong));
         ui.add_space(8.0);
         ui.add(egui::Label::new(RichText::new("You are currently running on a temporary in-memory project. All captured HTTP history, Repeater tabs, and session state will be lost.").color(p.text)).wrap());
         ui.add_space(14.0);
@@ -672,8 +688,8 @@ fn new_project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
     }
     let has_data = app.has_project_data();
     let modal = egui::Modal::new(egui::Id::new("new_project_dialog")).show(ctx, |ui| {
-        ui.set_width(460.0);
-        ui.label(bold("New project", 15.0).color(p.strong));
+        ui.set_width(theme::modal_width(ctx, 460.0));
+        ui.label(bold("New project", theme::FONT_TITLE).color(p.strong));
         ui.add_space(8.0);
         let text = match (&app.project_path, has_data) {
             (None, true) => "The current temporary project has data in it (HTTP history, Repeater, scope or other work). Starting a new project discards it.".to_string(),
@@ -749,25 +765,28 @@ fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
     let mut open = true;
     let mut submit = false;
     let mut cancel = false;
-    egui::Window::new(bold(title, 14.0).color(p.strong))
+    let dlg_w = theme::modal_width(ctx, 520.0);
+    egui::Window::new(bold(title, theme::FONT_TITLE).color(p.strong))
+        .id(egui::Id::new("project_dialog_window"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(520.0)
+        .fixed_size(egui::vec2(dlg_w, 0.0))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
+            let field_w = (dlg_w - 80.0).max(160.0);
             egui::Grid::new("project_dialog").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
                 if matches!(d, ProjectDialog::New | ProjectDialog::SaveAs) {
-                    ui.label(RichText::new("Name:").color(p.text));
-                    let r = ui.add(egui::TextEdit::singleline(&mut app.project_name).desired_width(420.0));
+                    theme::grid_label(ui, p, "Name:");
+                    let r = ui.add(egui::TextEdit::singleline(&mut app.project_name).desired_width(field_w));
                     if r.changed() && d == ProjectDialog::New {
                         app.project_file = crate::project::default_path(&app.project_name);
                     }
                     ui.end_row();
                 }
-                ui.label(RichText::new("File:").color(p.text));
+                theme::grid_label(ui, p, "File:");
                 ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut app.project_file).desired_width(340.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut app.project_file).desired_width((field_w - 86.0).max(100.0)));
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         submit = true;
                     }
@@ -785,13 +804,13 @@ fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 ui.end_row();
             });
             if d == ProjectDialog::LoadConfig {
-                ui.label(RichText::new("Applies only scope and match-and-replace rules from the file.").size(11.5).color(p.disabled));
+                ui.label(RichText::new("Applies only scope and match-and-replace rules from the file.").size(theme::FONT_CAPTION).color(p.disabled));
             }
             if !app.project_msg.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new(&app.project_msg).color(p.high));
+                ui.add(egui::Label::new(RichText::new(&app.project_msg).color(p.error)).wrap());
             }
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if theme::primary_button(ui, p, action).clicked() { submit = true; }
                 if theme::plain_button(ui, p, "Cancel", true).clicked() { cancel = true; }
@@ -2046,4 +2065,962 @@ mod chrome_tests {
         assert!(app.rail_collapsed, "clicking it collapses the rail");
     }
 
+    /// Every interaction-gated window, modal, and state-revealed pane renders cleanly in both
+    /// Dark and Light themes without panicking, and key layout regressions stay fixed:
+    /// - Automation console empty state sits below the console tabs (never overlapping them).
+    /// - Organizer inline collection creation does not steal focus back once opened.
+    /// - Sequencer Analysis exposes the Detailed FIPS report and concise ASCII-text status.
+    #[test]
+    fn interaction_gated_surfaces_render_cleanly_in_both_themes() {
+        use crate::state::{ProjectDialog, SettingsPage};
+        use crate::theme::ThemeMode;
+        use crate::tooling::{AutomationBundle, ConflictPolicy, ExternalTool};
+
+        for look in [ThemeMode::DarkWorkstation, ThemeMode::LightWorkstation] {
+            // 1. All modals & floating windows
+            let (ctx, mut app) = MockAppBuilder::new()
+                .with_tab(Tab::Dashboard)
+                .with_light_theme(look == ThemeMode::LightWorkstation)
+                .build_with_ctx();
+            ctx.enable_accesskit();
+            app.set_theme(look);
+            crate::theme::apply_theme(&ctx, look);
+
+            app.show_palette = true;
+            frame(&ctx, &mut app);
+            app.show_palette = false;
+
+            app.show_new_scan = true;
+            frame(&ctx, &mut app);
+            app.show_new_scan = false;
+
+            app.show_new_project_dialog = true;
+            frame(&ctx, &mut app);
+            app.show_new_project_dialog = false;
+
+            for kind in [ProjectDialog::New, ProjectDialog::Open, ProjectDialog::SaveAs, ProjectDialog::LoadConfig] {
+                app.project_dialog = Some(kind);
+                frame(&ctx, &mut app);
+            }
+            app.project_dialog = None;
+
+            app.show_exit_save_dialog = true;
+            frame(&ctx, &mut app);
+            app.show_exit_save_dialog = false;
+
+            // Settings window across every page + CA regenerate confirmation modal
+            app.show_settings = true;
+            for page in [
+                SettingsPage::Proxy,
+                SettingsPage::Scanner,
+                SettingsPage::Intruder,
+                SettingsPage::Repeater,
+                SettingsPage::Sequencer,
+                SettingsPage::Interactor,
+                SettingsPage::ExternalTools,
+                SettingsPage::NetworkConnections,
+                SettingsPage::NetworkTls,
+                SettingsPage::Display,
+                SettingsPage::Hotkeys,
+            ] {
+                app.settings_page = page;
+                frame(&ctx, &mut app);
+            }
+            app.settings_page = SettingsPage::Proxy;
+            app.ca_confirm_regenerate = true;
+            frame(&ctx, &mut app);
+            app.ca_confirm_regenerate = false;
+            app.show_settings = false;
+
+            // Decoder + JWT inspector subviews
+            app.tab = Tab::Decoder;
+            app.dec_view = 0;
+            frame(&ctx, &mut app);
+            app.dec_view = 1;
+            frame(&ctx, &mut app);
+            app.dec_view = 0;
+
+            // Intruder attack window
+            app.tab = Tab::Intruder;
+            app.show_attack = true;
+            frame(&ctx, &mut app);
+            app.show_attack = false;
+
+            // Comparer diff window (Words & Bytes)
+            app.tab = Tab::Comparer;
+            crate::comparer::add_text(&mut app, "A", "GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
+            crate::comparer::add_text(&mut app, "B", "POST /b HTTP/1.1\r\nHost: x\r\n\r\n");
+            app.comparer_sel_a = Some(0);
+            app.comparer_sel_b = Some(1);
+            crate::comparer::compare_selected(&mut app, crate::comparer::DiffMode::Words);
+            frame(&ctx, &mut app);
+            crate::comparer::compare_selected(&mut app, crate::comparer::DiffMode::Bytes);
+            frame(&ctx, &mut app);
+            app.comparer_active_diff = None;
+
+            // Automation import preview modal + console empty state non-overlap with tabs
+            app.tab = Tab::Automation;
+            app.automation_import = Some(crate::ui_automation::ImportPreview {
+                path: "/tmp/bundle.json".into(),
+                bundle: AutomationBundle {
+                    format_version: crate::tooling::BUNDLE_FORMAT_VERSION,
+                    name: "Bundle".into(),
+                    description: "Check".into(),
+                    author: "Tester".into(),
+                    tools: vec![ExternalTool { name: "T1".into(), command: "echo".into(), ..Default::default() }],
+                    plans: vec![],
+                },
+                policy: ConflictPolicy::default(),
+            });
+            frame(&ctx, &mut app);
+            app.automation_import = None;
+
+            frame(&ctx, &mut app);
+            let auto_update = frame(&ctx, &mut app);
+            let tab_rect = find(&auto_update, "Standard output");
+            let empty_rect = find(&auto_update, "No run selected — run a program or pipeline to view its output.");
+            assert!(
+                empty_rect.top() >= tab_rect.bottom() - 1.0,
+                "{look:?}: Automation empty notice ({empty_rect:?}) overlapped console tabs ({tab_rect:?})"
+            );
+
+            // Sequencer Analysis tab with sufficient tokens for Detailed FIPS report
+            app.tab = Tab::Sequencer;
+            app.seq_sub = 2;
+            app.seq_samples = (0..crate::sequencer::MIN_TOKENS)
+                .map(|i| format!("tok!{i:04}#xyz"))
+                .collect();
+            app.seq_analysis = crate::sequencer::analyze_tokens_with_format(&app.seq_samples, app.seq_format);
+            frame(&ctx, &mut app);
+            let seq_update = frame(&ctx, &mut app);
+            let seq_labels = labels(&seq_update);
+            assert!(
+                seq_labels.iter().any(|l| l == "N/A (ASCII text)"),
+                "{look:?}: concise ASCII FIPS scorecard missing: {seq_labels:?}"
+            );
+            assert!(
+                seq_labels.iter().any(|l| l == "Detailed FIPS report"),
+                "{look:?}: Detailed FIPS report header missing: {seq_labels:?}"
+            );
+
+            // Organizer inline collection input focuses once and does not steal focus when user blurs it
+            app.tab = Tab::Organizer;
+            app.org_new_collection = Some("Auth".into());
+            frame(&ctx, &mut app); // opens & focuses
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("org_new_collection_input")));
+            // Clear all focus and ensure the next frame does NOT re-grab focus
+            if let Some(fid) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(fid));
+            }
+            frame(&ctx, &mut app);
+            assert!(
+                ctx.memory(|m| m.focused()).is_none(),
+                "{look:?}: Organizer new-collection input stole focus back after blur"
+            );
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod kittest_ui_tests {
+    use crate::state::{App, DrawerTab, ProjectDialog, SettingsPage, Tab};
+    use crate::theme::{self, ThemeMode};
+    use eframe::egui;
+    use egui_kittest::kittest::{Node, Queryable};
+    use egui_kittest::Harness;
+
+    const WIDE: egui::Vec2 = egui::vec2(1460.0, 900.0);
+    const MEDIUM: egui::Vec2 = egui::vec2(1024.0, 720.0);
+    const NARROW: egui::Vec2 = egui::vec2(680.0, 560.0);
+
+    /// Build a headless `egui_kittest::Harness` running the real `eframe::App` implementation
+    /// without binding a live proxy socket or triggering screenshot auto-repaints.
+    fn build_harness(tab: Tab, mode: ThemeMode, size: egui::Vec2) -> Harness<'static, App> {
+        let light = mode == ThemeMode::LightWorkstation;
+        let mut harness = Harness::builder()
+            .with_size(size)
+            .with_max_steps(8)
+            .build_eframe(move |cc| {
+                // `Some("/dev/null")` suppresses starting the live proxy listener in `App::new`.
+                let mut app = App::new(cc, Some("/dev/null".into()), Some(tab), light);
+                // Clear `shot_path` afterwards so `App::update` does not request infinite repaints.
+                app.shot_path = None;
+                app.set_theme(mode);
+                theme::apply_theme(&cc.egui_ctx, mode);
+                app
+            });
+        harness.run_steps(2);
+        harness
+    }
+
+    /// Seed an `App` with representative traffic, collections, comparer items, sequencer samples,
+    /// event logs, and external tools so real tables, split panes, and scroll areas are active.
+    fn populate_realistic_app(app: &mut App) {
+        let prev_tab = app.tab;
+        {
+            let mut hist = app.history.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, (method, path, status)) in [
+                ("GET", "/", "200 OK"),
+                ("POST", "/api/v1/login", "200 OK"),
+                ("GET", "/api/v1/orders?limit=25&offset=0", "404 Not Found"),
+                ("DELETE", "/api/v1/sessions/42", "500 Internal Server Error"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = i + 1;
+                hist.push(std::sync::Arc::new(crate::http::HttpEntry {
+                    id,
+                    tool: "Proxy".into(),
+                    method: method.into(),
+                    host: "app.example.test".into(),
+                    path: path.into(),
+                    status: status.into(),
+                    length: 64,
+                    mime: "application/json".into(),
+                    request: format!("{method} {path} HTTP/1.1\r\nHost: app.example.test\r\n\r\n"),
+                    response: format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{{\"ok\":true}}"),
+                    url: format!("http://app.example.test{path}"),
+                    truncated: false,
+                    time: 1_700_000_000 + i as u64,
+                    elapsed_ms: 12 + i as u64,
+                    graphql: String::new(),
+                }));
+            }
+        }
+        *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 4;
+        crate::actions::sync_site_map(app);
+        app.target_selected_node = app.site_map.roots.keys().next().cloned();
+        app.target_selected_history_id = Some(2);
+
+        app.add_repeater_tab("GET", "http://app.example.test/api/v1/orders", "GET /api/v1/orders HTTP/1.1\r\nHost: app.example.test\r\n\r\n");
+        crate::actions::send_to_organizer(
+            app,
+            "http://app.example.test/api/v1/login",
+            "POST /api/v1/login HTTP/1.1\r\nHost: app.example.test\r\n\r\nuser=alice",
+            "HTTP/1.1 200 OK\r\n\r\n{\"token\":\"abc\"}",
+        );
+        app.org_sel = Some(1);
+
+        crate::comparer::add_text(app, "Before", "GET /v1/a HTTP/1.1\r\nHost: app.example.test\r\n\r\n");
+        crate::comparer::add_text(app, "After", "GET /v1/b HTTP/1.1\r\nHost: app.example.test\r\n\r\n");
+        app.comparer_sel_a = Some(0);
+        app.comparer_sel_b = Some(1);
+
+        app.seq_samples = (0..crate::sequencer::MIN_TOKENS)
+            .map(|i| format!("sess_{i:04}_xyz"))
+            .collect();
+        app.seq_analysis = crate::sequencer::analyze_tokens_with_format(&app.seq_samples, app.seq_format);
+
+        crate::proxy::log(&app.proxy.events, "Listener started on 127.0.0.1:8080");
+        app.settings.external_tools.push(crate::tooling::ExternalTool {
+            name: "Echo".into(),
+            command: "echo".into(),
+            args: "hello".into(),
+            ..Default::default()
+        });
+        app.tab = prev_tab;
+    }
+
+    fn rect_from_node(node: &Node<'_>) -> Option<egui::Rect> {
+        node.raw_bounds().map(|b| {
+            egui::Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            )
+        })
+    }
+
+    fn panel_rect(ctx: &egui::Context, id: &str) -> egui::Rect {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new(id))
+            .map(|s| s.rect)
+            .unwrap_or_else(|| panic!("expected panel {id:?} to be present"))
+    }
+
+    fn area_rect(ctx: &egui::Context, id: &str) -> egui::Rect {
+        egui::AreaState::load(ctx, egui::Id::new(id))
+            .map(|s| s.rect())
+            .unwrap_or_else(|| panic!("expected area {id:?} to be present"))
+    }
+
+    fn is_finite_rect(r: egui::Rect) -> bool {
+        r.min.x.is_finite() && r.min.y.is_finite() && r.max.x.is_finite() && r.max.y.is_finite()
+    }
+
+    /// Check that no two sibling rectangles overlap in their interior (allowing 0.5px for shared hairlines).
+    fn assert_no_overlap(named: &[(&str, egui::Rect)], context: &str) {
+        for (i, (name_a, a)) in named.iter().enumerate() {
+            for (name_b, b) in named.iter().skip(i + 1) {
+                let inter = a.intersect(*b);
+                let overlap = inter.is_positive() && inter.width() > 0.5 && inter.height() > 0.5;
+                assert!(
+                    !overlap,
+                    "{context}: {name_a:?} ({a:?}) overlaps {name_b:?} ({b:?}) by {:.1}x{:.1}",
+                    inter.width(),
+                    inter.height()
+                );
+            }
+        }
+    }
+
+    /// Walk every visible node in the AccessKit tree and verify that active controls never
+    /// degenerate to NaN, negative, or zero-clamped sizes.
+    fn assert_active_nodes_valid_geometry(harness: &Harness<'_, App>, screen: egui::Vec2, context: &str) {
+        use egui::accesskit::Role;
+
+        let mut stack = vec![harness.node()];
+        let mut active_controls = 0usize;
+        while let Some(node) = stack.pop() {
+            for child in node.query_all(egui_kittest::kittest::by().recursive(false)) {
+                stack.push(child);
+            }
+            if node.is_hidden() {
+                continue;
+            }
+            let Some(rect) = rect_from_node(&node) else {
+                continue;
+            };
+            assert!(
+                is_finite_rect(rect),
+                "{context}: non-finite rect {rect:?} on node {:?} ({:?})",
+                node.role(),
+                node.label()
+            );
+            assert!(
+                rect.width() >= 0.0 && rect.height() >= 0.0,
+                "{context}: negative size {rect:?} on node {:?} ({:?})",
+                node.role(),
+                node.label()
+            );
+            let is_interactive = matches!(
+                node.role(),
+                Role::Button
+                    | Role::TextInput
+                    | Role::MultilineTextInput
+                    | Role::CheckBox
+                    | Role::RadioButton
+                    | Role::ComboBox
+                    | Role::Tab
+                    | Role::MenuItem
+                    | Role::Slider
+                    | Role::Link
+            );
+            if is_interactive && !node.is_disabled() {
+                active_controls += 1;
+                assert!(
+                    rect.width() >= 4.0 && rect.height() >= 4.0,
+                    "{context}: zero/tiny active control {:?} ({:?}) has rect {rect:?}",
+                    node.role(),
+                    node.label()
+                );
+                // Guard against absurd runaway coordinates
+                assert!(
+                    rect.min.x >= -screen.x * 2.0
+                        && rect.min.y >= -screen.y * 2.0
+                        && rect.max.x <= screen.x * 4.0
+                        && rect.max.y <= screen.y * 4.0,
+                    "{context}: runaway bounds {rect:?} on {:?} ({:?}) for screen {screen:?}",
+                    node.role(),
+                    node.label()
+                );
+            }
+        }
+        assert!(active_controls > 0, "{context}: expected at least one active control");
+    }
+
+    /// Recursively inspect painted shapes to ensure no clip rect is inverted/non-finite and no
+    /// text galley produces non-finite bounds.
+    fn assert_shapes_valid(harness: &Harness<'_, App>, context: &str) {
+        fn check_shape(shape: &egui::Shape, context: &str) {
+            match shape {
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        check_shape(s, context);
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    assert!(
+                        t.pos.x.is_finite() && t.pos.y.is_finite(),
+                        "{context}: non-finite text position {:?} for {:?}",
+                        t.pos,
+                        t.galley.text()
+                    );
+                    if !t.galley.text().is_empty() && t.galley.mesh_bounds.is_positive() {
+                        let b = t.visual_bounding_rect();
+                        assert!(
+                            is_finite_rect(b),
+                            "{context}: non-finite text bounds {b:?} for {:?}",
+                            t.galley.text()
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &harness.output().shapes {
+            let clip = clipped.clip_rect;
+            assert!(is_finite_rect(clip), "{context}: non-finite clip rect {clip:?}");
+            // Note: ScrollArea culls off-viewport shapes by intersecting their clip_rect with
+            // the viewport, producing an empty rect (`!clip.is_positive()`). Only visible shapes
+            // need positive clip rects and finite text bounds.
+            if clip.is_positive() {
+                check_shape(&clipped.shape, context);
+            }
+        }
+    }
+
+    /// Verify the outer workstation shell (`command_bar`, `status`, `rail`, central card) stays
+    /// within the viewport with positive sizes and non-overlapping command bar controls.
+    fn assert_shell_geometry(harness: &Harness<'_, App>, screen: egui::Vec2, context: &str) {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, screen);
+        let bar = panel_rect(&harness.ctx, "command_bar");
+        let status = panel_rect(&harness.ctx, "status");
+        let work = harness.ctx.available_rect();
+
+        assert!(bar.width() > 0.0 && bar.height() > 0.0, "{context}: command_bar has empty rect {bar:?}");
+        assert!(status.width() > 0.0 && status.height() > 0.0, "{context}: status bar has empty rect {status:?}");
+        assert!(work.width() > 0.0 && work.height() > 0.0, "{context}: work area has empty rect {work:?}");
+        assert!(bar.right() <= viewport.right() + 0.5, "{context}: command_bar overflows right ({bar:?})");
+        assert!(status.bottom() <= viewport.bottom() + 0.5, "{context}: status overflows bottom ({status:?})");
+        assert!(bar.bottom() <= status.top() + 0.5, "{context}: command_bar overlaps status");
+
+        let mode = crate::ui_core::rail_mode(harness.state(), &harness.ctx);
+        if mode != crate::ui_core::RailMode::Overlay {
+            let rail = panel_rect(&harness.ctx, "rail");
+            assert!(rail.width() > 0.0 && rail.height() > 0.0, "{context}: rail empty {rail:?}");
+            assert!(rail.top() >= bar.bottom() - 0.5, "{context}: rail overlaps command_bar");
+            assert!(rail.bottom() <= status.top() + 0.5, "{context}: rail overlaps status bar");
+            assert!(work.left() >= rail.right() - 0.5, "{context}: work overlaps rail");
+        }
+
+        // Collect all buttons living on the command bar and assert they fit inside and don't overlap.
+        let mut bar_controls: Vec<(String, egui::Rect)> = Vec::new();
+        for node in harness.query_all_by_role(egui::accesskit::Role::Button) {
+            if let Some(r) = rect_from_node(&node) {
+                if bar.contains(r.center()) {
+                    assert!(
+                        r.left() >= bar.left() - 0.5 && r.right() <= bar.right() + 0.5,
+                        "{context}: command bar control {:?} ({r:?}) clips outside bar ({bar:?})",
+                        node.label()
+                    );
+                    bar_controls.push((node.label().unwrap_or_default().to_string(), r));
+                }
+            }
+        }
+        let pairs: Vec<(&str, egui::Rect)> = bar_controls.iter().map(|(s, r)| (s.as_str(), *r)).collect();
+        assert_no_overlap(&pairs, &format!("{context} command_bar"));
+    }
+
+    fn luminance(col: egui::Color32) -> f64 {
+        let ch = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(col.r()) + 0.7152 * ch(col.g()) + 0.0722 * ch(col.b())
+    }
+
+    fn contrast(fg: egui::Color32, bg: egui::Color32) -> f64 {
+        let (a, b) = (luminance(fg), luminance(bg));
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// `method_color`, `status_color`, and `protocol_color` maintain legible contrast on table
+    /// rows (plain, striped, and selected) in both Dark Workstation and Light Workstation.
+    #[test]
+    fn ui_core_color_helpers_meet_contrast_in_both_themes() {
+        let mut bad = Vec::new();
+        for mode in ThemeMode::ALL {
+            let p = theme::palette(mode);
+            let surfaces = [("row_bg", p.row_bg), ("row_stripe", p.row_stripe), ("selection", p.selection)];
+            for method in ["GET", "OPTIONS", "POST", "PUT", "DELETE", "PATCH"] {
+                let fg = crate::ui_core::method_color(&p, method);
+                for (sname, bg) in surfaces {
+                    let r = contrast(fg, bg);
+                    if r < 3.0 {
+                        bad.push(format!("{mode:?}: method {method} on {sname} is {r:.2}:1 (needs 3.0)"));
+                    }
+                }
+            }
+            for status in ["200 OK", "302 Found", "404 Not Found", "500 Internal Server Error", ""] {
+                let fg = crate::ui_core::status_color(&p, status);
+                for (sname, bg) in surfaces {
+                    let r = contrast(fg, bg);
+                    if r < 3.0 {
+                        bad.push(format!("{mode:?}: status {status:?} on {sname} is {r:.2}:1 (needs 3.0)"));
+                    }
+                }
+            }
+            for proto in ["DNS", "HTTP", "HTTPS", "SMTP", "LDAP", "FTP", "SMB", "UNKNOWN"] {
+                let fg = crate::ui_core::protocol_color(&p, proto);
+                for (sname, bg) in surfaces {
+                    let r = contrast(fg, bg);
+                    if r < 3.0 {
+                        bad.push(format!("{mode:?}: protocol {proto} on {sname} is {r:.2}:1 (needs 3.0)"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} color helper contrast shortfalls:\n  {}", bad.len(), bad.join("\n  "));
+    }
+
+    /// Every real tool tab and sub-view with populated data maintains positive geometry, valid
+    /// clip rects, and non-overlapping chrome/sub-view controls across narrow, medium, and wide
+    /// viewports in both Dark and Light Workstation.
+    #[test]
+    fn all_views_and_sub_views_geometry_invariants_across_viewports_and_themes() {
+        for mode in ThemeMode::ALL {
+            for (vp_name, size) in [("narrow", NARROW), ("medium", MEDIUM), ("wide", WIDE)] {
+                let mut harness = build_harness(Tab::Dashboard, mode, size);
+                populate_realistic_app(harness.state_mut());
+                harness.run_steps(2);
+
+                for tab in Tab::ALL {
+                    let sub_count = tab.sub_views().len().max(1);
+                    for sub in 0..sub_count {
+                        {
+                            let app = harness.state_mut();
+                            app.tab = tab;
+                            match tab {
+                                Tab::Target => app.target_sub = sub as u8,
+                                Tab::Proxy => app.proxy_sub = sub as u8,
+                                Tab::Sequencer => app.seq_sub = sub as u8,
+                                Tab::Decoder => app.dec_view = sub as u8,
+                                _ => {}
+                            }
+                        }
+                        harness.run_steps(2);
+
+                        let ctx_label = format!("{mode:?}/{vp_name}/{}/sub={sub}", tab.label());
+                        assert_shell_geometry(&harness, size, &ctx_label);
+                        assert_active_nodes_valid_geometry(&harness, size, &ctx_label);
+                        assert_shapes_valid(&harness, &ctx_label);
+
+                        // Check segmented sub-view bars fit inside viewport and never overlap
+                        let sub_views = tab.sub_views();
+                        if !sub_views.is_empty() {
+                            let mut seg_rects = Vec::new();
+                            for &label in sub_views {
+                                let node = harness
+                                    .query_all_by_role_and_label(egui::accesskit::Role::Button, label)
+                                    .next()
+                                    .unwrap_or_else(|| panic!("{ctx_label}: missing sub-view button {label:?}"));
+                                let r = rect_from_node(&node)
+                                    .unwrap_or_else(|| panic!("{ctx_label}: sub-view {label:?} has no bounds"));
+                                assert!(
+                                    r.width() >= 20.0 && r.height() >= 14.0,
+                                    "{ctx_label}: sub-view {label:?} collapsed ({r:?})"
+                                );
+                                assert!(
+                                    r.right() <= size.x + 0.5 && r.left() >= -0.5,
+                                    "{ctx_label}: sub-view {label:?} ({r:?}) clipped outside viewport width {}",
+                                    size.x
+                                );
+                                seg_rects.push((label, r));
+                            }
+                            assert_no_overlap(&seg_rects, &format!("{ctx_label} segmented bar"));
+                        }
+
+                        // Check key internal split panes stay positive & within viewport
+                        match (tab, sub) {
+                            (Tab::Dashboard, _) => {
+                                let tasks = panel_rect(&harness.ctx, "tasks");
+                                assert!(
+                                    tasks.width() >= 100.0 && tasks.height() >= 100.0 && tasks.right() <= size.x + 0.5,
+                                    "{ctx_label}: tasks pane degenerate ({tasks:?})"
+                                );
+                            }
+                            (Tab::Target, 2) => {
+                                let header = panel_rect(&harness.ctx, "issues_header");
+                                let list = panel_rect(&harness.ctx, "issuelist");
+                                assert!(
+                                    header.width() > 0.0 && header.height() > 0.0 && list.width() > 0.0 && list.height() > 0.0,
+                                    "{ctx_label}: issue definitions panes degenerate (header={header:?}, list={list:?})"
+                                );
+                                assert!(
+                                    list.top() >= header.bottom() - 0.5,
+                                    "{ctx_label}: issuelist overlaps issues_header"
+                                );
+                            }
+                            (Tab::Organizer, _) => {
+                                let cols = panel_rect(&harness.ctx, "org_collections");
+                                assert!(
+                                    cols.width() >= 100.0 && cols.height() >= 100.0 && cols.right() <= size.x + 0.5,
+                                    "{ctx_label}: org_collections pane degenerate ({cols:?})"
+                                );
+                            }
+                            (Tab::Automation, _) => {
+                                let side = panel_rect(&harness.ctx, "automation_sidebar");
+                                let console = panel_rect(&harness.ctx, "automation_console");
+                                assert!(
+                                    side.width() >= 80.0 && side.height() >= 80.0,
+                                    "{ctx_label}: automation_sidebar degenerate ({side:?})"
+                                );
+                                assert!(
+                                    console.width() >= 80.0 && console.height() >= 80.0,
+                                    "{ctx_label}: automation_console degenerate ({console:?})"
+                                );
+                                // Console empty state never overlaps the console tabs
+                                let tab_node = harness.get_by_label("Standard output");
+                                let empty_node = harness.get_by_label(
+                                    "No run selected — run a program or pipeline to view its output.",
+                                );
+                                let tab_r = rect_from_node(&tab_node).unwrap();
+                                let empty_r = rect_from_node(&empty_node).unwrap();
+                                assert!(
+                                    empty_r.top() >= tab_r.bottom() - 1.0,
+                                    "{ctx_label}: automation empty state ({empty_r:?}) overlaps console tab ({tab_r:?})"
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clicking through the command bar menus (`Menus` overflow and `Temporary project` chip)
+    /// opens non-overlapping popups inside the viewport, updates theme/settings/navigation state
+    /// accurately, and closes the popups after selection.
+    #[test]
+    fn command_bar_menus_theme_toggle_and_navigation_interactions() {
+        let mut harness = build_harness(Tab::Proxy, ThemeMode::DarkWorkstation, WIDE);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, WIDE);
+
+        // 1. Open overflow menu -> verify items fit viewport & don't overlap -> toggle Light theme
+        harness.get_by_label("Menus").simulate_click();
+        harness.run_steps(2);
+        let mut menu_items = Vec::new();
+        for label in ["Light theme", "Keyboard shortcuts", "Exit"] {
+            let n = harness.get_by_label(label);
+            let r = rect_from_node(&n).unwrap();
+            assert!(viewport.contains_rect(r), "overflow item {label:?} ({r:?}) outside viewport");
+            menu_items.push((label, r));
+        }
+        assert_no_overlap(&menu_items, "overflow menu");
+
+        harness.get_by_label("Light theme").simulate_click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().eff().theme, ThemeMode::LightWorkstation, "Light theme applied");
+        assert!(!harness.ctx.style().visuals.dark_mode, "egui dark_mode updated to light");
+        assert_eq!(harness.ctx.style().visuals.panel_fill, theme::LIGHT_WORKSTATION.panel);
+        assert!(harness.query_by_label("Exit").is_none(), "overflow closed after selecting Light theme");
+
+        // 2. Reopen overflow -> Dark theme is now offered -> toggle back to Dark Workstation
+        harness.get_by_label("Menus").simulate_click();
+        harness.run_steps(2);
+        harness.get_by_label("Dark theme").simulate_click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().eff().theme, ThemeMode::DarkWorkstation, "Dark theme restored");
+        assert!(harness.ctx.style().visuals.dark_mode, "egui dark_mode updated to dark");
+        assert_eq!(harness.ctx.style().visuals.panel_fill, theme::DARK_WORKSTATION.panel);
+
+        // 3. Overflow -> Keyboard shortcuts opens Settings on Hotkeys page
+        harness.get_by_label("Menus").simulate_click();
+        harness.run_steps(2);
+        harness.get_by_label("Keyboard shortcuts").simulate_click();
+        harness.run_steps(2);
+        assert!(harness.state().show_settings, "Settings opened");
+        assert_eq!(harness.state().settings_page, SettingsPage::Hotkeys, "Hotkeys page selected");
+        harness.state_mut().show_settings = false;
+        harness.run_steps(2);
+
+        // 4. Project chip menu -> Scope navigates to Target > Scope
+        let chip = harness
+            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Temporary project")
+            .next()
+            .expect("project chip");
+        chip.simulate_click();
+        harness.run_steps(2);
+        let mut proj_items = Vec::new();
+        for label in ["New project...", "Save project", "Scope"] {
+            let r = rect_from_node(&harness.get_by_label(label)).unwrap();
+            assert!(viewport.contains_rect(r), "project menu item {label:?} outside viewport");
+            proj_items.push((label, r));
+        }
+        assert_no_overlap(&proj_items, "project menu");
+
+        harness.get_by_label("Scope").simulate_click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab, Tab::Target, "Scope navigated to Target");
+        assert_eq!(harness.state().target_sub, 1, "Scope selected sub-view 1");
+        assert!(harness.query_by_label("New project...").is_none(), "project menu closed");
+
+        // 5. Project chip -> New project... opens modal
+        let chip = harness
+            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Temporary project")
+            .next()
+            .expect("project chip");
+        chip.simulate_click();
+        harness.run_steps(2);
+        harness.get_by_label("New project...").simulate_click();
+        harness.run_steps(2);
+        assert!(harness.state().show_new_project_dialog, "New project dialog opened");
+    }
+
+    /// Real clicking on rail items, segmented sub-views, and the narrow-viewport overlay rail
+    /// updates tab/sub-view/overlay state and maintains clean geometry.
+    #[test]
+    fn rail_overlay_and_tab_switching_interactions_on_narrow_and_wide_viewports() {
+        // Wide viewport: click rail items and segmented sub-views
+        let mut harness = build_harness(Tab::Proxy, ThemeMode::DarkWorkstation, WIDE);
+        for (idx, &label) in Tab::Proxy.sub_views().iter().enumerate().skip(1) {
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, label).simulate_click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().proxy_sub, idx as u8, "Proxy sub-view switched to {label}");
+        }
+
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Decoder").simulate_click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab, Tab::Decoder, "Rail switched to Decoder");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "JWT Inspector").simulate_click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().dec_view, 1, "Decoder switched to JWT Inspector");
+
+        // Narrow viewport: rail collapses into Overlay mode reachable via the Tools handle
+        let narrow = egui::vec2(700.0, 600.0);
+        harness.set_size(narrow);
+        harness.run_steps(2);
+        assert_eq!(crate::ui_core::rail_mode(harness.state(), &harness.ctx), crate::ui_core::RailMode::Overlay);
+        assert!(!harness.state().rail_overlay);
+
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Tools").simulate_click();
+        harness.run_steps(2);
+        assert!(harness.state().rail_overlay, "Tools handle opened rail overlay");
+        let overlay = area_rect(&harness.ctx, "rail_overlay");
+        assert!(
+            overlay.width() >= theme::RAIL_W - 1.0 && overlay.right() <= narrow.x + 0.5 && overlay.bottom() <= narrow.y + 0.5,
+            "rail overlay fits narrow viewport: {overlay:?}"
+        );
+
+        // Clicking a tool inside the overlay navigates and dismisses the overlay
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Repeater").simulate_click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().tab, Tab::Repeater, "overlay navigated to Repeater");
+        assert!(!harness.state().rail_overlay, "overlay closed after choosing a tool");
+
+        // Reopen overlay and press Escape to dismiss
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Tools").simulate_click();
+        harness.run_steps(2);
+        assert!(harness.state().rail_overlay);
+        harness.press_key(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(!harness.state().rail_overlay, "Escape dismissed rail overlay");
+
+        // Reopen overlay and widen viewport -> overlay auto-closes when fixed rail returns
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Tools").simulate_click();
+        harness.run_steps(2);
+        assert!(harness.state().rail_overlay);
+        harness.set_size(WIDE);
+        harness.run_steps(2);
+        assert!(!harness.state().rail_overlay, "widening out of Overlay mode clears rail_overlay");
+
+        // Narrower-than-natural viewport: Proxy's 5-tab segmented bar scales cleanly inside the
+        // viewport without clipping past the right edge or overlapping adjacent segments.
+        let compact = egui::vec2(460.0, 520.0);
+        harness.state_mut().tab = Tab::Proxy;
+        harness.set_size(compact);
+        harness.run_steps(2);
+        let mut segs = Vec::new();
+        for &label in Tab::Proxy.sub_views() {
+            let n = harness.get_by_role_and_label(egui::accesskit::Role::Button, label);
+            let r = rect_from_node(&n).unwrap();
+            assert!(
+                r.width() >= 20.0 && r.height() >= 14.0 && r.left() >= -0.5 && r.right() <= compact.x + 0.5,
+                "compact Proxy sub-view {label:?} ({r:?}) must stay inside {compact:?}"
+            );
+            segs.push((label, r));
+        }
+        assert_no_overlap(&segs, "compact Proxy segmented bar");
+    }
+
+    /// Modals, floating windows, and the bottom drawer open cleanly, keep all controls inside
+    /// narrow and wide viewports without overlap, and update app state accurately on interaction.
+    #[test]
+    fn modals_drawers_and_floating_windows_geometry_and_state_lifecycle() {
+        for (vp_name, size) in [("narrow", NARROW), ("wide", WIDE)] {
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut harness = build_harness(Tab::Dashboard, ThemeMode::LightWorkstation, size);
+            populate_realistic_app(harness.state_mut());
+            harness.run_steps(2);
+
+            // 1. Bottom drawer: Event log -> switch to All issues -> Close
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Event log").simulate_click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().drawer, Some(DrawerTab::EventLog), "{vp_name}: Event log drawer opened");
+            let drawer = panel_rect(&harness.ctx, "drawer");
+            let status = panel_rect(&harness.ctx, "status");
+            assert!(drawer.height() >= 100.0 && drawer.width() > 0.0, "{vp_name}: drawer has positive size {drawer:?}");
+            assert!(drawer.bottom() <= status.top() + 0.5, "{vp_name}: drawer sits above status bar");
+
+            // Click the "All issues" tab inside the drawer
+            let drawer_all_issues = harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Button, "All issues")
+                .find(|n| rect_from_node(n).is_some_and(|r| drawer.contains(r.center())))
+                .unwrap_or_else(|| panic!("{vp_name}: All issues tab missing in drawer"));
+            drawer_all_issues.simulate_click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().drawer, Some(DrawerTab::AllIssues), "{vp_name}: switched drawer tab");
+
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Close").simulate_click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().drawer, None, "{vp_name}: drawer closed");
+
+            // 2. Command palette: open via state/button, verify bounds, close via Escape
+            harness.state_mut().show_palette = true;
+            harness.run_steps(2);
+            let pal = area_rect(&harness.ctx, "command_palette");
+            assert!(
+                pal.width() >= 250.0 && pal.height() >= 60.0 && viewport.contains_rect(pal.shrink(1.0)),
+                "{vp_name}: command palette fits viewport ({pal:?} in {viewport:?})"
+            );
+            harness.press_key(egui::Key::Escape);
+            harness.run_steps(2);
+            assert!(!harness.state().show_palette, "{vp_name}: Escape closed command palette");
+
+            // 3. New scan modal: open via Dashboard button -> check OK/Cancel -> Cancel closes
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "New scan").simulate_click();
+            harness.run();
+            assert!(harness.state().show_new_scan, "{vp_name}: New scan opened");
+            let scan_rect = area_rect(&harness.ctx, "new_scan_dialog");
+            assert!(
+                viewport.contains_rect(scan_rect.shrink(1.0)),
+                "{vp_name}: New scan modal fits viewport ({scan_rect:?})"
+            );
+            let ok_r = rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, "OK")).unwrap();
+            let cancel_r = rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel")).unwrap();
+            assert_no_overlap(&[("OK", ok_r), ("Cancel", cancel_r)], &format!("{vp_name} new_scan"));
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
+            harness.run();
+            assert!(!harness.state().show_new_scan, "{vp_name}: Cancel closed New scan");
+
+            // 4. New project modal: check footer buttons & Cancel closes
+            harness.state_mut().show_new_project_dialog = true;
+            harness.run();
+            let new_btns: Vec<(&str, egui::Rect)> = ["Save new project as...", "New temporary project", "Cancel"]
+                .into_iter()
+                .map(|l| (l, rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, l)).unwrap()))
+                .collect();
+            for (l, r) in &new_btns {
+                assert!(viewport.contains_rect(*r), "{vp_name}: New project button {l:?} ({r:?}) outside viewport");
+            }
+            assert_no_overlap(&new_btns, &format!("{vp_name} new_project_dialog"));
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
+            harness.run();
+            assert!(!harness.state().show_new_project_dialog, "{vp_name}: Cancel closed New project");
+
+            // 5. Exit save modal -> Save Project transitions to ProjectDialog::SaveAs -> Cancel closes
+            harness.state_mut().show_exit_save_dialog = true;
+            harness.run();
+            let exit_btns: Vec<(&str, egui::Rect)> = ["Save Project", "Discard & Exit", "Cancel"]
+                .into_iter()
+                .map(|l| (l, rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, l)).unwrap()))
+                .collect();
+            for (l, r) in &exit_btns {
+                assert!(viewport.contains_rect(*r), "{vp_name}: Exit button {l:?} ({r:?}) outside viewport");
+            }
+            assert_no_overlap(&exit_btns, &format!("{vp_name} exit_save_dialog"));
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Save Project").simulate_click();
+            harness.run();
+            assert!(!harness.state().show_exit_save_dialog, "{vp_name}: Exit modal closed");
+            assert!(harness.state().exit_after_save, "{vp_name}: exit_after_save set");
+            assert!(
+                matches!(harness.state().project_dialog, Some(ProjectDialog::SaveAs)),
+                "{vp_name}: transitioned to SaveAs"
+            );
+            let proj_rect = area_rect(&harness.ctx, "project_dialog_window");
+            assert!(viewport.contains_rect(proj_rect.shrink(1.0)), "{vp_name}: ProjectDialog fits viewport ({proj_rect:?})");
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
+            harness.run();
+            assert!(harness.state().project_dialog.is_none(), "{vp_name}: Cancel closed ProjectDialog");
+            harness.state_mut().exit_after_save = false;
+
+            // 6. Settings window: open via gear -> switch to Display -> scroll to Theme -> toggle Dark Workstation -> CA modal
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Settings").simulate_click();
+            harness.run();
+            assert!(harness.state().show_settings, "{vp_name}: Settings opened");
+            let sw = area_rect(&harness.ctx, "settings_window");
+            assert!(
+                sw.width() >= 260.0 && sw.height() >= 200.0 && viewport.contains_rect(sw.shrink(1.0)),
+                "{vp_name}: Settings window fits viewport ({sw:?})"
+            );
+            harness.state_mut().settings_page = SettingsPage::Display;
+            // Scroll the Theme card into view on short/narrow viewports before clicking it
+            harness.state_mut().settings_focus = Some("Theme");
+            harness.run();
+            let dark_radio = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Dark Workstation");
+            let dark_r = rect_from_node(&dark_radio).unwrap();
+            assert!(
+                sw.contains(dark_r.center()),
+                "{vp_name}: Theme radio ({dark_r:?}) should be scrolled inside Settings ({sw:?})"
+            );
+            dark_radio.simulate_click();
+            harness.run();
+            assert_eq!(harness.state().eff().theme, ThemeMode::DarkWorkstation, "{vp_name}: Display radio switched theme");
+            assert!(harness.ctx.style().visuals.dark_mode);
+
+            // CA regenerate confirmation modal inside Settings > Proxy
+            harness.state_mut().settings_page = SettingsPage::Proxy;
+            harness.state_mut().ca_confirm_regenerate = true;
+            harness.run();
+            let ca_btns: Vec<(&str, egui::Rect)> = ["Regenerate", "Cancel"]
+                .into_iter()
+                .map(|l| (l, rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, l)).unwrap()))
+                .collect();
+            assert_no_overlap(&ca_btns, &format!("{vp_name} ca_regenerate_confirm"));
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
+            harness.run();
+            assert!(!harness.state().ca_confirm_regenerate, "{vp_name}: Cancel closed CA modal");
+            harness.state_mut().show_settings = false;
+            harness.run();
+
+            // 7. Automation console tabs & ImportPreview modal
+            harness.state_mut().tab = Tab::Automation;
+            harness.run();
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Standard error").simulate_click();
+            harness.run();
+            assert_eq!(harness.state().automation_console, crate::ui_automation::ConsoleTab::Stderr);
+            harness.state_mut().automation_import = Some(crate::ui_automation::ImportPreview {
+                path: "/tmp/example-bundle.json".into(),
+                bundle: crate::tooling::AutomationBundle {
+                    format_version: crate::tooling::BUNDLE_FORMAT_VERSION,
+                    name: "Test bundle".into(),
+                    description: "Geometry test".into(),
+                    author: "Tester".into(),
+                    tools: vec![crate::tooling::ExternalTool {
+                        name: "Probe".into(),
+                        command: "echo".into(),
+                        ..Default::default()
+                    }],
+                    plans: vec![],
+                },
+                policy: crate::tooling::ConflictPolicy::default(),
+            });
+            harness.run();
+            assert_active_nodes_valid_geometry(&harness, size, &format!("{vp_name} automation_import_preview"));
+            // Automation's console also renders a disabled "Cancel" button when idle; click the modal's enabled one.
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Button, "Cancel")
+                .find(|n| !n.is_disabled())
+                .unwrap_or_else(|| panic!("{vp_name}: enabled ImportPreview Cancel button missing"))
+                .simulate_click();
+            harness.run();
+            assert!(harness.state().automation_import.is_none(), "{vp_name}: Cancel closed ImportPreview");
+
+            // 8. Organizer inline collection creation
+            harness.state_mut().tab = Tab::Organizer;
+            harness.run();
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "+ New collection").simulate_click();
+            harness.run();
+            assert!(harness.state().org_new_collection.is_some(), "{vp_name}: inline collection editor opened");
+            let add_r = rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, "Add")).unwrap();
+            let cancel_r = rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel")).unwrap();
+            assert_no_overlap(&[("Add", add_r), ("Cancel", cancel_r)], &format!("{vp_name} org_new_collection"));
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
+            harness.run();
+            assert!(harness.state().org_new_collection.is_none(), "{vp_name}: Cancel closed inline collection editor");
+        }
+    }
 }

@@ -116,13 +116,15 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
     let search_id = egui::Id::new("settings_search");
     let mut search: String = ctx.data(|d| d.get_temp(search_id)).unwrap_or_default();
     let mut open = true;
-    theme::show_resizable_window(ctx, egui::Id::new("settings_window"), bold("Settings", 14.0).color(p.strong), &mut open, |ui| {
+    theme::show_resizable_window(ctx, egui::Id::new("settings_window"), bold("Settings", theme::FONT_TITLE).color(p.strong), &mut open, |ui| {
             // Fixed rectangles for the two panes, then claim exactly the window's area: the
             // window keeps its size (and can be resized) instead of growing with its content.
             let rect = ui.available_rect_before_wrap();
-            let side = egui::Rect::from_min_size(rect.min, egui::vec2(SIDEBAR_W, rect.height()));
-            let main = egui::Rect::from_min_max(egui::pos2(side.right() + 14.0, rect.top() + 4.0), rect.max);
+            let side_w = SIDEBAR_W.min((rect.width() * 0.34).max(120.0));
+            let side = egui::Rect::from_min_size(rect.min, egui::vec2(side_w, rect.height()));
+            let main = egui::Rect::from_min_max(egui::pos2(side.right() + 12.0, rect.top() + 4.0), rect.max);
             ui.painter().rect_filled(side, 0.0, p.deep);
+            ui.painter().vline(side.right(), rect.y_range(), egui::Stroke::new(1.0_f32, p.border_subtle));
             // detached child UIs: whatever the panes lay out, the window's size is `rect`
             let mut side_ui = ui.new_child(egui::UiBuilder::new().max_rect(side.shrink(8.0)));
             side_ui.set_clip_rect(side.intersect(ui.clip_rect()));
@@ -141,7 +143,19 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
 }
 
 fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette, search: &mut String) {
-    ui.add(egui::TextEdit::singleline(search).desired_width(f32::INFINITY).hint_text("Search"));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let w = (ui.available_width() - if search.is_empty() { 0.0 } else { 20.0 }).max(40.0);
+        ui.add(egui::TextEdit::singleline(search).desired_width(w).hint_text("Search"));
+        if !search.is_empty()
+            && ui
+                .add(egui::Button::new(RichText::new("×").size(theme::FONT_UI).color(p.disabled)).frame(false))
+                .on_hover_text("Clear search")
+                .clicked()
+        {
+            search.clear();
+        }
+    });
     ui.add_space(8.0);
     let mut groups: Vec<Option<&str>> = Vec::new();
     for i in PAGES {
@@ -150,34 +164,48 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette, search: &mut String) {
     // the tree scrolls: a window dragged short used to clip the pages at the bottom of it
     // with no way to reach them
     egui::ScrollArea::vertical().id_salt("settings_nav").auto_shrink([false, false]).show(ui, |ui| {
-    for group in groups {
-        let pages: Vec<&PageInfo> = PAGES.iter().filter(|i| i.group == group && page_visible(i, search)).collect();
-        if pages.is_empty() {
-            continue;
-        }
-        match group {
-            Some(g) => {
-                egui::CollapsingHeader::new(RichText::new(g).size(12.5).color(p.strong)).id_salt(g).default_open(true).show(ui, |ui| {
-                    for i in pages { nav_item(app, ui, p, i); }
-                });
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for group in groups {
+            let pages: Vec<&PageInfo> = PAGES.iter().filter(|i| i.group == group && page_visible(i, search)).collect();
+            if pages.is_empty() {
+                continue;
             }
-            None => for i in pages { nav_item(app, ui, p, i); },
+            match group {
+                Some(g) => {
+                    egui::CollapsingHeader::new(RichText::new(g).size(theme::FONT_UI).color(p.strong))
+                        .id_salt(g)
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for i in pages { nav_item(app, ui, p, i); }
+                        });
+                }
+                None => for i in pages { nav_item(app, ui, p, i); },
+            }
         }
-    }
     });
 }
 
-/// Sidebar row with the blue highlight pill when it's the open page.
+/// Sidebar row with the highlight pill when it's the open page.
 fn nav_item(app: &mut App, ui: &mut Ui, p: &Palette, info: &PageInfo) {
     let selected = app.settings_page == info.page;
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::ROW_HEIGHT + 2.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, info.name));
     if selected {
-        ui.painter().rect_filled(rect, 4.0, p.selection);
+        ui.painter().rect_filled(rect, p.corner as f32, p.selection);
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 4.0, p.hover);
+        ui.painter().rect_filled(rect, p.corner as f32, p.hover);
     }
     let col = if selected { p.selection_text } else { p.text };
-    ui.painter().text(egui::pos2(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, info.name, FontId::proportional(12.5), col);
+    let clip = rect.shrink2(egui::vec2(4.0, 0.0)).intersect(ui.clip_rect());
+    if clip.is_positive() {
+        ui.painter().with_clip_rect(clip).text(
+            egui::pos2(rect.left() + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            info.name,
+            FontId::proportional(theme::FONT_UI),
+            col,
+        );
+    }
     if resp.clicked() {
         app.settings_page = info.page;
     }
@@ -215,10 +243,11 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette) {
     let info = info(app.settings_page);
     ui.horizontal(|ui| {
         let crumb = match info.group { Some(g) => format!("{g}  >  {}", info.name), None => info.name.to_string() };
-        ui.label(bold(crumb, 15.0).color(p.strong));
+        ui.label(bold(crumb, theme::FONT_TITLE).color(p.strong));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.menu_button(RichText::new("Manage settings").size(12.0).color(p.text), |ui| {
-                if ui.button("Load settings from a configuration file...").clicked() {
+            ui.add_space(8.0);
+            ui.menu_button(RichText::new("Manage settings").size(theme::FONT_UI).color(p.text), |ui| {
+                if ui.button("Load settings from a configuration file…").clicked() {
                     ui.close_menu();
                     crate::ui_core::load_config_native(app);
                 }
@@ -233,40 +262,49 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette) {
     let focus = app.settings_focus.take();
     // vertical only: cards fit the pane's width (wide tables scroll inside their own area)
     egui::ScrollArea::vertical().hscroll(false).auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(ui.available_width());
-        for c in info.cards.iter() {
-            let top = ui.cursor().min;
-            match c.home {
-                Home::Override => {
-                    let mut project = card_overridden(app, c.title);
-                    let before = project;
-                    setting_card_toggle(ui, p, c.title, c.description, &mut project, |ui| card_body(app, ui, p, info.page, c.title));
-                    if project != before {
-                        set_override(app, c.title, project);
+        egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 12, top: 0, bottom: 12 }).show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+            let last = info.cards.len().saturating_sub(1);
+            for (idx, c) in info.cards.iter().enumerate() {
+                let top = ui.cursor().min;
+                match c.home {
+                    Home::Override => {
+                        let mut project = card_overridden(app, c.title);
+                        let before = project;
+                        setting_card_toggle(ui, p, c.title, c.description, &mut project, |ui| card_body(app, ui, p, info.page, c.title));
+                        if project != before {
+                            set_override(app, c.title, project);
+                        }
+                    }
+                    home => {
+                        let label = if home == Home::Project { "Project" } else { "User" };
+                        card_shell(ui, p, c.title, c.description, |ui| label_badge(ui, p, label), |ui| card_body(app, ui, p, info.page, c.title));
                     }
                 }
-                home => {
-                    let label = if home == Home::Project { "Project" } else { "User" };
-                    setting_card(ui, c.title, c.description, Some(label), |ui| card_body(app, ui, p, info.page, c.title));
+                if idx < last {
+                    ui.separator();
+                }
+                if focus == Some(c.title) {
+                    ui.scroll_to_rect(egui::Rect::from_min_size(top, egui::vec2(10.0, 60.0)), Some(egui::Align::TOP));
                 }
             }
-            if focus == Some(c.title) {
-                ui.scroll_to_rect(egui::Rect::from_min_size(top, egui::vec2(10.0, 60.0)), Some(egui::Align::TOP));
-            }
-        }
+        });
     });
 }
 
 /// Draw a fixed, non-interactive badge pill (for User- and Project-fixed cards).
-fn label_badge(ui: &mut Ui, text: &str) {
-    let strong = ui.visuals().strong_text_color();
-    let blue = ui.visuals().selection.bg_fill;
-    let tip = if text.contains("Project") { "Saved in the project file (.forge)." } else { "Saved on this computer (settings.json) and used by every project." };
+fn label_badge(ui: &mut Ui, p: &Palette, text: &str) {
+    let tip = if text.contains("Project") {
+        "Saved in the project file (.forge)."
+    } else {
+        "Saved in settings.json and used by every project."
+    };
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(11.0), strong);
-        let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 4.0), Sense::hover());
-        ui.painter().rect_filled(rect, rect.height() / 2.0, blue.gamma_multiply(0.55));
-        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, strong);
+        let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(theme::FONT_CAPTION), p.text);
+        let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 4.0), Sense::hover());
+        ui.painter().rect_filled(rect, p.corner as f32, p.header);
+        ui.painter().rect_stroke(rect, p.corner as f32, egui::Stroke::new(1.0_f32, p.border_subtle), egui::StrokeKind::Inside);
+        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text);
         resp.on_hover_text(tip);
     });
 }
@@ -275,44 +313,34 @@ fn label_badge(ui: &mut Ui, text: &str) {
 fn toggle_badge(ui: &mut Ui, p: &Palette, project: &mut bool) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        if pill(ui, p, "Project", *project).on_hover_text("Override this setting for the current project (saved in the .forge file)").clicked() {
+        if pill(ui, p, "Project", *project).on_hover_text("Override this setting for the current project (.forge)").clicked() {
             *project = true;
         }
-        if pill(ui, p, "User", !*project).on_hover_text("Use the global value from settings.json (no project override)").clicked() {
+        if pill(ui, p, "User", !*project).on_hover_text("Use the global value from settings.json").clicked() {
             *project = false;
         }
     });
 }
 
 /// The shared card frame: bold title, a header control drawn on the right, the description
-/// line, the padded body, and a separator underneath.
-///
-/// No round "?" here. Elsewhere in the app that glyph is `theme::icon_help`, and it means
-/// "there is an explanation you cannot otherwise see" -- `theme::section_title` hangs the
-/// description off it instead of spending a line on it. A settings card already prints its
-/// description under the title, so a `?` beside it could only repeat what is on screen, and
-/// a `?` that repeats visible text teaches the eye to stop trusting the ones that don't.
-fn card_shell<R>(ui: &mut Ui, title: &str, description: &str, header: impl FnOnce(&mut Ui), add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let strong = ui.visuals().strong_text_color();
-    let weak = ui.visuals().weak_text_color();
+/// line, and the padded body.
+fn card_shell<R>(ui: &mut Ui, p: &Palette, title: &str, description: &str, header: impl FnOnce(&mut Ui), add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).font(FontId::new(14.0, egui::FontFamily::Name("bold".into()))).color(strong));
+        ui.label(bold(title, theme::FONT_TITLE).color(p.strong));
         header(ui);
     });
-    // flush with the title now that no icon holds the first 22px of the header row
-    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 8, top: 2, bottom: 0 }).show(ui, |ui| {
-        ui.add(egui::Label::new(RichText::new(description).size(12.0).color(weak)).wrap());
-    });
-    ui.add_space(6.0);
-    let r = egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 8, top: 0, bottom: 4 }).show(ui, add_contents).inner;
+    if !description.is_empty() {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(description).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
+    }
+    ui.add_space(8.0);
+    let r = add_contents(ui);
     ui.add_space(10.0);
-    ui.separator();
     r
 }
 
-/// One settings card with a fixed badge label (or none). Used for User/Project-fixed cards and
-/// by the Target > Scope view.
+/// One settings card with a fixed badge label (or none). Used by the Target > Scope view.
 pub(crate) fn setting_card<R>(
     ui: &mut Ui,
     title: &str,
@@ -320,16 +348,30 @@ pub(crate) fn setting_card<R>(
     scope_badge: Option<&str>,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    card_shell(ui, title, description, |ui| {
-        if let Some(badge) = scope_badge {
-            label_badge(ui, badge);
-        }
-    }, add_contents)
+    let p = if ui.visuals().dark_mode {
+        &theme::DARK_WORKSTATION
+    } else {
+        &theme::LIGHT_WORKSTATION
+    };
+    let r = card_shell(
+        ui,
+        p,
+        title,
+        description,
+        |ui| {
+            if let Some(badge) = scope_badge {
+                label_badge(ui, p, badge);
+            }
+        },
+        add_contents,
+    );
+    ui.separator();
+    r
 }
 
 /// One settings card whose header is the interactive `[ User | Project ]` override toggle.
 fn setting_card_toggle<R>(ui: &mut Ui, p: &Palette, title: &str, description: &str, project: &mut bool, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    card_shell(ui, title, description, |ui| toggle_badge(ui, p, project), add_contents)
+    card_shell(ui, p, title, description, |ui| toggle_badge(ui, p, project), add_contents)
 }
 
 
@@ -338,20 +380,14 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::Proxy, "Proxy listeners") => proxy_listeners(app, ui, p),
         (SettingsPage::Proxy, "Request interception rules") => {
             let mut rules = app.proxy.use_rules.load(Ordering::SeqCst);
-            if ui.checkbox(&mut rules, "Intercept requests based on the following rules").changed() {
+            if ui.checkbox(&mut rules, "Skip extensions listed under Skipped file extensions below").changed() {
                 app.proxy.use_rules.store(rules, Ordering::SeqCst);
             }
-            ui.add_enabled_ui(rules, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(RichText::new("Hold a request unless its file extension is listed under Skipped file extensions below.").size(12.0).color(p.text));
-                });
-            });
             if !rules {
-                ui.label(RichText::new("Rules off: Intercept holds every request.").size(11.5).color(p.disabled));
+                ui.label(RichText::new("Rules off: Intercept holds every request.").size(theme::FONT_CAPTION).color(p.disabled));
             }
             let mut fix = app.proxy.fix_length.load(Ordering::SeqCst);
-            if ui.checkbox(&mut fix, "Automatically update Content-Length header").on_hover_text("Recalculate Content-Length from the body of each forwarded request (for example after editing it in Intercept)").changed() {
+            if ui.checkbox(&mut fix, "Automatically update Content-Length header").on_hover_text("Recalculate Content-Length from the body of each forwarded request").changed() {
                 app.proxy.fix_length.store(fix, Ordering::SeqCst);
             }
         }
@@ -364,63 +400,67 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 None => &mut app.settings.proxy_read_timeout_secs,
             };
             ui.horizontal(|ui| {
-                ui.label("Proxy read timeout:");
+                theme::grid_label(ui, p, "Proxy read timeout:");
                 ui.add(egui::DragValue::new(timeout).range(crate::state::UserSettings::PROXY_TIMEOUT_RANGE).speed(1.0).suffix(" s"));
                 if theme::plain_button(ui, p, "Reset", *timeout != crate::state::DEFAULT_PROXY_READ_TIMEOUT).clicked() {
                     *timeout = crate::state::DEFAULT_PROXY_READ_TIMEOUT;
                 }
             });
-            ui.label(RichText::new("Applies to connections opened from now on. Raise it for slow targets or long-polling pages.").size(11.5).color(p.disabled));
+            ui.label(RichText::new("Applies to new connections.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Proxy, "Default Proxy interception state") => {
-            ui.radio_value(&mut app.intercept_default, true, "Enable interception");
-            ui.radio_value(&mut app.intercept_default, false, "Disable interception");
-            ui.label(RichText::new("Applied when this project is opened. Turn Intercept on or off for now in Proxy > Intercept.").size(11.5).color(p.disabled));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut app.intercept_default, true, "Enable interception");
+                ui.radio_value(&mut app.intercept_default, false, "Disable interception");
+            });
         }
         (SettingsPage::Scanner, "Audit intensity") => {
             use crate::checks::Intensity;
-            ui.label("A new scan starts at this level. Passive only sends no active probes; each higher level adds more.");
-            for level in [Intensity::PassiveOnly, Intensity::Light, Intensity::Standard, Intensity::Thorough] {
-                ui.radio_value(&mut app.settings.scan_intensity, level, level.label());
-            }
+            ui.horizontal_wrapped(|ui| {
+                for level in [Intensity::PassiveOnly, Intensity::Light, Intensity::Standard, Intensity::Thorough] {
+                    ui.radio_value(&mut app.settings.scan_intensity, level, level.label());
+                }
+            });
             let note = match app.settings.scan_intensity {
-                Intensity::PassiveOnly => "Only passive checks run: response headers, cookies and body are inspected with no extra requests.",
-                Intensity::Light => "Passive checks plus a light active pass over each page's own parameters.",
-                Intensity::Standard => "The balanced level: existing parameters are fuzzed and confirmed, with out-of-band checks when a relay is set.",
-                Intensity::Thorough => "Everything in Standard plus the slower timing-based probes.",
+                Intensity::PassiveOnly => "Passive checks only: headers, cookies, and body inspected with no active requests.",
+                Intensity::Light => "Passive checks plus a light active pass over each page's parameters.",
+                Intensity::Standard => "Balanced active fuzzing with confirmation and out-of-band checks when a relay is configured.",
+                Intensity::Thorough => "Everything in Standard plus slower timing-based probes.",
             };
-            ui.label(RichText::new(note).size(11.5).color(p.disabled));
+            ui.label(RichText::new(note).size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Scanner, "Login credentials") => {
-            ui.horizontal(|ui| {
-                ui.label("Username:");
+            egui::Grid::new("settings_scan_login").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Username:");
                 ui.add(egui::TextEdit::singleline(&mut app.scan_login_user).desired_width(220.0).hint_text("account the crawler logs in as"));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Password:");
+                ui.end_row();
+                theme::grid_label(ui, p, "Password:");
                 ui.add(egui::TextEdit::singleline(&mut app.scan_login_password).password(true).desired_width(220.0));
+                ui.end_row();
             });
-            ui.label(RichText::new("Left empty, the crawler does not log in. Only use an account you are authorised to test with.").size(11.5).color(p.disabled));
+            ui.add_space(2.0);
+            ui.label(RichText::new("Leave blank to crawl without logging in.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Scanner, "Crawl limits") => {
-            ui.horizontal(|ui| {
-                ui.label("Link depth:");
+            egui::Grid::new("settings_crawl_limits").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Link depth:");
                 ui.add(egui::Slider::new(&mut app.settings.scan_depth, 0..=crate::state::UserSettings::SCAN_DEPTH_MAX));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Maximum pages:");
+                ui.end_row();
+                theme::grid_label(ui, p, "Maximum pages:");
                 ui.add(egui::DragValue::new(&mut app.settings.scan_max_pages).range(1..=crate::state::UserSettings::SCAN_MAX_PAGES_MAX).speed(5.0));
+                ui.end_row();
             });
-            ui.label(RichText::new("A depth of 0 audits only the start page. These bound a crawl and audit; a scan also stops at its time limit.").size(11.5).color(p.disabled));
+            ui.add_space(2.0);
+            ui.label(RichText::new("Depth 0 audits only the start page.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Intruder, "Attack execution") => {
-            ui.horizontal(|ui| {
-                ui.label("Concurrent connection limit:");
+            egui::Grid::new("settings_intruder_exec").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Concurrent connections:");
                 ui.add(egui::Slider::new(&mut app.int_concurrency, 1..=50));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Delay between requests:");
+                ui.end_row();
+                theme::grid_label(ui, p, "Delay between requests:");
                 ui.add(egui::DragValue::new(&mut app.int_delay_ms).range(0..=60000).suffix(" ms"));
+                ui.end_row();
             });
         }
         (SettingsPage::Intruder, "Automatic payload placement") => {
@@ -433,26 +473,30 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 None => &mut app.settings.http_timeout_secs,
             };
             ui.horizontal(|ui| {
-                ui.label("HTTP client timeout (seconds):");
+                theme::grid_label(ui, p, "HTTP client timeout:");
                 ui.add(egui::DragValue::new(timeout).range(crate::state::UserSettings::HTTP_TIMEOUT_RANGE).speed(0.5).suffix(" s"));
                 if theme::plain_button(ui, p, "Reset", *timeout != crate::state::DEFAULT_HTTP_TIMEOUT).clicked() {
                     *timeout = crate::state::DEFAULT_HTTP_TIMEOUT;
                 }
             });
-            ui.label(RichText::new("Each request opens a new connection. Raise the timeout for time-based tests (a delayed response counts as no response once it passes).").size(11.5).color(p.disabled));
+            ui.label(RichText::new("Raise for slow or time-based tests.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Repeater, "Message modification") => {
             ui.checkbox(&mut app.rep_unpack, "Unpack compressed responses")
-                .on_hover_text("Decompress gzip and deflate response bodies (Content-Encoding). Brotli is shown as received.");
-            ui.label(RichText::new("Content-Length is always set from the body, and requests are sent with CRLF line endings.").size(11.5).color(p.disabled));
+                .on_hover_text("Decompress gzip and deflate response bodies. Brotli is shown as received.");
+            ui.label(RichText::new("Content-Length is calculated from the body and requests use CRLF line endings.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Repeater, "Redirects") => {
-            ui.radio_value(&mut app.rep_follow, false, "Never");
-            ui.radio_value(&mut app.rep_follow, true, "Always").on_hover_text("Follow up to 5 redirects");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut app.rep_follow, false, "Never");
+                ui.radio_value(&mut app.rep_follow, true, "Always").on_hover_text("Follow up to 5 redirects");
+            });
         }
         (SettingsPage::Sequencer, "Live capture") => {
-            ui.add(egui::Slider::new(&mut app.sequencer_threads, 1..=20).text("Capture threads"));
-            ui.label(RichText::new("Used by the next capture started.").size(11.5).color(p.disabled));
+            ui.horizontal(|ui| {
+                theme::grid_label(ui, p, "Capture threads:");
+                ui.add(egui::Slider::new(&mut app.sequencer_threads, 1..=20));
+            });
         }
         (SettingsPage::NetworkConnections, "Upstream proxy") => upstream_proxy(app, ui, p),
         (SettingsPage::NetworkTls, "Upstream TLS") => {
@@ -461,20 +505,20 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 None => &mut app.settings.protocol.verify_upstream_tls,
             };
             ui.checkbox(verify, "Verify upstream server certificates")
-                .on_hover_text("On: a server must present a certificate from a trusted authority (Mozilla's list) for its name, or the connection fails. Off: any certificate is accepted, for internal and self-signed test targets.");
+                .on_hover_text("On: require a trusted certificate matching the host. Off: accept any certificate (e.g. self-signed targets).");
             let (text, col) = if *verify {
-                ("Servers with self-signed, expired or mismatched certificates are refused (the browser gets 502 Bad Gateway).", p.disabled)
+                ("Self-signed, expired, or mismatched certificates are rejected (502 Bad Gateway).", p.disabled)
             } else {
-                ("Off: any certificate is accepted, so internal and self-signed test servers work. Connections are still encrypted, but you won't notice if something between you and the server intercepts them.", p.medium)
+                ("Any certificate is accepted so internal/self-signed targets work (no upstream MITM verification).", p.medium)
             };
-            ui.add(egui::Label::new(RichText::new(text).size(11.5).color(col)).wrap());
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new("HTTP versions: HTTP/1.1 only. The proxy offers browsers HTTP/1.1 (ALPN), so they don't use HTTP/2 through it, and it speaks HTTP/1.1 to servers, as do Repeater, Intruder, Scanner and Sequencer.").size(11.5).color(p.disabled)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_CAPTION).color(col)).wrap());
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new("Protocol: HTTP/1.1 (ALPN advertises HTTP/1.1 to browsers).").size(theme::FONT_CAPTION).color(p.disabled)).wrap());
         }
         (SettingsPage::Display, "Display scaling") => {
             let zoom = ui.ctx().zoom_factor();
             ui.horizontal(|ui| {
-                ui.label("Zoom:");
+                theme::grid_label(ui, p, "Zoom:");
                 for z in [0.8_f32, 1.0, 1.25, 1.5] {
                     let on = (zoom - z).abs() < 0.01;
                     if pill(ui, p, &format!("{z}x"), on).clicked() {
@@ -485,7 +529,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         }
         (SettingsPage::Display, "Editor font size") => {
             ui.horizontal(|ui| {
-                ui.label("Font size:");
+                theme::grid_label(ui, p, "Font size:");
                 ui.add(egui::DragValue::new(&mut app.settings.editor_font_size).range(crate::state::UserSettings::FONT_RANGE).speed(0.25).fixed_decimals(1).suffix(" pt"));
                 if theme::plain_button(ui, p, "Reset", (app.settings.editor_font_size - crate::editor::DEFAULT_FONT).abs() > 0.01).clicked() {
                     app.settings.editor_font_size = crate::editor::DEFAULT_FONT;
@@ -497,7 +541,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::ExternalTools, _) => external_tools(app, ui, p),
         (SettingsPage::Interactor, "Default relay server") => {
             ui.horizontal(|ui| {
-                ui.label("Relay:");
+                theme::grid_label(ui, p, "Relay:");
                 ui.add(
                     egui::TextEdit::singleline(&mut app.settings.interactor_default_server)
                         .desired_width(240.0)
@@ -507,15 +551,10 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                     app.settings.interactor_default_server.clear();
                 }
             });
-            ui.label(
-                RichText::new("Used when a project names no relay of its own. The open project is left as it is; change its relay on the Interactor tab.")
-                    .size(11.5)
-                    .color(p.disabled),
-            );
         }
         (SettingsPage::Interactor, "Polling") => {
             ui.horizontal(|ui| {
-                ui.label("Poll every:");
+                theme::grid_label(ui, p, "Poll every:");
                 ui.add(
                     egui::DragValue::new(&mut app.settings.interactor_poll_secs)
                         .range(crate::state::UserSettings::INTERACTOR_POLL_RANGE)
@@ -527,11 +566,6 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                     app.settings.interactor_poll_secs = crate::state::DEFAULT_INTERACTOR_POLL_SECS;
                 }
             });
-            ui.label(
-                RichText::new("Only while the tab's Auto-poll is on. Longer intervals suit a relay that limits how often it answers.")
-                    .size(11.5)
-                    .color(p.disabled),
-            );
         }
         (SettingsPage::Display, "Default message view") => {
             let mut mode = app.settings.default_message_view;
@@ -541,11 +575,6 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 }
             });
             app.settings.default_message_view = mode;
-            ui.label(
-                RichText::new("A pane that has already been switched keeps whichever view it was switched to.")
-                    .size(11.5)
-                    .color(p.disabled),
-            );
         }
         (SettingsPage::Display, "Theme") => {
             let mut mode = app.eff().theme;
@@ -568,57 +597,57 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
     let edit_id = egui::Id::new("listener_edit");
     let mut editing: bool = ui.data(|d| d.get_temp(edit_id)).unwrap_or(false);
     let running = app.proxy.running.load(Ordering::SeqCst);
-    let single = "This app runs a single listener; use Edit to change its address.";
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            let _ = theme::side_button(ui, p, "Add", false).on_disabled_hover_text(single);
-            if theme::side_button(ui, p, "Edit", true).clicked() { editing = !editing; }
-            let _ = theme::side_button(ui, p, "Remove", false).on_disabled_hover_text(single);
+            if theme::side_button(ui, p, if editing { "Done" } else { "Edit" }, true).clicked() {
+                editing = !editing;
+            }
         });
         // (minimum width, share of the spare width) for Running, Interface, Status
         const COLS: [(f32, f32); 3] = [(70.0, 0.0), (160.0, 0.6), (100.0, 0.4)];
-        theme::fitted_table(ui, p, "listener_table", 19.0 * 2.0 + 6.0, &COLS, |ui, w| {
+        theme::fitted_table(ui, p, "listener_table", 22.0 + theme::WIDGET_ROW_HEIGHT + 2.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Running", w[0]), ("Interface", w[1]), ("Status", w[2])]);
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.0), Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, p.deep);
+            let (_, cells) = theme::table_row_cells(ui, p, "proxy_listener_row", w, theme::WIDGET_ROW_HEIGHT, false, false, None);
             let mut on = running;
-            let cb = egui::Rect::from_min_size(rect.min + egui::vec2(6.0, 1.0), egui::vec2(w[0] - 10.0, 17.0));
+            let cb = egui::Rect::from_center_size(cells[0].center(), egui::vec2(18.0, 18.0));
             if ui.put(cb, egui::Checkbox::without_text(&mut on)).changed() {
                 if on { ui_proxy::start_listener(app); } else { app.proxy.stop.store(true, Ordering::SeqCst); }
             }
             let iface = format!("{}:{}", app.proxy_host.trim(), app.proxy_port.trim());
             let status = if running { "Running" } else { "Stopped" };
-            let clip = |x: f32, cw: f32| egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + cw - 8.0, rect.bottom()));
-            let x1 = rect.left() + 6.0 + w[0];
-            ui.painter().with_clip_rect(clip(x1, w[1])).text(egui::pos2(x1, rect.center().y), Align2::LEFT_CENTER, iface, FontId::proportional(12.5), p.text);
-            let x2 = x1 + w[1];
-            ui.painter().with_clip_rect(clip(x2, w[2])).text(egui::pos2(x2, rect.center().y), Align2::LEFT_CENTER, status,
-                FontId::proportional(12.5), if running { p.st_done } else { p.disabled });
+            theme::cell_text(ui, cells[1], &iface, p.text);
+            theme::cell_text(ui, cells[2], status, if running { p.st_done } else { p.disabled });
         });
     });
     if editing {
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("Interface:");
-            ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.proxy_host).desired_width(130.0));
-            ui.label("Port:");
-            ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.proxy_port).desired_width(60.0));
+        ui.horizontal_wrapped(|ui| {
+            theme::grid_label(ui, p, "Interface:");
+            ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.proxy_host).desired_width(140.0));
+            theme::grid_label(ui, p, "Port:");
+            ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.proxy_port).desired_width(64.0));
         });
         if running {
-            ui.label(RichText::new("Stop the listener (untick Running) to change its address.").size(11.5).color(p.disabled));
+            ui.label(RichText::new("Stop the listener to change its address.").size(theme::FONT_CAPTION).color(p.disabled));
         }
     }
     if !app.proxy_msg.is_empty() {
-        ui.label(RichText::new(&app.proxy_msg).size(12.0).color(p.text));
+        let lower = app.proxy_msg.to_ascii_lowercase();
+        let col = if lower.contains("failed") || lower.contains("error") || lower.contains("couldn't") { p.error } else { p.text };
+        ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(col)).wrap());
     }
     // a listener other machines can reach: say so plainly, whether or not it's running
     if !crate::proxy::is_loopback_interface(&app.proxy_host) {
         ui.add_space(6.0);
-        egui::Frame::new().fill(p.high.gamma_multiply(0.18)).stroke(egui::Stroke::new(1.0_f32, p.high))
-            .corner_radius(4.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        egui::Frame::new().fill(p.high.gamma_multiply(0.14)).stroke(egui::Stroke::new(1.0_f32, p.high))
+            .corner_radius(p.corner).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("⚠ Listening beyond this machine").strong().size(12.5).color(p.high));
-                ui.add(egui::Label::new(RichText::new(crate::proxy::exposed_listener_warning(&app.proxy_host)).size(12.0).color(p.strong)).wrap());
+                ui.horizontal(|ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                    theme::paint_warning_icon(ui.painter(), icon_r.center(), p.high);
+                    ui.label(bold("Listening beyond this machine", theme::FONT_UI).color(p.high));
+                });
+                ui.add(egui::Label::new(RichText::new(crate::proxy::exposed_listener_warning(&app.proxy_host)).size(theme::FONT_CAPTION).color(p.strong)).wrap());
             });
     }
     ui.data_mut(|d| d.insert_temp(edit_id, editing));
@@ -635,38 +664,37 @@ fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
         None => &mut app.settings.upstream_proxy,
     };
     ui.checkbox(&mut up.enabled, "Use an upstream proxy");
-    ui.add_enabled_ui(up.enabled, |ui| {
-        ui.horizontal(|ui| {
-            ui.add_space(24.0);
-            // "Direct" means off; the radios pick between the two kinds of proxy
-            if up.proxy_type == UpstreamProxyType::Direct {
-                up.proxy_type = UpstreamProxyType::HttpConnect;
-            }
-            ui.radio_value(&mut up.proxy_type, UpstreamProxyType::HttpConnect, "HTTP (CONNECT)")
-                .on_hover_text("HTTPS and tunnels: CONNECT host:port. Plain HTTP: the request is sent to the proxy with its full URL, as browsers do");
-            ui.radio_value(&mut up.proxy_type, UpstreamProxyType::Socks5, "SOCKS5")
-                .on_hover_text("No authentication; host names are resolved by the proxy");
-        });
-        ui.horizontal(|ui| {
-            ui.add_space(24.0);
-            ui.label("Host:");
-            ui.add(egui::TextEdit::singleline(&mut up.host).desired_width(200.0).hint_text("127.0.0.1"));
-            ui.label("Port:");
-            ui.add(egui::DragValue::new(&mut up.port).range(1..=65535));
+    ui.indent("upstream_proxy_fields", |ui| {
+        ui.add_enabled_ui(up.enabled, |ui| {
+            ui.horizontal(|ui| {
+                if up.proxy_type == UpstreamProxyType::Direct {
+                    up.proxy_type = UpstreamProxyType::HttpConnect;
+                }
+                ui.radio_value(&mut up.proxy_type, UpstreamProxyType::HttpConnect, "HTTP (CONNECT)")
+                    .on_hover_text("HTTPS/tunnels via CONNECT host:port; plain HTTP sent with full URL");
+                ui.radio_value(&mut up.proxy_type, UpstreamProxyType::Socks5, "SOCKS5")
+                    .on_hover_text("No authentication; host names resolved by the proxy");
+            });
+            ui.horizontal_wrapped(|ui| {
+                theme::grid_label(ui, p, "Host:");
+                let w = (ui.available_width() - 120.0).clamp(120.0, 220.0);
+                ui.add(egui::TextEdit::singleline(&mut up.host).desired_width(w).hint_text("127.0.0.1"));
+                theme::grid_label(ui, p, "Port:");
+                ui.add(egui::DragValue::new(&mut up.port).range(1..=65535));
+            });
         });
     });
     match up.route() {
-        Err(e) => { ui.label(RichText::new(e).size(11.5).color(p.high)); }
+        Err(e) => { ui.label(RichText::new(e).size(theme::FONT_CAPTION).color(p.error)); }
         Ok(Some(r)) => {
             let kind = if r.kind == UpstreamProxyType::Socks5 { "SOCKS5" } else { "HTTP" };
-            ui.label(RichText::new(format!("Outgoing connections go through the {kind} proxy at {}. If it can't be reached, they fail.", crate::upstream::authority(&r.host, r.port))).size(11.5).color(p.disabled));
+            ui.label(RichText::new(format!("Routing through {kind} proxy at {}.", crate::upstream::authority(&r.host, r.port))).size(theme::FONT_CAPTION).color(p.disabled));
         }
-        Ok(None) => { ui.label(RichText::new("Off: ForgeProxy connects to targets directly.").size(11.5).color(p.disabled)); }
+        Ok(None) => { ui.label(RichText::new("Off: connecting to targets directly.").size(theme::FONT_CAPTION).color(p.disabled)); }
     }
 }
 
-/// Skipped file extensions: Add / Remove beside the list, and the new-extension field (the
-/// TLS pass-through table's layout).
+/// Skipped file extensions: list + inline add input.
 fn skip_extensions(app: &mut App, ui: &mut Ui, p: &Palette) {
     let n = app.skip_extensions.len();
     let sel = app.skip_extensions_sel.filter(|&i| i < n);
@@ -676,7 +704,6 @@ fn skip_extensions(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut add = false;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            add = theme::side_button(ui, p, "Add", valid && !duplicate).on_disabled_hover_text("Type an extension below, such as png or .woff2").clicked();
             if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
                 if let Some(i) = sel {
                     app.skip_extensions.remove(i);
@@ -690,12 +717,13 @@ fn skip_extensions(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
         const COLS: [(f32, f32); 1] = [(200.0, 1.0)];
-        theme::fitted_table(ui, p, "skip_extensions_table", 19.0 * 6.0 + 6.0, &COLS, |ui, w| {
+        theme::fitted_table(ui, p, "skip_extensions_table", 22.0 + theme::ROW_HEIGHT * 6.0 + 2.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Extension", w[0])]);
             egui::ScrollArea::vertical().id_salt("skip_extensions_rows").auto_shrink([false, true]).show(ui, |ui| {
                 if app.skip_extensions.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("  No extensions: with the rules on, Intercept holds every request.").size(12.0).color(p.disabled));
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        ui.label(RichText::new("No extensions — Intercept holds every request.").size(theme::FONT_CAPTION).color(p.disabled));
+                    });
                 }
                 for (i, e) in app.skip_extensions.iter().enumerate() {
                     if theme::table_row(ui, p, &[(format!(".{e}"), w[0], None)], sel == Some(i), i % 2 == 1).clicked() {
@@ -705,19 +733,25 @@ fn skip_extensions(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
         });
     });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Extension:");
-        let field = ui.add(egui::TextEdit::singleline(&mut app.skip_extensions_new).desired_width(160.0).hint_text("png  or  .woff2"));
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        theme::grid_label(ui, p, "Extension:");
+        let field = ui.add(egui::TextEdit::singleline(&mut app.skip_extensions_new).desired_width(160.0).hint_text("png or .woff2"));
         if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid && !duplicate {
             add = true;
         }
+        if theme::plain_button(ui, p, "Add", valid && !duplicate)
+            .on_disabled_hover_text("Enter an extension such as png or .woff2")
+            .clicked()
+        {
+            add = true;
+        }
         if duplicate {
-            ui.label(RichText::new("already in the list").size(11.5).color(p.disabled));
+            ui.label(RichText::new("already listed").size(theme::FONT_CAPTION).color(p.disabled));
         }
     });
     if !app.proxy.use_rules.load(Ordering::SeqCst) {
-        ui.label(RichText::new("Request interception rules are off, so this list isn't used right now.").size(11.5).color(p.disabled));
+        ui.label(RichText::new("Request interception rules are off, so this list is currently inactive.").size(theme::FONT_CAPTION).color(p.disabled));
     }
     if add {
         app.skip_extensions.push(ext);
@@ -726,7 +760,7 @@ fn skip_extensions(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
 }
 
-/// TLS pass-through: Add / Remove beside the list of host patterns, and the new-pattern field.
+/// TLS pass-through: list + inline add input.
 fn tls_passthrough(app: &mut App, ui: &mut Ui, p: &Palette) {
     let n = app.tls_passthrough.len();
     let sel = app.tls_passthrough_sel.filter(|&i| i < n);
@@ -737,7 +771,6 @@ fn tls_passthrough(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut add = false;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            add = theme::side_button(ui, p, "Add", valid && !duplicate).on_disabled_hover_text("Type a host name or *.domain below").clicked();
             if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
                 if let Some(i) = sel {
                     app.tls_passthrough.remove(i);
@@ -746,12 +779,13 @@ fn tls_passthrough(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
         const COLS: [(f32, f32); 1] = [(200.0, 1.0)];
-        theme::fitted_table(ui, p, "tls_passthrough_table", 19.0 * 5.0 + 6.0, &COLS, |ui, w| {
+        theme::fitted_table(ui, p, "tls_passthrough_table", 22.0 + theme::ROW_HEIGHT * 5.0 + 2.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Host pattern", w[0])]);
             egui::ScrollArea::vertical().id_salt("tls_passthrough_rows").auto_shrink([false, true]).show(ui, |ui| {
                 if app.tls_passthrough.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("  No hosts: every HTTPS host is decrypted while Intercept HTTPS is on.").size(12.0).color(p.disabled));
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        ui.label(RichText::new("No hosts — all HTTPS hosts are decrypted while Intercept HTTPS is on.").size(theme::FONT_CAPTION).color(p.disabled));
+                    });
                 }
                 for (i, rule) in app.tls_passthrough.iter().enumerate() {
                     if theme::table_row(ui, p, &[(rule.clone(), w[0], None)], sel == Some(i), i % 2 == 1).clicked() {
@@ -761,18 +795,25 @@ fn tls_passthrough(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
         });
     });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Host:");
-        let field = ui.add(egui::TextEdit::singleline(&mut app.tls_passthrough_new).desired_width(260.0).hint_text("api.example.com  or  *.example.com"));
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        theme::grid_label(ui, p, "Host:");
+        let w = (ui.available_width() - 120.0).clamp(160.0, 260.0);
+        let field = ui.add(egui::TextEdit::singleline(&mut app.tls_passthrough_new).desired_width(w).hint_text("api.example.com or *.example.com"));
         if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid && !duplicate {
             add = true;
         }
+        if theme::plain_button(ui, p, "Add", valid && !duplicate)
+            .on_disabled_hover_text("Enter a host name or *.domain")
+            .clicked()
+        {
+            add = true;
+        }
         if duplicate {
-            ui.label(RichText::new("already in the list").size(11.5).color(p.disabled));
+            ui.label(RichText::new("already listed").size(theme::FONT_CAPTION).color(p.disabled));
         }
     });
-    ui.label(RichText::new("\"*.example.com\" and \".example.com\" match its subdomains, not example.com itself: add that separately if needed.").size(11.5).color(p.disabled));
+    ui.label(RichText::new("\"*.example.com\" matches subdomains only, not example.com itself.").size(theme::FONT_CAPTION).color(p.disabled));
     if add {
         app.tls_passthrough.push(pattern);
         app.tls_passthrough_new.clear();
@@ -842,12 +883,13 @@ fn storage_limits(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// Settings > Proxy > Browser: what the Open browser button launches.
 fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
     let s = &mut app.settings;
+    let field_w = (ui.available_width() - 250.0).clamp(140.0, 320.0);
     egui::Grid::new("browser_profile").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-        ui.label("Browser:");
+        theme::grid_label(ui, p, "Browser:");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut s.browser_binary)
-                    .desired_width(300.0)
+                    .desired_width(field_w)
                     .hint_text("found automatically when empty"),
             );
             if theme::plain_button(ui, p, "Choose…", true).clicked() {
@@ -861,12 +903,12 @@ fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.end_row();
 
-        ui.label("Profile folder:");
+        theme::grid_label(ui, p, "Profile folder:");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut s.browser_profile_dir)
-                    .desired_width(300.0)
-                    .hint_text("a managed temporary profile when empty"),
+                    .desired_width(field_w)
+                    .hint_text("temporary profile when empty"),
             );
             if theme::plain_button(ui, p, "Choose…", true).clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -879,19 +921,19 @@ fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.end_row();
 
-        ui.label("Extra arguments:");
+        theme::grid_label(ui, p, "Extra arguments:");
         ui.add(
             egui::TextEdit::singleline(&mut s.browser_extra_args)
-                .desired_width(380.0)
+                .desired_width((field_w + 80.0).min(ui.available_width() - 120.0).max(140.0))
                 .hint_text("--window-size=1280,900"),
         );
         ui.end_row();
 
-        ui.label("Open at:");
+        theme::grid_label(ui, p, "Open at:");
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut s.browser_start_url)
-                    .desired_width(300.0)
+                    .desired_width(field_w)
                     .hint_text(crate::browser::DEFAULT_START_URL),
             );
             let changed = s.browser_start_url != crate::browser::DEFAULT_START_URL;
@@ -901,20 +943,15 @@ fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.end_row();
     });
-    ui.add_space(2.0);
+    ui.add_space(4.0);
     ui.label(
-        RichText::new("Name a profile folder to keep cookies and sessions between launches. Arguments are split on spaces, with quoted runs kept together; no shell reads them.")
-            .size(11.5)
+        RichText::new("Set a profile folder to persist cookies across launches. Arguments are split on spaces (no shell).")
+            .size(theme::FONT_CAPTION)
             .color(p.disabled),
     );
 }
 
-/// Settings > External tools: the programs offered on the "Send to" menus.
 /// Settings > External tools: what is registered, and the way to the tab that edits it.
-///
-/// The registry has one home, the Automation tab, which is also where a program is run and
-/// where its output is read. This page says what is in it and goes there; it deliberately
-/// holds no second set of editing controls, because two of them drift apart.
 fn external_tools(app: &mut App, ui: &mut Ui, p: &Palette) {
     let tools = &app.settings.external_tools;
     let plans = &app.settings.automation_plans;
@@ -927,22 +964,22 @@ fn external_tools(app: &mut App, ui: &mut Ui, p: &Palette) {
             runnable,
             count(plans.len(), "pipeline", "pipelines")
         ))
-        .size(12.0)
+        .size(theme::FONT_UI)
         .color(p.text),
     );
     ui.add_space(6.0);
 
     if tools.is_empty() && plans.is_empty() {
         ui.label(
-            RichText::new("Nothing is registered yet. A program added in the Automation tab appears on the \"Send to\" menus, unless it is kept off them there.")
-                .size(11.5)
+            RichText::new("Nothing registered yet. Add programs and pipelines in the Automation tab.")
+                .size(theme::FONT_CAPTION)
                 .color(p.disabled),
         );
     } else {
         // (minimum width, share of the spare width) for Name, Program or steps, Input, Timeout
         const COLS: [(f32, f32); 4] = [(140.0, 0.3), (190.0, 0.45), (100.0, 0.25), (70.0, 0.0)];
         let rows = tools.len() + plans.len();
-        let height = ((rows + 1) as f32) * theme::ROW_HEIGHT + 8.0;
+        let height = 22.0 + (rows as f32) * theme::ROW_HEIGHT + 4.0;
         let listing: Vec<(String, String, String, String, bool)> = tools
             .iter()
             .map(|t| {
@@ -983,8 +1020,6 @@ fn external_tools(app: &mut App, ui: &mut Ui, p: &Palette) {
                     false,
                     i % 2 == 1,
                 );
-                // the cells are painted, not laid out as widgets, so the row says what it
-                // holds for anything reading the window rather than looking at it
                 let spoken = [name.as_str(), what.as_str(), input.as_str(), timeout.as_str()]
                     .iter()
                     .filter(|part| !part.is_empty())
@@ -1000,31 +1035,14 @@ fn external_tools(app: &mut App, ui: &mut Ui, p: &Palette) {
     if theme::primary_button(ui, p, "Open Automation tab").clicked() {
         crate::ui_automation::open(app);
     }
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Programs and pipelines are set up in the Automation tab, where a run's output, its exit status \
-             and the issues it reported are shown as they arrive. A program is started directly, so an \
-             address carrying ; or $( ) reaches it as text and is never run.",
-        )
-        .size(11.5)
-        .color(p.disabled),
-    );
 }
 
 /// Settings > Hotkeys: every action, the keys it carries, and the means to change them.
-///
-/// One row per action from `hotkeys::ACTIONS`, so the table and the dispatch cannot disagree.
-/// Clicking a row's keys starts listening; the next key press that is usable becomes the
-/// binding, Escape gives up, and a binding already taken by another action is refused with
-/// the reason rather than quietly stealing it.
 fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut capturing: Option<String> = app.hotkey_capturing.clone();
     let note_id = egui::Id::new("hotkey_note");
     let mut note: String = ui.data(|d| d.get_temp(note_id)).unwrap_or_default();
 
-    // the key press that ends a capture, taken before the table draws so the row it belongs
-    // to sees it on this frame
     let pressed = capturing.as_ref().and_then(|_| {
         ui.input(|i| {
             i.events.iter().find_map(|e| match e {
@@ -1039,7 +1057,7 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
         })
     });
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let customized = !app.settings.hotkeys.is_empty();
         if theme::plain_button(ui, p, "Reset all to defaults", customized).clicked() {
             app.settings.hotkeys.clear();
@@ -1047,17 +1065,18 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             capturing = None;
         }
         if capturing.is_some() {
-            ui.label(RichText::new("Press keys…  (Esc to cancel)").size(11.5).color(p.accent));
+            ui.label(RichText::new("Press keys… (Esc to cancel)").size(theme::FONT_CAPTION).color(p.accent));
         } else if !note.is_empty() {
-            ui.label(RichText::new(&note).size(11.5).color(p.warning));
+            let col = if note.contains("back to its default") { p.success } else { p.warning };
+            ui.add(egui::Label::new(RichText::new(&note).size(theme::FONT_CAPTION).color(col)).wrap());
         }
     });
     ui.add_space(4.0);
 
     let clashing = crate::hotkeys::clashes(&app.settings.hotkeys);
     let rows = crate::hotkeys::bindings(&app.settings.hotkeys);
-    const COLS: [(f32, f32); 3] = [(230.0, 0.6), (150.0, 0.4), (80.0, 0.0)];
-    let height = (rows.len() as f32 + 1.0) * theme::ROW_HEIGHT + 8.0;
+    const COLS: [(f32, f32); 3] = [(220.0, 0.6), (140.0, 0.4), (72.0, 0.0)];
+    let height = 22.0 + (rows.len() as f32) * theme::WIDGET_ROW_HEIGHT + 4.0;
     let mut set: Option<(String, crate::hotkeys::Binding)> = None;
     let mut reset: Option<String> = None;
     theme::fitted_table(ui, p, "hotkeys_table", height, &COLS, |ui, w| {
@@ -1065,11 +1084,10 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
         for (i, (meta, binding)) in rows.iter().enumerate() {
             let listening = capturing.as_deref() == Some(meta.id);
             let clash = clashing.contains(&meta.id);
-            let (row, cells) = theme::table_row_cells(ui, p, ("hotkey", meta.id), w, theme::ROW_HEIGHT, listening, i % 2 == 1, None);
+            let (row, cells) = theme::table_row_cells(ui, p, ("hotkey", meta.id), w, theme::WIDGET_ROW_HEIGHT, listening, i % 2 == 1, None);
             theme::cell_text(ui, cells[0], meta.label, if listening { p.selection_text } else { p.text });
             let shown = if listening { "Press keys…".to_string() } else { binding.label() };
             let colour = if listening {
-                // the row is filled with the selection colour while it waits for a key
                 p.selection_text
             } else if clash {
                 p.error
@@ -1079,7 +1097,10 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::cell_text(ui, cells[1], &shown, colour);
             let changed = app.settings.hotkeys.contains_key(meta.id);
             if changed {
-                let r = ui.put(cells[2], egui::Button::new(RichText::new("Reset").size(11.0)).frame(true));
+                let r = ui.put(
+                    cells[2].shrink2(egui::vec2(2.0, 2.0)),
+                    egui::Button::new(RichText::new("Reset").size(theme::FONT_CAPTION)).corner_radius(p.corner),
+                );
                 if r.on_hover_text(format!("Back to {}", meta.default.label())).clicked() {
                     reset = Some(meta.id.to_string());
                 }
@@ -1094,7 +1115,6 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             if clash && !listening {
                 row.on_hover_text("Another action has these keys as well. Change one of them.");
             }
-            // the key that finishes this row's capture
             if listening {
                 if let Some(binding) = pressed {
                     capturing = None;
@@ -1113,8 +1133,6 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     });
     if let Some((id, binding)) = set {
-        // a binding that matches the default is stored as no override at all, so the row
-        // stops offering to reset itself to what it already is
         let default = crate::hotkeys::ACTIONS.iter().find(|a| a.id == id).map(|a| a.default);
         if default == Some(binding) {
             app.settings.hotkeys.remove(&id);
@@ -1125,25 +1143,18 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     if let Some(id) = reset {
         app.settings.hotkeys.remove(&id);
     }
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Copy, cut, paste, undo, redo and select-all belong to the text boxes and cannot be bound here.")
-            .size(11.5)
-            .color(p.disabled),
-    );
     app.hotkey_capturing = capturing;
     ui.data_mut(|d| d.insert_temp(note_id, note));
 }
 
 /// Root CA: status, export (certificate only) and regenerate, under the listener table.
 fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
-    ui.label(bold("Root CA certificate", 13.0).color(p.strong));
+    ui.label(bold("Root CA certificate", theme::FONT_UI).color(p.strong));
+    ui.add_space(2.0);
     match (&app.ca, &app.ca_error) {
         (Some(ca), _) => {
-            ui.label(RichText::new(format!("CN={} · SHA-256 {}", crate::ca::COMMON_NAME, ca.fingerprint())).size(11.5).monospace().color(p.text));
-            ui.label(RichText::new(format!("Stored in {}", crate::ca::config_dir().display())).size(11.5).color(p.disabled));
-            // read out of the certificate itself, so a root from an earlier build or one put
-            // there by hand reports the date browsers will actually act on
+            ui.add(egui::Label::new(RichText::new(format!("CN={} · SHA-256 {}", crate::ca::COMMON_NAME, ca.fingerprint())).size(theme::FONT_CAPTION).monospace().color(p.text)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("Stored in {}", crate::ca::config_dir().display())).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
             match ca.not_after() {
                 Some(expiry) => {
                     let now = std::time::SystemTime::now()
@@ -1157,48 +1168,43 @@ fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
                     } else {
                         (format!("Expires {}", expiry.date()), p.disabled)
                     };
-                    ui.label(RichText::new(text).size(11.5).color(colour))
-                        .on_hover_text("Past this date every intercepted site shows a certificate error until a new root is generated and trusted.");
+                    ui.label(RichText::new(text).size(theme::FONT_CAPTION).color(colour))
+                        .on_hover_text("Past this date intercepted sites show a certificate error until a new root is generated and trusted.");
                 }
                 None => {
-                    ui.label(RichText::new("Expires: unavailable (the certificate could not be read)").size(11.5).color(p.disabled));
+                    ui.label(RichText::new("Expires: unavailable").size(theme::FONT_CAPTION).color(p.disabled));
                 }
             }
             if let Some(cache) = &app.tls_cache {
-                ui.label(RichText::new(format!("Host certificates issued this session: {}", cache.len())).size(11.5).color(p.disabled));
+                ui.label(RichText::new(format!("Host certificates issued this session: {}", cache.len())).size(theme::FONT_CAPTION).color(p.disabled));
             }
         }
-        (None, Some(e)) => { ui.label(RichText::new(format!("Unavailable: {e}")).size(12.0).color(p.high)); }
-        (None, None) => { ui.label(RichText::new("Not loaded.").size(12.0).color(p.disabled)); }
+        (None, Some(e)) => { ui.label(RichText::new(format!("Unavailable: {e}")).size(theme::FONT_CAPTION).color(p.error)); }
+        (None, None) => { ui.label(RichText::new("Not loaded.").size(theme::FONT_CAPTION).color(p.disabled)); }
     }
     let have = app.ca.is_some();
     ui.add_space(4.0);
     let mut on = app.proxy.decrypt_https.load(Ordering::SeqCst);
-    let cb = ui.add_enabled(have, egui::Checkbox::new(&mut on, "Intercept HTTPS (decrypt it with this root CA)"))
-        .on_hover_text("On: HTTPS requests appear in HTTP history in full and go through Intercept and match-and-replace. Off: HTTPS is passed through unopened.")
+    let cb = ui.add_enabled(have, egui::Checkbox::new(&mut on, "Intercept HTTPS (decrypt with this root CA)"))
+        .on_hover_text("On: decrypt HTTPS for HTTP history, Intercept, and match-and-replace. Off: pass HTTPS through unopened.")
         .on_disabled_hover_text("Needs a root CA certificate");
     if cb.changed() {
         app.proxy.decrypt_https.store(on, Ordering::SeqCst);
         crate::proxy::log(&app.proxy.events, if on { "HTTPS interception turned on" } else { "HTTPS interception turned off" });
     }
     let note = if on && have {
-        "Browsers must trust this certificate, or every HTTPS site shows a certificate error: export it and install it as a trusted root in the browser you use with the proxy."
+        "Install this certificate as a trusted root in your proxy browser to avoid TLS warnings. Remove it after testing."
     } else {
-        "With interception off, HTTPS is passed through unopened and nothing is signed with this certificate."
+        "HTTPS interception is off; traffic passes through unopened."
     };
-    ui.label(RichText::new(format!("{note} A trusted root lets whoever holds its key impersonate any site to that browser: only install it when you need it, and remove it afterwards.")).size(11.5).color(p.medium));
+    ui.add(egui::Label::new(RichText::new(note).size(theme::FONT_CAPTION).color(if on && have { p.medium } else { p.disabled })).wrap());
     ui.add_space(4.0);
-    ui.label(
-        RichText::new("To check it is trusted: open any HTTPS site in the proxy browser with interception on — a padlock with no warning means the root is installed.")
-            .size(11.5)
-            .color(p.disabled),
-    );
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.label("Export to folder:");
-        ui.add(egui::TextEdit::singleline(&mut app.ca_export_dir).desired_width((ui.available_width() - 250.0).max(160.0)));
+    ui.horizontal_wrapped(|ui| {
+        theme::grid_label(ui, p, "Export folder:");
+        let w = (ui.available_width() - 210.0).clamp(120.0, 280.0);
+        ui.add(egui::TextEdit::singleline(&mut app.ca_export_dir).desired_width(w));
         for (label, ext) in [("Export DER", "der"), ("Export PEM", "pem")] {
-            if theme::plain_button(ui, p, label, have).on_hover_text(format!("Writes forgeproxy-ca.{ext} (the certificate only, never the private key)")).clicked() {
+            if theme::plain_button(ui, p, label, have).on_hover_text(format!("Write forgeproxy-ca.{ext} (certificate only, never private key)")).clicked() {
                 if let Some(ca) = app.ca.clone() {
                     let dest = std::path::Path::new(app.ca_export_dir.trim()).join(format!("forgeproxy-ca.{ext}"));
                     let result = if ext == "der" { ca.export_cert_der(&dest) } else { ca.export_cert_pem(&dest) };
@@ -1210,23 +1216,25 @@ fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         }
     });
-    ui.horizontal(|ui| {
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
         let label = if have { "Regenerate CA certificate" } else { "Create a new CA certificate" };
         if theme::plain_button(ui, p, label, true).clicked() {
             app.ca_confirm_regenerate = true;
         }
         if !app.ca_msg.is_empty() {
-            ui.label(RichText::new(&app.ca_msg).size(12.0).color(p.text));
+            let col = if app.ca_msg.starts_with("Couldn't") { p.error } else { p.text };
+            ui.add(egui::Label::new(RichText::new(&app.ca_msg).size(theme::FONT_CAPTION).color(col)).wrap());
         }
     });
     if app.ca_confirm_regenerate {
         let modal = egui::Modal::new(egui::Id::new("ca_regenerate_confirm")).show(ui.ctx(), |ui| {
-            ui.set_width(420.0);
-            ui.label(bold("Regenerate the root CA certificate?", 14.0).color(p.strong));
+            ui.set_width(theme::modal_width(ui.ctx(), 420.0));
+            ui.label(bold("Regenerate the root CA certificate?", theme::FONT_TITLE).color(p.strong));
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new("Regenerating will invalidate the previously trusted certificate in browsers. Continue?").color(p.text)).wrap());
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(format!("The current certificate and key in {} are overwritten.", crate::ca::config_dir().display())).size(11.5).color(p.disabled)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("The current certificate and key in {} will be overwritten.", crate::ca::config_dir().display())).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
             ui.add_space(10.0);
             let mut choice = None;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

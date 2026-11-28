@@ -122,12 +122,21 @@ pub struct Palette {
     pub st_postponed: Color32,
     pub st_done: Color32,
     pub st_ignored: Color32,
+    /// Diff highlights (Comparer word and byte views).
+    pub diff_add: Color32,
+    pub diff_del: Color32,
+    pub diff_mod: Color32,
+    pub diff_text: Color32,
+    /// JWT segment accents (Decoder > JWT Inspector).
+    pub jwt_header: Color32,
+    pub jwt_payload: Color32,
+    pub jwt_sig: Color32,
 }
 
 /// Dark Workstation: cool dark slate with steel-blue and cyan accents, a touch of rounding,
 /// and not a trace of orange.
 pub const DARK_WORKSTATION: Palette = Palette {
-    corner: 2,
+    corner: CORNER,
     deep: c(0x181C24),
     panel: c(0x202632),
     header: c(0x2A313F),
@@ -172,13 +181,20 @@ pub const DARK_WORKSTATION: Palette = Palette {
     syn_string: c(0xA5C35B),
     syn_number: c(0xD7BA7D),
     syn_literal: c(0xC586C0),
-    ed_gutter: c(0x555555),
+    ed_gutter: c(0x1F2532),
     ed_lozenge: c(0x333C4C),
     st_new: c(0xCADAF0),
     st_progress: c(0x7E8AF0),
     st_postponed: c(0x38BDF8),
     st_done: c(0x7DC164),
     st_ignored: c(0xEE95A1),
+    diff_add: c(0x1E4B32),
+    diff_del: c(0x59222C),
+    diff_mod: c(0x4A3D17),
+    diff_text: c(0xFFFFFF),
+    jwt_header: c(0xE8556A),
+    jwt_payload: c(0xB589F5),
+    jwt_sig: c(0x38BDF8),
 };
 
 /// Light Workstation: the dark theme read in daylight. The same cool slate family and the
@@ -186,7 +202,7 @@ pub const DARK_WORKSTATION: Palette = Palette {
 /// them, and white kept for the wells where text is actually read, which is what keeps the
 /// screen's overall brightness down.
 pub const LIGHT_WORKSTATION: Palette = Palette {
-    corner: 2,
+    corner: CORNER,
     // the surface ladder, deepest first, mirroring the dark theme step for step
     deep: c(0xDFE4EB),
     panel: c(0xEAEEF3),
@@ -233,13 +249,20 @@ pub const LIGHT_WORKSTATION: Palette = Palette {
     syn_string: c(0x9B2A2A),
     syn_number: c(0x15664A),
     syn_literal: c(0x7B3193),
-    ed_gutter: c(0xDDE3EA),
+    ed_gutter: c(0xF2F5F8),
     ed_lozenge: c(0xE6EBF1),
     st_new: c(0x2A6098),
     st_progress: c(0x5347B8),
     st_postponed: c(0x855C00),
     st_done: c(0x18703F),
     st_ignored: c(0xAE2531),
+    diff_add: c(0xCBEED6),
+    diff_del: c(0xF7CDD2),
+    diff_mod: c(0xF7E8B5),
+    diff_text: c(0x111820),
+    jwt_header: c(0xAE2531),
+    jwt_payload: c(0x5347B8),
+    jwt_sig: c(0x0A6C9B),
 };
 
 /// Highlight colours (ui.highlight.0..8, same in both themes).
@@ -335,7 +358,7 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     v.menu_corner_radius = corner;
     v.window_corner_radius = corner;
     style.spacing.item_spacing = egui::vec2(8.0, 5.0);
-    style.spacing.button_padding = egui::vec2(10.0, 4.0);
+    style.spacing.button_padding = egui::vec2(10.0, 3.0);
     // one height for every button, field and dropdown, so a toolbar row lines up
     style.spacing.interact_size.y = CONTROL_H;
     style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(FONT_UI));
@@ -348,10 +371,10 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 
 /// The one control height every button, text field, dropdown and toolbar control is laid out
 /// at, so a row of mixed controls shares a baseline and a centre line.
-pub const CONTROL_H: f32 = 26.0;
+pub const CONTROL_H: f32 = TOOLBAR_H;
 
 /// The one corner radius, on every control and every framed surface.
-pub const CORNER: u8 = 4;
+pub const CORNER: u8 = 3;
 
 /// Muted captions, badge text and column counts.
 pub const FONT_CAPTION: f32 = 11.0;
@@ -380,33 +403,67 @@ pub fn primary_button(ui: &mut Ui, p: &Palette, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(bold(label, FONT_UI).color(p.accent_text))
             .fill(fill)
+            .stroke(Stroke::NONE)
             .corner_radius(egui::CornerRadius::same(p.corner))
             .min_size(egui::vec2(0.0, CONTROL_H)),
     )
 }
 
 /// A named action sized by the caller ("Send", "Start attack", "Compare words"). The same
-/// face as [`primary_button`], with a width and height the caller fixes.
+/// face as [`primary_button`] when enabled; subdued surface when disabled so text stays
+/// legible and the button never shouts while inactive.
 pub fn action_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool, min_size: egui::Vec2) -> egui::Response {
+    let min_size = egui::vec2(min_size.x, min_size.y.max(CONTROL_H));
+    let id = ui.next_auto_id();
+    let fill = if !enabled {
+        p.header
+    } else {
+        match ui.ctx().read_response(id) {
+            Some(r) if r.is_pointer_button_down_on() => p.accent_active,
+            Some(r) if r.hovered() => p.accent_hover,
+            _ => p.accent,
+        }
+    };
+    let stroke = if enabled { Stroke::NONE } else { Stroke::new(1.0_f32, p.border_subtle) };
+    let text = if enabled {
+        bold(label, FONT_UI).color(p.accent_text)
+    } else {
+        RichText::new(label).size(FONT_UI).color(p.disabled)
+    };
     ui.add_enabled(
         enabled,
-        egui::Button::new(bold(label, 13.0).color(if enabled { p.accent_text } else { p.disabled }))
-            .fill(p.accent)
+        egui::Button::new(text)
+            .fill(fill)
+            .stroke(stroke)
             .corner_radius(egui::CornerRadius::same(p.corner))
             .min_size(min_size),
     )
 }
 
-/// Grey button with bold label, as "Add", "Edit".
+/// Secondary button ("Add", "Edit", "Cancel"): regular weight so primary actions stand apart.
 pub fn plain_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
-    let txt = bold(label, 13.0).color(if enabled { p.text } else { p.disabled });
-    ui.add_enabled(enabled, egui::Button::new(txt).fill(p.header).corner_radius(egui::CornerRadius::same(p.corner)).min_size(egui::vec2(0.0, TOOLBAR_H)))
+    let txt = RichText::new(label).size(FONT_UI).color(if enabled { p.text } else { p.disabled });
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(txt)
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(egui::CornerRadius::same(p.corner))
+            .min_size(egui::vec2(0.0, CONTROL_H)),
+    )
 }
 
 /// Fixed-width stacked button for the left-of-table button columns.
 pub fn side_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
-    let txt = bold(label, 12.5).color(if enabled { p.text } else { p.disabled });
-    ui.add_enabled(enabled, egui::Button::new(txt).fill(p.header).min_size(egui::vec2(74.0, 20.0)))
+    let txt = RichText::new(label).size(FONT_UI).color(if enabled { p.text } else { p.disabled });
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(txt)
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(egui::CornerRadius::same(p.corner))
+            .min_size(egui::vec2(76.0, CONTROL_H)),
+    )
 }
 
 /// Text tabs with an accent underline under the selected one (main and sub tabs).
@@ -565,60 +622,58 @@ impl EmptyIcon {
 const EMPTY_ICON: egui::Vec2 = egui::vec2(40.0, 40.0);
 const EMPTY_MAX_WIDTH: f32 = 340.0;
 
-/// "Nothing here yet" card, centred horizontally and vertically in the space left in `ui`
+/// "Nothing here yet" state, centred horizontally and vertically in the space left in `ui`
 /// (which it then fills): an icon (a drawn illustration named as in `EmptyIcon::from_name`,
 /// or any other text as a glyph), a bold title, a dimmed wrapped subtitle, and an optional
-/// button. Returns the button's response.
+/// button. Sits directly on the workspace surface without a nested card box.
 pub fn empty_state_card(ui: &mut Ui, icon: Option<&str>, title: &str, subtitle: &str, action_label: Option<&str>) -> Option<egui::Response> {
     let p = palette(if ui.visuals().dark_mode { ThemeMode::DarkWorkstation } else { ThemeMode::LightWorkstation });
     let avail = ui.available_rect_before_wrap();
-    let width = EMPTY_MAX_WIDTH.min(avail.width() - 32.0).max(120.0);
-    // measure first, so the whole card (not just its top) sits in the middle
+    let width = EMPTY_MAX_WIDTH.min((avail.width() - 24.0).max(80.0)).max(80.0);
+    // measure first, so the whole block (not just its top) sits in the middle
     let title_font = FontId::new(FONT_TITLE, egui::FontFamily::Name("bold".into()));
-    let sub_font = FontId::proportional(12.0);
+    let sub_font = FontId::proportional(FONT_UI);
     let title_h = ui.fonts(|f| f.row_height(&title_font));
-    let sub_h = ui.fonts(|f| f.layout(subtitle.to_string(), sub_font.clone(), p.disabled, width).size().y);
-    let (gap_icon, gap_title, gap_button, button_h) = (16.0, 8.0, 16.0, 26.0);
-    let height = icon.map_or(0.0, |_| EMPTY_ICON.y + gap_icon) + title_h + gap_title + sub_h
+    let sub_h = if subtitle.is_empty() {
+        0.0
+    } else {
+        ui.fonts(|f| f.layout(subtitle.to_string(), sub_font.clone(), p.disabled, width).size().y)
+    };
+    let (gap_icon, gap_title, gap_button, button_h) = (12.0, 6.0, 14.0, CONTROL_H);
+    let height = icon.map_or(0.0, |_| EMPTY_ICON.y + gap_icon)
+        + title_h
+        + if subtitle.is_empty() { 0.0 } else { gap_title + sub_h }
         + action_label.map_or(0.0, |_| gap_button + button_h);
-    let top = (avail.center().y - height / 2.0).max(avail.top() + 12.0);
-    let card = egui::Rect::from_min_size(egui::pos2(avail.center().x - width / 2.0, top), egui::vec2(width, height));
-    let mut clicked = None;
-    // a quiet container behind it, so the icon and its words read as one placed object rather
-    // than as text adrift in an empty panel
-    let container = card.expand2(egui::vec2(24.0, 20.0));
-    ui.painter().rect_filled(container, egui::CornerRadius::same(CORNER * 2), p.deep);
-    ui.painter().rect_stroke(
-        container,
-        egui::CornerRadius::same(CORNER * 2),
-        Stroke::new(1.0_f32, p.border_subtle),
-        egui::StrokeKind::Inside,
+    let top = (avail.center().y - height / 2.0).max(avail.top() + 8.0);
+    let card = egui::Rect::from_min_size(
+        egui::pos2(avail.center().x - width / 2.0, top),
+        egui::vec2(width, height.min((avail.bottom() - top).max(0.0))),
     );
+    let mut clicked = None;
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card), |ui| {
+        ui.set_clip_rect(avail.intersect(ui.clip_rect()));
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(name) = icon {
                 let (r, _) = ui.allocate_exact_size(EMPTY_ICON, egui::Sense::hover());
                 match EmptyIcon::from_name(name) {
                     Some(drawn) => paint_empty_icon(ui.painter(), r, drawn, &p),
-                    None => { ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, name, FontId::proportional(44.0), p.text); }
+                    None => { ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, name, FontId::proportional(32.0), p.text); }
                 }
                 ui.add_space(gap_icon);
             }
             ui.label(RichText::new(title).font(title_font.clone()).color(p.strong));
-            ui.add_space(gap_title);
-            ui.add(egui::Label::new(RichText::new(subtitle).font(sub_font.clone()).color(p.disabled)).wrap());
+            if !subtitle.is_empty() {
+                ui.add_space(gap_title);
+                ui.add(egui::Label::new(RichText::new(subtitle).font(sub_font.clone()).color(p.disabled)).wrap());
+            }
             if let Some(label) = action_label {
                 ui.add_space(gap_button);
-                let b = egui::Button::new(bold(label, FONT_UI).color(p.accent_text))
-                    .fill(p.accent)
-                    .corner_radius(egui::CornerRadius::same(CORNER))
-                    .min_size(egui::vec2(110.0, button_h));
-                clicked = Some(ui.add(b));
+                clicked = Some(primary_button(ui, &p, label));
             }
         });
     });
-    // the card owns the rest of this area
+    // own the rest of this area
     ui.allocate_rect(avail, egui::Sense::hover());
     clicked
 }
@@ -638,17 +693,12 @@ pub fn empty_state(
 }
 
 /// One quiet monochrome line icon, drawn inside a rounded badge.
-///
-/// These used to be multi-coloured isometric illustrations the width of the card. An empty
-/// state is a thing the eye should pass over on its way to the words that say what to do, so
-/// the drawing is now a single-weight outline in the muted text colour, sitting in a badge the
-/// size of a large glyph.
 pub fn paint_empty_icon(painter: &egui::Painter, r: egui::Rect, icon: EmptyIcon, p: &Palette) {
     let badge = egui::Rect::from_center_size(r.center(), EMPTY_ICON);
-    painter.rect_filled(badge, egui::CornerRadius::same(CORNER * 2), p.header);
+    painter.rect_filled(badge, egui::CornerRadius::same(p.corner), p.header);
     painter.rect_stroke(
         badge,
-        egui::CornerRadius::same(CORNER * 2),
+        egui::CornerRadius::same(p.corner),
         Stroke::new(1.0_f32, p.border_subtle),
         egui::StrokeKind::Inside,
     );
@@ -709,16 +759,32 @@ pub fn paint_empty_icon(painter: &egui::Painter, r: egui::Rect, icon: EmptyIcon,
     }
 }
 
-/// Table header row: grey bar with column titles at given widths.
+/// Table header row: raised bar with column titles clipped to their column widths.
 pub fn table_header(ui: &mut Ui, p: &Palette, cols: &[(&str, f32)]) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 21.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 0.0, p.header);
     let mut x = rect.left() + 6.0;
     for (i, (name, w)) in cols.iter().enumerate() {
-        ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, *name, FontId::proportional(12.5), p.text);
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2((x + w - 8.0).min(rect.right()).max(x), rect.bottom()),
+        )
+        .intersect(ui.clip_rect());
+        if clip.is_positive() {
+            ui.painter().with_clip_rect(clip).text(
+                egui::pos2(x, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                *name,
+                FontId::proportional(FONT_UI),
+                p.text,
+            );
+        }
         x += w;
         if i + 1 < cols.len() {
-            ui.painter().line_segment([egui::pos2(x - 4.0, rect.top() + 2.0), egui::pos2(x - 4.0, rect.bottom() - 2.0)], Stroke::new(1.0_f32, p.deep));
+            ui.painter().line_segment(
+                [egui::pos2(x - 4.0, rect.top() + 3.0), egui::pos2(x - 4.0, rect.bottom() - 3.0)],
+                Stroke::new(1.0_f32, p.border_subtle),
+            );
         }
     }
 }
@@ -836,47 +902,88 @@ pub fn caret(ui: &Ui, center: egui::Pos2, color: Color32) {
 
 /// Draw one cell's text, clipped to the cell so a long value cannot run into the next column.
 pub fn cell_text(ui: &Ui, cell: egui::Rect, text: &str, color: Color32) {
-    ui.painter().with_clip_rect(cell).text(
-        egui::pos2(cell.left(), cell.center().y),
-        egui::Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(12.5),
-        color,
-    );
+    let clip = cell.intersect(ui.clip_rect());
+    if clip.is_positive() {
+        ui.painter().with_clip_rect(clip).text(
+            egui::pos2(cell.left(), cell.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            FontId::proportional(12.5),
+            color,
+        );
+    }
 }
 
 /// The table header with each column a button: click to sort by it, again to reverse.
 /// The column currently sorted on shows a triangle (up: ascending). Returns the column that
 /// was clicked, if any; the caller owns the sort state, so every sortable table shares this.
 pub fn sort_header<C: Copy + PartialEq>(ui: &mut Ui, p: &Palette, cols: &[(&str, f32, C)], active: Option<C>, ascending: bool) -> Option<C> {
+    let wrapped: Vec<(&str, f32, Option<C>)> = cols.iter().map(|&(n, w, c)| (n, w, Some(c))).collect();
+    sort_header_optional(ui, p, &wrapped, active, ascending)
+}
+
+/// Like [`sort_header`], but columns with `None` are non-sortable (no hover fill, click, or
+/// misleading "Sort by ..." tooltip).
+pub fn sort_header_optional<C: Copy + PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    cols: &[(&str, f32, Option<C>)],
+    active: Option<C>,
+    ascending: bool,
+) -> Option<C> {
     let mut clicked = None;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 21.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 0.0, p.header);
     let mut x = rect.left();
     for (i, (name, w, col)) in cols.iter().enumerate() {
         let cell = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2((x + w).min(rect.right()).max(x), rect.bottom()));
-        let r = ui.interact(cell, ui.id().with(("sort_col", i)), egui::Sense::click());
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *name));
-        if r.hovered() {
-            ui.painter().rect_filled(cell, 0.0, p.hover);
-        }
-        let label = ui.painter().text(egui::pos2(x + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, *name, FontId::proportional(12.5), p.text);
-        if active == Some(*col) {
-            // drawn, not a glyph: the bundled fonts have no triangles
-            let c = egui::pos2(label.right() + 8.0, rect.center().y);
-            let pts = if ascending {
-                vec![c + egui::vec2(-4.0, 2.5), c + egui::vec2(4.0, 2.5), c + egui::vec2(0.0, -3.0)]
-            } else {
-                vec![c + egui::vec2(-4.0, -2.5), c + egui::vec2(4.0, -2.5), c + egui::vec2(0.0, 3.0)]
-            };
-            ui.painter().add(egui::Shape::convex_polygon(pts, p.strong, Stroke::NONE));
-        }
-        if r.on_hover_text(format!("Sort by {name}")).clicked() {
-            clicked = Some(*col);
+        let text_clip = egui::Rect::from_min_max(
+            egui::pos2(x + 6.0, rect.top()),
+            egui::pos2((cell.right() - 4.0).max(x + 6.0), rect.bottom()),
+        )
+        .intersect(ui.clip_rect());
+        if let Some(col_id) = *col {
+            let r = ui.interact(cell, ui.id().with(("sort_col", i)), egui::Sense::click());
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, *name));
+            if r.hovered() {
+                ui.painter().rect_filled(cell, 0.0, p.hover);
+            }
+            if text_clip.is_positive() {
+                let label = ui.painter().with_clip_rect(text_clip).text(
+                    egui::pos2(x + 6.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    *name,
+                    FontId::proportional(FONT_UI),
+                    p.text,
+                );
+                if active == Some(col_id) {
+                    let c = egui::pos2((label.right() + 8.0).min(cell.right() - 8.0), rect.center().y);
+                    let pts = if ascending {
+                        vec![c + egui::vec2(-3.5, 2.0), c + egui::vec2(3.5, 2.0), c + egui::vec2(0.0, -2.5)]
+                    } else {
+                        vec![c + egui::vec2(-3.5, -2.0), c + egui::vec2(3.5, -2.0), c + egui::vec2(0.0, 2.5)]
+                    };
+                    ui.painter().add(egui::Shape::convex_polygon(pts, p.strong, Stroke::NONE));
+                }
+            }
+            if r.on_hover_text(format!("Sort by {name}")).clicked() {
+                clicked = Some(col_id);
+            }
+        } else if text_clip.is_positive() {
+            ui.painter().with_clip_rect(text_clip).text(
+                egui::pos2(x + 6.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                *name,
+                FontId::proportional(FONT_UI),
+                p.text,
+            );
         }
         x += w;
         if i + 1 < cols.len() {
-            ui.painter().line_segment([egui::pos2(x - 4.0, rect.top() + 2.0), egui::pos2(x - 4.0, rect.bottom() - 2.0)], Stroke::new(1.0_f32, p.deep));
+            ui.painter().line_segment(
+                [egui::pos2(x - 4.0, rect.top() + 3.0), egui::pos2(x - 4.0, rect.bottom() - 3.0)],
+                Stroke::new(1.0_f32, p.border_subtle),
+            );
         }
     }
     clicked
@@ -913,14 +1020,20 @@ pub fn table_row(ui: &mut Ui, p: &Palette, cells: &[(String, f32, Option<Color32
     }
     let mut x = rect.left() + 6.0;
     for (text, w, col) in cells {
-        let clip = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + w - 8.0, rect.bottom()));
-        ui.painter().with_clip_rect(clip).text(
-            egui::pos2(x, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            text,
-            FontId::proportional(12.5),
-            cell_color(p, *col, selected),
-        );
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2((x + w - 8.0).min(rect.right()).max(x), rect.bottom()),
+        )
+        .intersect(ui.clip_rect());
+        if clip.is_positive() {
+            ui.painter().with_clip_rect(clip).text(
+                egui::pos2(x, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(12.5),
+                cell_color(p, *col, selected),
+            );
+        }
         x += w;
     }
     resp
@@ -1128,14 +1241,18 @@ pub fn table_well(ui: &mut Ui, p: &Palette, height: f32, add: impl FnOnce(&mut U
 /// The width and height are floored at zero: a window dragged narrower than the panels
 /// inside it leaves negative space over, and egui asserts on a negative size.
 pub fn table_well_sized(ui: &mut Ui, p: &Palette, width: f32, height: f32, add: impl FnOnce(&mut Ui)) {
-    let r = egui::Frame::new().fill(p.row_bg).stroke(Stroke::new(1.0_f32, p.border_subtle)).show(ui, |ui| {
-        ui.set_min_height(height.max(0.0));
-        ui.set_width((width - 2.0).max(0.0));
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            add(ui);
+    let r = egui::Frame::new()
+        .fill(p.row_bg)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .show(ui, |ui| {
+            ui.set_min_height(height.max(0.0));
+            ui.set_width((width - 2.0).max(0.0));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                add(ui);
+            });
         });
-    });
     let _ = r;
 }
 
@@ -1160,9 +1277,91 @@ pub fn fitted_table(ui: &mut Ui, p: &Palette, id: impl std::hash::Hash, height: 
         table_well(ui, p, height, |ui| add(ui, &widths));
     } else {
         let widths = fit_columns((min_total - 12.0).max(0.0), cols);
+        // reserve room for the horizontal scrollbar so the table doesn't overflow vertically
+        let bar_h = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + 2.0;
+        let inner_h = (height - bar_h).max(0.0);
         egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).max_width(avail).show(ui, |ui| {
-            table_well_sized(ui, p, min_total, height, |ui| add(ui, &widths));
+            table_well_sized(ui, p, min_total, inner_h, |ui| add(ui, &widths));
         });
+    }
+}
+
+/// Recessed well frame for code, payload, paste, and diff panes (white in Light theme,
+/// deep well in Dark theme, crisp 1px subtle border and shared corner).
+pub fn input_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.bg_input)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+}
+
+/// Subtle informational or warning banner frame.
+pub fn banner_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.banner)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+}
+
+/// Vertically centred label for 2-column `egui::Grid` forms so labels align with `CONTROL_H`
+/// text fields, dropdowns and drag values beside them.
+pub fn grid_label(ui: &mut Ui, p: &Palette, text: &str) {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(FONT_UI), p.text);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x, CONTROL_H), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    ui.painter().galley(egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size()).min, galley, p.text);
+}
+
+/// Screen-safe width for modal dialogs so they never clip off narrow viewports.
+pub fn modal_width(ctx: &egui::Context, ideal: f32) -> f32 {
+    let max_w = (ctx.screen_rect().width() - 48.0).max(260.0);
+    ideal.min(max_w)
+}
+
+/// Crisp 12×12 overlapping-sheets copy icon.
+pub fn paint_copy_icon(painter: &egui::Painter, centre: egui::Pos2, col: Color32) {
+    let c0 = centre.round();
+    let s = Stroke::new(1.2_f32, col);
+    let front = egui::Rect::from_min_max(c0 + egui::vec2(-2.5, -1.5), c0 + egui::vec2(4.5, 5.5));
+    painter.rect_stroke(front, egui::CornerRadius::same(1), s, egui::StrokeKind::Middle);
+    // back sheet: top and left edges peeking behind
+    let back_pts = vec![
+        c0 + egui::vec2(-2.5, 2.5),
+        c0 + egui::vec2(-4.5, 2.5),
+        c0 + egui::vec2(-4.5, -4.5),
+        c0 + egui::vec2(2.5, -4.5),
+        c0 + egui::vec2(2.5, -1.5),
+    ];
+    painter.add(egui::Shape::line(back_pts, s));
+}
+
+/// Crisp warning triangle with exclamation mark (replaces missing Unicode "⚠" glyph).
+pub fn paint_warning_icon(painter: &egui::Painter, centre: egui::Pos2, col: Color32) {
+    let c0 = centre.round();
+    let s = Stroke::new(1.3_f32, col);
+    painter.add(egui::Shape::closed_line(
+        vec![c0 + egui::vec2(0.0, -5.5), c0 + egui::vec2(6.0, 5.0), c0 + egui::vec2(-6.0, 5.0)],
+        s,
+    ));
+    painter.line_segment([c0 + egui::vec2(0.0, -2.0), c0 + egui::vec2(0.0, 1.5)], s);
+    painter.circle_filled(c0 + egui::vec2(0.0, 3.3), 0.9, col);
+}
+
+/// Crisp eye icon for the command palette's intercept toggle.
+pub fn paint_eye_icon(painter: &egui::Painter, centre: egui::Pos2, col: Color32) {
+    let c0 = centre.round();
+    let s = Stroke::new(1.3_f32, col);
+    painter.add(egui::Shape::ellipse_stroke(c0, egui::vec2(6.0, 3.6), s));
+    painter.circle_filled(c0, 1.8, col);
+}
+
+/// Crisp list/log icon for the command palette's Event log action.
+pub fn paint_log_icon(painter: &egui::Painter, centre: egui::Pos2, col: Color32) {
+    let c0 = centre.round();
+    let s = Stroke::new(1.3_f32, col);
+    for dy in [-3.5_f32, 0.0, 3.5] {
+        painter.line_segment([c0 + egui::vec2(-5.0, dy), c0 + egui::vec2(5.0, dy)], s);
     }
 }
 
@@ -1172,25 +1371,51 @@ pub fn fitted_table(ui: &mut Ui, p: &Palette, id: impl std::hash::Hash, height: 
 /// destructive action's crimson, a highlight swatch. The answer depends on the fill alone, so
 /// it is the same in either theme.
 pub fn text_on(fill: Color32) -> Color32 {
-    // the WCAG relative luminance, which is what decides legibility here
-    let channel = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    // Pick whichever of the palette's near-black and near-white gives the higher WCAG contrast ratio.
+    let lum = |c: Color32| {
+        let channel = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
     };
-    let l = 0.2126 * channel(fill.r()) + 0.7152 * channel(fill.g()) + 0.0722 * channel(fill.b());
-    // 0.18 is where white text and black text are about equally readable
-    if l > 0.18 { DARK_WORKSTATION.bg_input } else { LIGHT_WORKSTATION.bg_input }
+    let ratio = |a: f32, b: f32| {
+        let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    };
+    let bg = lum(fill);
+    let dark = DARK_WORKSTATION.bg_input;
+    let light = LIGHT_WORKSTATION.bg_input;
+    if ratio(lum(dark), bg) >= ratio(lum(light), bg) { dark } else { light }
 }
 
 /// A status pill for the chrome: a filled dot in `colour` and a word beside it, on a raised
-/// rounded fill. Hoverable, so the caller can hang a tooltip or a click on what comes back.
+/// rounded fill with a subtle 1px border so it remains distinct on any chrome surface.
 pub fn status_pill(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egui::Response {
+    status_pill_inner(ui, p, text, colour, true)
+}
+
+/// Non-interactive status badge (no click sense or hover highlight), for passive state readouts.
+pub fn status_badge(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egui::Response {
+    status_pill_inner(ui, p, text, colour, false)
+}
+
+fn status_pill_inner(ui: &mut Ui, p: &Palette, text: &str, colour: Color32, clickable: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(FONT_CAPTION), p.text);
-    let size = egui::vec2(galley.size().x + 24.0, (galley.size().y + 7.0).max(18.0));
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
-    let fill = if resp.hovered() { p.hover } else { p.header };
-    ui.painter().rect_filled(rect, egui::CornerRadius::same(CORNER), fill);
+    let size = egui::vec2(galley.size().x + 24.0, (galley.size().y + 7.0).max(20.0));
+    let sense = if clickable { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    if clickable {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    }
+    let fill = if clickable && resp.hovered() { p.hover } else { p.header };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(p.corner),
+        Stroke::new(1.0_f32, p.border_subtle),
+        egui::StrokeKind::Inside,
+    );
     ui.painter().circle_filled(egui::pos2(rect.left() + 9.0, rect.center().y), 3.5, colour);
     ui.painter().galley(egui::pos2(rect.left() + 17.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
     resp
@@ -1208,12 +1433,14 @@ pub fn chrome_divider(ui: &mut Ui, p: &Palette) {
 
 /// Small rounded on/off toggle (the Settings scope filter, the history filter ribbon).
 pub fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), if on { p.strong } else { p.text });
-    let size = galley.size() + egui::vec2(14.0, 6.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_CAPTION), if on { p.strong } else { p.text });
+    let size = egui::vec2(galley.size().x + 14.0, (galley.size().y + 6.0).max(22.0));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label));
     let fill = if on { p.selection } else if resp.hovered() { p.hover } else { p.header };
-    ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+    let border = if on { p.accent } else { p.border_subtle };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::same(p.corner), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text);
     resp
 }
@@ -1421,6 +1648,20 @@ mod tests {
             let r = contrast(p.ed_line_numbers, p.ed_gutter);
             if r < 3.0 { bad.push(format!("{theme}: line numbers on the gutter are {r:.2}:1 (needs 3.0)")); }
 
+            // Comparer diff highlights and JWT colour tokens must stay legible in both themes
+            for (name, bg) in [("diff_add", p.diff_add), ("diff_del", p.diff_del), ("diff_mod", p.diff_mod)] {
+                let r = contrast(p.diff_text, bg);
+                if r < 4.5 { bad.push(format!("{theme}: diff_text on {name} is {r:.2}:1 (needs 4.5)")); }
+            }
+            for (name, fg) in [("jwt_header", p.jwt_header), ("jwt_payload", p.jwt_payload), ("jwt_sig", p.jwt_sig)] {
+                for (surface, bg) in [("bg_input", p.bg_input), ("panel", p.panel)] {
+                    let r = contrast(fg, bg);
+                    if r < 3.0 { bad.push(format!("{theme}: {name} on {surface} is {r:.2}:1 (needs 3.0)")); }
+                }
+            }
+            assert_eq!(CONTROL_H, TOOLBAR_H, "buttons and toolbar controls share one height");
+            assert_eq!(p.corner, CORNER, "{theme}: palette corner matches theme::CORNER");
+
             // and the surfaces have to be told apart from one another at all
             for (a_name, a, b_name, b) in [
                 ("deep", p.deep, "panel", p.panel),
@@ -1505,6 +1746,226 @@ mod tests {
             assert!(!glyphs[i + 1..].contains(g), "{g:?} is used twice");
         }
         assert_eq!(glyphs.len(), ToolIcon::ALL.len(), "every glyph belongs to a tool");
+    }
+
+    /// Both palettes preserve a clear, monotonic surface ladder and foreground polarity:
+    /// Dark Workstation rises from recessed inputs through deep/panel/header to hover with light
+    /// text above all surfaces; Light Workstation rises through cool slate chrome to bright
+    /// reading wells with dark text below all surfaces.
+    #[test]
+    fn surface_ladder_monotonicity_and_polarity_in_both_themes() {
+        // Dark Workstation: recessed well < canvas < panel < header < hover < body text <= strong
+        let d = &DARK_WORKSTATION;
+        let dark_ladder = [
+            ("bg_input", d.bg_input),
+            ("deep", d.deep),
+            ("panel", d.panel),
+            ("header", d.header),
+            ("hover", d.hover),
+            ("text", d.text),
+            ("strong", d.strong),
+        ];
+        for pair in dark_ladder.windows(2) {
+            let (a_name, a) = pair[0];
+            let (b_name, b) = pair[1];
+            assert!(
+                luminance(a) < luminance(b),
+                "dark ladder out of order: {a_name} ({:.4}) must be darker than {b_name} ({:.4})",
+                luminance(a),
+                luminance(b)
+            );
+        }
+
+        // Light Workstation: strong < text < deep < panel < header < hover <= bg_input
+        let l = &LIGHT_WORKSTATION;
+        let light_ladder = [
+            ("strong", l.strong),
+            ("text", l.text),
+            ("deep", l.deep),
+            ("panel", l.panel),
+            ("header", l.header),
+            ("hover", l.hover),
+        ];
+        for pair in light_ladder.windows(2) {
+            let (a_name, a) = pair[0];
+            let (b_name, b) = pair[1];
+            assert!(
+                luminance(a) < luminance(b),
+                "light ladder out of order: {a_name} ({:.4}) must be darker than {b_name} ({:.4})",
+                luminance(a),
+                luminance(b)
+            );
+        }
+        assert!(
+            luminance(l.hover) <= luminance(l.bg_input),
+            "light reading well ({:.4}) should be at least as bright as hover ({:.4})",
+            luminance(l.bg_input),
+            luminance(l.hover)
+        );
+
+        // Focus ring is visibly legible on both inputs and panels in both themes
+        for (name, p) in [("dark", d), ("light", l)] {
+            for (surface, bg) in [("bg_input", p.bg_input), ("panel", p.panel)] {
+                let r = contrast(p.border_focus, bg);
+                assert!(r >= 3.0, "{name}: border_focus on {surface} is {r:.2}:1 (needs 3.0)");
+            }
+            for (surface, bg) in [("deep", p.deep), ("panel", p.panel), ("header", p.header)] {
+                assert_ne!(p.border_subtle, bg, "{name}: border_subtle collapses into {surface}");
+            }
+        }
+    }
+
+    /// Table rows, striped rows, highlight-tinted rows, soft text selection, Organizer status
+    /// tokens, and `text_on` auto-contrast all remain legible in both Dark and Light Workstation.
+    #[test]
+    fn table_rows_highlight_tints_and_status_tokens_are_legible_in_both_themes() {
+        let mut bad: Vec<String> = Vec::new();
+        for (theme_name, p) in [("dark", &DARK_WORKSTATION), ("light", &LIGHT_WORKSTATION)] {
+            // Body & strong text on row surfaces and selection surfaces
+            for (what, fg, surface, bg) in [
+                ("text", p.text, "row_bg", p.row_bg),
+                ("text", p.text, "row_stripe", p.row_stripe),
+                ("strong", p.strong, "row_bg", p.row_bg),
+                ("strong", p.strong, "row_stripe", p.row_stripe),
+                ("text", p.text, "selection_soft", p.selection_soft),
+                ("strong (selected pill)", p.strong, "selection", p.selection),
+            ] {
+                let r = contrast(fg, bg);
+                if r < 4.5 {
+                    bad.push(format!("{theme_name}: {what} on {surface} is {r:.2}:1 (needs 4.5)"));
+                }
+            }
+
+            // Semantic tokens on table row surfaces (plain & striped)
+            let row_tokens = [
+                ("disabled", p.disabled),
+                ("badge_info", p.badge_info),
+                ("success", p.success),
+                ("warning", p.warning),
+                ("error", p.error),
+                ("get", p.get),
+                ("post", p.post),
+                ("other_method", p.other_method),
+                ("high", p.high),
+                ("medium", p.medium),
+                ("low", p.low),
+                ("info", p.info),
+                ("st_new", p.st_new),
+                ("st_progress", p.st_progress),
+                ("st_postponed", p.st_postponed),
+                ("st_done", p.st_done),
+                ("st_ignored", p.st_ignored),
+            ];
+            for (what, fg) in row_tokens {
+                for (surface, bg) in [("row_bg", p.row_bg), ("row_stripe", p.row_stripe)] {
+                    let r = contrast(fg, bg);
+                    if r < 3.0 {
+                        bad.push(format!("{theme_name}: {what} on {surface} is {r:.2}:1 (needs 3.0)"));
+                    }
+                }
+            }
+
+            // Organizer status tokens stay legible on panels and selected rows too
+            for (what, fg) in [
+                ("st_new", p.st_new),
+                ("st_progress", p.st_progress),
+                ("st_postponed", p.st_postponed),
+                ("st_done", p.st_done),
+                ("st_ignored", p.st_ignored),
+            ] {
+                for (surface, bg) in [("panel", p.panel), ("selection", p.selection)] {
+                    let r = contrast(fg, bg);
+                    if r < 3.0 {
+                        bad.push(format!("{theme_name}: {what} on {surface} is {r:.2}:1 (needs 3.0)"));
+                    }
+                }
+            }
+
+            // Highlight-tinted rows (all 9 highlight colours on both plain and striped rows)
+            for (hl_name, hl) in HIGHLIGHTS {
+                for (surface, base) in [("row_bg", p.row_bg), ("row_stripe", p.row_stripe)] {
+                    let tinted = row_tint(base, hl);
+                    let r = contrast(p.text, tinted);
+                    if r < 4.5 {
+                        bad.push(format!(
+                            "{theme_name}: text on {hl_name}-tinted {surface} is {r:.2}:1 (needs 4.5)"
+                        ));
+                    }
+                }
+            }
+
+            // `text_on` must choose high-contrast foreground on every swatch & status fill
+            for (what, fill) in [
+                ("accent", p.accent),
+                ("accent_hover", p.accent_hover),
+                ("accent_active", p.accent_active),
+                ("hover", p.hover),
+                ("error", p.error),
+                ("warning", p.warning),
+                ("success", p.success),
+            ] {
+                let fg = text_on(fill);
+                let r = contrast(fg, fill);
+                if r < 4.5 {
+                    bad.push(format!("{theme_name}: text_on({what}) is {r:.2}:1 (needs 4.5)"));
+                }
+            }
+        }
+        for (hl_name, hl) in HIGHLIGHTS {
+            let fg = text_on(hl);
+            let other = if fg == DARK_WORKSTATION.bg_input {
+                LIGHT_WORKSTATION.bg_input
+            } else {
+                DARK_WORKSTATION.bg_input
+            };
+            let r = contrast(fg, hl);
+            let alt = contrast(other, hl);
+            if r + 1e-6 < alt {
+                bad.push(format!("highlight {hl_name}: text_on picked {r:.2}:1 over {alt:.2}:1"));
+            }
+            if r < 4.25 {
+                bad.push(format!("highlight {hl_name}: text_on is {r:.2}:1 (needs >= 4.25)"));
+            }
+        }
+        assert!(bad.is_empty(), "{} contrast shortfalls:\n  {}", bad.len(), bad.join("\n  "));
+    }
+
+    /// `apply_theme` installs every expected visual token, corner radius, and control height on
+    /// the egui context in both Dark and Light Workstation.
+    #[test]
+    fn apply_theme_visuals_and_spacing_invariants_in_both_themes() {
+        let ctx = egui::Context::default();
+        for mode in ThemeMode::ALL {
+            apply_theme(&ctx, mode);
+            let style = ctx.style();
+            let v = &style.visuals;
+            let p = palette(mode);
+            let corner = egui::CornerRadius::same(p.corner);
+
+            assert_eq!(v.dark_mode, mode.is_dark(), "{mode:?}: dark_mode");
+            assert_eq!(v.panel_fill, p.panel, "{mode:?}: panel_fill");
+            assert_eq!(v.window_fill, p.panel, "{mode:?}: window_fill");
+            assert_eq!(v.extreme_bg_color, p.bg_input, "{mode:?}: extreme_bg_color");
+            assert_eq!(v.faint_bg_color, p.row_stripe, "{mode:?}: faint_bg_color");
+            assert_eq!(v.override_text_color, Some(p.text), "{mode:?}: override_text_color");
+            assert_eq!(v.hyperlink_color, p.link, "{mode:?}: hyperlink_color");
+            assert_eq!(v.selection.bg_fill, p.selection_soft, "{mode:?}: selection.bg_fill");
+            assert_eq!(v.window_stroke.color, p.border_subtle, "{mode:?}: window_stroke");
+            assert_eq!(v.menu_corner_radius, corner, "{mode:?}: menu_corner_radius");
+            assert_eq!(v.window_corner_radius, corner, "{mode:?}: window_corner_radius");
+            assert_eq!(style.spacing.interact_size.y, CONTROL_H, "{mode:?}: uniform control height");
+            for (name, w) in [
+                ("noninteractive", &v.widgets.noninteractive),
+                ("inactive", &v.widgets.inactive),
+                ("hovered", &v.widgets.hovered),
+                ("active", &v.widgets.active),
+                ("open", &v.widgets.open),
+            ] {
+                assert_eq!(w.fg_stroke.color, p.text, "{mode:?}: {name}.fg_stroke");
+                assert_eq!(w.corner_radius, corner, "{mode:?}: {name}.corner_radius");
+            }
+            assert_eq!(v.widgets.active.bg_stroke.color, p.border_focus, "{mode:?}: active focus stroke");
+        }
     }
 
 }
@@ -1890,7 +2351,12 @@ pub fn segmented(ui: &mut Ui, p: &Palette, labels: &[&str], sel: &mut u8) {
         .map(|l| ui.painter().layout_no_wrap((*l).to_string(), FontId::proportional(FONT_UI), p.text).size().x + PAD * 2.0)
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
-    let (track, _) = ui.allocate_exact_size(egui::vec2(total.min(ui.available_width()), H + 4.0), egui::Sense::hover());
+    let avail = ui.available_width().max(0.0);
+    let track_w = total.min(avail);
+    let inner_w = (track_w - 4.0).max(0.0);
+    let sum_w: f32 = widths.iter().sum();
+    let scale = if sum_w > inner_w && sum_w > 0.0 { inner_w / sum_w } else { 1.0 };
+    let (track, _) = ui.allocate_exact_size(egui::vec2(track_w, H + 4.0), egui::Sense::hover());
     ui.painter().rect_filled(track, egui::CornerRadius::same(CORNER), p.bg_input);
     ui.painter().rect_stroke(
         track,
@@ -1901,8 +2367,9 @@ pub fn segmented(ui: &mut Ui, p: &Palette, labels: &[&str], sel: &mut u8) {
     let mut x = track.left() + 2.0;
     for (i, label) in labels.iter().enumerate() {
         let is_sel = *sel as usize == i;
-        let seg = egui::Rect::from_min_size(egui::pos2(x, track.top() + 2.0), egui::vec2(widths[i], H));
-        x += widths[i];
+        let seg_w = widths[i] * scale;
+        let seg = egui::Rect::from_min_size(egui::pos2(x, track.top() + 2.0), egui::vec2(seg_w, H));
+        x += seg_w;
         let resp = ui.interact(seg, ui.id().with(("segment", i, *label)), egui::Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_sel, *label));
         if is_sel {
@@ -1919,7 +2386,10 @@ pub fn segmented(ui: &mut Ui, p: &Palette, labels: &[&str], sel: &mut u8) {
         let ink = if is_sel { p.strong } else { p.text };
         let galley = ui.painter().layout_no_wrap((*label).to_string(), FontId::proportional(FONT_UI), ink);
         let pos = egui::Align2::CENTER_CENTER.anchor_size(seg.center(), galley.size()).min;
-        ui.painter().galley(pos, galley, ink);
+        let clip = seg.shrink2(egui::vec2(2.0, 0.0)).intersect(ui.clip_rect());
+        if clip.is_positive() {
+            ui.painter().with_clip_rect(clip).galley(pos, galley, ink);
+        }
         if resp.clicked() {
             *sel = i as u8;
         }

@@ -141,8 +141,16 @@ pub fn parse_message(raw: &str) -> Parsed {
 
 /// "Inspector" toggle for a view's toolbar: highlighted while the panel is shown.
 pub fn toggle_button(ui: &mut Ui, state: &mut InspectorState) {
-    let b = egui::Button::new("Inspector").selected(state.show_inspector);
-    if ui.add(b).on_hover_text(if state.show_inspector { "Hide the Inspector" } else { "Show the Inspector" }).clicked() {
+    let p = crate::theme::palette(if ui.visuals().dark_mode { crate::theme::ThemeMode::DarkWorkstation } else { crate::theme::ThemeMode::LightWorkstation });
+    let fill = if state.show_inspector { p.selection } else { p.header };
+    let stroke = egui::Stroke::new(1.0_f32, if state.show_inspector { p.accent } else { p.border_subtle });
+    let col = if state.show_inspector { p.selection_text } else { p.text };
+    let b = egui::Button::new(RichText::new("Inspector").size(crate::theme::FONT_UI).color(col))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .min_size(egui::vec2(0.0, crate::theme::TOOLBAR_H));
+    if ui.add(b).on_hover_text(if state.show_inspector { "Hide Inspector" } else { "Show Inspector" }).clicked() {
         state.show_inspector = !state.show_inspector;
     }
 }
@@ -176,14 +184,25 @@ pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id:
     if !state.show_inspector {
         return;
     }
+    let avail = ui.available_width().max(0.0);
+    let max_w = (avail * 0.5).min(*WIDTH_RANGE.end()).max(0.0);
+    let min_w = (*WIDTH_RANGE.start()).min(max_w);
+    let default_w = state.panel_width.clamp(min_w, max_w.max(min_w));
     let shown = egui::SidePanel::right(egui::Id::new(("inspector", id))).resizable(true)
-        .default_width(state.panel_width).width_range(WIDTH_RANGE)
-        .frame(egui::Frame::new().fill(p.deep).inner_margin(egui::Margin::same(8)))
+        .default_width(default_w).width_range(min_w..=max_w.max(min_w))
+        .frame(egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(8)))
+        .show_separator_line(false)
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(bold("Inspector", 13.5).color(p.strong));
+                ui.label(bold("Inspector", crate::theme::FONT_TITLE).color(p.strong));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new("×").size(15.0).color(p.text)).frame(false)).on_hover_text("Hide the Inspector").clicked() {
+                    let (xr, xs) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                    xs.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Hide Inspector"));
+                    if xs.hovered() {
+                        ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
+                    }
+                    ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(crate::theme::FONT_TITLE), if xs.hovered() { p.strong } else { p.disabled });
+                    if xs.on_hover_text("Hide Inspector").clicked() {
                         state.show_inspector = false;
                     }
                 });
@@ -197,14 +216,12 @@ pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id:
                 let res = response.filter(|r| !r.trim().is_empty())
                     .map(|r| parse_message(crate::editor::capped(r, crate::editor::DISPLAY_LIMIT)));
                 rows.section(ui, "Request attributes", "Attribute", &req.attributes, true);
-                rows.section(ui, "Query Parameters", "Query", &req.query, true);
-                if let Some(body) = &req.body {
-                    rows.section(ui, "Body Parameters", "Body", body, true);
+                if !req.query.is_empty() {
+                    rows.section(ui, "Query parameters", "Query", &req.query, true);
                 }
-                // a GraphQL request's whole document arrives as one escaped string in a body
-                // parameter called "query": listed on its own, it can be read as what it is
-                // capped like everything else parsed here: this runs every frame, and a
-                // recorded request can be tens of megabytes
+                if let Some(body) = &req.body {
+                    rows.section(ui, "Body parameters", "Body", body, true);
+                }
                 let graphql = crate::graphql::inspector_rows(crate::editor::capped(request, crate::editor::DISPLAY_LIMIT));
                 if !graphql.is_empty() {
                     rows.section(ui, "GraphQL", "GraphQL", &graphql, true);
@@ -212,7 +229,9 @@ pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id:
                 let set_cookies: Vec<SetCookie> = res.as_ref().map(|r| r.headers.iter()
                     .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
                     .filter_map(|(_, v)| parse_set_cookie_full(v)).collect()).unwrap_or_default();
-                rows.cookies(ui, &req.cookies, &set_cookies);
+                if !req.cookies.is_empty() || !set_cookies.is_empty() {
+                    rows.cookies(ui, &req.cookies, &set_cookies);
+                }
                 rows.headers(ui, &req.headers, res.as_ref().map(|r| r.headers.as_slice()));
                 if let Some(res) = &res {
                     rows.section(ui, "Response attributes", "Response", &res.attributes, false);
@@ -251,12 +270,12 @@ impl Rows<'_> {
     /// A collapsible "Title (n)" section; "(Empty)" when there are no rows. `kind` names the
     /// rows for the Auto-Decoder ("Query q").
     fn section(&mut self, ui: &mut Ui, title: &str, kind: &str, rows: &[(String, String)], open: bool) {
-        egui::CollapsingHeader::new(bold(format!("{title} ({})", rows.len()), 12.5).color(self.p.strong))
+        egui::CollapsingHeader::new(bold(format!("{title} ({})", rows.len()), crate::theme::FONT_UI).color(self.p.strong))
             .id_salt(("inspector_section", self.id, title))
             .default_open(open)
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    ui.label(RichText::new("(Empty)").size(12.0).color(self.p.disabled));
+                    ui.label(RichText::new("(Empty)").size(crate::theme::FONT_CAPTION).color(self.p.disabled));
                 }
                 for (k, v) in rows {
                     self.row(ui, kind, k, v, &[]);
@@ -266,21 +285,18 @@ impl Rows<'_> {
 
     /// Request cookies, then the response's Set-Cookie headers with their attributes.
     fn cookies(&mut self, ui: &mut Ui, request: &[(String, String)], set: &[SetCookie]) {
-        egui::CollapsingHeader::new(bold(format!("Cookies ({})", request.len() + set.len()), 12.5).color(self.p.strong))
+        egui::CollapsingHeader::new(bold(format!("Cookies ({})", request.len() + set.len()), crate::theme::FONT_UI).color(self.p.strong))
             .id_salt(("inspector_section", self.id, "Cookies"))
             .default_open(true)
             .show(ui, |ui| {
-                if request.is_empty() && set.is_empty() {
-                    ui.label(RichText::new("(Empty)").size(12.0).color(self.p.disabled));
-                }
                 if !request.is_empty() {
-                    self.group(ui, "Sent (Cookie)");
+                    self.group(ui, "Request (Cookie)");
                     for (k, v) in request {
                         self.row(ui, "Cookie", k, v, &[]);
                     }
                 }
                 if !set.is_empty() {
-                    self.group(ui, "Set by the response (Set-Cookie)");
+                    self.group(ui, "Response (Set-Cookie)");
                     for c in set {
                         self.row(ui, "Set-Cookie", &c.name, &c.value, &c.attributes);
                     }
@@ -290,33 +306,35 @@ impl Rows<'_> {
 
     fn headers(&mut self, ui: &mut Ui, request: &[(String, String)], response: Option<&[(String, String)]>) {
         let n = request.len() + response.map_or(0, |r| r.len());
-        egui::CollapsingHeader::new(bold(format!("Headers ({n})"), 12.5).color(self.p.strong))
+        egui::CollapsingHeader::new(bold(format!("Headers ({n})"), crate::theme::FONT_UI).color(self.p.strong))
             .id_salt(("inspector_section", self.id, "Headers"))
             .default_open(true)
             .show(ui, |ui| {
                 self.group(ui, "Request");
                 if request.is_empty() {
-                    ui.label(RichText::new("(Empty)").size(12.0).color(self.p.disabled));
+                    ui.label(RichText::new("(Empty)").size(crate::theme::FONT_CAPTION).color(self.p.disabled));
                 }
                 for (k, v) in request {
                     self.row(ui, "Header", k, v, &[]);
                 }
                 if let Some(response) = response {
-                    self.group(ui, "Response");
-                    for (k, v) in response {
-                        self.row(ui, "Response header", k, v, &[]);
+                    if !response.is_empty() {
+                        self.group(ui, "Response");
+                        for (k, v) in response {
+                            self.row(ui, "Response header", k, v, &[]);
+                        }
                     }
                 }
             });
     }
 
     fn group(&self, ui: &mut Ui, title: &str) {
-        ui.add_space(2.0);
-        ui.label(RichText::new(title).size(11.5).color(self.p.disabled).italics());
+        ui.add_space(3.0);
+        ui.label(RichText::new(title).size(crate::theme::FONT_CAPTION).color(self.p.disabled));
     }
 
-    /// One row: the name, the value (wrapped, monospace), a copy button; `attributes` (a
-    /// Set-Cookie's) listed underneath. Clicking the row sends its value to the Auto-Decoder.
+    /// One row: the name, the value (wrapped, monospace), a compact vector copy icon on hover;
+    /// `attributes` (a Set-Cookie's) listed underneath. Clicking the row sends its value to Auto-Decoder.
     fn row(&mut self, ui: &mut Ui, kind: &str, k: &str, v: &str, attributes: &[(String, String)]) {
         let p = self.p;
         let source = format!("{kind} {k}");
@@ -324,50 +342,54 @@ impl Rows<'_> {
         // the highlight goes behind the row, so reserve its place before drawing the row
         let bg = ui.painter().add(egui::Shape::Noop);
         let width = ui.available_width();
-        // the name column is kept narrow so the value keeps most of the panel; it never wraps,
-        // so a name is one line ("Protocol", "X-Correlation-Id") whatever the panel's width
         let key_w = (width * 0.32).clamp(60.0, 110.0);
         let copy_w = 18.0;
         let value_w = (width - key_w - copy_w - 2.0 * ui.spacing().item_spacing.x).max(40.0);
-        let ch_w = ui.fonts(|f| f.glyph_width(&egui::FontId::monospace(12.0), '0')).max(1.0);
+        let ch_w = ui.fonts(|f| f.glyph_width(&egui::FontId::monospace(crate::theme::FONT_UI), '0')).max(1.0);
         let shreds = shreds_when_wrapped(v, value_w, ch_w);
+        let copy_slot = ui.painter().add(egui::Shape::Noop);
         let row = ui.horizontal_top(|ui| {
             let key = ui.allocate_ui_with_layout(egui::vec2(key_w, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                 ui.set_width(key_w);
-                ui.add(egui::Label::new(RichText::new(k).size(12.0).color(p.disabled)).truncate().sense(egui::Sense::click()))
+                ui.add(egui::Label::new(RichText::new(k).size(crate::theme::FONT_UI).color(p.disabled)).truncate().sense(egui::Sense::click()))
             }).inner;
             let value = ui.allocate_ui_with_layout(egui::vec2(value_w, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                 ui.set_width(value_w);
                 let shown = if v.is_empty() { "(empty)" } else { v };
                 let col = if v.is_empty() { p.disabled } else { p.text };
-                let label = egui::Label::new(RichText::new(shown).size(12.0).monospace().color(col)).sense(egui::Sense::click());
+                let label = egui::Label::new(RichText::new(shown).size(crate::theme::FONT_UI).monospace().color(col)).sense(egui::Sense::click());
                 let r = ui.add(if shreds { label.truncate() } else { label.wrap() });
                 for (a, av) in attributes {
                     let text = if av.is_empty() { a.clone() } else { format!("{a}={av}") };
-                    ui.label(RichText::new(format!("· {text}")).size(11.0).color(p.disabled));
+                    ui.label(RichText::new(format!("· {text}")).size(crate::theme::FONT_CAPTION).color(p.disabled));
                 }
                 r
             }).inner;
-            let copy = ui.add(egui::Button::new(RichText::new("📋").size(11.0).color(p.disabled)).frame(false).min_size(egui::vec2(copy_w, 16.0)))
-                .on_hover_text("Copy the value");
-            (key | value, copy)
+            let (copy_rect, copy_resp) = ui.allocate_exact_size(egui::vec2(copy_w, 18.0), egui::Sense::click());
+            copy_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Copy value"));
+            let copy = copy_resp.on_hover_text("Copy value");
+            (key | value, copy, copy_rect)
         });
-        let (hit, copy) = row.inner;
+        let (hit, copy, copy_rect) = row.inner;
         if copy.clicked() {
             ui.ctx().copy_text(v.to_string());
         }
         if hit.clicked() {
             crate::editor::offer_to_decoder(ui.ctx(), &source, v);
         }
-        // a cut name or value is read here in full, whatever the panel's width
+        let hovered = hit.hovered() || copy.hovered();
+        if hovered || picked {
+            if copy.hovered() {
+                ui.painter().set(copy_slot, egui::Shape::rect_filled(copy_rect, egui::CornerRadius::same(p.corner), p.header));
+            }
+            crate::theme::paint_copy_icon(ui.painter(), copy_rect.center(), if copy.hovered() { p.strong } else { p.disabled });
+        }
         let hit = hit.on_hover_ui(|ui| {
             ui.set_max_width(480.0);
-            ui.label(bold(k, 12.0).color(p.strong));
+            ui.label(bold(k, crate::theme::FONT_UI).color(p.strong));
             if !v.is_empty() {
-                ui.add(egui::Label::new(RichText::new(crate::editor::capped(v, 2048)).size(12.0).monospace().color(p.text)).wrap());
+                ui.add(egui::Label::new(RichText::new(crate::editor::capped(v, 2048)).size(crate::theme::FONT_UI).monospace().color(p.text)).wrap());
             }
-            ui.add_space(2.0);
-            ui.label(RichText::new("Click to decode in the Auto-Decoder below; right-click to copy").size(11.0).color(p.disabled));
         });
         hit.context_menu(|ui| {
             if ui.button("Copy value").clicked() {
@@ -385,8 +407,8 @@ impl Rows<'_> {
             }
         });
         let rect = row.response.rect.expand2(egui::vec2(2.0, 1.0));
-        let fill = if picked { p.selection_soft } else if hit.hovered() || copy.hovered() { p.header.gamma_multiply(0.5) } else { egui::Color32::TRANSPARENT };
-        ui.painter().set(bg, egui::Shape::rect_filled(rect, 2.0, fill));
+        let fill = if picked { p.selection_soft } else if hovered { p.hover } else { egui::Color32::TRANSPARENT };
+        ui.painter().set(bg, egui::Shape::rect_filled(rect, egui::CornerRadius::same(p.corner), fill));
         ui.add_space(2.0);
     }
 }
@@ -396,41 +418,61 @@ const CARD_SHOWN: usize = 4096;
 
 /// The Auto-Decoder: what the picked value decodes to, one card per guess.
 fn auto_decoder(ui: &mut Ui, p: &Palette, id: &str, pick: Option<&crate::editor::DecodePick>) {
-    egui::CollapsingHeader::new(bold("Auto-Decoder", 12.5).color(p.strong))
+    egui::CollapsingHeader::new(bold("Auto-Decoder", crate::theme::FONT_UI).color(p.strong))
         .id_salt(("inspector_section", id, "Auto-Decoder"))
         .default_open(true)
         .show(ui, |ui| {
             let Some(pick) = pick else {
-                ui.add(egui::Label::new(RichText::new("Click a parameter, cookie or header above, or select text in a message, to decode it here.").size(11.5).color(p.disabled)).wrap());
+                ui.add(egui::Label::new(RichText::new("Click any row above or select message text to decode.").size(crate::theme::FONT_CAPTION).color(p.disabled)).wrap());
                 return;
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("From: {}", pick.source)).size(11.5).color(p.disabled));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Clear").clicked() {
+                    if crate::theme::plain_button(ui, p, "Clear", true).clicked() {
                         crate::editor::clear_decoder_pick(ui.ctx());
                     }
+                    let room = (ui.available_width() - 6.0).max(20.0);
+                    ui.allocate_ui_with_layout(egui::vec2(room, crate::theme::TOOLBAR_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(format!("From: {}", pick.source)).size(crate::theme::FONT_CAPTION).color(p.disabled)).truncate())
+                            .on_hover_text(&pick.source);
+                    });
                 });
             });
+            ui.add_space(4.0);
             let cards = crate::autodecode::decode_cards(&pick.text);
             if cards.is_empty() {
-                ui.label(RichText::new("(Empty value)").size(12.0).color(p.disabled));
+                ui.label(RichText::new("(Empty value)").size(crate::theme::FONT_CAPTION).color(p.disabled));
             }
-            for card in cards {
-                egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.header)).corner_radius(4.0)
-                    .inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            for (ci, card) in cards.into_iter().enumerate() {
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                    .corner_radius(egui::CornerRadius::same(p.corner))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(bold(card.title, 12.0).color(p.strong));
+                            ui.label(bold(card.title, crate::theme::FONT_UI).color(p.strong));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new(RichText::new("📋").size(11.0).color(p.disabled)).frame(false)).on_hover_text("Copy").clicked() {
+                                let (cr, cs) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                                if cs.hovered() {
+                                    ui.painter().rect_filled(cr, egui::CornerRadius::same(p.corner), p.hover);
+                                }
+                                crate::theme::paint_copy_icon(ui.painter(), cr.center(), if cs.hovered() { p.strong } else { p.disabled });
+                                if cs.on_hover_text("Copy").clicked() {
                                     ui.ctx().copy_text(card.text.clone());
                                 }
                             });
                         });
                         let shown = crate::editor::capped(&card.text, CARD_SHOWN);
                         let more = if shown.len() < card.text.len() { "\n…" } else { "" };
-                        ui.add(egui::Label::new(RichText::new(format!("{shown}{more}")).size(11.5).monospace().color(p.text)).wrap().selectable(true));
+                        egui::ScrollArea::vertical()
+                            .id_salt(("autodec_card", id, ci))
+                            .max_height(140.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(RichText::new(format!("{shown}{more}")).size(crate::theme::FONT_CAPTION).monospace().color(p.text)).wrap().selectable(true));
+                            });
                     });
                 ui.add_space(4.0);
             }

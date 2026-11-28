@@ -21,12 +21,15 @@ fn sev_color(p: &Palette, s: Severity) -> Color32 {
 }
 
 pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
-    egui::SidePanel::left("tasks").resizable(false).exact_width(214.0)
-        .frame(egui::Frame::new().fill(p.deep).inner_margin(egui::Margin::same(10)))
+    let tasks_w = 228.0_f32.min((ui.available_width() * 0.34).max(170.0));
+    egui::SidePanel::left("tasks").resizable(false).exact_width(tasks_w)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 4, right: 10, top: 4, bottom: 4 }))
+        .show_separator_line(true)
         .show_inside(ui, |ui| {
-            ui.label(bold("Tasks", 14.0).color(p.strong));
+            ui.label(bold("Tasks", theme::FONT_TITLE).color(p.strong));
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if theme::plain_button(ui, p, "New scan", true).clicked() {
                     app.show_new_scan = true;
                 }
@@ -35,18 +38,18 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
             });
             ui.add_space(10.0);
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("dash_tasks").auto_shrink([false, false]).show(ui, |ui| {
                 for i in 0..app.tasks.len() {
                     task_card(app, ui, p, i);
                     ui.add_space(6.0);
                 }
             });
         });
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(12))).show_inside(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 4 })).show_inside(ui, |ui| {
         let i = app.task_sel.min(app.tasks.len().saturating_sub(1));
         let Some(task) = app.tasks.get(i).cloned() else { return };
-        ui.label(bold(format!("{}. {}", i + 1, task.title()), 14.0).color(p.strong));
-        ui.add_space(4.0);
+        ui.label(bold(format!("{}. {}", i + 1, task.title()), theme::FONT_TITLE).color(p.strong));
+        ui.add_space(6.0);
         match task.kind {
             TaskKind::LiveCrawl => {
                 let items: Vec<std::sync::Arc<crate::http::HttpEntry>> = if task.capturing {
@@ -60,9 +63,9 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                 match app.task_sub {
                     1 => issues_view(app, ui, p, Some(i)),
                     2 => {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("dash_task_log").auto_shrink([false, false]).show(ui, |ui| {
                             for line in &task.log {
-                                ui.label(RichText::new(line).size(12.0).color(p.text));
+                                ui.label(RichText::new(line).size(theme::FONT_UI).color(p.text));
                             }
                         });
                     }
@@ -76,35 +79,50 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
 fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) {
     let sel = app.task_sel == i;
     let mut toggle_rect = None;
+    let fill = if sel { p.selection } else { p.deep };
+    let border = if sel { p.accent } else { p.border_subtle };
     let inner = egui::Frame::new()
-        .fill(p.banner)
-        .stroke(if sel { Stroke::new(1.5_f32, p.selection) } else { Stroke::NONE })
-        .inner_margin(egui::Margin::same(8))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .inner_margin(egui::Margin { left: 10, right: 8, top: 7, bottom: 7 })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let t = &mut app.tasks[i];
-            ui.label(bold(format!("{}. {}", i + 1, t.title()), 12.0).color(p.strong));
+            let title_col = if sel { p.selection_text } else { p.strong };
+            let sub_col = if sel { p.selection_text } else { p.disabled };
+            ui.label(bold(format!("{}. {}", i + 1, t.title()), theme::FONT_UI).color(title_col));
+            ui.add_space(3.0);
             match t.kind {
                 TaskKind::LiveCrawl => {
-                    ui.label(RichText::new("Add links. Add item itself, same domain and URLs in suite scope.").size(11.0).color(p.text));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Capturing").size(11.0).color(p.text));
+                        ui.label(RichText::new("Capturing").size(theme::FONT_CAPTION).color(sub_col));
                         toggle_rect = Some(theme::toggle(ui, &mut t.capturing).rect);
                     });
                 }
                 TaskKind::Scan { .. } => {
-                    let status = if t.running { format!("Running — {} requests", t.requests) } else { format!("Finished — {} requests", t.requests) };
-                    ui.label(RichText::new(status).size(11.0).color(p.text));
+                    let status = if t.running { format!("Running · {} req", t.requests) } else { format!("Finished · {} req", t.requests) };
+                    ui.label(RichText::new(status).size(theme::FONT_CAPTION).color(sub_col));
+                    ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        for s in [Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for (short, s) in [("H", Severity::High), ("M", Severity::Medium), ("L", Severity::Low), ("I", Severity::Info)] {
                             let n = t.findings.iter().filter(|f| f.severity == s).count();
-                            ui.label(RichText::new(n.to_string()).size(11.0).color(sev_color(p, s)));
+                            ui.label(RichText::new(format!("{short}:{n}")).size(theme::FONT_CAPTION).monospace().color(sev_color(p, s)))
+                                .on_hover_text(format!("{}: {n}", s.label()));
                         }
                     });
                 }
             }
         });
     let card_rect = inner.response.rect;
+    if sel {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(card_rect.left(), card_rect.top() + 3.0),
+            egui::pos2(card_rect.left() + 3.0, card_rect.bottom() - 3.0),
+        );
+        ui.painter().rect_filled(bar, 0.0, p.accent);
+    }
     let clicked_card = ui.input(|inp| {
         inp.pointer.primary_clicked()
             && inp.pointer.interact_pos().is_some_and(|pos| {
@@ -119,28 +137,36 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) {
 }
 
 /// Width of the task details card on the right of a task.
-const DETAILS_W: f32 = 230.0;
+const DETAILS_W: f32 = 224.0;
 
-/// The task's details card: a side panel with its own fill and a divider on its left edge,
+/// The task's details card: a side panel with its own fill and a subtle divider on its left edge,
 /// holding sections of label/value pairs.
 fn details_card(ui: &mut Ui, p: &Palette, id: &str, sections: &[(&str, Vec<(&str, String)>)], extra: impl FnOnce(&mut Ui)) {
-    egui::SidePanel::right(id.to_owned()).resizable(false).exact_width(DETAILS_W)
-        .frame(egui::Frame::new().fill(p.deep).stroke(Stroke::new(1.0_f32, p.header)).inner_margin(egui::Margin::same(12)))
+    let w = DETAILS_W.min((ui.available_width() * 0.34).max(140.0));
+    egui::SidePanel::right(id.to_owned()).resizable(false).exact_width(w)
+        .frame(
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::same(10)),
+        )
+        .show_separator_line(false)
         .show_inside(ui, |ui| {
             egui::ScrollArea::vertical().id_salt((id, "scroll")).auto_shrink([false, false]).show(ui, |ui| {
                 for (n, (title, rows)) in sections.iter().enumerate() {
                     if n > 0 {
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
                     }
-                    ui.label(bold(*title, 13.0).color(p.strong));
+                    ui.label(bold(*title, theme::FONT_UI).color(p.strong));
                     ui.add_space(6.0);
                     for (k, v) in rows {
                         // label above value: long values wrap within the card
-                        ui.label(RichText::new(*k).size(11.5).color(p.disabled));
-                        ui.add(egui::Label::new(RichText::new(v).size(12.5).color(p.text)).wrap());
-                        ui.add_space(6.0);
+                        ui.label(RichText::new(*k).size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::Label::new(RichText::new(v).size(theme::FONT_UI).color(p.text)).wrap());
+                        ui.add_space(5.0);
                     }
                 }
                 extra(ui);
@@ -167,8 +193,8 @@ fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std:
             ("Responses queued", "0".to_string()),
         ]),
     ], |_| {});
-    egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { right: 12, ..Default::default() })).show_inside(ui, |ui| {
-        ui.label(bold("Items added to site map", 13.0).color(p.strong));
+    egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { right: 10, ..Default::default() })).show_inside(ui, |ui| {
+        ui.label(bold("Items added to site map", theme::FONT_UI).color(p.strong));
         ui.add_space(4.0);
         // the table fills whatever space the panel has
         const COLS: [(f32, f32); 5] = [(120.0, 0.25), (60.0, 0.0), (140.0, 0.45), (80.0, 0.0), (90.0, 0.3)];
@@ -181,7 +207,13 @@ fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std:
             } else {
                 egui::ScrollArea::vertical().id_salt("live_items").auto_shrink([false, false]).show(ui, |ui| {
                     for (i, e) in items.iter().enumerate() {
-                        let cells = [(e.host.clone(), w[0], None), (e.method.clone(), w[1], None), (e.path.clone(), w[2], None), (e.status.clone(), w[3], None), (e.mime.clone(), w[4], None)];
+                        let cells = [
+                            (e.host.clone(), w[0], None),
+                            (e.method.clone(), w[1], Some(crate::ui_core::method_color(p, &e.method))),
+                            (e.path.clone(), w[2], None),
+                            (e.status.clone(), w[3], Some(crate::ui_core::status_color(p, &e.status))),
+                            (e.mime.clone(), w[4], Some(p.disabled)),
+                        ];
                         let row = theme::table_row(ui, p, &cells, false, i % 2 == 1);
                         if row.clicked() {
                             picked = Some(e);
@@ -220,22 +252,25 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task) {
         ("Task configuration", vec![("Task type", kind.to_string()), ("Scope", task.url.clone()), ("Configuration", limits)]),
         ("Task progress", vec![("Status", state.to_string()), ("Requests made", task.requests.to_string()), ("Issues found", task.findings.len().to_string())]),
     ], |ui| { if task.running { ui.spinner(); } });
-    egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { right: 12, ..Default::default() })).show_inside(ui, |ui| {
-        ui.label(bold("Issues", 13.0).color(p.strong));
+    egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { right: 10, ..Default::default() })).show_inside(ui, |ui| {
+        ui.label(bold("Issues", theme::FONT_UI).color(p.strong));
         ui.add_space(6.0);
         let max = task.findings.len().max(1) as f32;
-        for s in [Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
-            let n = task.findings.iter().filter(|f| f.severity == s).count();
-            ui.horizontal(|ui| {
-                ui.add_sized([90.0, 18.0], egui::Label::new(RichText::new(s.label()).color(p.text)));
-                let bar_w = (ui.available_width() - 40.0).clamp(80.0, 360.0);
-                let (r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 12.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 2.0, p.deep);
+        egui::Grid::new("scan_sev_bars").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+            for s in [Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
+                let n = task.findings.iter().filter(|f| f.severity == s).count();
+                ui.label(RichText::new(s.label()).color(p.text));
+                let bar_w = (ui.available_width() - 56.0).clamp(40.0, 360.0);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(bar_w, 10.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, egui::CornerRadius::same(p.corner), p.deep);
                 let w = r.width() * (n as f32 / max);
-                ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(w, r.height())), 2.0, sev_color(p, s));
-                ui.label(RichText::new(n.to_string()).color(p.text));
-            });
-        }
+                if w > 0.0 {
+                    ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(w, r.height())), egui::CornerRadius::same(p.corner), sev_color(p, s));
+                }
+                ui.label(RichText::new(n.to_string()).monospace().color(p.text));
+                ui.end_row();
+            }
+        });
     });
 }
 
@@ -265,9 +300,14 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
             list.push((IssueHome::Imported, fi, f.clone()));
         }
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("Export:").size(theme::FONT_CAPTION).color(p.disabled));
         for (label, fmt) in [("HTML", crate::export::ReportFormat::Html), ("XML", crate::export::ReportFormat::Xml), ("JSON", crate::export::ReportFormat::Json)] {
-            if theme::plain_button(ui, p, &format!("Export report ({label})"), !list.is_empty()).clicked() {
+            if theme::plain_button(ui, p, label, !list.is_empty())
+                .on_hover_text(format!("Export report as {label}"))
+                .clicked()
+            {
                 let findings: Vec<Finding> = list.iter().map(|x| x.2.clone()).collect();
                 // a dismissed dialog changes nothing, message included
                 if let Some(msg) = export_report(&findings, fmt) {
@@ -276,53 +316,50 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
             }
         }
         if !app.report_msg.is_empty() {
-            ui.label(RichText::new(&app.report_msg).size(12.0).color(p.text));
+            ui.add(egui::Label::new(RichText::new(&app.report_msg).size(theme::FONT_CAPTION).color(p.disabled)).truncate())
+                .on_hover_text(&app.report_msg);
         }
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     if list.is_empty() {
         let _ = theme::empty_state(ui, p, EmptyIcon::SiteMap, "No issues yet", "Issues found by your scans will display here.", None);
         return;
     }
     let sel = app.finding_sel.min(list.len() - 1);
+    let table_h = ui.available_height().max(120.0);
+    const ISSUE_COLS: [(f32, f32); 3] = [(180.0, 0.55), (120.0, 0.45), (84.0, 0.0)];
     theme::columns(ui, 2, |cols| {
-        theme::table_well(&mut cols[0], p, 420.0, |ui| {
-            theme::table_header(ui, p, &[("Issue", 260.0), ("Host", 150.0), ("Severity", 90.0)]);
-            egui::ScrollArea::vertical().id_salt(("issues", task)).show(ui, |ui| {
+        theme::fitted_table(&mut cols[0], p, ("issues_tbl", task), table_h, &ISSUE_COLS, |ui, w| {
+            theme::table_header(ui, p, &[("Issue", w[0]), ("Host", w[1]), ("Severity", w[2])]);
+            egui::ScrollArea::vertical().id_salt(("issues", task)).auto_shrink([false, false]).show(ui, |ui| {
                 for (k, (_, _, f)) in list.iter().enumerate() {
                     let r = theme::table_row(ui, p, &[
-                        (f.name.clone(), 260.0, None),
-                        (format!("{}{}", f.host, f.path), 150.0, None),
-                        (f.severity.label().into(), 90.0, Some(sev_color(p, f.severity))),
+                        (f.name.clone(), w[0], None),
+                        (format!("{}{}", f.host, f.path), w[1], None),
+                        (f.severity.label().into(), w[2], Some(sev_color(p, f.severity))),
                     ], k == sel, k % 2 == 1);
                     if r.clicked() { app.finding_sel = k; }
                 }
             });
         });
         let (home, fi, f) = list[sel].clone();
-        // A column of `theme::columns` is laid out top-down *justified*, so a widget put
-        // straight into one is stretched to the column's full width: that is what turned
-        // the action below into a slab across the whole panel, hard against the lines above
-        // it. The detail stacks at its own width instead, inside a scroll area of its own --
-        // MITRE's background and remediation text runs well past the bottom of the panel.
         egui::ScrollArea::vertical().id_salt(("issue_detail", task)).auto_shrink([false, false]).show(&mut cols[1], |ui| {
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.label(bold(&f.name, 15.0).color(p.strong));
+                ui.label(bold(&f.name, theme::FONT_TITLE).color(p.strong));
                 ui.horizontal(|ui| {
                     ui.colored_label(sev_color(p, f.severity), format!("Severity: {}", f.severity.label()));
                     ui.label(RichText::new(format!("Confidence: {}", f.confidence.label())).color(p.text));
                 });
                 ui.label(RichText::new(format!("{}{}", f.host, f.path)).monospace().color(p.disabled));
                 match crate::issue_defs::cwe_url(f.cwe) {
-                    Some(url) => { ui.hyperlink_to(RichText::new(crate::cwe_catalog::title(f.cwe)).size(11.0), url); }
-                    None => { ui.label(RichText::new(crate::scan::cwe_label(f.cwe)).size(11.0).color(p.disabled)); }
+                    Some(url) => { ui.hyperlink_to(RichText::new(crate::cwe_catalog::title(f.cwe)).size(theme::FONT_CAPTION), url); }
+                    None => { ui.label(RichText::new(crate::scan::cwe_label(f.cwe)).size(theme::FONT_CAPTION).color(p.disabled)); }
                 }
                 ui.add_space(8.0);
                 let fp = f.severity == Severity::FalsePositive;
                 if theme::plain_button(ui, p, if fp { "Undo false positive" } else { "Mark as false positive" }, true).clicked() {
                     let restored = crate::issue_defs::typical_severity(f.cwe, &f.name);
                     let next = if fp { restored } else { Severity::FalsePositive };
-                    // written back where the issue actually lives, which is not always a scan task
                     let slot = match home {
                         IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
                         IssueHome::Imported => app.findings.get_mut(fi),
@@ -333,12 +370,11 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                 }
                 ui.add_space(4.0);
                 ui.separator();
-                ui.label(bold("Issue detail", 13.0).color(p.strong));
+                ui.label(bold("Issue detail", theme::FONT_UI).color(p.strong));
                 ui.add(egui::Label::new(RichText::new(&f.detail).color(p.text)).wrap());
-                // whatever the finding does not say for itself, MITRE's entry for its CWE says
                 if let Some(w) = crate::cwe_catalog::lookup(f.cwe) {
-                    ui.add_space(4.0);
-                    ui.label(bold("Issue background", 13.0).color(p.strong));
+                    ui.add_space(6.0);
+                    ui.label(bold("Issue background", theme::FONT_UI).color(p.strong));
                     ui.add(egui::Label::new(RichText::new(&w.description).color(p.text)).wrap());
                 }
                 let remediation = if f.remediation.trim().is_empty() {
@@ -347,8 +383,8 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                     f.remediation.clone()
                 };
                 if !remediation.trim().is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(bold("Remediation", 13.0).color(p.strong));
+                    ui.add_space(6.0);
+                    ui.label(bold("Remediation", theme::FONT_UI).color(p.strong));
                     ui.add(egui::Label::new(RichText::new(remediation).color(p.text)).wrap());
                 }
             });
@@ -356,32 +392,32 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
     });
 }
 
-/// Floating windows: "New scan" and "All issues".
+/// Floating windows: "New scan".
 pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
     if app.show_new_scan {
         let mut open = true;
         let mut start = false;
-        egui::Window::new(bold("New scan", 14.0).color(p.strong))
-            .open(&mut open).collapsible(false).resizable(false).default_width(520.0)
+        let dlg_w = theme::modal_width(ctx, 500.0);
+        egui::Window::new(bold("New scan", theme::FONT_TITLE).color(p.strong))
+            .id(egui::Id::new("new_scan_dialog"))
+            .open(&mut open).collapsible(false).resizable(false).fixed_size(egui::vec2(dlg_w, 0.0))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(bold("Scan type", 13.0).color(p.strong));
+                ui.label(bold("Scan type", theme::FONT_UI).color(p.strong));
                 ui.radio_value(&mut app.new_scan_crawl, true, "Crawl and audit");
                 ui.radio_value(&mut app.new_scan_crawl, false, "Audit only (no crawl)");
                 ui.add_space(8.0);
-                ui.label(bold("URLs to scan", 13.0).color(p.strong));
+                ui.label(bold("URLs to scan", theme::FONT_UI).color(p.strong));
                 ui.add(egui::TextEdit::multiline(&mut app.new_scan_urls).desired_rows(4).desired_width(f32::INFINITY).hint_text("https://example.com/ — one per line"));
                 ui.add_space(6.0);
-                ui.label(RichText::new(format!(
-                    "Configuration: {} intensity, crawl up to {} links deep and {} locations, {} minutes at most; repeated issues are merged. Change these under Settings > Scanner.",
-                    app.settings.scan_intensity.label().to_ascii_lowercase(), app.settings.scan_depth, app.settings.scan_max_pages, rules::CRAWL_MAX_TIME_MIN)).size(11.5).color(p.disabled));
-                ui.label(RichText::new("Only scan sites you own or have permission to test.").size(11.5).color(p.disabled));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::primary_button(ui, p, "OK").clicked() { start = true; }
-                        if theme::plain_button(ui, p, "Cancel", true).clicked() { app.show_new_scan = false; }
-                    });
+                ui.add(egui::Label::new(RichText::new(format!(
+                    "{} intensity · depth {} · max {} locations · {} min cap (Settings > Scanner). Only scan authorized targets.",
+                    app.settings.scan_intensity.label(), app.settings.scan_depth, app.settings.scan_max_pages, rules::CRAWL_MAX_TIME_MIN
+                )).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::primary_button(ui, p, "OK").clicked() { start = true; }
+                    if theme::plain_button(ui, p, "Cancel", true).clicked() { app.show_new_scan = false; }
                 });
             });
         if start {

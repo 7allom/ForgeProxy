@@ -97,7 +97,7 @@ pub fn help_items(app: &mut App, ui: &mut Ui, p: &theme::Palette) {
             close(ui);
         }
         // the build this is, stated rather than linked: there is no page of its own to open
-        ui.label(egui::RichText::new(about_line()).size(theme::FONT_CAPTION).color(p.text));
+        ui.label(egui::RichText::new(about_line()).size(theme::FONT_CAPTION).color(p.disabled));
     }
 }
 

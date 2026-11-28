@@ -406,57 +406,96 @@ fn effective_mode(stored: MessageViewMode, has_graphql: bool) -> MessageViewMode
 
 fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMode {
     // offered only where it has something of its own to draw, so it is never a button that
-    // changes nothing
-    let has_graphql = crate::graphql::formatted(text).is_some();
+    // changes nothing; cached so large messages are not re-parsed every frame
+    let cap = display_limit(ui.ctx());
+    let sample = capped(text, cap);
+    let has_graphql = ui.ctx().memory_mut(|m| m.caches.cache::<GraphQlCache>().get((sample,))).is_some();
     let mut chosen = view_mode(ui.ctx(), id);
     let mode = effective_mode(chosen, has_graphql);
     ui.horizontal(|ui| {
-        egui::Frame::new()
-            .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(f32::from(crate::theme::CORNER))
-            .inner_margin(egui::Margin::same(1))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                for m in MessageViewMode::ALL.into_iter().filter(|m| *m != MessageViewMode::GraphQl || has_graphql) {
-                    let tip = match m {
-                        MessageViewMode::Raw => "The message as received",
-                        MessageViewMode::Pretty => "JSON re-indented and coloured; XML and HTML tags indented",
-                        MessageViewMode::Hex => "Every byte, 16 per row, with an ASCII column",
-                        MessageViewMode::GraphQl => "A GraphQL operation's document re-indented, with its variables",
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new(m.label()).size(11.5))
-                                .selected(mode == m)
-                                .min_size(egui::vec2(48.0, 18.0)),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        chosen = m;
-                    }
-                }
-            });
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let modes: Vec<MessageViewMode> = MessageViewMode::ALL
+            .into_iter()
+            .filter(|m| *m != MessageViewMode::GraphQl || has_graphql)
+            .collect();
+        const PAD: f32 = 10.0;
+        const SEG_H: f32 = crate::theme::TOOLBAR_H - 4.0;
+        let widths: Vec<f32> = modes
+            .iter()
+            .map(|m| {
+                ui.painter()
+                    .layout_no_wrap(m.label().to_string(), FontId::proportional(crate::theme::FONT_CAPTION), p.text)
+                    .size()
+                    .x
+                    + PAD * 2.0
+            })
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + 4.0;
+        let (track, _) = ui.allocate_exact_size(egui::vec2(total.min(ui.available_width()), crate::theme::TOOLBAR_H), egui::Sense::hover());
+        ui.painter().rect_filled(track, egui::CornerRadius::same(p.corner), p.bg_input);
+        ui.painter().rect_stroke(
+            track,
+            egui::CornerRadius::same(p.corner),
+            egui::Stroke::new(1.0_f32, p.border_subtle),
+            egui::StrokeKind::Inside,
+        );
+        let mut x = track.left() + 2.0;
+        for (i, m) in modes.iter().enumerate() {
+            let is_sel = mode == *m;
+            let seg = egui::Rect::from_min_size(egui::pos2(x, track.top() + 2.0), egui::vec2(widths[i], SEG_H));
+            x += widths[i];
+            let resp = ui.interact(seg, ui.id().with((id, "mode_seg", i)), egui::Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_sel, m.label()));
+            if is_sel {
+                ui.painter().rect_filled(seg.shrink(0.5), egui::CornerRadius::same(p.corner), p.header);
+                ui.painter().rect_stroke(
+                    seg.shrink(0.5),
+                    egui::CornerRadius::same(p.corner),
+                    egui::Stroke::new(1.0_f32, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+            } else if resp.hovered() {
+                ui.painter().rect_filled(seg.shrink(0.5), egui::CornerRadius::same(p.corner), p.hover);
+            }
+            let ink = if is_sel { p.strong } else { p.text };
+            let galley = ui.painter().layout_no_wrap(m.label().to_string(), FontId::proportional(crate::theme::FONT_CAPTION), ink);
+            ui.painter().galley(egui::Align2::CENTER_CENTER.anchor_size(seg.center(), galley.size()).min, galley, ink);
+            let tip = match m {
+                MessageViewMode::Raw => "The message as received",
+                MessageViewMode::Pretty => "JSON re-indented and coloured; XML and HTML tags indented",
+                MessageViewMode::Hex => "Every byte, 16 per row, with an ASCII column",
+                MessageViewMode::GraphQl => "GraphQL operation document and variables",
+            };
+            if resp.on_hover_text(tip).clicked() {
+                chosen = *m;
+            }
+        }
         if text.is_empty() {
             return;
         }
+        let room = ui.available_width();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(egui::Button::new(egui::RichText::new("Copy").size(11.0)).min_size(egui::vec2(0.0, 18.0)))
-                .on_hover_text("Copy the whole message")
-                .clicked()
-            {
-                ui.ctx().copy_text(text.to_string());
+            if room >= 48.0 {
+                let copy = egui::Button::new(egui::RichText::new("Copy").size(crate::theme::FONT_CAPTION).color(p.text))
+                    .fill(p.header)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                    .corner_radius(egui::CornerRadius::same(p.corner))
+                    .min_size(egui::vec2(0.0, crate::theme::TOOLBAR_H));
+                if ui.add(copy).on_hover_text("Copy the whole message").clicked() {
+                    ui.ctx().copy_text(text.to_string());
+                }
             }
-            // monospace, so a figure that changes as a response streams in does not jiggle
-            let lines = text.lines().count();
-            ui.label(
-                egui::RichText::new(format!("{} B · {lines} ln", text.len()))
-                    .size(crate::theme::FONT_CAPTION)
-                    .monospace()
-                    .color(p.badge_info),
-            )
-            .on_hover_text("Bytes and lines in this message");
+            // hide byte/line figure on narrow split panes so it never collides with the mode switch
+            if room >= 150.0 {
+                let lines = text.lines().count();
+                ui.label(
+                    egui::RichText::new(format!("{} B · {lines} ln", text.len()))
+                        .size(crate::theme::FONT_CAPTION)
+                        .monospace()
+                        .color(p.disabled),
+                )
+                .on_hover_text("Bytes and lines in this message");
+            }
         });
     });
     // the operator's choice is remembered as they made it; what this pane draws is what it can
@@ -497,11 +536,25 @@ fn large_note(ui: &mut Ui, p: &Palette, id: &str, full_len: usize, limit: usize)
     if full_len <= limit || ui.ctx().data(|d| d.get_temp::<usize>(full_key)) == Some(full_len) {
         return true;
     }
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("Large message: showing the first {} of {} (read-only).", human_size(limit), human_size(full_len))).size(12.0).color(p.text));
-        if ui.small_button("Show full message").on_hover_text("Lay out the whole message; this can make the window slow").clicked() {
-            ui.ctx().data_mut(|d| d.insert_temp(full_key, full_len));
-        }
+    crate::theme::banner_frame(p).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Showing first {} of {} (read-only).",
+                    human_size(limit),
+                    human_size(full_len)
+                ))
+                .size(crate::theme::FONT_CAPTION)
+                .color(p.text),
+            );
+            if crate::theme::plain_button(ui, p, "Show full message", true)
+                .on_hover_text("Lay out the whole message; this can make the window slow")
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(full_key, full_len));
+            }
+        });
     });
     false
 }
@@ -519,7 +572,9 @@ pub fn message_view(ui: &mut Ui, p: &Palette, id: &str, text: &str, min_height: 
         MessageViewMode::Raw => MessageView { out: show_message(ui, p, &wid, Buffer::View(text), false, min_height), shown: None },
         MessageViewMode::Pretty => {
             let cap = display_limit(ui.ctx());
+            let note_top = ui.cursor().top();
             let full = large_note(ui, p, &wid, text.len(), cap);
+            let min_height = (min_height - (ui.cursor().top() - note_top)).max(40.0);
             let src = if full { text } else { capped(text, cap) };
             let (pretty, kind) = ui.ctx().memory_mut(|m| m.caches.cache::<PrettyCache>().get((src,)));
             let out = show_text(ui, p, &wid, Buffer::View(&pretty), Style::Pretty(kind), min_height);
@@ -529,11 +584,13 @@ pub fn message_view(ui: &mut Ui, p: &Palette, id: &str, text: &str, min_height: 
             // a message carrying no GraphQL has nothing of its own to show, so it falls back
             // to Pretty rather than leaving the pane blank
             let cap = display_limit(ui.ctx());
+            let note_top = ui.cursor().top();
             let full = large_note(ui, p, &wid, text.len(), cap);
+            let min_height = (min_height - (ui.cursor().top() - note_top)).max(40.0);
             let src = if full { text } else { capped(text, cap) };
             match ui.ctx().memory_mut(|m| m.caches.cache::<GraphQlCache>().get((src,))) {
                 Some(doc) => {
-                    let out = show_text(ui, p, &wid, Buffer::View(&doc), Style::Pretty(crate::viewer::BodyKind::Other), min_height);
+                    let out = show_text(ui, p, &wid, Buffer::View(&doc), Style::Pretty(crate::viewer::BodyKind::GraphQl), min_height);
                     MessageView { out, shown: Some(doc) }
                 }
                 None => {
@@ -544,7 +601,9 @@ pub fn message_view(ui: &mut Ui, p: &Palette, id: &str, text: &str, min_height: 
             }
         }
         MessageViewMode::Hex => {
+            let note_top = ui.cursor().top();
             let full = large_note(ui, p, &wid, text.len(), crate::viewer::HEX_LIMIT);
+            let min_height = (min_height - (ui.cursor().top() - note_top)).max(40.0);
             let bytes = text.as_bytes();
             let src = if full { bytes } else { &bytes[..crate::viewer::HEX_LIMIT.min(bytes.len())] };
             let dump = crate::viewer::hex_dump(src);
@@ -557,6 +616,7 @@ pub fn message_view(ui: &mut Ui, p: &Palette, id: &str, text: &str, min_height: 
 fn show_message(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, positions: bool, min_height: f32) -> egui::text_edit::TextEditOutput {
     let full_len = match &buf { Buffer::Edit(t) => t.len(), Buffer::View(t) => t.len() };
     let cap = display_limit(ui.ctx());
+    let note_top = ui.cursor().top();
     let buf = if large_note(ui, p, id, full_len, cap) {
         buf
     } else {
@@ -564,6 +624,7 @@ fn show_message(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, positions: bool
         let all: &str = match buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
         Buffer::View(capped(all, cap))
     };
+    let min_height = (min_height - (ui.cursor().top() - note_top)).max(40.0);
     show_text(ui, p, id, buf, Style::Http { positions }, min_height)
 }
 
@@ -595,63 +656,87 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
         ui.fonts(|f| f.layout_job(job))
     };
     let gutter = !matches!(style, Style::Hex); // the offsets are the hex view's line numbers
-    // a hex row is 78 characters wide: room for exactly that, scrolling sideways if narrower
-    let hex_width = if gutter { f32::INFINITY } else { ui.fonts(|f| f.glyph_width(&FontId::monospace(size), '0')) * 80.0 };
     let text_now: &str = match &buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
+    let hex_width = if gutter {
+        f32::INFINITY
+    } else if text_now.is_empty() {
+        ui.available_width().max(40.0)
+    } else {
+        let ch_w = ui.fonts(|f| f.glyph_width(&FontId::monospace(size), '0'));
+        (ch_w * 80.0).max(ui.available_width())
+    };
     let lines = text_now.lines().count().max(1) + usize::from(text_now.ends_with('\n'));
+    let digits = lines.to_string().len().max(3);
     let mut out = None;
     let mut buf = buf;
     // the message's vertical scroll offset, reported each frame so the gutter can follow it
     let offset_id = egui::Id::new(id).with("gutter_follow");
-    egui::Frame::new().fill(p.deep).show(ui, |ui| {
-        ui.set_min_height(min_height);
+    let min_height = min_height.max(32.0);
+    crate::theme::input_frame(p).show(ui, |ui| {
+        let inner_h = (min_height - 2.0).max(28.0);
+        ui.set_min_height(inner_h);
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
             // the gutter sits outside the message's scroll area, so the line numbers stay put
             // when it is scrolled sideways; it is scrolled vertically to match instead
             if gutter {
                 let follow: f32 = ui.ctx().data(|d| d.get_temp(offset_id)).unwrap_or(0.0);
-                egui::ScrollArea::vertical().id_salt((id, "gutter")).vertical_scroll_offset(follow)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .auto_shrink([true, false]).max_height(min_height).show(ui, |ui| {
-                        let nums: String = (1..=lines).map(|n| format!("{n}\n")).collect();
-                        ui.add(egui::Label::new(egui::RichText::new(nums.trim_end()).font(FontId::monospace(size)).color(p.ed_line_numbers)).selectable(false));
+                let ch_w = ui.fonts(|f| f.glyph_width(&FontId::monospace(size), '0'));
+                let gutter_w = ch_w * digits as f32 + 12.0;
+                egui::Frame::new()
+                    .fill(p.ed_gutter)
+                    .inner_margin(egui::Margin { left: 6, right: 6, top: 3, bottom: 2 })
+                    .show(ui, |ui| {
+                        ui.set_width((gutter_w - 12.0).max(16.0));
+                        egui::ScrollArea::vertical()
+                            .id_salt((id, "gutter"))
+                            .vertical_scroll_offset(follow)
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .auto_shrink([false, false])
+                            .max_height((inner_h - 5.0).max(16.0))
+                            .show(ui, |ui| {
+                                let nums: String = (1..=lines).map(|n| format!("{n:>digits$}\n")).collect();
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(nums.trim_end())
+                                            .font(FontId::monospace(size))
+                                            .color(p.ed_line_numbers),
+                                    )
+                                    .selectable(false),
+                                );
+                            });
                     });
-                let (r, _) = ui.allocate_exact_size(egui::vec2(1.0, min_height), egui::Sense::hover());
-                ui.painter().rect_filled(r, 0.0, p.ed_gutter);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(1.0, inner_h), egui::Sense::hover());
+                ui.painter().rect_filled(r, 0.0, p.border_subtle);
             }
             // both axes scroll, and the area fills its box rather than shrinking to the text,
             // so a line wider than the pane gets a horizontal scrollbar instead of being cut
             // off at the edge. `max_height` keeps that box to the height the caller asked for.
-            // The bars are laid out rather than floating: since nothing wraps, the horizontal
-            // bar is what says a line runs on past the edge, and a bar that only appears under
-            // the pointer would not say it.
             ui.spacing_mut().scroll.floating = false;
-            let area = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).max_height(min_height).show(ui, |ui| {
-                // the editor asks for as many rows as the box holds, measured at the font in
-                // use: a guessed row height leaves it a little taller than its own scroll
-                // area, which puts a vertical scrollbar on a message that fits
+            let area = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).max_height(inner_h).show(ui, |ui| {
                 let row_h = ui.fonts(|f| f.row_height(&FontId::monospace(size))).max(1.0);
-                // room is left for the horizontal scrollbar, which takes its height out of the
-                // box: without it a message that fits gets a vertical scrollbar as well, purely
-                // because one of its lines is long
                 let bar = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin;
-                let rows = ((min_height - 4.0 - bar) / row_h).floor().max(3.0) as usize;
-                // read-only views use a &str buffer: selectable and copyable, not editable
+                let rows = ((inner_h - 6.0 - bar) / row_h).floor().max(1.0) as usize;
                 let te = match &mut buf {
                     Buffer::Edit(t) => egui::TextEdit::multiline(*t),
                     Buffer::View(t) => egui::TextEdit::multiline(t),
                 };
-                out = Some(te
-                    .id_salt(id)
-                    .frame(false)
-                    .desired_width(hex_width)
-                    .desired_rows(rows)
-                    .font(FontId::monospace(size))
-                    .layouter(&mut layouter)
-                    .show(ui));
+                out = Some(
+                    te.id_salt(id)
+                        .frame(false)
+                        .margin(egui::Margin { left: 6, right: 6, top: 3, bottom: 2 })
+                        .desired_width(hex_width)
+                        .desired_rows(rows)
+                        .font(FontId::monospace(size))
+                        .layouter(&mut layouter)
+                        .show(ui),
+                );
             });
-            ui.ctx().data_mut(|d| d.insert_temp(offset_id, area.state.offset.y));
+            let prev: f32 = ui.ctx().data(|d| d.get_temp(offset_id)).unwrap_or(0.0);
+            if (area.state.offset.y - prev).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(offset_id, area.state.offset.y));
+                ui.ctx().request_repaint();
+            }
         });
     });
     out.unwrap()
