@@ -87,14 +87,31 @@ pub fn authority(host: &str, port: u16) -> String {
     if bare.contains(':') { format!("[{bare}]:{port}") } else { format!("{bare}:{port}") }
 }
 
+/// Connect to `host:port` honoring `timeout` across resolved addresses.
+pub fn connect_tcp_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare.is_empty() || bare.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid host: {host:?}")));
+    }
+    let addrs: Vec<std::net::SocketAddr> = (bare, port).to_socket_addrs()?.collect();
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, format!("no address for {bare}:{port}"))))
+}
+
 /// Open a TCP connection to `host:port`, directly or through `route`. `timeout` bounds the
-/// proxy handshake (and is left on the stream as its read timeout).
+/// TCP connect and proxy handshake (and is left on the stream as its read timeout).
 pub fn connect(route: Option<&Route>, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let Some(r) = route else {
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        return TcpStream::connect((bare, port));
+        return connect_tcp_timeout(host, port, timeout);
     };
-    let mut s = TcpStream::connect((r.host.as_str(), r.port))
+    let mut s = connect_tcp_timeout(&r.host, r.port, timeout)
         .map_err(|e| io::Error::new(e.kind(), format!("upstream proxy {}: {e}", authority(&r.host, r.port))))?;
     let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(timeout));
@@ -109,11 +126,14 @@ pub fn connect(route: Option<&Route>, host: &str, port: u16, timeout: Duration) 
 /// `CONNECT host:port`, then read the proxy's answer head byte by byte (so nothing after
 /// it, the tunnel's first bytes, is consumed). Any 2xx opens the tunnel.
 fn http_connect(s: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid CONNECT target host: {host:?}")));
+    }
     let target = authority(host, port);
     s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())?;
     let mut head = Vec::new();
     let mut b = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
+    while !head.ends_with(b"\r\n\r\n") && !head.ends_with(b"\n\n") {
         if s.read(&mut b)? == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "upstream proxy closed the connection during CONNECT"));
         }
@@ -124,7 +144,7 @@ fn http_connect(s: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
     }
     let status = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
     let code = status.split_whitespace().nth(1).unwrap_or("");
-    if code.starts_with('2') && code.len() == 3 {
+    if code.starts_with('2') && code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
         Ok(())
     } else {
         Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("upstream proxy refused CONNECT {target}: {status}")))
@@ -137,7 +157,10 @@ fn socks5_connect(s: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
     s.write_all(&[5, 1, 0])?;
     let mut reply = [0u8; 2];
     s.read_exact(&mut reply)?;
-    if reply != [5, 0] {
+    if reply[0] != 5 {
+        return Err(fail("upstream proxy did not answer as SOCKS5".into()));
+    }
+    if reply[1] != 0 {
         return Err(fail("SOCKS5 proxy wants authentication, which isn't supported".into()));
     }
     let bare = host.trim_start_matches('[').trim_end_matches(']');

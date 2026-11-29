@@ -343,17 +343,19 @@ enum PollWireFormat {
 /// Build the generic OAST polling URL `http://{server}/poll?id={id}` (or `https://` / custom path when specified).
 pub fn poll_url(server: &str, id: &str) -> String {
     let srv = server.trim().trim_end_matches('/');
-    let base = if srv.starts_with("http://") || srv.starts_with("https://") {
+    let low = srv.to_ascii_lowercase();
+    let base = if low.starts_with("http://") || low.starts_with("https://") {
         srv.to_string()
     } else {
         format!("http://{srv}")
     };
+    let enc_id = crate::codec::url_encode(id, false);
     let after_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(&base);
     if after_scheme.contains('/') {
         let sep = if base.contains('?') { '&' } else { '?' };
-        format!("{base}{sep}id={id}")
+        format!("{base}{sep}id={enc_id}")
     } else {
-        format!("{base}/poll?id={id}")
+        format!("{base}/poll?id={enc_id}")
     }
 }
 
@@ -412,6 +414,14 @@ pub fn parse_poll_response(body: &str, default_payload: &str) -> Result<Vec<Inte
         .collect())
 }
 
+/// Build hardened transport options for Interactor relay traffic: always verify TLS
+/// certificates so an on-path attacker cannot MITM registration or steal the bearer token.
+fn relay_opts(opts: &crate::http::SendOptions) -> crate::http::SendOptions {
+    let mut o = opts.clone();
+    o.net.verify_tls = true;
+    o
+}
+
 /// Poll the Interactor server for a single payload using `ureq`.
 pub fn poll_payload(
     agent: &ureq::Agent,
@@ -424,10 +434,11 @@ pub fn poll_payload(
     match resp {
         Ok(r) => {
             let mut raw = Vec::new();
-            let _ = std::io::Read::read_to_end(
+            std::io::Read::read_to_end(
                 &mut std::io::Read::take(r.into_reader(), crate::http::MAX_BODY),
                 &mut raw,
-            );
+            )
+            .map_err(|e| format!("Could not read Interactor response from {server}: {e}"))?;
             let text = String::from_utf8_lossy(&raw);
             parse_poll_response(&text, payload)
         }
@@ -451,7 +462,7 @@ pub fn poll_all(
     if srv.is_empty() {
         return Err("No Interactor server set.".into());
     }
-    let agent = crate::http::agent(true, opts)?;
+    let agent = crate::http::agent(false, &relay_opts(opts))?;
     if payloads.is_empty() {
         return poll_payload(&agent, srv, "");
     }
@@ -548,15 +559,18 @@ fn random_secret() -> String {
 
 /// The address of a relay without its scheme or any trailing path.
 pub fn server_host(server: &str) -> &str {
-    server
-        .trim()
-        .trim_end_matches('/')
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim_matches('.')
+    let trimmed = server.trim().trim_end_matches('/');
+    let rest = if let Some(i) = trimmed.find("://") {
+        let scheme = &trimmed[..i];
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            &trimmed[i + 3..]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    rest.split('/').next().unwrap_or("").trim_matches('.')
 }
 
 /// Which scheme to talk to a relay over: the encrypted one, unless the address says
@@ -564,12 +578,18 @@ pub fn server_host(server: &str) -> &str {
 /// traffic from and a certificate would have to be invented.
 pub fn server_scheme(server: &str) -> &'static str {
     let trimmed = server.trim();
-    if trimmed.starts_with("http://") {
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
         return "http";
     }
     let host = server_host(trimmed);
-    let bare = host.split(':').next().unwrap_or(host);
-    if bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "[::1]" || bare == "::1" {
+    let bare = if let Some(v6) = host.strip_prefix('[') {
+        v6.split(']').next().unwrap_or(host)
+    } else if host.matches(':').count() > 1 {
+        host
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    if bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1" {
         "http"
     } else {
         "https"
@@ -599,7 +619,10 @@ pub fn sanitize_custom_data(s: &str) -> String {
         }
         out.push(c);
     }
-    out.trim_matches('-').to_string()
+    let trimmed = out.trim_matches('-');
+    // RFC 1035 caps any single DNS label at 63 bytes.
+    let capped = if trimmed.len() > 63 { &trimmed[..63] } else { trimmed };
+    capped.trim_end_matches('-').to_string()
 }
 
 impl OastSession {
@@ -668,7 +691,10 @@ impl OastSession {
 
     /// What this session called the payload an interaction came in on.
     fn label_for(&self, unique_id: &str) -> Option<&GeneratedPayload> {
-        self.payloads.iter().find(|p| !p.unique_id.is_empty() && unique_id.contains(&p.unique_id))
+        let low = unique_id.to_ascii_lowercase();
+        self.payloads
+            .iter()
+            .find(|p| !p.unique_id.is_empty() && low.contains(&p.unique_id.to_ascii_lowercase()))
     }
 }
 
@@ -699,7 +725,7 @@ pub fn register(session: &OastSession, token: &str, opts: &crate::http::SendOpti
         "correlation-id": session.correlation_id,
     })
     .to_string();
-    let agent = crate::http::agent(true, opts).map_err(RegisterError::Failed)?;
+    let agent = crate::http::agent(false, &relay_opts(opts)).map_err(RegisterError::Failed)?;
     let url = relay_url(&session.server, "/register");
     let mut req = agent.post(&url).set("Content-Type", "application/json");
     if let Some(auth) = authorization(token) {
@@ -775,21 +801,25 @@ pub fn decrypt_interactions(private_key_pem: &str, aes_key_b64: &str, data: &[St
     if aes_key.len() != 32 {
         return Err(format!("The server sent a {}-byte key, not a 256-bit one.", aes_key.len()));
     }
-    data.iter()
-        .map(|entry| {
-            let raw = crate::codec::base64_decode(entry);
-            if raw.len() <= 16 {
-                return Err("An interaction came back too short to hold anything.".to_string());
-            }
-            // the first block is the initialisation vector, the rest is the interaction
-            let (iv, body) = raw.split_at(16);
-            let mut plain = body.to_vec();
-            let mut cipher = <InteractionCipher as ctr::cipher::KeyIvInit>::new_from_slices(&aes_key, iv)
-                .map_err(|_| "The key the server sent is not the right size.".to_string())?;
-            ctr::cipher::StreamCipher::apply_keystream(&mut cipher, &mut plain);
-            String::from_utf8(plain).map_err(|_| "An interaction did not come back as text.".to_string())
-        })
-        .collect()
+    let mut out = Vec::with_capacity(data.len());
+    for entry in data {
+        let raw = crate::codec::base64_decode(entry);
+        if raw.len() <= 16 {
+            continue;
+        }
+        // the first block is the initialisation vector, the rest is the interaction
+        let (iv, body) = raw.split_at(16);
+        let mut plain = body.to_vec();
+        let Ok(mut cipher) = <InteractionCipher as ctr::cipher::KeyIvInit>::new_from_slices(&aes_key, iv) else {
+            continue;
+        };
+        ctr::cipher::StreamCipher::apply_keystream(&mut cipher, &mut plain);
+        out.push(String::from_utf8_lossy(&plain).into_owned());
+    }
+    if out.is_empty() && !data.is_empty() {
+        return Err("No interactions in the relay response could be decrypted.".to_string());
+    }
+    Ok(out)
 }
 
 /// One interaction as a relay describes it.
@@ -853,7 +883,7 @@ fn read_sealed(session: &OastSession, body: &str) -> Result<Vec<InteractorIntera
 
 /// Ask a relay what has come in for this session.
 pub fn poll_session(session: &OastSession, token: &str, opts: &crate::http::SendOptions) -> Result<Vec<InteractorInteraction>, PollError> {
-    let agent = crate::http::agent(true, opts).map_err(PollError::Failed)?;
+    let agent = crate::http::agent(false, &relay_opts(opts)).map_err(PollError::Failed)?;
     let url = format!(
         "{}?id={}&secret={}",
         relay_url(&session.server, "/poll"),
@@ -867,7 +897,8 @@ pub fn poll_session(session: &OastSession, token: &str, opts: &crate::http::Send
     match req.call() {
         Ok(r) => {
             let mut raw = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), crate::http::MAX_BODY), &mut raw);
+            std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), opts.max_body), &mut raw)
+                .map_err(|e| PollError::Failed(format!("Could not read response from {}: {e}", server_host(&session.server))))?;
             let text = String::from_utf8_lossy(&raw).into_owned();
             read_sealed(session, &text).map_err(PollError::Failed)
         }

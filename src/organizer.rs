@@ -110,11 +110,11 @@ impl OrgView {
 /// stylesheet, an image? Judged by the file extension of its path, as
 /// `rules::ORGANIZER_HIDE_EXTENSIONS` lists them.
 pub fn hidden_by_extension(it: &OrgItem) -> bool {
-    it.path.contains('.')
-        && it.path.rsplit('.').next().is_some_and(|e| {
-            let e = e.split(['?', '#']).next().unwrap_or(e).to_lowercase();
-            crate::rules::ORGANIZER_HIDE_EXTENSIONS.contains(&e.as_str())
-        })
+    let path_only = it.path.split(['?', '#']).next().unwrap_or(&it.path);
+    let file_name = path_only.rsplit('/').next().unwrap_or(path_only);
+    let Some((_, ext)) = file_name.rsplit_once('.') else { return false };
+    let ext = ext.to_ascii_lowercase();
+    crate::rules::ORGANIZER_HIDE_EXTENSIONS.contains(&ext.as_str())
 }
 
 /// The rows the table shows, as indices into `items`: the ones in this collection that pass
@@ -187,7 +187,8 @@ pub fn status_code(response: &str) -> Option<u16> {
 /// How long a stored response's body is, in bytes: what follows the blank line that ends the
 /// head. A response with no blank line in it has no body to measure.
 pub fn body_length(response: &str) -> usize {
-    response.split_once("\n\n").map_or(0, |(_, body)| body.len())
+    let (_, body) = crate::actions::split_head_body(response);
+    body.len()
 }
 
 /// The name of an item's highlight, as the dropdown shows it.
@@ -219,6 +220,8 @@ pub fn renumber(items: &mut [OrgItem]) {
 pub fn adopt_orphans(items: &mut [OrgItem], collections: &mut Vec<OrgCollection>) {
     if collections.is_empty() {
         *collections = default_collections();
+    } else if !collections.iter().any(|c| c.id == INBOX) {
+        collections.insert(0, OrgCollection { id: INBOX, name: "Inbox".into() });
     }
     for it in items.iter_mut() {
         if !collections.iter().any(|c| c.id == it.collection) {

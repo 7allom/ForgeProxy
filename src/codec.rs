@@ -317,8 +317,7 @@ pub fn format_unix_utc(ts: i64) -> String {
 }
 
 /// A length of time in its largest whole unit: "45 seconds", "12 minutes", "1 hour".
-pub fn duration_words(secs: i64) -> String {
-    let s = secs.unsigned_abs();
+pub fn duration_words_u64(s: u64) -> String {
     let (n, unit) = match s {
         0..=59 => (s, "second"),
         60..=3599 => (s / 60, "minute"),
@@ -330,12 +329,19 @@ pub fn duration_words(secs: i64) -> String {
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
+/// A length of time in its largest whole unit: "45 seconds", "12 minutes", "1 hour".
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn duration_words(secs: i64) -> String {
+    duration_words_u64(secs.unsigned_abs())
+}
+
 /// Expiry status at `now`: "Expired 12 minutes ago" or "Valid for 2 hours".
 pub fn expiry_status(exp: i64, now: i64) -> String {
+    let diff = duration_words_u64(now.abs_diff(exp));
     if exp <= now {
-        format!("Expired {} ago", duration_words(now - exp))
+        format!("Expired {diff} ago")
     } else {
-        format!("Valid for {}", duration_words(exp - now))
+        format!("Valid for {diff}")
     }
 }
 

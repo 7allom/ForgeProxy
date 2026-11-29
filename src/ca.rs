@@ -164,9 +164,11 @@ impl CertificateAuthority {
         let ca_key_pem = std::fs::read_to_string(key_path)?;
         let ca_cert_der = pem_to_der(&ca_cert_pem).ok_or_else(|| CaError::Invalid(format!("{} isn't a PEM certificate", cert_path.display())))?;
         let key = rcgen::KeyPair::from_pem(&ca_key_pem).map_err(|e| CaError::Invalid(format!("{} isn't a usable private key: {e}", key_path.display())))?;
-        // the certificate carries the key's public half verbatim
+        // Verify the certificate's SubjectPublicKeyInfo public key matches the private key.
+        let (_, parsed) = x509_parser::parse_x509_certificate(&ca_cert_der)
+            .map_err(|e| CaError::Invalid(format!("{} isn't a valid X.509 certificate: {e}", cert_path.display())))?;
         let public = key.public_key_raw();
-        if !ca_cert_der.windows(public.len()).any(|w| w == public) {
+        if parsed.tbs_certificate.subject_pki.subject_public_key.data.as_ref() != public {
             return Err(CaError::Invalid(format!("{} and {} don't belong together", cert_path.display(), key_path.display())));
         }
         Ok(CertificateAuthority { ca_cert_pem, ca_key_pem, ca_cert_der })
@@ -202,7 +204,8 @@ impl CertificateAuthority {
         params.distinguished_name = dn;
         params.subject_alt_names = vec![san];
         params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+        // ECDSA P-256 leaf certs use digitalSignature only (RFC 5480 / RFC 8813).
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
@@ -276,10 +279,10 @@ impl ExpiryDate {
 }
 
 /// A rustls server configuration per host, built from a freshly minted leaf certificate the
-/// first time a host is seen and reused after that (signing is the slow part).
+/// first time a host is seen and reused until it nears expiry (signing is the slow part).
 pub struct TlsConfigCache {
     ca: Arc<CertificateAuthority>,
-    cache: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
+    cache: Mutex<HashMap<String, (Arc<rustls::ServerConfig>, i64)>>,
 }
 
 impl TlsConfigCache {
@@ -292,15 +295,27 @@ impl TlsConfigCache {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// The server config for `host` (case-insensitive), minting its certificate on first use.
+    fn now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    /// The server config for `host` (case-insensitive), minting its certificate on first use
+    /// and rotating it before the 30-day leaf expires.
     /// It offers ALPN "http/1.1" and presents the leaf certificate followed by the root.
     pub fn get_server_config(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, CaError> {
         let (key, _) = san_for(host)?;
-        if let Some(cfg) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Ok(cfg.clone());
+        let now = Self::now_unix();
+        if let Some((cfg, not_after)) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            if now + 86_400 < *not_after {
+                return Ok(cfg.clone());
+            }
         }
-        // mint outside the lock; if another thread got there first, keep its config
+        // mint outside the lock; if another thread got there first with a fresh config, keep it
         let (cert, private) = self.ca.mint_leaf_cert(host)?;
+        let not_after = now + LEAF_DAYS * 86_400;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         // the chain includes the root: a browser launched with the root's SPKI pin only
         // accepts the connection if that key is among the certificates the server presents
@@ -312,9 +327,25 @@ impl TlsConfigCache {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
-            cache.clear();
+            // Evict expired entries first; if still full, drop the oldest half rather than clearing everything.
+            cache.retain(|_, (_, exp)| now + 86_400 < *exp);
+            if cache.len() >= CACHE_LIMIT {
+                let mut entries: Vec<(String, i64)> = cache.iter().map(|(k, (_, exp))| (k.clone(), *exp)).collect();
+                entries.sort_by_key(|(_, exp)| *exp);
+                let drop_n = (cache.len() / 2).max(1);
+                for (k, _) in entries.into_iter().take(drop_n) {
+                    cache.remove(&k);
+                }
+            }
         }
-        Ok(cache.entry(key).or_insert_with(|| Arc::new(cfg)).clone())
+        let arc = Arc::new(cfg);
+        match cache.get(&key) {
+            Some((existing, exp)) if now + 86_400 < *exp => Ok(existing.clone()),
+            _ => {
+                cache.insert(key, (arc.clone(), not_after));
+                Ok(arc)
+            }
+        }
     }
 }
 

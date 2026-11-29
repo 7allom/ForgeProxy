@@ -76,7 +76,9 @@ pub fn project_items(app: &mut App, ui: &mut Ui) {
 /// command palette finds them by name.
 pub fn view_items(app: &mut App, ui: &mut Ui) {
     {
-        let label = format!("Inspector panel   {}", crate::hotkeys::command_chord("Shift+N"));
+        let chord = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::ToggleInspector)
+            .unwrap_or_else(|| crate::hotkeys::command_chord("Shift+N"));
+        let label = format!("Inspector panel   {chord}");
         ui.checkbox(&mut app.inspector.show_inspector, label)
             .on_hover_text("The request/response Inspector in Repeater, Intercept and HTTP history");
         let current = app.eff().theme;

@@ -30,8 +30,14 @@ fn tags<'a>(body: &'a str, name: &str) -> Vec<&'a str> {
     let low = body.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut i = 0;
-    while let Some(rel) = low[i..].find(&open) {
+    while i < low.len() {
+        let Some(rel) = low[i..].find(&open) else { break };
         let start = i + rel;
+        let after = low.as_bytes().get(start + open.len()).copied();
+        if !matches!(after, None | Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            i = start + open.len();
+            continue;
+        }
         let end = low[start..].find('>').map(|e| start + e + 1).unwrap_or(body.len());
         out.push(&body[start..end]);
         i = end;
@@ -39,22 +45,30 @@ fn tags<'a>(body: &'a str, name: &str) -> Vec<&'a str> {
     out
 }
 
-/// The value of an attribute inside one tag's text, e.g. `src` or `integrity`.
+/// The value of an attribute inside one tag's text, e.g. `src` or `integrity` (word-boundary checked
+/// so `data-src=` does not match `src=`).
 fn attr(tag: &str, name: &str) -> Option<String> {
     let low = tag.to_ascii_lowercase();
     let key = format!("{name}=");
-    let at = low.find(&key)? + key.len();
-    let rest = &tag[at..];
-    let rest = rest.trim_start();
-    let (quote, body) = match rest.chars().next() {
-        Some(q @ ('"' | '\'')) => (Some(q), &rest[1..]),
-        _ => (None, rest),
-    };
-    let end = match quote {
-        Some(q) => body.find(q).unwrap_or(body.len()),
-        None => body.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(body.len()),
-    };
-    Some(body[..end].to_string())
+    let mut from = 0;
+    loop {
+        let at = low[from..].find(&key)? + from;
+        let before = tag[..at].chars().last();
+        if at == 0 || before.is_some_and(|c| c.is_whitespace() || c == '<') {
+            let rest = &tag[at + key.len()..];
+            let rest = rest.trim_start();
+            let (quote, body) = match rest.chars().next() {
+                Some(q @ ('"' | '\'')) => (Some(q), &rest[1..]),
+                _ => (None, rest),
+            };
+            let end = match quote {
+                Some(q) => body.find(q).unwrap_or(body.len()),
+                None => body.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(body.len()),
+            };
+            return Some(body[..end].to_string());
+        }
+        from = at + key.len();
+    }
 }
 
 /// A secure page that loads an active subresource (script, image, frame) over plain HTTP.

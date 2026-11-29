@@ -573,13 +573,14 @@ pub fn diff_bytes(a: &[u8], b: &[u8]) -> ByteDiff {
     let deadline = std::time::Instant::now() + BYTE_ALIGN_BUDGET;
     let ops = similar::capture_diff_slices_deadline(similar::Algorithm::Myers, a, b, Some(deadline));
     let mut rows: Vec<usize> = Vec::new();
-    // a difference is noted at the row it falls on in each item, since one may sit further
-    // down its own dump than the other once bytes have been added or taken away
-    let note = |out: &ByteDiff, rows: &mut Vec<usize>| {
-        for row in [out.a.len().saturating_sub(1) / BYTES_PER_ROW, out.b.len().saturating_sub(1) / BYTES_PER_ROW] {
-            if rows.last() != Some(&row) {
-                rows.push(row);
-            }
+    let note_range = |start: usize, len: usize, rows: &mut Vec<usize>| {
+        if len == 0 {
+            return;
+        }
+        let first = start / BYTES_PER_ROW;
+        let last = (start + len - 1) / BYTES_PER_ROW;
+        for row in first..=last {
+            rows.push(row);
         }
     };
     for op in ops {
@@ -589,20 +590,25 @@ pub fn diff_bytes(a: &[u8], b: &[u8]) -> ByteDiff {
                 out.b.extend(std::iter::repeat_n(Change::Same, len));
             }
             similar::DiffOp::Delete { old_len, .. } => {
+                let start_a = out.a.len();
                 out.a.extend(std::iter::repeat_n(Change::Deleted, old_len));
                 out.differing += old_len;
-                note(&out, &mut rows);
+                note_range(start_a, old_len, &mut rows);
             }
             similar::DiffOp::Insert { new_len, .. } => {
+                let start_b = out.b.len();
                 out.b.extend(std::iter::repeat_n(Change::Inserted, new_len));
                 out.differing += new_len;
-                note(&out, &mut rows);
+                note_range(start_b, new_len, &mut rows);
             }
             similar::DiffOp::Replace { old_len, new_len, .. } => {
+                let start_a = out.a.len();
+                let start_b = out.b.len();
                 out.a.extend(std::iter::repeat_n(Change::Modified, old_len));
                 out.b.extend(std::iter::repeat_n(Change::Modified, new_len));
                 out.differing += old_len.max(new_len);
-                note(&out, &mut rows);
+                note_range(start_a, old_len, &mut rows);
+                note_range(start_b, new_len, &mut rows);
             }
         }
     }

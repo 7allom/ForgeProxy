@@ -132,19 +132,43 @@ pub struct SiteMap {
     pub roots: BTreeMap<String, SiteMapNode>,
 }
 
-/// Split a URL into its origin ("scheme://authority") and its path (no query or fragment).
-/// A URL with no scheme is treated as `http`.
+/// Split a URL into its normalized origin ("scheme://authority") and its path (no query or fragment).
+/// Hostnames are lowercased and scheme default ports (`:80` / `:443`) stripped so equivalent URLs
+/// share one root node.
 fn split_origin_path(url: &str) -> (String, String) {
     let s = url.trim();
     let (scheme, rest) = match s.find("://") {
-        Some(i) => (&s[..i], &s[i + 3..]),
-        None => ("http", s),
+        Some(i)
+            if i > 0
+                && s[..i]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            (s[..i].to_ascii_lowercase(), &s[i + 3..])
+        }
+        _ => ("http".to_string(), s),
     };
     let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, after) = rest.split_at(cut);
     let authority = authority.rsplit('@').next().unwrap_or(authority); // drop user:pass@
+    let authority = authority.to_ascii_lowercase();
+    let authority = match (scheme.as_str(), authority.strip_suffix(":80"), authority.strip_suffix(":443")) {
+        ("http", Some(h), _) if !h.is_empty() => h.to_string(),
+        ("https", _, Some(h)) if !h.is_empty() => h.to_string(),
+        _ => authority,
+    };
     let path = after.split(['?', '#']).next().unwrap_or("");
-    (format!("{}://{}", scheme.to_ascii_lowercase(), authority), path.to_string())
+    (format!("{scheme}://{authority}"), path.to_string())
+}
+
+/// The `SiteMapNode::full_url` key that [`SiteMap::insert_url`] files `url` under.
+pub fn node_url_for(url: &str) -> String {
+    let (mut full, path) = split_origin_path(url);
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        full.push('/');
+        full.push_str(seg);
+    }
+    full
 }
 
 impl SiteMap {

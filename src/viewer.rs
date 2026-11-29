@@ -110,10 +110,18 @@ const VOID: [&str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "in
 /// `<?xml?>`, self-closing and void tags don't open a level. Malformed input never fails:
 /// a stray closing tag just doesn't go below level 0.
 pub fn indent_markup(s: &str) -> String {
+    const MAX_INDENT_DEPTH: usize = 64;
+    let max_out = s.len().saturating_mul(8).max(64 * 1024);
     let mut out = String::new();
     let mut depth = 0usize;
     let line = |out: &mut String, depth: usize, text: &str| {
-        out.push_str(&"  ".repeat(depth));
+        if out.len() >= max_out {
+            return;
+        }
+        let d = depth.min(MAX_INDENT_DEPTH);
+        for _ in 0..d {
+            out.push_str("  ");
+        }
         out.push_str(text);
         out.push('\n');
     };
@@ -445,7 +453,11 @@ fn markup_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
 pub fn hex_job(p: &Palette, text: &str, size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     for line in text.split_inclusive('\n') {
-        let (offset, rest) = line.split_at(line.len().min(10));
+        let mut cut = line.len().min(10);
+        while cut > 0 && !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let (offset, rest) = line.split_at(cut);
         job.append(offset, 0.0, fmt(p.ed_line_numbers, size));
         match rest.find(" |") {
             Some(k) => {

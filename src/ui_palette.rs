@@ -75,10 +75,10 @@ pub fn default_commands() -> Vec<PaletteCommand> {
             |a| !a.int_running && actions::attack_problem(a).is_none()),
         cmd("Auto-add § payload positions", "Intruder", None, "§",
             |a| { a.int_template = crate::intruder::auto_positions(&a.int_template); a.tab = Tab::Intruder; },
-            |a| !a.int_template.trim().is_empty()),
+            |a| !a.int_running && !a.int_template.trim().is_empty()),
         cmd("Clear § payload positions", "Intruder", None, "§",
             |a| { a.int_template = a.int_template.replace('§', ""); a.tab = Tab::Intruder; },
-            |a| a.int_template.contains('§')),
+            |a| !a.int_running && a.int_template.contains('§')),
         cmd("Proxy listener", "Settings > Proxy", None, "gear", |a| settings(a, 0), always),
         cmd("Match and replace rules", "Settings > Proxy", None, "gear", |a| settings(a, 1), always),
         cmd("Display & scaling", "Settings > Display", None, "gear", |a| settings(a, 2), always),
@@ -233,7 +233,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                 ui.painter().rect_filled(bar, 0.0, p.accent);
                                 if keyed { resp.scroll_to_me(None); }
                             }
-                            draw_row(ui, p, rect, c, avail[i], sel);
+                            draw_row(ui, p, rect, c, &app.settings.hotkeys, avail[i], sel);
                         }
                     });
                 });
@@ -258,9 +258,45 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
     }
 }
 
+/// Resolve the live hotkey label for a palette command so user overrides in Settings > Hotkeys
+/// and macOS `Cmd+` labels are reflected immediately.
+fn live_shortcut(c: &PaletteCommand, overrides: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    use crate::hotkeys::Action;
+    let action = match c.title {
+        "Go to Dashboard" => Some(Action::GoTo(Tab::Dashboard)),
+        "Go to Proxy" => Some(Action::GoTo(Tab::Proxy)),
+        "Go to Intruder" => Some(Action::GoTo(Tab::Intruder)),
+        "Go to Repeater" => Some(Action::GoTo(Tab::Repeater)),
+        "Go to Interactor" => Some(Action::GoTo(Tab::Interactor)),
+        "Go to Sequencer" => Some(Action::GoTo(Tab::Sequencer)),
+        "Go to Decoder" => Some(Action::GoTo(Tab::Decoder)),
+        "Go to Comparer" => Some(Action::GoTo(Tab::Comparer)),
+        "Go to Logger" => Some(Action::GoTo(Tab::Logger)),
+        "Go to Organizer" => Some(Action::GoTo(Tab::Organizer)),
+        "Go to Automation" => Some(Action::GoTo(Tab::Automation)),
+        "Forward intercepted message" => Some(Action::ForwardHeld),
+        "Drop intercepted message" => Some(Action::DropHeld),
+        "Toggle interception on/off" => Some(Action::ToggleIntercept),
+        "Send Repeater request" => Some(Action::SendRequest),
+        "Toggle Inspector panel" => Some(Action::ToggleInspector),
+        _ => None,
+    };
+    action
+        .and_then(|a| crate::hotkeys::label_for(overrides, a))
+        .or_else(|| c.shortcut.map(str::to_string))
+}
+
 /// Icon, title, shortcut badge right after the title, category right-aligned — each clipped
 /// to its own horizontal band so narrow viewports never overlap text.
-fn draw_row(ui: &egui::Ui, p: &Palette, rect: egui::Rect, c: &PaletteCommand, available: bool, selected: bool) {
+fn draw_row(
+    ui: &egui::Ui,
+    p: &Palette,
+    rect: egui::Rect,
+    c: &PaletteCommand,
+    overrides: &std::collections::BTreeMap<String, String>,
+    available: bool,
+    selected: bool,
+) {
     let painter = ui.painter();
     let y = rect.center().y;
     let main = if !available { p.disabled } else if selected { p.selection_text } else { p.text };
@@ -279,8 +315,8 @@ fn draw_row(ui: &egui::Ui, p: &Palette, rect: egui::Rect, c: &PaletteCommand, av
         FontId::proportional(crate::theme::FONT_UI),
         main,
     );
-    if let Some(sc) = c.shortcut {
-        let sc_galley = painter.layout_no_wrap(sc.to_string(), FontId::proportional(crate::theme::FONT_CAPTION), dim);
+    if let Some(sc) = live_shortcut(c, overrides) {
+        let sc_galley = painter.layout_no_wrap(sc, FontId::proportional(crate::theme::FONT_CAPTION), dim);
         let badge_w = sc_galley.size().x + 8.0;
         let bx = title.right() + 8.0;
         if bx + badge_w <= left_clip.right() {

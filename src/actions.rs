@@ -22,32 +22,56 @@ pub fn send_repeater(app: &mut App) {
     // the address bar follows the user's own request; the rules then act on the copy that is
     // sent, so a rewritten request line never writes itself back into the editor
     tab.url = repeater_target(&tab.request, &tab.url);
-    // External command rules run the user's registered program of the name they give
+    let raw_request = tab.request.clone();
+    let tab_url = tab.url.clone();
+    // External command rules run the user's registered program of the name they give; execute
+    // them on the worker thread so subprocess transforms never stall the UI frame loop.
     let rules = rewrite::resolve(&app.mr_rules, &app.settings.external_tools);
-    let req_sent = rewrite::apply_first_line_of(&rules, &app.rep().request);
-    let (method, _, headers, body) = parse_raw_request(&req_sent);
-    // and the send follows the rewritten line, so a rewritten path is the path asked for
-    let url = repeater_target(&req_sent, &app.rep().url);
-    let htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
-    let (htext, body2) = rewrite::apply(&rules, true, &htext, &body);
-    let hv = parse_headers(&htext);
-    let rules_copy = rules;
     let follow = app.rep_follow;
     let unpack = app.rep_unpack;
     let opts = app.send_options();
     let tx = app.tx.clone();
     let rec = app.recorder();
     std::thread::spawn(move || {
+        let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
+        let (method, _, headers, body) = parse_raw_request(&req_sent);
+        // and the send follows the rewritten line, so a rewritten path is the path asked for
+        let url = repeater_target(&req_sent, &tab_url);
+        let orig_htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+        let (htext, body2) = rewrite::apply(&rules, true, &orig_htext, &body);
+        let hv = parse_headers(&htext);
+        let logged_req = if htext == orig_htext && body2 == body {
+            req_sent
+        } else {
+            let first_line = req_sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
+            let mut wire = String::from(first_line);
+            if !hv.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+                if let Some(host) = host_header(&req_sent) {
+                    wire.push_str("\nHost: ");
+                    wire.push_str(&host);
+                }
+            }
+            if !htext.trim().is_empty() {
+                wire.push('\n');
+                wire.push_str(htext.trim_end_matches(['\r', '\n']));
+            }
+            wire.push_str("\n\n");
+            wire.push_str(&body2);
+            wire
+        };
         let started = std::time::Instant::now();
         // Repeater reads the socket itself, so the response keeps the header names the
         // server wrote them in -- the pane is labelled Raw and has to earn it.
         let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
         let elapsed = started.elapsed();
         let elapsed_ms = elapsed.as_millis();
-        let (rh, rb) = rewrite::apply(&rules_copy, false, &r.headers, &r.body);
+        let (rh, rb) = rewrite::apply(&rules, false, &r.headers, &r.body);
         r.headers = rh;
         r.body = rb;
-        let _ = record_bg_full(&rec, "Repeater", &method, &url, req_sent, elapsed, &r);
+        if r.error.is_none() {
+            r.length = r.body.len();
+        }
+        let _ = record_bg_full(&rec, "Repeater", &method, &url, logged_req, elapsed, &r);
         let _ = tx.send(Job::Repeater { tab: tab_id, result: r, elapsed_ms });
     });
 }
@@ -138,6 +162,7 @@ pub fn start_attack(app: &mut App) {
         let (tx, rec) = (app.tx.clone(), app.recorder());
         let opts = opts.clone();
         std::thread::spawn(move || {
+            let agent = http::agent(false, &opts);
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= total {
@@ -151,7 +176,10 @@ pub fn start_attack(app: &mut App) {
                 let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 let full = format!("{origin}{path}");
                 let started = std::time::Instant::now();
-                let r = http::send(&method, &full, &headers, &body, false, true, &opts);
+                let r = match &agent {
+                    Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                    Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
+                };
                 // keep the full substituted request (line, headers, body) so the results
                 // inspector and "Copy as cURL" show exactly what was generated for this payload
                 let history_id = record_bg_full(&rec, "Intruder", &method, &full, raw, started.elapsed(), &r);
@@ -394,9 +422,24 @@ pub fn repeater_target(raw: &str, url: &str) -> String {
     format!("{scheme}://{authority}{path}")
 }
 
+/// Split a raw HTTP request into `(head, body)` at the earliest blank line (`\r\n\r\n`, `\n\n`,
+/// `\r\n\n`, or `\n\r\n`), so both LF-edited and CRLF-framed requests keep their bodies intact.
+pub fn split_head_body(raw: &str) -> (&str, &str) {
+    let candidates = [
+        raw.find("\r\n\r\n").map(|i| (i, 4)),
+        raw.find("\n\n").map(|i| (i, 2)),
+        raw.find("\r\n\n").map(|i| (i, 3)),
+        raw.find("\n\r\n").map(|i| (i, 3)),
+    ];
+    match candidates.into_iter().flatten().min_by_key(|(i, _)| *i) {
+        Some((i, sep_len)) => (&raw[..i], &raw[i + sep_len..]),
+        None => (raw, ""),
+    }
+}
+
 pub fn parse_raw_request(raw: &str) -> (String, String, Vec<(String, String)>, String) {
-    let (head, body) = raw.split_once("\n\n").unwrap_or((raw, ""));
-    let mut lines = head.lines();
+    let (head, body) = split_head_body(raw);
+    let mut lines = head.lines().map(|l| l.trim_end_matches('\r'));
     let first = lines.next().unwrap_or("GET / HTTP/1.1");
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
@@ -709,6 +752,9 @@ pub fn send_to_intruder(app: &mut App, url: &str, request: &str) {
 /// "Send to Sequencer": populates the Sequencer live-capture request template and target origin,
 /// resets any previous token collection, and switches to the Sequencer tab.
 pub fn send_to_sequencer(app: &mut App, url: &str, request: &str) {
+    app.seq_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.seq_run_id = app.seq_run_id.wrapping_add(1);
+    app.seq_running = false;
     let fb = active_fallback_for(app, request);
     let target = HttpTarget::parse_or_infer(url, request.as_bytes(), fb.as_ref());
     app.seq_origin = target.to_url();
@@ -791,14 +837,24 @@ pub fn raw_request(e: &HttpEntry) -> String {
 pub fn sync_site_map(app: &mut App) {
     let (rebuild, snapshot) = {
         let hist = app.history.lock().unwrap_or_else(|e| e.into_inner());
-        let len = hist.len();
-        let rebuild = app.site_map_cursor > len;
-        let start = if rebuild { 0 } else { app.site_map_cursor };
-        let snap: Vec<(String, usize, String, String)> = hist[start..]
-            .iter()
-            .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
-            .collect();
-        app.site_map_cursor = len;
+        let last_id = hist.last().map(|e| e.id).unwrap_or(0);
+        // `site_map_cursor` tracks the last indexed HttpEntry::id so ring-buffer eviction
+        // (where `hist.len()` stays constant) still indexes newly arriving entries, while a
+        // project reset/load (cursor == 0 or last_id < cursor) triggers a clean rebuild.
+        let rebuild = app.site_map_cursor == 0 || last_id < app.site_map_cursor;
+        let snap: Vec<(String, usize, String, String)> = if rebuild {
+            hist.iter()
+                .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
+                .collect()
+        } else if last_id > app.site_map_cursor {
+            hist.iter()
+                .filter(|e| e.id > app.site_map_cursor)
+                .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        app.site_map_cursor = last_id;
         (rebuild, snap)
     };
     if rebuild {
@@ -1033,11 +1089,29 @@ pub fn start_sequencer(app: &mut App) {
     if app.seq_template.trim().is_empty() {
         return;
     }
+    // Signal any prior workers to stop and allocate a fresh stop flag + run generation so
+    // stopping and quickly restarting can never mix old and new capture results.
+    app.seq_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.seq_run_id = app.seq_run_id.wrapping_add(1);
+    let run = app.seq_run_id;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.seq_stop = stop.clone();
     app.seq_running = true;
     app.seq_message.clear();
-    app.seq_stop.store(false, std::sync::atomic::Ordering::SeqCst);
     let (method, path, headers, body) = parse_raw_request(&app.seq_template);
-    let url = format!("{}{}", app.seq_origin, path);
+    let url = if path.starts_with("http://") || path.starts_with("https://") {
+        path
+    } else {
+        let origin = app.seq_origin.trim_end_matches('/');
+        let rel = if path.is_empty() {
+            "/".to_string()
+        } else if path.starts_with('/') {
+            path
+        } else {
+            format!("/{path}")
+        };
+        format!("{origin}{rel}")
+    };
     let location = app.seq_location.clone();
     let target = app.seq_target_samples.max(1).min(crate::sequencer::MAX_TOKENS);
     let count = Arc::new(std::sync::atomic::AtomicUsize::new(app.seq_samples.len()));
@@ -1048,14 +1122,18 @@ pub fn start_sequencer(app: &mut App) {
     // as Repeater records its own
     let raw = app.seq_template.clone();
     for _ in 0..threads {
-        let (tx, stop, count, done) = (app.tx.clone(), app.seq_stop.clone(), count.clone(), done.clone());
+        let (tx, stop, count, done) = (app.tx.clone(), stop.clone(), count.clone(), done.clone());
         let (method, url, headers, body, location) = (method.clone(), url.clone(), headers.clone(), body.clone(), location.clone());
         let (rec, raw) = (app.recorder(), raw.clone());
         let opts = opts.clone();
         std::thread::spawn(move || {
+            let agent = http::agent(false, &opts);
             while !stop.load(std::sync::atomic::Ordering::SeqCst) && count.load(std::sync::atomic::Ordering::SeqCst) < target {
                 let sent_at = std::time::Instant::now();
-                let r = http::send(&method, &url, &headers, &body, false, true, &opts);
+                let r = match &agent {
+                    Ok(a) => http::send_with_limit(a, &method, &url, &headers, &body, true, opts.max_body),
+                    Err(_) => http::send(&method, &url, &headers, &body, false, true, &opts),
+                };
                 // recorded before the token is looked for, so a response the token is not in
                 // is in Logger all the same -- that is the one the user needs to read
                 let _ = record_bg_full(&rec, "Sequencer", &method, &url, raw.clone(), sent_at.elapsed(), &r);
@@ -1063,16 +1141,16 @@ pub fn start_sequencer(app: &mut App) {
                 match crate::sequencer::extract_token(&location, &full) {
                     Some(t) => {
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let _ = tx.send(Job::SeqToken(t));
+                        let _ = tx.send(Job::SeqToken(run, t));
                     }
                     None => {
-                        let _ = tx.send(Job::SeqMiss(r.status.clone()));
+                        let _ = tx.send(Job::SeqMiss(run, r.status.clone()));
                         break;
                     }
                 }
             }
             if done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == threads {
-                let _ = tx.send(Job::SeqDone);
+                let _ = tx.send(Job::SeqDone(run));
             }
         });
     }

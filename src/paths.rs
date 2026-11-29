@@ -62,32 +62,82 @@ pub fn refuse_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Write a file only its owner can read and write (0600 on Unix), also when it already
-/// existed with looser permissions. For files holding secrets or captured traffic. Refuses
-/// a path that is a symbolic link or not a regular file (`refuse_symlink`).
+/// Write a file only its owner can read and write (0600 on Unix), atomically via a private
+/// sibling temp file + rename so a crash/SIGKILL cannot leave a 0-byte or half-written file,
+/// and without ever following a symbolic link at `path`.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     refuse_symlink(path)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        opts.mode(0o600);
-        if path.exists() {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let pid = std::process::id();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for attempt in 0..16u64 {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base}.tmp.{pid}.{n}.{attempt}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp = candidate;
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
-    opts.open(path)?.write_all(data)
+    let mut f = file.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not create temporary file"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    // Re-check destination isn't a symlink before atomic replacement.
+    if let Err(e) = refuse_symlink(path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Create `dir` (and any missing parents) so only its owner can enter it (0700 on Unix);
-/// an existing `dir` is set to 0700 too. Existing parents are left as they are.
+/// an existing `dir` is set to 0700 too, refusing to chmod through a symbolic link.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Ok(m) = std::fs::symlink_metadata(dir) {
+        if m.file_type().is_symlink() {
+            return Err(std::io::Error::other(format!("{} is a symbolic link; refusing to use as private directory", dir.display())));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let m = std::fs::symlink_metadata(dir)?;
+        if m.file_type().is_symlink() {
+            return Err(std::io::Error::other(format!("{} is a symbolic link; refusing to chmod", dir.display())));
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
     }
     #[cfg(not(unix))]

@@ -96,27 +96,31 @@ fn from_query_string(raw: &str) -> Option<Vec<Operation>> {
     Some(vec![op])
 }
 
-/// Could this be GraphQL at all? A substring scan, so running it over a whole project costs
-/// about as much as reading the requests does. "graphql" is in here for the shorthand form,
-/// which names no kind and would otherwise be missed wherever it is sent.
+/// Could this be GraphQL at all? Case-insensitive substring scan so mixed-case headers like
+/// `Content-Type: Application/GraphQL` are not missed.
 fn looks_possible(raw: &str) -> bool {
-    raw.contains("query") || raw.contains("mutation") || raw.contains("subscription") || raw.contains("graphql")
+    let low = raw.to_ascii_lowercase();
+    low.contains("query") || low.contains("mutation") || low.contains("subscription") || low.contains("graphql")
 }
 
 /// Is this text a GraphQL document rather than a word that happens to be one of its keywords?
-///
-/// A parameter called `query` on a site search is the common way to be wrong about this, and
-/// being wrong puts a made-up operation in a column people sort and search by. Every document
-/// has a selection set, and prose does not.
 fn has_selection_set(document: &str) -> bool {
     let mut depth = 0usize;
     let mut in_string = false;
+    let mut in_comment = false;
     let mut escaped = false;
     for c in document.chars() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         match c {
             _ if escaped => escaped = false,
             '\\' if in_string => escaped = true,
             '"' => in_string = !in_string,
+            '#' if !in_string => in_comment = true,
             '{' if !in_string => depth += 1,
             '}' if !in_string && depth > 0 => return true,
             _ => {}
@@ -158,40 +162,117 @@ fn unwrap_envelope(value: &serde_json::Value) -> &serde_json::Value {
     }
 }
 
-/// One `{"query": ..., "operationName": ...}` envelope. The name the envelope gives wins over
-/// the one in the document: with several operations in one document it is what picks between
-/// them, so it is what the server actually ran.
+/// One `{"query": ..., "operationName": ...}` envelope. When `operationName` is given on a
+/// multi-operation document, match the named operation's kind as well as its name.
 fn envelope(value: &serde_json::Value) -> Option<Operation> {
     let value = unwrap_envelope(value);
     let document = value.get("query")?.as_str()?;
-    let mut op = first_operation(document)?;
+    let ops = all_operations(document);
+    let mut op = ops.first().cloned()?;
     if let Some(name) = value.get("operationName").and_then(|n| n.as_str()) {
         let name = name.trim();
         if !name.is_empty() {
+            if let Some(matched) = ops.into_iter().find(|o| o.name.as_deref() == Some(name)) {
+                return Some(matched);
+            }
             op.name = Some(name.to_string());
         }
     }
     Some(op)
 }
 
+/// Skip one balanced `{ ... }` selection set (respecting strings and `#` comments).
+fn skip_braces(s: &str) -> &str {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+    for (idx, c) in s.char_indices() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '#' if !in_string => in_comment = true,
+            '{' if !in_string => depth += 1,
+            '}' if !in_string => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return &s[idx + 1..];
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// Skip up to the opening `{` of a definition, then past its balanced `{ ... }`.
+fn skip_definition(s: &str) -> &str {
+    let mut in_string = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+    for (idx, c) in s.char_indices() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '#' if !in_string => in_comment = true,
+            '{' if !in_string => return skip_braces(&s[idx..]),
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// All operations declared in a GraphQL document, skipping `fragment` definitions.
+fn all_operations(document: &str) -> Vec<Operation> {
+    if !has_selection_set(document) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = skip_ignored(document);
+    while !rest.is_empty() {
+        if rest.starts_with('{') {
+            out.push(Operation { kind: OperationKind::Query, name: None });
+            rest = skip_ignored(skip_braces(rest));
+            continue;
+        }
+        let (keyword, after) = word(rest);
+        match keyword {
+            "query" | "mutation" | "subscription" => {
+                let kind = match keyword {
+                    "query" => OperationKind::Query,
+                    "mutation" => OperationKind::Mutation,
+                    _ => OperationKind::Subscription,
+                };
+                let (name, tail) = word(skip_ignored(after));
+                out.push(Operation { kind, name: (!name.is_empty()).then(|| name.to_string()) });
+                rest = skip_ignored(skip_definition(tail));
+            }
+            "fragment" => {
+                rest = skip_ignored(skip_definition(after));
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 /// The first operation a document declares. `{ ... }` on its own is the shorthand for a query.
 fn first_operation(document: &str) -> Option<Operation> {
-    if !has_selection_set(document) {
-        return None;
-    }
-    let rest = skip_ignored(document);
-    if rest.starts_with('{') {
-        return Some(Operation { kind: OperationKind::Query, name: None });
-    }
-    let (keyword, rest) = word(rest);
-    let kind = match keyword {
-        "query" => OperationKind::Query,
-        "mutation" => OperationKind::Mutation,
-        "subscription" => OperationKind::Subscription,
-        _ => return None,
-    };
-    let (name, _) = word(skip_ignored(rest));
-    Some(Operation { kind, name: (!name.is_empty()).then(|| name.to_string()) })
+    all_operations(document).into_iter().next()
 }
 
 /// Past whitespace, commas (which GraphQL treats as whitespace) and `#` comments.
@@ -341,6 +422,19 @@ fn indent_document(document: &str) -> String {
                     pending_space = !at_line_start;
                 }
             }
+            '#' => {
+                settle(&mut out, &mut at_line_start, &mut pending_space, &mut pending_break, depth);
+                out.push('#');
+                for ch in chars.by_ref() {
+                    if ch == '\n' {
+                        break;
+                    }
+                    out.push(ch);
+                }
+                out.push('\n');
+                at_line_start = true;
+                (pending_space, pending_break) = (false, false);
+            }
             c => {
                 settle(&mut out, &mut at_line_start, &mut pending_space, &mut pending_break, depth);
                 out.push(c);
@@ -374,8 +468,38 @@ fn settle(out: &mut String, at_line_start: &mut bool, pending_space: &mut bool, 
     (*pending_space, *pending_break) = (false, false);
 }
 
-/// Copy the rest of a string literal, escapes and all, after its opening quote.
+/// Copy the rest of a string literal (single-quoted `"` or triple-quoted block string `"""`),
+/// escapes and all, after its opening quote.
 fn copy_string_literal(out: &mut String, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    // Check for GraphQL block string `"""..."""`
+    if chars.peek() == Some(&'"') {
+        out.push(chars.next().unwrap());
+        if chars.peek() == Some(&'"') {
+            out.push(chars.next().unwrap());
+            let mut quotes = 0u8;
+            while let Some(c) = chars.next() {
+                out.push(c);
+                if c == '\\' {
+                    quotes = 0;
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                    continue;
+                }
+                if c == '"' {
+                    quotes += 1;
+                    if quotes == 3 {
+                        return;
+                    }
+                } else {
+                    quotes = 0;
+                }
+            }
+            return;
+        }
+        // Empty string `""`
+        return;
+    }
     while let Some(c) = chars.next() {
         out.push(c);
         if c == '\\' {

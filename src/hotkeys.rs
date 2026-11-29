@@ -59,10 +59,23 @@ impl Binding {
         Binding { ctrl: true, alt: false, shift: true, key }
     }
 
-    /// `Ctrl+Shift+R`: how the binding is shown, and how it is written to the settings file.
+    /// `Ctrl+Shift+R`: how the binding is written to the settings file (portable across OSes).
     pub fn label(&self) -> String {
         let mut out = String::new();
         for (on, name) in [(self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift")] {
+            if on {
+                out.push_str(name);
+                out.push('+');
+            }
+        }
+        out.push_str(self.key.name());
+        out
+    }
+
+    /// How the binding is shown to the user (`Cmd+...` on macOS, `Ctrl+...` elsewhere).
+    pub fn display_label(&self) -> String {
+        let mut out = String::new();
+        for (on, name) in [(self.ctrl, COMMAND_KEY), (self.alt, "Alt"), (self.shift, "Shift")] {
             if on {
                 out.push_str(name);
                 out.push('+');
@@ -221,6 +234,15 @@ pub fn clashes(overrides: &std::collections::BTreeMap<String, String>) -> Vec<&'
     out
 }
 
+/// The display label (`Cmd+...` on macOS, `Ctrl+...` elsewhere) currently bound to `action`,
+/// honoring any valid user override in `overrides`.
+pub fn label_for(overrides: &std::collections::BTreeMap<String, String>, action: Action) -> Option<String> {
+    bindings(overrides)
+        .into_iter()
+        .find(|(info, _)| info.action == action)
+        .map(|(_, b)| b.display_label())
+}
+
 fn selected(app: &App) -> Option<std::sync::Arc<crate::http::HttpEntry>> {
     let id = match app.tab {
         Tab::Target => app.target_selected_history_id.or(app.history_sel)?,
@@ -236,10 +258,23 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     if app.hotkey_capturing.is_some() {
         return;
     }
+    // do not fire workspace shortcuts behind a blocking modal dialog
+    let modal_open = app.show_new_scan
+        || app.automation_import.is_some()
+        || app.project_dialog.is_some()
+        || app.show_exit_save_dialog
+        || app.show_new_project_dialog
+        || app.ca_confirm_regenerate
+        || app.decoder_pending_delete.is_some();
+    if modal_open {
+        return;
+    }
     // which shortcuts were pressed, read before anything acts: running an action can change
-    // the tab, and the rest of this frame's keys belong to the tab they were pressed on
+    // the tab, and the rest of this frame's keys belong to the tab they were pressed on.
+    // While the command palette is open, only its own toggle shortcut is honoured.
     let fired: Vec<Action> = bindings(&app.settings.hotkeys)
         .into_iter()
+        .filter(|(a, _)| !app.show_palette || a.action == Action::CommandPalette)
         .filter(|(_, b)| ctx.input_mut(|i| i.consume_shortcut(&b.shortcut())))
         .map(|(a, _)| a.action)
         .collect();
@@ -313,6 +348,19 @@ fn send_somewhere(app: &mut App, to: SendTo) {
             }
             return;
         }
+    }
+    if app.tab == Tab::Organizer {
+        if let Some(it) = app.org_sel.and_then(|id| app.organizer.iter().find(|it| it.id == id)).cloned() {
+            let url = actions::org_item_url(&it);
+            let req = actions::org_item_request(&it);
+            match to {
+                SendTo::Repeater => actions::send_to_repeater(app, &it.method, &url, &req),
+                SendTo::Intruder => actions::send_to_intruder(app, &url, &req),
+                SendTo::Organizer => actions::send_to_organizer(app, &url, &req, &it.response),
+                _ => {}
+            }
+        }
+        return;
     }
     if let Some(e) = selected(app) {
         actions::send_to(app, &e, to);

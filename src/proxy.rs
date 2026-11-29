@@ -91,10 +91,16 @@ pub struct Shared {
 }
 
 /// TLS client settings for connections to real servers: Mozilla's root certificates
-/// (webpki-roots), ALPN http/1.1.
+/// (webpki-roots), ALPN http/1.1. Cached once per process so HTTPS requests don't rebuild
+/// the root store on every call.
 pub fn upstream_client_config() -> Arc<rustls::ClientConfig> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    client_config_with(roots)
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            client_config_with(roots)
+        })
+        .clone()
 }
 
 pub fn client_config_with(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
@@ -210,6 +216,9 @@ impl Drop for InFlight {
     }
 }
 
+/// Maximum concurrent proxy worker threads so a connection flood cannot exhaust OS threads or RAM.
+const MAX_CONCURRENT_CONNECTIONS: usize = 512;
+
 /// Start listening on `addr` and return the handle that stops it. Setting `shared.stop` stops
 /// it as well; the handle adds a join of the accept loop and a wait for open connections.
 pub fn listen(shared: Shared, addr: String) -> Result<Listener, String> {
@@ -224,17 +233,31 @@ pub fn listen(shared: Shared, addr: String) -> Result<Listener, String> {
     let accept_loop = std::thread::spawn(move || {
         while !shared.stop.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
+                    if open.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
                     let sh = shared.clone();
                     open.fetch_add(1, Ordering::SeqCst);
                     let guard = InFlight(open.clone());
-                    std::thread::spawn(move || {
+                    let spawned = std::thread::Builder::new().name("proxy-conn".into()).spawn(move || {
                         let _guard = guard;
                         let _ = stream.set_nonblocking(false);
                         handle(sh, stream);
                     });
+                    if let Err(e) = spawned {
+                        log_error(&shared.events, format!("Proxy could not spawn worker thread: {e}"));
+                    }
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(30)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    log_error(&shared.events, format!("Proxy accept error: {e}"));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
         drop(listener);
@@ -422,6 +445,15 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// True if any header named `name` carries `token` in a comma-separated token list.
+fn header_has_token(head: &str, name: &str, token: &str) -> bool {
+    head.lines().skip(1).any(|l| {
+        let Some((k, v)) = l.split_once(':') else { return false };
+        k.trim().eq_ignore_ascii_case(name)
+            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
+    })
+}
+
 impl Shared {
     fn read_timeout(&self) -> Duration {
         Duration::from_secs(self.read_timeout_secs.load(Ordering::SeqCst).max(1))
@@ -522,16 +554,17 @@ fn split_authority(target: &str) -> (String, u16) {
 /// closes.
 fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String, cache: Arc<crate::ca::TlsConfigCache>) {
     let (host, port) = split_authority(&target);
-    if client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
-        return;
-    }
     let cfg = match cache.get_server_config(&host) {
         Ok(c) => c,
         Err(e) => {
             log_error(&sh.events, format!("No certificate for {host}: {e}"));
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
     };
+    if client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
+        return;
+    }
     let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
     // the browser may have sent its ClientHello along with the CONNECT
     let early = reader.buffer().to_vec();
@@ -573,7 +606,7 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
             websocket_exchange(&sh, &mut io, &head, &path, &at);
             break;
         }
-        let wants_close = version == "HTTP/1.0" || header(&head, "connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        let wants_close = version == "HTTP/1.0" || header_has_token(&head, "connection", "close");
         if !exchange(&sh, &mut io, &head, latin1, method, path, &at, !wants_close) || wants_close {
             break;
         }
@@ -630,7 +663,8 @@ fn send_upstream(sh: &Shared, at: &Target, wire: &[u8]) -> Result<Upstream, Stri
     let route = sh.route().map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
     if let Some(r) = route.as_ref().filter(|r| !at.https && r.kind == crate::upstream::UpstreamProxyType::HttpConnect) {
         let proxy = crate::upstream::authority(&r.host, r.port);
-        let mut tcp = TcpStream::connect((r.host.as_str(), r.port)).map_err(|e| format!("Could not connect to the upstream proxy {proxy}: {e}"))?;
+        let mut tcp = crate::upstream::connect_tcp_timeout(&r.host, r.port, sh.read_timeout())
+            .map_err(|e| format!("Could not connect to the upstream proxy {proxy}: {e}"))?;
         let _ = tcp.set_read_timeout(Some(sh.read_timeout()));
         tcp.write_all(&absolute_form(wire, at)).map_err(|e| format!("Could not send to the upstream proxy {proxy}: {e}"))?;
         return read_response(tcp, at);
@@ -677,19 +711,26 @@ fn absolute_form(wire: &[u8], at: &Target) -> Vec<u8> {
     let line = String::from_utf8_lossy(&wire[..end]);
     let mut parts = line.splitn(3, ' ');
     let (method, target, version) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"), parts.next().unwrap_or("HTTP/1.1"));
-    let mut out = format!("{method} http://{}{target} {version}", crate::upstream::authority(&at.host, at.port)).into_bytes();
+    let req_target = if target == "*" || target.starts_with("http://") || target.starts_with("https://") {
+        target.to_string()
+    } else {
+        format!("http://{}{target}", crate::upstream::authority(&at.host, at.port))
+    };
+    let mut out = format!("{method} {req_target} {version}").into_bytes();
     out.extend_from_slice(&wire[end..]);
     out
 }
 
 /// HTTPS: relay bytes both ways without reading them.
 fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String) {
-    let host = target.split(':').next().unwrap_or(&target).to_string();
     let (h, port) = split_authority(&target);
+    let host = h.clone();
+    let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    let url = if port == 443 { format!("https://{url_host}/") } else { format!("https://{url_host}:{port}/") };
     let upstream = match sh.connect_target(&h, port) {
         Ok(u) => u,
         Err(e) => {
-            let _ = client.write_all(format!("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").as_bytes());
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
             log_error(&sh.events, format!("Tunnel to {target} failed: {e}"));
             // recorded without a status: the target never answered (the 502 is ours)
             sh.recorder().record(|id| HttpEntry {
@@ -703,7 +744,7 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
                 mime: String::new(),
                 request: format!("CONNECT {target} HTTP/1.1\nHost: {target}"),
                 response: format!("Could not connect to {target}: {e}\n\n(The browser was sent 502 Bad Gateway.)"),
-                url: format!("https://{host}/"),
+                url: url.clone(),
                 truncated: false,
                 time: crate::http::now_ms(),
                 // the connection failed: there was nothing to time
@@ -713,7 +754,9 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
             return;
         }
     };
-    let _ = client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+    if client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
+        return;
+    }
     sh.recorder().record(|id| HttpEntry {
         id,
         tool: "Proxy".into(),
@@ -726,17 +769,25 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
         mime: String::new(),
         request: format!("CONNECT {target} HTTP/1.1\nHost: {target}"),
         response: "HTTP/1.1 200 Connection established\n\nThe HTTPS traffic inside this tunnel is passed through unchanged.".into(),
-        url: format!("https://{host}/"),
+        url,
         truncated: false,
         time: crate::http::now_ms(),
         // the tunnel stays open after this: what it carries is not one exchange to time
         elapsed_ms: 0,
         graphql: String::new(),
     });
-    let (Ok(mut up_r), Ok(mut up_w)) = (upstream.try_clone(), upstream.try_clone()) else { return };
+    let early = reader.buffer().to_vec();
     let mut client_r = reader.into_inner();
+    // Long-lived opaque tunnels (TLS passthrough, SSE, H2) must not be killed by the HTTP read timeout.
+    let _ = client_r.set_read_timeout(None);
+    let _ = upstream.set_read_timeout(None);
+    let _ = upstream.set_write_timeout(None);
+    let (Ok(mut up_r), Ok(mut up_w)) = (upstream.try_clone(), upstream.try_clone()) else { return };
+    if !early.is_empty() && up_w.write_all(&early).is_err() {
+        return;
+    }
     let mut client_w2 = client.try_clone().ok();
-    let t = std::thread::spawn(move || {
+    let t = std::thread::Builder::new().name("proxy-tunnel".into()).spawn(move || {
         let _ = std::io::copy(&mut client_r, &mut up_w);
         let _ = up_w.shutdown(Shutdown::Write);
     });
@@ -744,20 +795,48 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
         let _ = std::io::copy(&mut up_r, cw);
         let _ = cw.shutdown(Shutdown::Write);
     }
-    let _ = t.join();
+    if let Ok(t) = t {
+        let _ = t.join();
+    }
 }
 
 /// Split "http://host:port/path?q" into (host, port, origin-form path).
 fn split_target(target: &str) -> Option<(String, u16, String)> {
-    let rest = target.strip_prefix("http://")?;
-    let (hostport, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], rest[i..].to_string()),
-        None => (rest, "/".to_string()),
+    let rest = if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://") {
+        &target[7..]
+    } else {
+        return None;
     };
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().ok()?),
-        None => (hostport.to_string(), 80),
+    let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+    let hostport = &rest[..cut];
+    let path = if cut == rest.len() {
+        "/".to_string()
+    } else if rest.as_bytes()[cut] == b'?' {
+        format!("/{}", &rest[cut..])
+    } else {
+        rest[cut..].to_string()
     };
+    if hostport.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (h, tail) = v6.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None if tail.is_empty() => 80,
+            None => return None,
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h.to_string(), p.parse().ok()?),
+            None => (hostport.to_string(), 80),
+            _ => return None,
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
     Some((host, port, path))
 }
 
@@ -813,6 +892,7 @@ trait PollTimeout {
 impl PollTimeout for TcpStream {
     fn set_poll_timeout(&mut self, d: Duration) {
         let _ = self.set_read_timeout(Some(d));
+        let _ = self.set_write_timeout(Some(Duration::from_secs(10)));
     }
 }
 
@@ -833,13 +913,7 @@ fn wants_websocket(head: &str) -> bool {
     if !first.split_whitespace().next().is_some_and(|m| m.eq_ignore_ascii_case("GET")) {
         return false;
     }
-    let upgrade = header(head, "upgrade").is_some_and(|v| {
-        v.split(',').any(|t| t.trim().eq_ignore_ascii_case("websocket"))
-    });
-    let connection = header(head, "connection").is_some_and(|v| {
-        v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
-    });
-    upgrade && connection
+    header_has_token(head, "upgrade", "websocket") && header_has_token(head, "connection", "upgrade")
 }
 
 /// An error that only means "nothing arrived in the time allowed". A quiet connection is
@@ -869,17 +943,20 @@ fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufRe
     // the handshake goes up as it came down, less the headers that are between browser and
     // proxy alone. Match and replace is not applied: an edited key fails the answer check.
     let mut wire = Vec::new();
+    let clean_path = strip_controls(path);
     for (i, line) in head.lines().enumerate() {
         if i == 0 {
-            wire.extend_from_slice(format!("GET {path} HTTP/1.1\r\n").as_bytes());
+            wire.extend_from_slice(format!("GET {clean_path} HTTP/1.1\r\n").as_bytes());
             continue;
         }
         let k = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
         if k.starts_with("proxy-") {
             continue;
         }
-        wire.extend_from_slice(line.trim_end().as_bytes());
-        wire.extend_from_slice(b"\r\n");
+        if let Some(clean) = sanitize_header_line(line.trim()) {
+            wire.extend_from_slice(clean.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
     }
     wire.extend_from_slice(b"\r\n");
 
@@ -968,14 +1045,16 @@ fn relay_handshake<S, U>(
     // the app may want to put a frame on this connection; only this thread may write to it,
     // so it is reached through a channel and listed while it lasts
     let (tx, outbox) = channel();
+    let link_id = crate::websocket::next_link_id();
     sh.ws_live.lock().unwrap_or_else(|e| e.into_inner()).push(crate::websocket::LiveLink {
+        link_id,
         entry_id,
         host: at.host.clone(),
         path: path.to_string(),
         opened: started,
         send: tx,
     });
-    let listed = Listed { links: sh.ws_live.clone(), entry_id };
+    let listed = Listed { links: sh.ws_live.clone(), link_id };
     relay(sh, io, up, entry_id, at, path, &negotiated, &outbox);
     drop(listed);
     log(&sh.events, format!("WebSocket closed: {url}"));
@@ -1036,12 +1115,12 @@ fn record_handshake(sh: &Shared, head: &str, answer_head: &str, path: &str, at: 
 /// Takes a connection off the live list however the relay ends, including on a panic.
 struct Listed {
     links: crate::websocket::LiveLinks,
-    entry_id: usize,
+    link_id: u64,
 }
 
 impl Drop for Listed {
     fn drop(&mut self) {
-        self.links.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.entry_id != self.entry_id);
+        self.links.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.link_id != self.link_id);
     }
 }
 
@@ -1141,7 +1220,7 @@ where
         // still part-way through: putting another frame out now would splice it into that
         // payload and desync the connection for good. The channel holds it until the turn
         // after the frame finishes.
-        while client_side.bytes.is_empty() {
+        while !client_side.lost && client_side.bytes.is_empty() && !client_side.joiner.in_fragment() {
             let Ok(composed) = outbox.try_recv() else { break };
             if up.get_mut().write_all(&composed).is_err() {
                 return;
@@ -1298,11 +1377,27 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     // don't touch it, and Intercept shows a placeholder in its place
     let text_body = std::str::from_utf8(&body).ok().map(String::from);
     let placeholder = format!("[binary body: {} bytes, forwarded unchanged; edits here are ignored]", body.len());
-    // rebuild the request in origin form, without proxy headers, with Connection: close
+    // rebuild the request in origin form, without proxy or Connection-nominated hop-by-hop headers
+    let nominated: Vec<String> = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("connection").then_some(v)
+        })
+        .flat_map(|v| v.split(',').map(|t| t.trim().to_ascii_lowercase()))
+        .filter(|t| !t.is_empty())
+        .collect();
     let mut lines: Vec<String> = Vec::new();
     for l in head.lines().skip(1) {
         let k = l.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
-        if k.starts_with("proxy-") || k == "connection" || k == "keep-alive" {
+        if k.starts_with("proxy-")
+            || k == "connection"
+            || k == "keep-alive"
+            || k == "te"
+            || k == "upgrade"
+            || nominated.iter().any(|n| n == &k)
+        {
             continue;
         }
         lines.push(l.trim_end().to_string());
@@ -1329,10 +1424,23 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     }
 
     if should_hold(sh, &path, &at.url(&path)) {
+        let held_id = next_held_id();
         let (tx, rx) = channel();
-        sh.held.lock().unwrap_or_else(|e| e.into_inner()).push(Held { id: next_held_id(), raw: raw.clone(), url: at.url(&path), reply: tx });
-        match rx.recv() {
-            Ok(Decision::Forward(edited)) => {
+        sh.held.lock().unwrap_or_else(|e| e.into_inner()).push(Held { id: held_id, raw: raw.clone(), url: at.url(&path), reply: tx });
+        let decision = loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(d) => break Some(d),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if sh.stop.load(Ordering::SeqCst) {
+                        sh.held.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.id != held_id);
+                        break None;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        match decision {
+            Some(Decision::Forward(edited)) => {
                 raw = edited;
                 // a hand-edited request line or Host header is what goes on the wire, so the
                 // history row, the site map and the entry's URL follow it rather than the
@@ -1365,7 +1473,13 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     // send upstream: CRLF line endings, header lines checked (no invalid names, no control
     // characters that could start a new line), Content-Length fixed (unless that's switched
     // off, in which case the request's own goes out as written)
-    let (rhead, rbody) = raw.split_once("\n\n").unwrap_or((raw.as_str(), ""));
+    let (rhead, rbody) = match (raw.find("\r\n\r\n"), raw.find("\n\n")) {
+        (Some(a), Some(b)) if a <= b => (&raw[..a], &raw[a + 4..]),
+        (Some(_), Some(b)) => (&raw[..b], &raw[b + 2..]),
+        (Some(a), None) => (&raw[..a], &raw[a + 4..]),
+        (None, Some(b)) => (&raw[..b], &raw[b + 2..]),
+        (None, None) => (raw.as_str(), ""),
+    };
     let body_bytes: Vec<u8> = if text_body.is_some() { rbody.as_bytes().to_vec() } else { body.clone() };
     let fix_length = sh.fix_length.load(Ordering::SeqCst);
     let mut head_lines = rhead.lines().map(|l| l.trim_end_matches('\r'));
@@ -1435,7 +1549,7 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     let resp_head_lf = resp_head.replace("\r\n", "\n");
     let (first, rest) = resp_head_lf.trim_end().split_once('\n').unwrap_or((resp_head_lf.trim_end(), ""));
     let resp_is_text = !truncated && std::str::from_utf8(&resp_body).is_ok();
-    let (mut rest2, resp_body) = if resp_is_text {
+    let (rest2, resp_body) = if resp_is_text {
         let text = String::from_utf8(resp_body).expect("checked as UTF-8 just above");
         let (h, b, warns) = rewrite::apply_collecting(&rules_now, false, rest, &text);
         for w in &warns {
@@ -1449,24 +1563,32 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
         }
         (h, resp_body)
     };
+    // Sanitize response headers after Match & Replace so rules cannot inject malformed/CRLF headers.
+    let mut kept_resp: Vec<String> = rest2
+        .lines()
+        .filter_map(|l| sanitize_header_line(l.trim_end_matches('\r')))
+        .collect();
     if truncated {
         // the total length isn't known yet: the response ends when the connection does
-        let kept: Vec<String> = rest2.lines().filter(|l| !l.to_ascii_lowercase().starts_with("connection:")).map(String::from).collect();
-        rest2 = kept.join("\n") + "\nConnection: close";
+        kept_resp.retain(|l| !l.to_ascii_lowercase().starts_with("connection:"));
+        kept_resp.push("Connection: close".into());
     } else if keep_alive {
         // frame the body ourselves so the connection can be reused
-        let has = |name: &str| rest2.lines().any(|l| l.split(':').next().is_some_and(|k| k.trim().eq_ignore_ascii_case(name)));
-        let chunked = rest2.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+        let has_cl = kept_resp.iter().any(|l| l.split(':').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("content-length")));
+        let chunked = kept_resp.iter().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
         let code: u16 = status.split_whitespace().next().and_then(|c| c.parse().ok()).unwrap_or(0);
         let bodyless = method.eq_ignore_ascii_case("HEAD") || code / 100 == 1 || code == 204 || code == 304;
-        let mut kept: Vec<String> = rest2.lines().filter(|l| !l.to_ascii_lowercase().starts_with("connection:")).map(String::from).collect();
-        if !has("content-length") && !chunked && !bodyless {
-            kept.push(format!("Content-Length: {}", resp_body.len()));
+        kept_resp.retain(|l| !l.to_ascii_lowercase().starts_with("connection:"));
+        if !has_cl && !chunked && !bodyless {
+            kept_resp.push(format!("Content-Length: {}", resp_body.len()));
         }
-        kept.push("Connection: keep-alive".into());
-        rest2 = kept.join("\n");
+        kept_resp.push("Connection: keep-alive".into());
     }
-    let final_head = format!("{first}\r\n{}\r\n\r\n", rest2.lines().collect::<Vec<_>>().join("\r\n")).replace("\r\n\r\n\r\n", "\r\n\r\n");
+    let final_head = if kept_resp.is_empty() {
+        format!("{}\r\n\r\n", strip_controls(first))
+    } else {
+        format!("{}\r\n{}\r\n\r\n", strip_controls(first), kept_resp.join("\r\n"))
+    };
     let client = io.get_mut();
     let written = client.write_all(&crate::codec::encode_header_text(&final_head, resp_latin1)).is_ok()
         && client.write_all(&resp_body).is_ok() && client.flush().is_ok();

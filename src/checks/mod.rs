@@ -38,15 +38,22 @@ impl Intensity {
         }
     }
 
+    /// Parse an intensity name strictly (`None` for unrecognized values).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "passive" | "passiveonly" | "passive only" => Some(Intensity::PassiveOnly),
+            "light" => Some(Intensity::Light),
+            "standard" => Some(Intensity::Standard),
+            "thorough" => Some(Intensity::Thorough),
+            _ => None,
+        }
+    }
+
     /// An intensity by the word a command line or settings file carries, however it is cased.
     /// Anything unfamiliar settles on the balanced default rather than refusing the scan.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_name(name: &str) -> Self {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "passive" | "passiveonly" | "passive only" => Intensity::PassiveOnly,
-            "light" => Intensity::Light,
-            "thorough" => Intensity::Thorough,
-            _ => Intensity::Standard,
-        }
+        Self::parse(name).unwrap_or(Intensity::Standard)
     }
 }
 
@@ -77,18 +84,22 @@ pub fn passive_registry() -> &'static [(&'static str, PassiveCheck)] {
     passive::REGISTRY
 }
 
-/// True when a header line whose name is `name` (any case) is present in the block.
+/// True when a header line whose exact name is `name` (any case) is present in the block.
 pub(crate) fn header_present(headers: &str, name: &str) -> bool {
-    let lname = name.to_ascii_lowercase();
-    headers.lines().any(|l| l.to_ascii_lowercase().trim_start().starts_with(&lname))
+    headers.lines().any(|l| {
+        l.split_once(':')
+            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+    })
 }
 
-/// Every header line whose name is `name` (any case), kept in order.
+/// Every header line whose exact name is `name` (any case), kept in order.
 pub(crate) fn header_lines<'a>(headers: &'a str, name: &str) -> Vec<&'a str> {
-    let lname = name.to_ascii_lowercase();
     headers
         .lines()
-        .filter(|l| l.to_ascii_lowercase().trim_start().starts_with(&lname))
+        .filter(|l| {
+            l.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        })
         .collect()
 }
 

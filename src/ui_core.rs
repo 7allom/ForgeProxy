@@ -45,6 +45,10 @@ pub fn rail_mode(app: &App, ctx: &egui::Context) -> RailMode {
 }
 
 pub fn frame(app: &mut App, ctx: &egui::Context) {
+    let eff_theme = app.eff().theme;
+    if ctx.style().visuals.dark_mode != eff_theme.is_dark() {
+        theme::apply_theme(ctx, eff_theme);
+    }
     let p = app.p();
     crate::editor::set_font_size(ctx, app.settings.editor_font_size);
     crate::editor::set_default_view_mode(ctx, app.settings.default_message_view);
@@ -517,18 +521,40 @@ fn event_log(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
 }
 
-/// "Memory: <this process> of <total RAM>", read from /proc on Linux.
+/// "Memory: <this process> of <total RAM>", read from /proc on Linux and throttled so
+/// idle frames do not re-read procfs 60 times a second.
 fn memory_text() -> String {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static TOTAL_KB: OnceLock<Option<f64>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(Instant, String)>> = OnceLock::new();
+
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((Instant::now() - Duration::from_secs(10), String::new()))
+    });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.1.is_empty() && guard.0.elapsed() < Duration::from_secs(2) {
+        return guard.1.clone();
+    }
+    let total_kb = *TOTAL_KB.get_or_init(|| {
+        std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+        })
+    });
     let rss_kb = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-        s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+        s.lines()
+            .find(|l| l.starts_with("VmRSS:"))
+            .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
     });
-    let total_kb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
-        s.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
-    });
-    match (rss_kb, total_kb) {
+    let text = match (rss_kb, total_kb) {
         (Some(r), Some(t)) => format!("Memory: {:.1}MB of {:.2}GB", r / 1024.0, t / 1024.0 / 1024.0),
         _ => "Memory: -".into(),
-    }
+    };
+    *guard = (Instant::now(), text.clone());
+    text
 }
 
 /// "Save Project Before Exiting?": shown when the window is closed on a temporary project
@@ -833,13 +859,20 @@ fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
         return;
     }
     let result = match d {
-        ProjectDialog::New | ProjectDialog::SaveAs => {
-            if d == ProjectDialog::New {
-                // an empty project, keeping the name it was given
-                let name = std::mem::take(&mut app.project_name);
-                crate::project::reset(app);
-                app.project_name = name;
-            }
+        ProjectDialog::New => {
+            // Write the fresh empty project BEFORE resetting the active one, so a failed save
+            // (bad path, permission error, disk full) never wipes the user's current work.
+            let name = app.project_name.clone();
+            let fresh = crate::project::ProjectFile::fresh(&name);
+            crate::project::write(&fresh, &path)
+                .map(|()| {
+                    crate::project::reset(app);
+                    app.project_name = name;
+                    format!("Saved to {path}")
+                })
+                .map_err(|e| format!("Couldn't save: {e}"))
+        }
+        ProjectDialog::SaveAs => {
             crate::project::save(app, &path).map(|()| format!("Saved to {path}")).map_err(|e| format!("Couldn't save: {e}"))
         }
         ProjectDialog::Open => crate::project::read(&path).map(|f| {

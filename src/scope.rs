@@ -123,12 +123,14 @@ pub struct TargetScope {
 }
 
 /// A URL (or bare host) split for matching. `port` is the explicit or scheme-default port,
-/// None when neither is known (a bare host).
+/// None when neither is known (a bare host). `explicit_port` distinguishes a port actually
+/// written in the rule from one inferred from its scheme.
 #[derive(Debug, PartialEq)]
 struct Target {
     scheme: Option<String>,
     host: String,
     port: Option<u16>,
+    explicit_port: Option<u16>,
     path: String,
 }
 
@@ -136,30 +138,99 @@ fn default_port(scheme: &str) -> Option<u16> {
     match scheme { "http" => Some(80), "https" => Some(443), _ => None }
 }
 
+/// Normalize dot-segments and collapsed slashes in the path part (preserving query string) so
+/// `/./admin`, `//admin`, or `/x/../admin` cannot bypass path scope rules.
+fn normalize_path(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let (p, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let trailing_slash = p.ends_with('/') && p.len() > 1;
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    let mut out = if p.starts_with('/') {
+        let mut s = format!("/{}", segs.join("/"));
+        if trailing_slash && !s.ends_with('/') {
+            s.push('/');
+        }
+        s
+    } else {
+        segs.join("/")
+    };
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
 /// Parse "scheme://host:port/path", "host:port/path" or "host".
 fn parse(s: &str) -> Target {
     let s = s.trim();
     let (scheme, rest) = match s.find("://") {
-        Some(i) => (Some(s[..i].to_ascii_lowercase()), &s[i + 3..]),
-        None => (None, s),
+        Some(i)
+            if i > 0
+                && s[..i]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            (Some(s[..i].to_ascii_lowercase()), &s[i + 3..])
+        }
+        _ => (None, s),
     };
-    let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let cut = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(cut);
     let authority = authority.rsplit('@').next().unwrap_or(authority); // drop user:pass@
     // [v6]:port, host:port, host
-    let (host, port) = if let Some(end) = authority.strip_prefix('[').and_then(|a| a.find(']')) {
-        let host = &authority[1..=end];
-        let port = authority[end + 2..].strip_prefix(':').and_then(|p| p.parse().ok());
-        (host.to_string(), port)
+    let (host, explicit_port) = if let Some(rest_v6) = authority.strip_prefix('[') {
+        if let Some(end) = rest_v6.find(']') {
+            let host = &rest_v6[..end];
+            let port = rest_v6[end + 1..].strip_prefix(':').and_then(|p| p.parse().ok());
+            (host.to_string(), port)
+        } else {
+            (authority.to_string(), None)
+        }
     } else {
         match authority.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h.to_string(), p.parse().ok()),
+            Some((h, p)) if !h.contains(':') && !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+                match p.parse::<u16>() {
+                    Ok(n) => (h.to_string(), Some(n)),
+                    Err(_) => (authority.to_string(), None),
+                }
+            }
             _ => (authority.to_string(), None),
         }
     };
-    let port = port.or_else(|| scheme.as_deref().and_then(default_port));
-    let path = path.split('#').next().unwrap_or("").to_string();
-    Target { scheme, host: host.trim_end_matches('.').to_ascii_lowercase(), port, path }
+    let port = explicit_port.or_else(|| scheme.as_deref().and_then(default_port));
+    let raw_path = path.split('#').next().unwrap_or("");
+    let path = normalize_path(&raw_path.replace('\\', "/"));
+    Target { scheme, host: host.trim_end_matches('.').to_ascii_lowercase(), port, explicit_port, path }
+}
+
+/// Path prefix match respecting segment boundaries: `/app` matches `/app`, `/app/x`, and
+/// `/app?x=1`, but not `/app-admin`.
+fn path_prefix_matches(target_path: &str, rule_path: &str) -> bool {
+    if rule_path.is_empty() || rule_path == "/" {
+        return true;
+    }
+    if rule_path.ends_with('/') {
+        return target_path.starts_with(rule_path);
+    }
+    target_path == rule_path
+        || target_path
+            .strip_prefix(rule_path)
+            .is_some_and(|rest| rest.starts_with(['/', '?']))
 }
 
 impl ScopeRule {
@@ -182,7 +253,9 @@ impl ScopeRule {
             None => (rule.host.as_str(), self.subdomains),
         };
         let host_ok = t.host == domain || (wildcard && t.host.ends_with(&format!(".{domain}")));
-        // a scheme or port in the rule must match; a bare-host rule matches any
+        // a scheme or explicit port in the rule must match; a bare-host target (no scheme/port)
+        // still matches a scheme-default rule so exclusions like `https://admin.example.com`
+        // cover bare-host checks for `admin.example.com`.
         let scheme_ok = match (&rule.scheme, &t.scheme) {
             (Some(r), Some(u)) => r == u,
             (Some(_), None) => true, // bare-host target: scheme unknown
@@ -190,10 +263,10 @@ impl ScopeRule {
         };
         let port_ok = match (rule.port, t.port) {
             (Some(r), Some(u)) => r == u,
-            (Some(_), None) => false, // the rule names a port the target doesn't have
+            (Some(_), None) => rule.explicit_port.is_none(),
             (None, _) => true,
         };
-        let path_ok = rule.path.is_empty() || rule.path == "/" || t.path.starts_with(&rule.path);
+        let path_ok = path_prefix_matches(&t.path, &rule.path);
         host_ok && scheme_ok && port_ok && path_ok
     }
 
@@ -235,18 +308,20 @@ impl TargetScope {
     /// identical exclusion. The rule is filled in for both ways of matching, so the same
     /// right-click action does what it says whichever mode the scope is in.
     pub fn add(&mut self, prefix: &str) {
-        self.exclude.retain(|r| r.prefix.trim() != prefix);
-        if !self.include.iter().any(|r| r.prefix.trim() == prefix) {
-            self.include.push(rule_for(prefix));
+        let trimmed = prefix.trim();
+        self.exclude.retain(|r| r.prefix.trim() != trimmed);
+        if !self.include.iter().any(|r| r.prefix.trim() == trimmed) {
+            self.include.push(rule_for(trimmed));
         }
     }
 
     /// "Remove from scope": drop identical include rules; if `url` is still in scope after
     /// that (a broader rule, or no include rules at all), exclude `prefix`.
     pub fn remove(&mut self, prefix: &str, url: &str) {
-        self.include.retain(|r| r.prefix.trim() != prefix);
-        if self.is_in_scope(url) && !self.exclude.iter().any(|r| r.prefix.trim() == prefix) {
-            self.exclude.push(rule_for(prefix));
+        let trimmed = prefix.trim();
+        self.include.retain(|r| r.prefix.trim() != trimmed);
+        if self.is_in_scope(url) && !self.exclude.iter().any(|r| r.prefix.trim() == trimmed) {
+            self.exclude.push(rule_for(trimmed));
         }
     }
 }
@@ -269,12 +344,13 @@ fn rule_for(prefix: &str) -> ScopeRule {
     };
     let file = match t.path.as_str() {
         "" | "/" => String::new(),
-        path => format!("^{}", regex::escape(path)),
+        path if path.ends_with('/') => format!("^{}", regex::escape(path)),
+        path => format!(r"^{}(?:$|/|\?)", regex::escape(path)),
     };
     ScopeRule {
         protocol,
         host,
-        port: t.port.map(|p| format!("^{p}$")).unwrap_or_default(),
+        port: t.explicit_port.map(|p| format!("^{p}$")).unwrap_or_default(),
         file,
         ..ScopeRule::new(prefix)
     }

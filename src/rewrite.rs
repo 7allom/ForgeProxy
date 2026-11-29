@@ -44,6 +44,14 @@ pub const DEFAULT_TRANSFORM_TIMEOUT_MS: u64 = 1000;
 /// this is stopped and its output discarded, so a runaway filter cannot exhaust memory.
 pub const MAX_TRANSFORM_OUTPUT: usize = 4 * 1024 * 1024;
 
+/// Upper bound for a transform timeout (60 s) so a hand-edited project file cannot
+/// disable timeout protection with `u64::MAX`.
+const MAX_TRANSFORM_TIMEOUT_MS: u64 = 60_000;
+
+/// Grace period for pipe-draining threads after a child is killed (prevents indefinite hangs
+/// if a grandchild inherited stdout/stdin).
+const TRANSFORM_PIPE_GRACE: Duration = Duration::from_millis(250);
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RuleType {
     RequestFirstLine,
@@ -201,10 +209,9 @@ impl Rule {
         }
     }
 
-    /// The transform timeout as a [`Duration`], never zero so a rule cannot ask for a command
-    /// that is killed before it can start.
+    /// The transform timeout as a [`Duration`], clamped to 1 ms..=60 s.
     fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms.max(1))
+        Duration::from_millis(self.timeout_ms.clamp(1, MAX_TRANSFORM_TIMEOUT_MS))
     }
 
     /// Does this rule's match gate let its command run against `slice`? An empty match always
@@ -241,20 +248,22 @@ fn run_transform(t: &Transform, timeout: Duration, input: &[u8]) -> Result<Vec<u
 
     let mut stdin = child.stdin.take().ok_or_else(|| "the command took no input".to_string())?;
     let input_owned = input.to_vec();
-    // dropping `stdin` at the end of the closure sends EOF; a broken pipe (the child read none
-    // of it) is not an error here
-    let writer = std::thread::spawn(move || {
+    let (write_tx, write_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
         use std::io::Write;
         let _ = stdin.write_all(&input_owned);
+        drop(stdin);
+        let _ = write_tx.send(());
     });
 
     let mut stdout = child.stdout.take().ok_or_else(|| "the command gave no output".to_string())?;
-    let reader = std::thread::spawn(move || {
+    let (read_tx, read_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
         use std::io::Read;
         let mut buf = Vec::new();
         // one byte past the cap, so going over it can be told apart from landing exactly on it
         let _ = stdout.by_ref().take((MAX_TRANSFORM_OUTPUT as u64) + 1).read_to_end(&mut buf);
-        buf
+        let _ = read_tx.send(buf);
     });
 
     let start = Instant::now();
@@ -270,22 +279,24 @@ fn run_transform(t: &Transform, timeout: Duration, input: &[u8]) -> Result<Vec<u
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = writer.join();
-                let _ = reader.join();
+                let _ = write_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
+                let _ = read_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
                 return Err(format!("{program:?} could not be waited on: {e}"));
             }
         }
     };
     let Some(status) = status else {
-        // over its time: stop it, let the pipe close, and abandon whatever it produced
+        // over its time: stop it and wait briefly for pipes without blocking forever on grandchildren
         let _ = child.kill();
         let _ = child.wait();
-        let _ = writer.join();
-        let _ = reader.join();
+        let _ = write_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
+        let _ = read_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
         return Err(format!("{program:?} ran longer than {} ms and was stopped", timeout.as_millis()));
     };
-    let _ = writer.join();
-    let out = reader.join().map_err(|_| "the command output could not be read".to_string())?;
+    let _ = write_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
+    let out = read_rx
+        .recv_timeout(timeout.max(TRANSFORM_PIPE_GRACE))
+        .map_err(|_| "the command output did not close in time".to_string())?;
     if out.len() > MAX_TRANSFORM_OUTPUT {
         return Err(format!("{program:?} wrote more than {} MiB", MAX_TRANSFORM_OUTPUT >> 20));
     }
@@ -322,13 +333,20 @@ fn apply_command(rule: &Rule, slice: &str, warnings: &mut Vec<String>) -> String
 
 fn apply_headers(rule: &Rule, headers: &str, warnings: &mut Vec<String>) -> String {
     if rule.action == RuleAction::TransformCommand {
-        return apply_command(rule, headers, warnings);
+        let out = apply_command(rule, headers, warnings);
+        // Strip empty lines so a header command cannot smuggle a header/body separator.
+        return out
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     if rule.match_text.is_empty() {
         if rule.replace_text.is_empty() {
             return headers.to_string();
         }
-        let mut h = headers.trim_end_matches('\n').to_string();
+        let mut h = headers.trim_end_matches(['\r', '\n']).to_string();
         if !h.is_empty() {
             h.push('\n');
         }
@@ -384,15 +402,28 @@ fn reconcile_content_length(headers: &str, body_len: usize) -> String {
     for line in headers.lines() {
         let key = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
         if key == "content-length" {
-            had_length = true;
-            out.push(format!("Content-Length: {body_len}"));
-        } else if key == "transfer-encoding" && line.to_ascii_lowercase().contains("chunked") {
-            stripped_chunked = true;
+            if !had_length {
+                had_length = true;
+                out.push(format!("Content-Length: {body_len}"));
+            }
+        } else if key == "transfer-encoding" {
+            let val = line.split_once(':').map(|(_, v)| v).unwrap_or("");
+            let rest: Vec<&str> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("chunked"))
+                .collect();
+            if rest.len() < val.split(',').filter(|t| !t.trim().is_empty()).count() {
+                stripped_chunked = true;
+            }
+            if !rest.is_empty() {
+                out.push(format!("Transfer-Encoding: {}", rest.join(", ")));
+            }
         } else {
             out.push(line.to_string());
         }
     }
-    if stripped_chunked && !had_length {
+    if !had_length && (stripped_chunked || (!out.is_empty() && body_len > 0)) {
         out.push(format!("Content-Length: {body_len}"));
     }
     out.join("\n")
@@ -439,7 +470,7 @@ pub fn apply_first_line(rules: &[Rule], line: &str) -> String {
     for r in rules.iter().filter(|r| r.enabled && r.kind.is_first_line() && r.action == RuleAction::Replace) {
         out = apply_body(r, &out, &mut sink);
     }
-    out
+    out.replace(['\r', '\n'], "")
 }
 
 /// `raw` with its first line rewritten by the enabled "Request first line" rules; the headers

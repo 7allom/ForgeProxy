@@ -24,8 +24,8 @@ pub fn proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// Open the proxy browser (used by every "Open browser" button and the globe icon).
 pub fn open_browser(app: &mut App) {
-    if !app.proxy.running.load(Ordering::SeqCst) {
-        start_listener(app);
+    if !app.proxy.running.load(Ordering::SeqCst) && !start_listener(app) {
+        return;
     }
     let port: u16 = app.proxy_port.trim().parse().unwrap_or(rules::PROXY_PORT);
     // with HTTPS interception on, let a Chromium-family browser trust the root CA by its key
@@ -71,16 +71,23 @@ fn launch_warning(decrypting: bool, have_pin: bool) -> Option<&'static str> {
     }
 }
 
-pub fn start_listener(app: &mut App) {
-    let addr = format!("{}:{}", app.proxy_host.trim(), app.proxy_port.trim());
+pub fn start_listener(app: &mut App) -> bool {
+    let host = app.proxy_host.trim();
+    let port_str = app.proxy_port.trim();
+    let addr = match port_str.parse::<u16>() {
+        Ok(port) => crate::upstream::authority(host, port),
+        Err(_) => format!("{host}:{port_str}"),
+    };
     if let Err(e) = proxy::start(app.proxy.clone(), addr) {
         proxy::log_error(&app.proxy.events, e.clone());
         app.proxy_msg = e;
+        false
     } else {
         app.proxy_msg.clear();
         if !proxy::is_loopback_interface(&app.proxy_host) {
             proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&app.proxy_host));
         }
+        true
     }
 }
 
@@ -128,7 +135,10 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(6.0);
         ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
             .on_hover_text("Hold only requests inside Target > Scope; others forward immediately");
-        if app.intercept_only_in_scope && !app.target_scope.include.iter().any(|r| r.enabled && !r.prefix.trim().is_empty()) {
+        let has_include = app.target_scope.include.iter().any(|r| {
+            r.enabled && (!r.prefix.trim().is_empty() || (app.target_scope.advanced && r.has_parts()))
+        });
+        if app.intercept_only_in_scope && !has_include {
             theme::status_badge(ui, p, "Scope empty", p.warning)
                 .on_hover_text("No include rules in Target > Scope; all traffic counts as in scope");
         }
@@ -198,6 +208,7 @@ pub fn forward(app: &mut App) {
         let _ = h.reply.send(Decision::Forward(text));
     }
     app.held_loaded = None;
+    app.held_edit.clear();
 }
 
 pub fn drop_held(app: &mut App) {
@@ -207,6 +218,7 @@ pub fn drop_held(app: &mut App) {
         let _ = h.reply.send(Decision::Drop);
     }
     app.held_loaded = None;
+    app.held_edit.clear();
 }
 
 /// Proxy > WebSockets: the frames captured on upgraded connections, and the payload of the
@@ -490,11 +502,20 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
             egui::ScrollArea::vertical().id_salt(("mr_rows", id)).auto_shrink([false, true]).show(ui, |ui| {
                 for i in 0..app.mr_rules.len() {
                     let r = &app.mr_rules[i];
+                    let replace_col = if r.action == RuleAction::TransformCommand {
+                        if r.program.trim().is_empty() {
+                            "[cmd] (unset)".to_string()
+                        } else {
+                            format!("[cmd] {}", r.program.trim())
+                        }
+                    } else {
+                        r.replace_text.clone()
+                    };
                     let cells = [
                         (if r.enabled { "Yes" } else { "" }.to_string(), w[0], None),
                         (r.kind.label().to_string(), w[1], None),
                         (r.match_text.clone(), w[2], None),
-                        (r.replace_text.clone(), w[3], None),
+                        (replace_col, w[3], None),
                         (if r.regex { "Regex" } else { "Literal" }.to_string(), w[4], None),
                         // "Aa" for a rule that matches the text exactly as typed
                         (if r.case_sensitive { "Aa" } else { "" }.to_string(), w[5], None),
@@ -571,7 +592,7 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                     .on_hover_text("Leave blank to remove matching header lines");
                 ui.end_row();
             }
-            theme::grid_label(ui, p, "Regex match:"); ui.add_enabled(!command, egui::Checkbox::new(&mut r.regex, "")); ui.end_row();
+            theme::grid_label(ui, p, "Regex match:"); ui.checkbox(&mut r.regex, ""); ui.end_row();
             theme::grid_label(ui, p, "Case sensitive:");
             ui.checkbox(&mut r.case_sensitive, "")
                 .on_hover_text("Off ignores case (e.g. user-agent matches User-Agent)");
@@ -1106,7 +1127,7 @@ mod tests {
         // a connection opens
         let (tx, rx) = std::sync::mpsc::channel();
         app.proxy.ws_live.lock().unwrap().push(crate::websocket::LiveLink {
-            entry_id: 1, host: "shop.test".into(), path: "/socket".into(), opened: 1000, send: tx,
+            link_id: crate::websocket::next_link_id(), entry_id: 1, host: "shop.test".into(), path: "/socket".into(), opened: 1000, send: tx,
         });
         app.ws_compose = "{\"type\":\"ping\"}".into();
         click(&ctx, &mut app, "Send");
@@ -1126,7 +1147,7 @@ mod tests {
         let (ctx, mut app) = ws_app();
         let (tx, rx) = std::sync::mpsc::channel();
         app.proxy.ws_live.lock().unwrap().push(crate::websocket::LiveLink {
-            entry_id: 1, host: "shop.test".into(), path: "/socket".into(), opened: 1000, send: tx,
+            link_id: crate::websocket::next_link_id(), entry_id: 1, host: "shop.test".into(), path: "/socket".into(), opened: 1000, send: tx,
         });
         app.ws_compose_binary = true;
         app.ws_compose = "hello".into();

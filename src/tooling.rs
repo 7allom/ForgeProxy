@@ -178,12 +178,13 @@ impl PipelineStep {
     /// place is the fallback for a step that names nothing (a plan saved before names were
     /// kept) and for one whose program has since been renamed, which is better than a step
     /// that suddenly runs nothing at all.
+    /// Resolve this step's program: by name when `tool_name` is set (never silently falling back
+    /// to an unrelated tool at `tool_index` if the named program was deleted or not registered),
+    /// and by `tool_index` only for legacy steps saved before names existed.
     pub fn resolve<'a>(&self, tools: &'a [ExternalTool]) -> Option<&'a ExternalTool> {
         let wanted = self.tool_name.trim();
         if !wanted.is_empty() {
-            if let Some(found) = tools.iter().find(|t| t.name.trim() == wanted) {
-                return Some(found);
-            }
+            return tools.iter().find(|t| t.name.trim() == wanted);
         }
         tools.get(self.tool_index)
     }
@@ -246,7 +247,7 @@ pub fn bind_steps(tools: &[ExternalTool], plans: &mut [AutomationPlan]) {
 /// does not quietly leave the pipelines that use it pointing at nothing.
 pub fn rename_in_steps(plans: &mut [AutomationPlan], from: &str, to: &str) {
     let (from, to) = (from.trim(), to.trim());
-    if from.is_empty() || from == to {
+    if from.is_empty() || to.is_empty() || from == to {
         return;
     }
     for plan in plans {
@@ -327,30 +328,44 @@ pub fn tokenize(template: &str) -> Vec<String> {
     out
 }
 
-/// Replace every `{var:KEY}` in one argument with the value given for `KEY`, or with nothing
-/// when none was given.
-///
-/// Scanned once from the left, so a value that itself looks like a placeholder is left as the
-/// text it is rather than being filled in again. Like every other substitution here this
-/// happens inside one argument and cannot split it, so a value carrying spaces, quotes or
-/// shell metacharacters reaches the program as the single argument it was written as.
-fn fill_vars(arg: &str, vars: &std::collections::BTreeMap<String, String>) -> String {
-    const OPEN: &str = "{var:";
-    if !arg.contains(OPEN) {
+/// Fill all placeholders in a single left-to-right pass so substituted values (such as a URL or
+/// `{var:KEY}` containing `{req_file}` or `{path}`) are never re-expanded by later passes.
+fn fill_one(arg: &str, ctx: &ToolContext, req_file: Option<&str>, res_file: Option<&str>) -> String {
+    if !arg.contains('{') {
         return arg.to_string();
     }
+    let static_tokens = [
+        ("{url}", ctx.url.as_str()),
+        ("{scheme}", ctx.scheme.as_str()),
+        ("{host}", ctx.host.as_str()),
+        ("{port}", ctx.port.as_str()),
+        ("{method}", ctx.method.as_str()),
+        ("{path}", ctx.path.as_str()),
+        ("{req_file}", req_file.unwrap_or("")),
+        ("{res_file}", res_file.unwrap_or("")),
+        ("{prev_out_file}", ctx.prev_out_file.as_str()),
+    ];
     let mut out = String::with_capacity(arg.len());
     let mut rest = arg;
-    while let Some(at) = rest.find(OPEN) {
+    while let Some(at) = rest.find('{') {
         out.push_str(&rest[..at]);
-        let after = &rest[at + OPEN.len()..];
-        let Some(end) = after.find('}') else {
-            // an opening with no closing brace is not a placeholder; it is text
-            out.push_str(&rest[at..]);
+        rest = &rest[at..];
+        if let Some(after_var) = rest.strip_prefix("{var:") {
+            if let Some(end) = after_var.find('}') {
+                out.push_str(ctx.vars.get(after_var[..end].trim()).map(String::as_str).unwrap_or(""));
+                rest = &after_var[end + 1..];
+                continue;
+            }
+            out.push_str(rest);
             return out;
-        };
-        out.push_str(vars.get(after[..end].trim()).map(String::as_str).unwrap_or(""));
-        rest = &after[end + 1..];
+        }
+        if let Some((tok, val)) = static_tokens.iter().find(|(t, _)| rest.starts_with(*t)) {
+            out.push_str(val);
+            rest = &rest[tok.len()..];
+            continue;
+        }
+        out.push('{');
+        rest = &rest[1..];
     }
     out.push_str(rest);
     out
@@ -361,27 +376,7 @@ fn fill_vars(arg: &str, vars: &std::collections::BTreeMap<String, String>) -> St
 /// Substitution is per argument, never across them: whatever a placeholder stands for becomes
 /// part of one argument however many spaces or metacharacters it contains.
 pub fn fill(args: &[String], ctx: &ToolContext, req_file: Option<&str>, res_file: Option<&str>) -> Vec<String> {
-    args.iter()
-        .map(|arg| {
-            let mut out = fill_vars(arg, &ctx.vars);
-            for (token, value) in [
-                ("{url}", ctx.url.as_str()),
-                ("{scheme}", ctx.scheme.as_str()),
-                ("{host}", ctx.host.as_str()),
-                ("{port}", ctx.port.as_str()),
-                ("{method}", ctx.method.as_str()),
-                ("{path}", ctx.path.as_str()),
-                ("{req_file}", req_file.unwrap_or("")),
-                ("{res_file}", res_file.unwrap_or("")),
-                ("{prev_out_file}", ctx.prev_out_file.as_str()),
-            ] {
-                if out.contains(token) {
-                    out = out.replace(token, value);
-                }
-            }
-            out
-        })
-        .collect()
+    args.iter().map(|arg| fill_one(arg, ctx, req_file, res_file)).collect()
 }
 
 /// Does this template ask for the request or the response as a file?
@@ -389,15 +384,9 @@ pub fn wants_files(args: &str) -> (bool, bool) {
     (args.contains("{req_file}"), args.contains("{res_file}"))
 }
 
-/// The head and body of a raw message, split at the blank line between them.
+/// The head and body of a raw message, split at the earliest blank line between them.
 fn split_message(raw: &str) -> (&str, &str) {
-    match raw.find("\r\n\r\n") {
-        Some(i) => (&raw[..i], &raw[i + 4..]),
-        None => match raw.find("\n\n") {
-            Some(i) => (&raw[..i], &raw[i + 2..]),
-            None => (raw, ""),
-        },
-    }
+    crate::actions::split_head_body(raw)
 }
 
 /// The header lines of a message, as name and value pairs. The first line is the request or
@@ -447,14 +436,14 @@ fn stdin_bytes(tool: &ExternalTool, ctx: &ToolContext) -> Option<Vec<u8>> {
     }
 }
 
-/// A file only its owner can read, somewhere temporary, holding `contents`.
+/// A file only its owner can read, inside ForgeProxy's per-user private data directory rather
+/// than a shared `/tmp` path, holding `contents`.
 fn temp_file(tag: &str, contents: &str) -> std::io::Result<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join("forgeproxy-tools");
+    let dir = crate::paths::data_dir().join("tmp");
     crate::paths::create_private_dir(&dir)?;
-    // the clock tells one run from another, the counter tells apart two files made inside
-    // the same tick -- which two steps of a pipeline, or two threads, really can be
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let path = dir.join(format!("{tag}-{stamp}-{}", unique_tag()));
+    let pid = std::process::id();
+    let path = dir.join(format!("{tag}-{pid}-{stamp}-{}", unique_tag()));
     crate::paths::write_private(&path, contents.as_bytes())?;
     Ok(path)
 }
@@ -814,7 +803,7 @@ impl Drop for StepFiles {
 /// arrives, so the console fills while the program is still working.
 fn drain_pipe(
     mut pipe: impl Read + Send + 'static,
-    kept: Arc<Mutex<String>>,
+    kept: Option<Arc<Mutex<String>>>,
     runs: Option<RunLog>,
     id: u64,
     is_stderr: bool,
@@ -825,26 +814,64 @@ fn drain_pipe(
     std::thread::spawn(move || {
         let _done = done;
         let mut buf = [0u8; 8192];
+        // Carry over incomplete multi-byte UTF-8 sequences across read boundaries.
+        let mut pending: Vec<u8> = Vec::new();
+        let emit = |chunk: &str| {
+            if chunk.is_empty() {
+                return;
+            }
+            if let Some(kept) = &kept {
+                let mut k = kept.lock().unwrap_or_else(|e| e.into_inner());
+                if k.len() < MAX_OUTPUT_READ {
+                    k.push_str(chunk);
+                }
+            }
+            if let Some(runs) = &runs {
+                if is_stderr {
+                    runs.append_stderr(id, chunk);
+                } else {
+                    runs.append_stdout(id, chunk);
+                }
+            }
+        };
         loop {
             match pipe.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => {
+                    if !pending.is_empty() {
+                        emit(&String::from_utf8_lossy(&pending));
+                    }
+                    break;
+                }
                 Ok(n) => {
-                    // a program's output is bytes; whatever is not text is shown as the
-                    // replacement character rather than dropping the run's whole output
-                    let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    {
-                        let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-                        if kept.len() < MAX_OUTPUT_READ {
-                            kept.push_str(&chunk);
+                    pending.extend_from_slice(&buf[..n]);
+                    let mut out = String::new();
+                    let mut consumed = 0usize;
+                    while consumed < pending.len() {
+                        match std::str::from_utf8(&pending[consumed..]) {
+                            Ok(valid) => {
+                                out.push_str(valid);
+                                consumed = pending.len();
+                            }
+                            Err(e) => {
+                                if e.valid_up_to() > 0 {
+                                    out.push_str(
+                                        std::str::from_utf8(&pending[consumed..consumed + e.valid_up_to()])
+                                            .expect("valid_up_to is valid UTF-8"),
+                                    );
+                                    consumed += e.valid_up_to();
+                                }
+                                match e.error_len() {
+                                    Some(bad) => {
+                                        out.push('\u{FFFD}');
+                                        consumed += bad;
+                                    }
+                                    None => break, // incomplete trailing UTF-8 char; wait for next read
+                                }
+                            }
                         }
                     }
-                    if let Some(runs) = &runs {
-                        if is_stderr {
-                            runs.append_stderr(id, &chunk);
-                        } else {
-                            runs.append_stdout(id, &chunk);
-                        }
-                    }
+                    pending.drain(..consumed);
+                    emit(&out);
                 }
             }
         }
@@ -915,11 +942,10 @@ fn execute(
     let out_kept = Arc::new(Mutex::new(String::new()));
     let (reading, read_done) = std::sync::mpsc::channel::<()>();
     if let Some(pipe) = child.stdout.take() {
-        drain_pipe(pipe, out_kept.clone(), runs.cloned(), id, false, reading.clone());
+        drain_pipe(pipe, Some(out_kept.clone()), runs.cloned(), id, false, reading.clone());
     }
     if let Some(pipe) = child.stderr.take() {
-        let discard = Arc::new(Mutex::new(String::new()));
-        drain_pipe(pipe, discard, runs.cloned(), id, true, reading.clone());
+        drain_pipe(pipe, None, runs.cloned(), id, true, reading.clone());
     }
     // the worker's own end of the channel: only the readers' ends are left to close
     drop(reading);
@@ -1010,6 +1036,33 @@ pub fn run_tracked(tool: &ExternalTool, ctx: &ToolContext, runs: &RunLog, events
     id
 }
 
+/// Ensures a tracked run always transitions out of `Running` even if its worker panics,
+/// preventing GUI runs from sticking and headless `stream_until_done` from looping forever.
+struct RunFinishGuard<'a> {
+    runs: &'a RunLog,
+    id: u64,
+    started: std::time::Instant,
+    done: bool,
+}
+
+impl<'a> RunFinishGuard<'a> {
+    fn new(runs: &'a RunLog, id: u64, started: std::time::Instant) -> Self {
+        Self { runs, id, started, done: false }
+    }
+    fn disarm(&mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for RunFinishGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.runs.append_stderr(self.id, "Internal error: runner thread terminated unexpectedly.\n");
+            self.runs.finish(self.id, RunStatus::Failed, None, self.started.elapsed().as_millis());
+        }
+    }
+}
+
 /// The body of [`run_tracked`], on whichever thread calls it. Separated so a test can wait
 /// for it.
 pub fn run_tool_blocking(
@@ -1020,11 +1073,13 @@ pub fn run_tool_blocking(
     events: &crate::proxy::Events,
 ) {
     let started = std::time::Instant::now();
+    let mut guard = RunFinishGuard::new(runs, id, started);
     let cancel = runs.cancel_flag(id);
     let outcome = execute(tool, ctx, Some(runs), id, &cancel);
     if tool.import_findings {
         import_step_findings(&outcome, ctx, runs, id);
     }
+    guard.disarm();
     runs.finish(id, outcome.status, outcome.exit_code, started.elapsed().as_millis());
     report(events, &tool.display_name(), outcome.status, outcome.exit_code);
 }
@@ -1060,6 +1115,7 @@ pub fn run_plan_blocking(
     events: &crate::proxy::Events,
 ) {
     let started = std::time::Instant::now();
+    let mut guard = RunFinishGuard::new(runs, id, started);
     let cancel = runs.cancel_flag(id);
     // removed together when the pipeline ends, so no step's output outlives the run
     let mut handoffs = StepFiles(Vec::new());
@@ -1107,26 +1163,29 @@ pub fn run_plan_blocking(
         }
         runs.note(id, &format!("Step {step_no} {}", outcome.status.label().to_lowercase()));
 
-        // what it wrote becomes the next step's `{prev_out_file}`
-        match temp_file(&format!("step{step_no}"), &outcome.stdout) {
-            Ok(path) => {
-                prev_out = path.to_string_lossy().into_owned();
-                handoffs.0.push(path);
-            }
-            Err(e) => {
-                runs.append_stderr(id, &format!("Step {step_no}: couldn't keep its output for the next step: {e}\n"));
-                prev_out.clear();
-            }
-        }
-
         if outcome.status != RunStatus::Succeeded {
             outcome_status = outcome.status;
             if outcome.status == RunStatus::Cancelled || step.on_failure == StepFailurePolicy::Stop {
                 break;
             }
         }
+
+        // Only write `{prev_out_file}` when another step will actually run after this one.
+        if n + 1 < total {
+            match temp_file(&format!("step{step_no}"), &outcome.stdout) {
+                Ok(path) => {
+                    prev_out = path.to_string_lossy().into_owned();
+                    handoffs.0.push(path);
+                }
+                Err(e) => {
+                    runs.append_stderr(id, &format!("Step {step_no}: couldn't keep its output for the next step: {e}\n"));
+                    prev_out.clear();
+                }
+            }
+        }
     }
     drop(handoffs);
+    guard.disarm();
     runs.finish(id, outcome_status, last_code, started.elapsed().as_millis());
     report(events, &plan.display_name(), outcome_status, last_code);
 }
@@ -1473,7 +1532,7 @@ pub fn write_bundle(bundle: &AutomationBundle, path: &std::path::Path) -> Result
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
     }
-    std::fs::write(path, json).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
+    crate::paths::write_private(path, json.as_bytes()).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
 }
 
 /// What a pipeline run with no window behind it came to.
@@ -1607,7 +1666,7 @@ fn cwe_of(v: &serde_json::Value) -> Option<u32> {
         serde_json::Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
         serde_json::Value::String(s) => {
             let s = s.trim();
-            let digits = if s.len() > 4 && s[..4].eq_ignore_ascii_case("cwe-") { &s[4..] } else { s };
+            let digits = if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cwe-")) { &s[4..] } else { s };
             digits.parse().ok()
         }
         _ => None,

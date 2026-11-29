@@ -114,10 +114,18 @@ pub fn parse_message(raw: &str) -> Parsed {
     } else if !tokens.is_empty() {
         let method = tokens[0].to_string();
         let target = tokens.get(1).copied().unwrap_or("");
-        // absolute-form ("GET http://host/p?q HTTP/1.1", or history's "GET http://host/p?q")
+        // absolute-form ("GET http://host/p?q HTTP/1.1", or history's "GET http://host/p?q");
+        // ignore "://" inside query strings such as "/login?redirect_uri=https://other.test/"
         let path = match target.find("://") {
-            Some(i) => target[i + 3..].find('/').map_or("/", |j| &target[i + 3 + j..]),
-            None => target,
+            Some(i)
+                if !target.starts_with('/')
+                    && !target[..i].contains(['?', '/'])
+                    && !target[..i].is_empty()
+                    && target[..i].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+            {
+                target[i + 3..].find('/').map_or("/", |j| &target[i + 3 + j..])
+            }
+            _ => target,
         };
         let path = path.split('#').next().unwrap_or(path);
         out.attributes.push(("Method".into(), method));
@@ -212,9 +220,14 @@ pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id:
                 let pick = crate::editor::decoder_pick(ui.ctx());
                 let mut rows = Rows { p, id, pick: pick.as_ref() };
                 // parsed every frame, so only the start of a huge message is looked at
-                let req = parse_message(crate::editor::capped(request, crate::editor::DISPLAY_LIMIT));
-                let res = response.filter(|r| !r.trim().is_empty())
-                    .map(|r| parse_message(crate::editor::capped(r, crate::editor::DISPLAY_LIMIT)));
+                let limit = crate::editor::display_limit(ui.ctx());
+                let req_capped = crate::editor::capped(request, limit);
+                let req = parse_message(req_capped);
+                // only response status/headers/Set-Cookie are shown, so skip parsing the response body
+                let res = response.filter(|r| !r.trim().is_empty()).map(|r| {
+                    let (head, _) = crate::actions::split_head_body(crate::editor::capped(r, limit));
+                    parse_message(head)
+                });
                 rows.section(ui, "Request attributes", "Attribute", &req.attributes, true);
                 if !req.query.is_empty() {
                     rows.section(ui, "Query parameters", "Query", &req.query, true);
@@ -222,7 +235,7 @@ pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id:
                 if let Some(body) = &req.body {
                     rows.section(ui, "Body parameters", "Body", body, true);
                 }
-                let graphql = crate::graphql::inspector_rows(crate::editor::capped(request, crate::editor::DISPLAY_LIMIT));
+                let graphql = crate::graphql::inspector_rows(req_capped);
                 if !graphql.is_empty() {
                     rows.section(ui, "GraphQL", "GraphQL", &graphql, true);
                 }

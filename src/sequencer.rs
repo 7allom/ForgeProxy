@@ -10,8 +10,6 @@
 //!   poker, runs and long-run tests run at each bit position across the sample, with the pass
 //!   criteria adjusted to the sample size; long runs only fail when a run is too long.
 
-use regex::Regex;
-
 pub const MAX_LENGTH_DEVIATION: usize = 5;
 pub const MIN_TOKENS: usize = 100;
 pub const MAX_TOKENS: usize = 20_000;
@@ -19,27 +17,30 @@ pub const RECOMMENDED_TOKENS: usize = 5_000;
 /// Default significance level for the summary (scientific experiments use 1%-5%).
 pub const SIGNIFICANCE: f64 = 0.01;
 
-/// Pull a token from a response: a cookie value, a form/JSON field value, or a regex capture.
+/// Pull a token from a response: a cookie value (headers only), a form/JSON field value, or a regex capture.
 pub fn extract(response: &str, location: u8, name: &str) -> Option<String> {
     let name = name.trim();
     match location {
-        0 => response.lines().find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            if !k.trim().eq_ignore_ascii_case("set-cookie") {
-                return None;
-            }
-            let first = v.trim().split(';').next()?;
-            let (n, val) = first.split_once('=')?;
-            (name.is_empty() || n.trim() == name).then(|| val.trim().to_string())
-        }),
+        0 => {
+            let (head, _) = crate::actions::split_head_body(response);
+            head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if !k.trim().eq_ignore_ascii_case("set-cookie") {
+                    return None;
+                }
+                let first = v.trim().split(';').next()?;
+                let (n, val) = first.split_once('=')?;
+                (name.is_empty() || n.trim() == name).then(|| val.trim().to_string())
+            })
+        }
         1 => {
             let pat = format!(r#"(?i)name=["']?{}["']?[^>]*value=["']([^"']+)|"{}"\s*:\s*"([^"]+)""#, regex::escape(name), regex::escape(name));
-            let re = Regex::new(&pat).ok()?;
+            let re = crate::regex_cache::get(&pat)?;
             let c = re.captures(response)?;
             c.get(1).or(c.get(2)).map(|m| m.as_str().to_string())
         }
         _ => {
-            let re = Regex::new(name).ok()?;
+            let re = crate::regex_cache::get(name)?;
             let c = re.captures(response)?;
             c.get(1).or(c.get(0)).map(|m| m.as_str().to_string())
         }
@@ -69,7 +70,7 @@ pub fn extract_token(location: &TokenLocation, response: &str) -> Option<String>
         TokenLocation::Regex(pattern) => extract(response, 2, pattern),
         TokenLocation::Header(name) => {
             let name = name.trim();
-            let head = response.split("\n\n").next().unwrap_or(response);
+            let (head, _) = crate::actions::split_head_body(response);
             head.lines().skip(1).find_map(|l| {
                 let (k, v) = l.split_once(':')?;
                 (!name.is_empty() && k.trim().eq_ignore_ascii_case(name)).then(|| v.trim().to_string())
@@ -294,7 +295,9 @@ pub fn analyze_tokens_with_format(tokens: &[String], format: TokenFormat) -> Opt
             let ones: u64 = per_tok.iter().flatten().map(|b| b.count_ones() as u64).sum();
             let total_bits: u64 = per_tok.iter().map(|v| v.len() as u64 * 8).sum();
             let ratio = if total_bits > 0 { ones as f64 / total_bits as f64 } else { 0.0 };
-            let passed = (0.485..=0.515).contains(&ratio);
+            // Half-width scales as 1/sqrt(total_bits) (approx 99.7% two-sided CI), floored at 0.015.
+            let tol = if total_bits > 0 { (1.5 / (total_bits as f64).sqrt()).max(0.015) } else { 0.015 };
+            let passed = (ratio - 0.5).abs() <= tol;
             (ratio, passed, true)
         }
         None => (0.0, false, false),
@@ -392,12 +395,14 @@ fn decoded_byte_bits(decoded: &[Vec<u8>]) -> Vec<Vec<u8>> {
 }
 
 /// FIPS 140-2 tests on one bit position's sequence (one bit per token), with the 20,000-bit
-/// bounds scaled to the sample size. Returns (monobit, poker, runs, long run) pass flags.
+/// bounds scaled around the expected mean using sqrt(n / 20_000) for standard-deviation width
+/// so smaller samples retain the intended confidence level instead of collapsing to empty integer bands.
 fn fips(seq: &[u8]) -> (bool, bool, bool, bool) {
     let n = seq.len() as f64;
     let scale = n / 20_000.0;
+    let root_scale = scale.sqrt();
     let ones = seq.iter().filter(|&&b| b == 1).count() as f64;
-    let monobit = ones > 9_725.0 * scale && ones < 10_275.0 * scale;
+    let monobit = (ones - 0.5 * n).abs() < 275.0 * root_scale;
     let m = seq.len() / 4;
     let mut f = [0usize; 16];
     for ch in seq.chunks_exact(4) {
@@ -420,8 +425,12 @@ fn fips(seq: &[u8]) -> (bool, bool, bool, bool) {
     let bounds = [(2_315.0, 2_685.0), (1_114.0, 1_386.0), (527.0, 723.0), (240.0, 384.0), (103.0, 209.0), (103.0, 209.0)];
     let runs_ok = (0..2).all(|v| (1..=6).all(|l| {
         let (lo, hi) = bounds[l - 1];
+        let mid = 0.5 * (lo + hi);
+        let half = 0.5 * (hi - lo);
+        let center = mid * scale;
+        let width = half * root_scale;
         let c = runs[v][l] as f64;
-        c >= lo * scale && c <= hi * scale
+        c >= (center - width).max(0.0) && c <= center + width
     }));
     let long_ok = longest < 26;
     (monobit, poker, runs_ok, long_ok)
@@ -443,6 +452,12 @@ pub fn analyse_with_format(raw: &[String], format: TokenFormat) -> String {
     lens.sort();
     let median = lens[lens.len() / 2];
     let kept: Vec<String> = tokens.iter().filter(|t| t.chars().count().abs_diff(median) <= MAX_LENGTH_DEVIATION).cloned().collect();
+    if kept.len() < MIN_TOKENS {
+        return format!(
+            "Only {} tokens remained after filtering length outliers (at least {MIN_TOKENS} are needed to analyse).",
+            kept.len()
+        );
+    }
     let width = kept.iter().map(|t| t.chars().count()).max().unwrap_or(0);
     let padded: Vec<Vec<char>> = kept
         .iter()

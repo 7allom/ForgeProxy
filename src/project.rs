@@ -145,7 +145,14 @@ pub fn write(file: &ProjectFile, path: &str) -> Result<(), String> {
     crate::paths::write_private(std::path::Path::new(path), json.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// Maximum `.forge` project file size we will read into memory (256 MiB).
+const MAX_PROJECT_BYTES: u64 = 256 * 1024 * 1024;
+
 pub fn read(path: &str) -> Result<ProjectFile, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    if meta.len() > MAX_PROJECT_BYTES {
+        return Err(format!("Refusing to read {path}: file exceeds {} MiB limit", MAX_PROJECT_BYTES >> 20));
+    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("Not a project file: {e}"))
 }
@@ -218,6 +225,10 @@ pub fn reset(app: &mut App) {
     app.ws_compose.clear();
     app.ws_compose_msg.clear();
     app.history_sel = None;
+    app.site_map = crate::target::SiteMap::default();
+    app.site_map_cursor = 0;
+    app.target_selected_node = None;
+    app.target_selected_history_id = None;
     app.sitemap_path = None;
     app.target_scope = TargetScope::default();
     app.overrides = Overrides::default();
@@ -248,6 +259,7 @@ pub fn reset(app: &mut App) {
     app.int_payloads.clear();
     app.int_payloads_b.clear();
     app.int_results.clear();
+    app.int_result_sel = None;
     app.interactor_server = default_relay(app);
     app.interactor_token.clear();
     app.interactor_session = None;
@@ -270,18 +282,31 @@ pub fn reset(app: &mut App) {
 /// Apply the whole project (data and settings).
 pub fn apply_all(app: &mut App, f: ProjectFile) {
     apply_settings(app, &f);
+    if f.match_replace.is_empty() {
+        app.mr_rules = crate::rewrite::defaults();
+    }
     app.project_name = f.name;
     // a project saved before operations were kept holds the requests but not the operations;
     // reading them back off the requests here is what stops the column opening blank
-    let history = f.history.into_iter().map(|mut e| {
-        if e.graphql.is_empty() {
-            e.graphql = crate::graphql::operation_label(&e.request);
-        }
-        std::sync::Arc::new(e)
-    });
-    *app.history.lock().unwrap_or_else(|e| e.into_inner()) = history.collect();
-    let max_id = app.history.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.id).max().unwrap_or(0);
+    let history_vec: Vec<std::sync::Arc<crate::http::HttpEntry>> = f
+        .history
+        .into_iter()
+        .map(|mut e| {
+            if e.graphql.is_empty() {
+                e.graphql = crate::graphql::operation_label(&e.request);
+            }
+            std::sync::Arc::new(e)
+        })
+        .collect();
+    let max_id = history_vec.iter().map(|e| e.id).max().unwrap_or(0);
+    *app.history.lock().unwrap_or_else(|e| e.into_inner()) = history_vec;
     *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = max_id;
+    app.history_sel = None;
+    app.site_map = crate::target::SiteMap::default();
+    app.site_map_cursor = 0;
+    app.target_selected_node = None;
+    app.target_selected_history_id = None;
+    app.sitemap_path = None;
     // the messages, and the watermark their numbering carries on from
     let ws_max = f.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
     *app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -289,9 +314,10 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     *app.proxy.ws_next_id.lock().unwrap_or_else(|e| e.into_inner()) = ws_max;
     // a selection carried over would point at whatever message the new project gave that id to
     app.ws_sel = None;
-    if !f.tasks.is_empty() {
-        app.tasks = f.tasks;
-    }
+    app.ws_compose.clear();
+    app.ws_compose_msg.clear();
+    app.tasks = if f.tasks.is_empty() { crate::state::default_tasks() } else { f.tasks };
+    app.task_sel = 0;
     app.findings = f.imported_findings;
     app.finding_sel = 0;
     // the collections first, then the items, then the mending of anything the file was
@@ -321,9 +347,14 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     if !f.intruder_template.is_empty() {
         app.int_target = f.intruder_target;
         app.int_template = f.intruder_template;
+    } else {
+        app.int_target = crate::state::DEFAULT_INT_TARGET.into();
+        app.int_template = crate::state::DEFAULT_INT_TEMPLATE.into();
     }
     app.int_payloads = f.intruder_payloads;
     app.int_payloads_b = f.intruder_payloads_b;
+    app.int_results.clear();
+    app.int_result_sel = None;
     // a project opened on another machine keeps its session: the payloads already out in the
     // world answer to that correlation id and no other
     // a relay the file names is the project's own, cleared or not; only a file that never

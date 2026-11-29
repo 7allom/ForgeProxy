@@ -175,29 +175,30 @@ fn fmt(color: Color32) -> TextFormat {
 pub fn highlight(p: &Palette, text: &str, positions: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     let mut in_body = false;
+    let mut inside = false;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         let bare = line.trim_end_matches(['\n', '\r']);
         let nl = &line[bare.len()..];
         if i == 0 {
-            push_params(&mut job, p, bare, p.ed_first_line, positions);
+            push_params(&mut job, p, bare, p.ed_first_line, positions, &mut inside);
         } else if !in_body && bare.is_empty() {
             in_body = true;
         } else if !in_body {
             match bare.split_once(':') {
                 Some((name, value)) => {
-                    job.append(name, 0.0, fmt(p.ed_header_name));
-                    job.append(":", 0.0, fmt(p.ed_header_name));
+                    push_marked(&mut job, p, name, p.ed_header_name, positions, &mut inside);
+                    push_marked(&mut job, p, ":", p.ed_header_name, positions, &mut inside);
                     let cookie = name.eq_ignore_ascii_case("cookie");
                     if cookie {
-                        push_params(&mut job, p, value, p.ed_header_value, positions);
+                        push_params(&mut job, p, value, p.ed_header_value, positions, &mut inside);
                     } else {
-                        push_marked(&mut job, p, value, p.ed_header_value, positions);
+                        push_marked(&mut job, p, value, p.ed_header_value, positions, &mut inside);
                     }
                 }
-                None => push_marked(&mut job, p, bare, p.ed_text, positions),
+                None => push_marked(&mut job, p, bare, p.ed_text, positions, &mut inside),
             }
         } else {
-            push_params(&mut job, p, bare, p.ed_text, positions);
+            push_params(&mut job, p, bare, p.ed_text, positions, &mut inside);
         }
         if !nl.is_empty() {
             job.append(nl, 0.0, fmt(p.ed_text));
@@ -210,58 +211,60 @@ pub fn highlight(p: &Palette, text: &str, positions: bool) -> LayoutJob {
 }
 
 /// Colour `name=value` pairs (query string, cookie, body); other text in `base`.
-fn push_params(job: &mut LayoutJob, p: &Palette, s: &str, base: Color32, positions: bool) {
+fn push_params(job: &mut LayoutJob, p: &Palette, s: &str, base: Color32, positions: bool, inside: &mut bool) {
     // split into segments at separators; a segment "name=value" gets name/value colours
     let mut seg_text = String::new();
-    let emit = |job: &mut LayoutJob, seg_text: &str| {
+    let emit = |job: &mut LayoutJob, seg_text: &str, inside: &mut bool| {
         match seg_text.split_once('=') {
             Some((n, v)) if !n.is_empty() && !n.contains('/') => {
-                push_marked(job, p, n, p.ed_param_name, positions);
-                push_marked(job, p, "=", base, positions);
-                push_marked(job, p, v, p.ed_param_value, positions);
+                push_marked(job, p, n, p.ed_param_name, positions, inside);
+                push_marked(job, p, "=", base, positions, inside);
+                push_marked(job, p, v, p.ed_param_value, positions, inside);
             }
-            _ => push_marked(job, p, seg_text, base, positions),
+            _ => push_marked(job, p, seg_text, base, positions, inside),
         }
     };
     for ch in s.chars() {
         if matches!(ch, '?' | '&' | ';' | ' ') {
-            emit(job, &seg_text);
+            emit(job, &seg_text, inside);
             seg_text.clear();
-            push_marked(job, p, &ch.to_string(), base, positions);
+            let mut tmp = [0u8; 4];
+            push_marked(job, p, ch.encode_utf8(&mut tmp), base, positions, inside);
         } else {
             seg_text.push(ch);
         }
     }
-    emit(job, &seg_text);
+    emit(job, &seg_text, inside);
 }
 
 /// Append text; §…§ ranges get the lozenge background when `positions` is on.
-fn push_marked(job: &mut LayoutJob, p: &Palette, s: &str, col: Color32, positions: bool) {
-    if !positions || !s.contains('§') {
+fn push_marked(job: &mut LayoutJob, p: &Palette, s: &str, col: Color32, positions: bool, inside: &mut bool) {
+    if !positions {
         job.append(s, 0.0, fmt(col));
         return;
     }
-    let mut inside = job_inside(job);
+    if !s.contains('§') {
+        if !s.is_empty() {
+            job.append(s, 0.0, seg(p, col, *inside));
+        }
+        return;
+    }
     let mut buf = String::new();
     for ch in s.chars() {
         if ch == '§' {
             if !buf.is_empty() {
-                job.append(&buf, 0.0, seg(p, col, inside));
+                job.append(&buf, 0.0, seg(p, col, *inside));
                 buf.clear();
             }
             job.append("§", 0.0, TextFormat { background: p.ed_lozenge, ..fmt(p.accent) });
-            inside = !inside;
+            *inside = !*inside;
         } else {
             buf.push(ch);
         }
     }
     if !buf.is_empty() {
-        job.append(&buf, 0.0, seg(p, col, inside));
+        job.append(&buf, 0.0, seg(p, col, *inside));
     }
-}
-
-fn job_inside(job: &LayoutJob) -> bool {
-    job.text.matches('§').count() % 2 == 1
 }
 
 fn seg(p: &Palette, col: Color32, inside: bool) -> TextFormat {
@@ -411,6 +414,7 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
     let sample = capped(text, cap);
     let has_graphql = ui.ctx().memory_mut(|m| m.caches.cache::<GraphQlCache>().get((sample,))).is_some();
     let mut chosen = view_mode(ui.ctx(), id);
+    let mut picked = false;
     let mode = effective_mode(chosen, has_graphql);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -468,6 +472,7 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
             };
             if resp.on_hover_text(tip).clicked() {
                 chosen = *m;
+                picked = true;
             }
         }
         if text.is_empty() {
@@ -498,10 +503,25 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
             }
         });
     });
-    // the operator's choice is remembered as they made it; what this pane draws is what it can
-    set_view_mode(ui.ctx(), id, chosen);
+    // only pin a per-pane override when the operator actually clicks a mode button, so
+    // changing Settings > Display > Default message view takes effect for untouched panes
+    if picked {
+        set_view_mode(ui.ctx(), id, chosen);
+    }
     effective_mode(chosen, has_graphql)
 }
+
+#[derive(Default)]
+struct HexComputer;
+
+impl egui::cache::ComputerMut<(&[u8],), String> for HexComputer {
+    fn compute(&mut self, (bytes,): (&[u8],)) -> String {
+        crate::viewer::hex_dump(bytes)
+    }
+}
+
+/// Hex dump renderings, cached once per message rather than recomputed every frame.
+type HexCache = egui::cache::FrameCache<String, HexComputer>;
 
 #[derive(Default)]
 struct PrettyComputer;
@@ -606,7 +626,7 @@ pub fn message_view(ui: &mut Ui, p: &Palette, id: &str, text: &str, min_height: 
             let min_height = (min_height - (ui.cursor().top() - note_top)).max(40.0);
             let bytes = text.as_bytes();
             let src = if full { bytes } else { &bytes[..crate::viewer::HEX_LIMIT.min(bytes.len())] };
-            let dump = crate::viewer::hex_dump(src);
+            let dump = ui.ctx().memory_mut(|m| m.caches.cache::<HexCache>().get((src,)));
             let out = show_text(ui, p, &wid, Buffer::View(&dump), Style::Hex, min_height);
             MessageView { out, shown: Some(dump) }
         }

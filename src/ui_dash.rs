@@ -69,7 +69,7 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                             }
                         });
                     }
-                    _ => scan_summary(ui, p, &task),
+                    _ => scan_summary(ui, p, &task, app.settings.scan_depth, app.settings.scan_max_pages),
                 }
             }
         }
@@ -97,7 +97,7 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) {
                 TaskKind::LiveCrawl => {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Capturing").size(theme::FONT_CAPTION).color(sub_col));
-                        toggle_rect = Some(theme::toggle(ui, &mut t.capturing).rect);
+                        toggle_rect = Some(theme::toggle_labeled(ui, &mut t.capturing, "Capturing").rect);
                     });
                 }
                 TaskKind::Scan { .. } => {
@@ -123,11 +123,17 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) {
         );
         ui.painter().rect_filled(bar, 0.0, p.accent);
     }
-    let clicked_card = ui.input(|inp| {
-        inp.pointer.primary_clicked()
-            && inp.pointer.interact_pos().is_some_and(|pos| {
-                card_rect.contains(pos) && !toggle_rect.is_some_and(|r| r.contains(pos))
-            })
+    let click_pos = ui.input(|inp| {
+        if inp.pointer.primary_clicked() {
+            inp.pointer.interact_pos()
+        } else {
+            None
+        }
+    });
+    let clicked_card = click_pos.is_some_and(|pos| {
+        ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            && card_rect.contains(pos)
+            && !toggle_rect.is_some_and(|r| r.contains(pos))
     });
     if clicked_card {
         app.task_sel = i;
@@ -239,14 +245,16 @@ fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std:
         // show the item in Target > Site map: its host/path selected in the tree, its request below
         app.tab = Tab::Target;
         app.target_sub = 0;
-        app.sitemap_path = Some(format!("{}{}", e.host, e.path));
+        let url = actions::entry_url(e);
+        app.target_selected_node = Some(crate::target::node_url_for(&url));
+        app.target_selected_history_id = Some(e.id);
         app.history_sel = Some(e.id);
     }
 }
 
-fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task) {
+fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: usize) {
     let kind = match task.kind { TaskKind::Scan { crawl: true } => "Crawl and audit", _ => "Audit" };
-    let limits = format!("Link depth {}, up to {} locations, {} minutes", rules::CRAWL_MAX_LINK_DEPTH, rules::CRAWL_MAX_UNIQUE_LOCATIONS, rules::CRAWL_MAX_TIME_MIN);
+    let limits = format!("Link depth {depth}, up to {max_pages} locations, {} minutes", rules::CRAWL_MAX_TIME_MIN);
     let state = if task.running { "Running" } else { "Finished" };
     details_card(ui, p, "scan_task_details", &[
         ("Task configuration", vec![("Task type", kind.to_string()), ("Scope", task.url.clone()), ("Configuration", limits)]),
@@ -397,6 +405,8 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
     if app.show_new_scan {
         let mut open = true;
         let mut start = false;
+        let err_id = egui::Id::new("new_scan_error");
+        let err_msg: String = ctx.data(|d| d.get_temp(err_id)).unwrap_or_default();
         let dlg_w = theme::modal_width(ctx, 500.0);
         egui::Window::new(bold("New scan", theme::FONT_TITLE).color(p.strong))
             .id(egui::Id::new("new_scan_dialog"))
@@ -408,7 +418,13 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 ui.radio_value(&mut app.new_scan_crawl, false, "Audit only (no crawl)");
                 ui.add_space(8.0);
                 ui.label(bold("URLs to scan", theme::FONT_UI).color(p.strong));
-                ui.add(egui::TextEdit::multiline(&mut app.new_scan_urls).desired_rows(4).desired_width(f32::INFINITY).hint_text("https://example.com/ — one per line"));
+                if ui.add(egui::TextEdit::multiline(&mut app.new_scan_urls).desired_rows(4).desired_width(f32::INFINITY).hint_text("https://example.com/ — one per line")).changed() {
+                    ui.ctx().data_mut(|d| d.remove::<String>(err_id));
+                }
+                if !err_msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(&err_msg).size(theme::FONT_CAPTION).color(p.error)).wrap());
+                }
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(format!(
                     "{} intensity · depth {} · max {} locations · {} min cap (Settings > Scanner). Only scan authorized targets.",
@@ -417,18 +433,37 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 ui.add_space(10.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::primary_button(ui, p, "OK").clicked() { start = true; }
-                    if theme::plain_button(ui, p, "Cancel", true).clicked() { app.show_new_scan = false; }
+                    if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                        app.show_new_scan = false;
+                        ui.ctx().data_mut(|d| d.remove::<String>(err_id));
+                    }
                 });
             });
         if start {
-            let urls: Vec<String> = app.new_scan_urls.lines().map(|l| l.trim().to_string()).filter(|l| l.starts_with("http://") || l.starts_with("https://")).collect();
-            let crawl = app.new_scan_crawl;
-            for u in urls {
-                actions::start_scan(app, u, crawl);
+            let urls: Vec<String> = app
+                .new_scan_urls
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.starts_with("http://") || lower.starts_with("https://")
+                })
+                .collect();
+            if urls.is_empty() {
+                ctx.data_mut(|d| d.insert_temp(err_id, "Enter at least one http:// or https:// URL.".to_string()));
+            } else {
+                let crawl = app.new_scan_crawl;
+                for u in urls {
+                    actions::start_scan(app, u, crawl);
+                }
+                ctx.data_mut(|d| d.remove::<String>(err_id));
+                app.show_new_scan = false;
             }
-            app.show_new_scan = false;
         }
-        if !open { app.show_new_scan = false; }
+        if !open {
+            app.show_new_scan = false;
+            ctx.data_mut(|d| d.remove::<String>(err_id));
+        }
     }
 }
 

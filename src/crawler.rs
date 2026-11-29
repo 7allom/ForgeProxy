@@ -210,11 +210,17 @@ pub fn parse_forms(base_url: &str, html: &str) -> Vec<Form> {
     let low = html.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut i = 0;
-    while let Some(rel) = low[i..].find("<form") {
+    while i < low.len() {
+        let Some(rel) = low[i..].find("<form") else { break };
         let start = i + rel;
+        let after_name = low.as_bytes().get(start + 5).copied();
+        if !matches!(after_name, None | Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            i = start + 5;
+            continue;
+        }
         let end = low[start..].find("</form>").map(|e| start + e).unwrap_or(html.len());
         let form_html = &html[start..end];
-        i = end + 1;
+        i = if end < html.len() { (end + "</form>".len()).min(html.len()) } else { html.len() };
 
         let open_end = form_html.find('>').unwrap_or(form_html.len());
         let open_tag = &form_html[..open_end];
@@ -386,5 +392,13 @@ mod tests {
         assert!(req.body.contains("csrf=t"), "hidden kept: {}", req.body);
         assert!(req.body.contains("username=alice"), "username placed: {}", req.body);
         assert!(req.body.contains("pass=s3cret"), "password placed: {}", req.body);
+    }
+
+    #[test]
+    fn unclosed_form_and_similar_tag_names_do_not_panic_or_misfire() {
+        let forms = parse_forms("https://a.test/", r#"<format><input name="ignored"></format><form action="/ok"><input name="q">"#);
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0].action, "https://a.test/ok");
+        assert_eq!(forms[0].fields[0].name, "q");
     }
 }

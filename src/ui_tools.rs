@@ -504,8 +504,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.label(bold("Payloads", theme::FONT_TITLE).color(p.strong));
                 ui.add_space(6.0);
                 let two = matches!(app.int_attack, AttackType::Pitchfork | AttackType::ClusterBomb);
-                let count = actions::payload_lines(&app.int_payloads).len();
-                let count_b = actions::payload_lines(&app.int_payloads_b).len();
+                let count = app.int_payloads.lines().filter(|l| !l.trim().is_empty()).count();
+                let count_b = app.int_payloads_b.lines().filter(|l| !l.trim().is_empty()).count();
                 let positions = intruder::count_positions(&app.int_template);
                 let total = intruder::request_count(app.int_attack, positions, count, count_b);
                 egui::Grid::new("int_payload_meta").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
@@ -770,26 +770,28 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             if row.clicked() && id != 0 {
                                 row_click = Some(id);
                             }
-                            row.context_menu(|ui| {
-                                for (label, to) in traffic_context_menu_targets(Tab::Intruder) {
-                                    if to == actions::SendTo::Comparer {
-                                        if ui.button("Send request to Comparer").clicked() {
-                                            attack_pick = Some((id, actions::SendTo::ComparerRequest));
+                            if id != 0 {
+                                row.context_menu(|ui| {
+                                    for (label, to) in traffic_context_menu_targets(Tab::Intruder) {
+                                        if to == actions::SendTo::Comparer {
+                                            if ui.button("Send request to Comparer").clicked() {
+                                                attack_pick = Some((id, actions::SendTo::ComparerRequest));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Send response to Comparer").clicked() {
+                                                attack_pick = Some((id, actions::SendTo::Comparer));
+                                                ui.close_menu();
+                                            }
+                                        } else if ui.button(label).clicked() {
+                                            attack_pick = Some((id, to));
                                             ui.close_menu();
                                         }
-                                        if ui.button("Send response to Comparer").clicked() {
-                                            attack_pick = Some((id, actions::SendTo::Comparer));
-                                            ui.close_menu();
-                                        }
-                                    } else if ui.button(label).clicked() {
-                                        attack_pick = Some((id, to));
-                                        ui.close_menu();
                                     }
-                                }
-                                if let Some(t) = external_tools_menu_pick(ui, &menu_tools) {
-                                    attack_pick = Some((id, actions::SendTo::External(t)));
-                                }
-                            });
+                                    if let Some(t) = external_tools_menu_pick(ui, &menu_tools) {
+                                        attack_pick = Some((id, actions::SendTo::External(t)));
+                                    }
+                                });
+                            }
                         }
                     });
                 });
@@ -1217,7 +1219,7 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
             actions::poll_interactor(app);
         }
         if theme::pill(ui, p, "Auto-poll", app.interactor_auto_poll)
-            .on_hover_text("Poll every 10s while open")
+            .on_hover_text(format!("Poll every {}s while open", app.settings.interactor_poll_secs.max(1)))
             .clicked()
         {
             if app.interactor_auto_poll {
@@ -1546,9 +1548,10 @@ fn interactor_transcript(app: &mut App, ui: &mut Ui, p: &Palette, hit: &crate::i
             (req, resp)
         });
         let name = format!("Interaction {}", hit.payload);
-        attach_view_context_menu(&out_req, &hit.raw_request, app, Tab::Interactor, "", &hit.raw_request, Some(&hit.raw_response), &format!("{name} request"));
+        let hit_url = actions::interactor_interaction_url(hit);
+        attach_view_context_menu(&out_req, &hit.raw_request, app, Tab::Interactor, &hit_url, &hit.raw_request, Some(&hit.raw_response), &format!("{name} request"));
         if let Some(out_resp) = out_resp {
-            attach_view_context_menu(&out_resp, &hit.raw_response, app, Tab::Interactor, "", &hit.raw_request, Some(&hit.raw_response), &format!("{name} response"));
+            attach_view_context_menu(&out_resp, &hit.raw_response, app, Tab::Interactor, &hit_url, &hit.raw_request, Some(&hit.raw_response), &format!("{name} response"));
         }
     });
 }
@@ -1625,7 +1628,7 @@ pub fn parse_hex_input(input: &str) -> Result<Vec<u8>, String> {
     for line in input.lines() {
         let rest = if line.len() >= 10
             && line.as_bytes()[..8].iter().all(|b| b.is_ascii_hexdigit())
-            && &line[8..10] == "  "
+            && line.as_bytes().get(8..10) == Some(b"  ")
         {
             &line[10..]
         } else {
@@ -1658,13 +1661,21 @@ pub fn parse_hex_input(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Re-run existing downstream Decoder stages (`1..N`) from `app.dec_raw[0]` so edits in Box 1 update live.
-pub fn recompute_decoder_pipeline(app: &mut App) {
+/// Re-run existing downstream Decoder stages (`start..N`) so upstream edits update live
+/// and invalid intermediate inputs clear stale downstream output rather than showing old data.
+pub fn recompute_decoder_pipeline_from(app: &mut App, start: usize) {
     let n = app.dec_blocks.len();
     if app.dec_raw.len() < n {
         app.dec_raw.resize(n, Vec::new());
     }
-    for j in 1..n {
+    let mut failed = false;
+    for j in start.max(1)..n {
+        if failed {
+            app.dec_blocks[j].hex = false;
+            app.dec_blocks[j].text.clear();
+            app.dec_raw[j].clear();
+            continue;
+        }
         let prev = app.dec_raw[j - 1].clone();
         let Some(lbl) = app.dec_blocks[j].label.clone() else { continue };
         let computed = if let Some(name) = lbl.strip_prefix("Decoded as ") {
@@ -1694,8 +1705,18 @@ pub fn recompute_decoder_pipeline(app: &mut App) {
             app.dec_blocks[j].hex = std::str::from_utf8(&out).is_err();
             app.dec_blocks[j].text = String::from_utf8_lossy(&out).into_owned();
             app.dec_raw[j] = out;
+        } else {
+            failed = true;
+            app.dec_blocks[j].hex = false;
+            app.dec_blocks[j].text.clear();
+            app.dec_raw[j].clear();
         }
     }
+}
+
+/// Re-run existing downstream Decoder stages (`1..N`) from `app.dec_raw[0]` so edits in Box 1 update live.
+pub fn recompute_decoder_pipeline(app: &mut App) {
+    recompute_decoder_pipeline_from(app, 1);
 }
 
 /// Apply an edit to Box 1's hex input, updating `app.dec_raw[0]` and live downstream stages when valid.
@@ -1822,7 +1843,15 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                         }
                                     }
                                 } else {
-                                    let hex = hex_dump(&data);
+                                    let shown_len = data.len().min(crate::viewer::HEX_LIMIT);
+                                    let mut hex = hex_dump(&data[..shown_len]);
+                                    if data.len() > shown_len {
+                                        hex.push_str(&format!(
+                                            "\n… truncated ({} of {} bytes shown)",
+                                            shown_len,
+                                            data.len()
+                                        ));
+                                    }
                                     let mut hex_view: &str = &hex;
                                     ui.add(
                                         egui::TextEdit::multiline(&mut hex_view)
@@ -1840,12 +1869,14 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                         .font(FontId::monospace(theme::FONT_CODE))
                                         .frame(false),
                                 );
-                                if i == 0 && resp.changed() {
-                                    let bytes = app.dec_blocks[0].text.as_bytes().to_vec();
-                                    app.dec_raw[0] = bytes.clone();
-                                    app.dec_hex_input = format_hex_bytes(&bytes);
-                                    app.dec_hex_error = None;
-                                    recompute_decoder_pipeline(app);
+                                if resp.changed() {
+                                    let bytes = app.dec_blocks[i].text.as_bytes().to_vec();
+                                    app.dec_raw[i] = bytes.clone();
+                                    if i == 0 {
+                                        app.dec_hex_input = format_hex_bytes(&bytes);
+                                        app.dec_hex_error = None;
+                                    }
+                                    recompute_decoder_pipeline_from(app, i + 1);
                                     raw.bytes.resize(app.dec_blocks.len(), None);
                                     for (idx, b) in app.dec_raw.iter().enumerate().take(app.dec_blocks.len()) {
                                         raw.bytes[idx] = Some(b.clone());
@@ -2121,7 +2152,8 @@ fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
                 key(ui, "Issued at (iat)");
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(crate::codec::format_unix_utc(iat)).color(p.text));
-                    let when = if iat <= now { format!("{} ago", crate::codec::duration_words(now - iat)) } else { format!("in {} (future)", crate::codec::duration_words(iat - now)) };
+                    let diff = crate::codec::duration_words_u64(now.abs_diff(iat));
+                    let when = if iat <= now { format!("{diff} ago") } else { format!("in {diff} (future)") };
                     ui.label(RichText::new(when).color(p.disabled));
                 });
                 ui.end_row();
@@ -2131,7 +2163,7 @@ fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(crate::codec::format_unix_utc(nbf)).color(p.text));
                     if nbf > now {
-                        ui.label(RichText::new(format!("Not valid yet (in {})", crate::codec::duration_words(nbf - now))).color(p.error));
+                        ui.label(RichText::new(format!("Not valid yet (in {})", crate::codec::duration_words_u64(nbf.abs_diff(now)))).color(p.error));
                     }
                 });
                 ui.end_row();

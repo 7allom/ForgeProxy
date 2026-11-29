@@ -259,9 +259,10 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         let mark = active.map(|i| targets[i]);
                         let (a, b) = (&w.a, &w.b);
                         debug_assert_eq!(a.len(), b.len(), "the panes show the same number of rows");
+                        let cache_sig = (view.a.id, view.b.id, view.a.length, view.b.length);
                         theme::columns(ui, 2, |cols| {
-                            offsets[0] = word_pane(&mut cols[0], p, "cmp_pane_a", "Item A", a, &st, active, mark, shared);
-                            offsets[1] = word_pane(&mut cols[1], p, "cmp_pane_b", "Item B", b, &st, active, mark, shared);
+                            offsets[0] = word_pane(&mut cols[0], p, "cmp_pane_a", "Item A", a, &st, active, mark, shared, cache_sig);
+                            offsets[1] = word_pane(&mut cols[1], p, "cmp_pane_b", "Item B", b, &st, active, mark, shared, cache_sig);
                         });
                     }
                     Some(Err(msg)) => {
@@ -303,16 +304,39 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
 /// `active` is the difference the view is on, underlined, and `mark` the row it starts on,
 /// called out in the gutter of both panes. Returns the pane's scroll offset.
 #[allow(clippy::too_many_arguments)]
-fn word_pane(ui: &mut Ui, p: &Palette, id: &str, title: &str, rows: &[Row], st: &PaneStyle,
-             active: Option<usize>, mark: Option<usize>, offset: f32) -> f32 {
+fn word_pane(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    title: &str,
+    rows: &[Row],
+    st: &PaneStyle,
+    active: Option<usize>,
+    mark: Option<usize>,
+    offset: f32,
+    cache_sig: (usize, usize, usize, usize),
+) -> f32 {
     // no gap under the title: the pane's box then starts exactly PANE_TITLE_H down, in both
     // panes, which is what the jump arithmetic assumes when it centres a difference
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), PANE_TITLE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.label(bold(title, theme::FONT_UI).color(p.strong));
     });
-    let numbers = gutter_job(rows, st, p, mark);
-    let text = text_job(rows, st, p, active);
+    // Cache both LayoutJobs across idle/scroll frames so large diffs are not rebuilt at 60 FPS.
+    type WordJobKey = ((usize, usize, usize, usize), usize, Option<usize>, Option<usize>, egui::Color32, u32);
+    let cache_id = egui::Id::new(("cmp_word_jobs", id));
+    let key: WordJobKey = (cache_sig, rows.len(), active, mark, p.text, st.font.size.to_bits());
+    let (numbers, text) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(WordJobKey, egui::text::LayoutJob, egui::text::LayoutJob)>(cache_id))
+        .filter(|(k, _, _)| *k == key)
+        .map(|(_, n, t)| (n, t))
+        .unwrap_or_else(|| {
+            let n = gutter_job(rows, st, p, mark);
+            let t = text_job(rows, st, p, active);
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, (key, n.clone(), t.clone())));
+            (n, t)
+        });
     let out = theme::input_frame(p).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).vertical_scroll_offset(offset).show(ui, |ui| {

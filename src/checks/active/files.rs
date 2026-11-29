@@ -32,11 +32,21 @@ const PROBES: &[Probe] = &[
 
 /// Request each well-known path at the target's origin and report the files whose content
 /// matches, skipping anything that merely returns a 200 HTML page (a soft error).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn exposed_files(start: &str, send: &mut Sender) -> Vec<Finding> {
+    exposed_files_scoped(start, &|_| true, send)
+}
+
+/// Same as [`exposed_files`], honoring a caller-supplied scope predicate so root probes
+/// cannot leave a path-scoped engagement.
+pub fn exposed_files_scoped(start: &str, in_scope: &dyn Fn(&str) -> bool, send: &mut Sender) -> Vec<Finding> {
     let origin = origin(start);
     let mut out = Vec::new();
     for probe in PROBES {
         let url = format!("{origin}{}", probe.path);
+        if !in_scope(&url) {
+            continue;
+        }
         let r = send(
             &PreparedRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: String::new() },
             false,

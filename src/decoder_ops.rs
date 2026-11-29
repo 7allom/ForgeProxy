@@ -61,11 +61,43 @@ impl Hash {
     }
 }
 
+/// Percent-encode raw bytes directly so non-UTF-8 payloads (e.g. GZIP streams) survive lossless.
+fn url_encode_bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = String::with_capacity(data.len() * 3);
+    for &b in data {
+        out.push_str(&format!("%{b:02x}"));
+    }
+    out.into_bytes()
+}
+
+/// Percent-decode raw bytes directly without corrupting binary bytes through `from_utf8_lossy`.
+fn url_decode_bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'%' && i + 2 < data.len() {
+            if let Ok(hex) = std::str::from_utf8(&data[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if data[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
 pub fn encode(c: Codec, data: &[u8]) -> Vec<u8> {
-    let s = String::from_utf8_lossy(data);
     match c {
-        Codec::Url => codec::url_encode(&s, true).into_bytes(),
-        Codec::Html => codec::html_encode(&s, codec::HtmlMode::AllHex).into_bytes(),
+        Codec::Url => url_encode_bytes(data),
+        Codec::Html => codec::html_encode(&String::from_utf8_lossy(data), codec::HtmlMode::AllHex).into_bytes(),
         Codec::Base64 => codec::base64_encode(data, false, true).into_bytes(),
         Codec::Base64Url => codec::base64url_encode(data).into_bytes(),
         Codec::AsciiHex => codec::hex_encode(data).into_bytes(),
@@ -81,10 +113,14 @@ pub fn encode(c: Codec, data: &[u8]) -> Vec<u8> {
 }
 
 pub fn decode(c: Codec, data: &[u8]) -> Option<Vec<u8>> {
-    let s = String::from_utf8_lossy(data).to_string();
+    match c {
+        Codec::Gzip => return crate::http::read_capped(flate2::read::GzDecoder::new(data), crate::http::MAX_DECODED),
+        Codec::Url => return Some(url_decode_bytes(data)),
+        _ => {}
+    }
+    let s = String::from_utf8_lossy(data);
     let t = s.trim();
     match c {
-        Codec::Url => Some(codec::url_decode(t).into_bytes()),
         Codec::Html => Some(codec::html_decode(&s).into_bytes()),
         Codec::Base64 => {
             let out = codec::base64_decode(t);
@@ -99,16 +135,23 @@ pub fn decode(c: Codec, data: &[u8]) -> Option<Vec<u8>> {
             Some(codec::hex_decode(std::str::from_utf8(&digits).ok()?))
         }
         Codec::Hex => {
-            let cleaned = t.replace("\\x", "").replace("0x", "");
-            let out = codec::hex_decode(&cleaned);
+            let cleaned = t.replace("\\x", "").replace("0x", "").replace("0X", "");
+            let digits: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
+            if digits.is_empty() || digits.len() % 2 != 0 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            let out = codec::hex_decode(&digits);
             (!out.is_empty()).then_some(out)
         }
         Codec::Octal => {
+            if !t.contains('\\') {
+                return None;
+            }
             let mut out = Vec::new();
             for part in t.split('\\').filter(|p| !p.is_empty()) {
                 out.push(u8::from_str_radix(part.trim(), 8).ok()?);
             }
-            Some(out)
+            (!out.is_empty()).then_some(out)
         }
         Codec::Binary => {
             let digits: String = t.chars().filter(|c| *c == '0' || *c == '1').collect();
@@ -117,8 +160,7 @@ pub fn decode(c: Codec, data: &[u8]) -> Option<Vec<u8>> {
             }
             digits.as_bytes().chunks(8).map(|ch| u8::from_str_radix(std::str::from_utf8(ch).ok()?, 2).ok()).collect()
         }
-        // capped like every decompression in the app (None past 32 MiB of output)
-        Codec::Gzip => crate::http::read_capped(flate2::read::GzDecoder::new(data), crate::http::MAX_DECODED),
+        Codec::Url | Codec::Gzip => unreachable!(),
     }
 }
 
@@ -154,8 +196,11 @@ pub fn detect(data: &[u8]) -> Option<Codec> {
     if s.contains("\\x") {
         return Some(Codec::Hex);
     }
-    if s.len() >= 8 && s.len() % 8 == 0 && s.chars().all(|c| c == '0' || c == '1' || c == ' ') {
-        return Some(Codec::Binary);
+    if s.chars().all(|c| c == '0' || c == '1' || c == ' ') {
+        let bits = s.bytes().filter(|&b| b == b'0' || b == b'1').count();
+        if bits >= 8 && bits % 8 == 0 {
+            return Some(Codec::Binary);
+        }
     }
     if s.len() >= 4 && s.len() % 2 == 0 && s.chars().all(|c| c.is_ascii_hexdigit()) && s.chars().any(|c| c.is_ascii_digit()) {
         return Some(Codec::AsciiHex);

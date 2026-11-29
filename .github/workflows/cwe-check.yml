@@ -9,6 +9,8 @@ on:
       - 'tools/update_cwe.py'
       - 'assets/cwe/**'
       - 'src/scan.rs'
+      - 'src/checks/**'
+      - 'src/issue_defs.rs'
       - '.github/workflows/cwe-check.yml'
   workflow_dispatch:
   schedule:

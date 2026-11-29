@@ -204,8 +204,15 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
                             (word.to_string(), w[4], Some(colour)),
                         ];
                         let said = row_label(&cells);
-                        theme::table_row(ui, p, &cells, false, n % 2 == 1)
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+                        let tip = format!(
+                            "Program: {}\nArguments: {}\nInput: {}",
+                            tool.command,
+                            if tool.args.is_empty() { "(none)" } else { &tool.args },
+                            tool.stdin_mode.label()
+                        );
+                        let row = theme::table_row(ui, p, &cells, false, n % 2 == 1);
+                        row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+                        row.on_hover_text(tip);
                     }
                 });
                 ui.add_space(8.0);
@@ -222,7 +229,32 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
                             1 => "1 step".to_string(),
                             k => format!("{k} steps"),
                         };
-                        let runs: Vec<String> = plan.steps.iter().map(|s| s.display_target()).collect();
+                        let runs: Vec<String> = plan
+                            .steps
+                            .iter()
+                            .map(|s| {
+                                let ov = s.args_override.trim();
+                                if ov.is_empty() {
+                                    s.display_target()
+                                } else {
+                                    format!("{} ({ov})", s.display_target())
+                                }
+                            })
+                            .collect();
+                        let tip: String = plan
+                            .steps
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| {
+                                let ov = s.args_override.trim();
+                                if ov.is_empty() {
+                                    format!("{}. {}", i + 1, s.display_target())
+                                } else {
+                                    format!("{}. {} — args override: {ov}", i + 1, s.display_target())
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         let cells = [
                             (plan.display_name(), w[0], None),
                             (steps, w[1], None),
@@ -230,8 +262,11 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
                             (word.to_string(), w[3], Some(colour)),
                         ];
                         let said = row_label(&cells);
-                        theme::table_row(ui, p, &cells, false, n % 2 == 1)
-                            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+                        let row = theme::table_row(ui, p, &cells, false, n % 2 == 1);
+                        row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+                        if !tip.is_empty() {
+                            row.on_hover_text(tip);
+                        }
                     }
                 });
             }
@@ -246,6 +281,35 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
             }
         });
+        if policy == ConflictPolicy::Replace {
+            let affected: Vec<String> = b
+                .tools
+                .iter()
+                .filter(|t| {
+                    let name = t.name.trim();
+                    !name.is_empty()
+                        && app.mr_rules.iter().any(|r| {
+                            r.action == crate::rewrite::RuleAction::TransformCommand
+                                && r.program.trim() == name
+                        })
+                })
+                .map(|t| t.display_name())
+                .collect();
+            if !affected.is_empty() {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Warning: replacing {} will change the command run automatically by Proxy Match & Replace rules.",
+                            affected.join(", ")
+                        ))
+                        .size(theme::FONT_CAPTION)
+                        .color(p.warning),
+                    )
+                    .wrap(),
+                );
+            }
+        }
         ui.add_space(10.0);
         let mut chosen = None;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -454,7 +518,7 @@ fn plan_matches(plan: &AutomationPlan, tools: &[ExternalTool], query: &str) -> b
         || plan
             .steps
             .iter()
-            .filter_map(|s| tools.get(s.tool_index))
+            .filter_map(|s| s.resolve(tools))
             .any(|t| program_matches(t, query))
 }
 
@@ -517,6 +581,13 @@ fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
                 if let Some(tool) = app.settings.external_tools.get(i).cloned() {
                     let copy = ExternalTool { name: format!("{} copy", tool.display_name()), ..tool };
                     app.settings.external_tools.insert(i + 1, copy);
+                    for plan in &mut app.settings.automation_plans {
+                        for step in &mut plan.steps {
+                            if step.tool_index > i {
+                                step.tool_index += 1;
+                            }
+                        }
+                    }
                     app.automation_sel = AutomationSel::Program(i + 1);
                 }
             }
@@ -752,11 +823,17 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
             app.settings.external_tools[index].command = path.display().to_string();
         }
     }
-    // a program renamed here keeps the pipelines that run it: their steps hold its name, so
-    // the new one is carried into them rather than leaving them naming something gone
+    // a program renamed here keeps the pipelines and Match & Replace rules that run it
     let now_called = app.settings.external_tools[index].name.clone();
-    if now_called.trim() != was_called.trim() {
+    if !was_called.trim().is_empty() && !now_called.trim().is_empty() && now_called.trim() != was_called.trim() {
         crate::tooling::rename_in_steps(&mut app.settings.automation_plans, &was_called, &now_called);
+        for rule in &mut app.mr_rules {
+            if rule.action == crate::rewrite::RuleAction::TransformCommand
+                && rule.program.trim() == was_called.trim()
+            {
+                rule.program = now_called.trim().to_string();
+            }
+        }
     }
 
     ui.add_space(8.0);
@@ -841,10 +918,11 @@ fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(bold(format!("Step {}", n + 1), theme::FONT_UI).color(p.strong));
-                        let at = raw_names
-                            .iter()
-                            .position(|known| !step.tool_name.trim().is_empty() && known == step.tool_name.trim())
-                            .or(Some(step.tool_index).filter(|i| *i < names.len()));
+                        let at = if step.tool_name.trim().is_empty() {
+                            Some(step.tool_index).filter(|i| *i < names.len())
+                        } else {
+                            raw_names.iter().position(|known| known == step.tool_name.trim())
+                        };
                         let selected = match at {
                             Some(i) => names[i].clone(),
                             None => format!("{} (not registered here)", step.display_target()),

@@ -38,8 +38,10 @@ pub fn csp(ctx: &PassiveCtx) -> Vec<Finding> {
 /// A response that may be framed by another site, with neither X-Frame-Options nor a
 /// frame-ancestors directive to stop it.
 pub fn frameable(ctx: &PassiveCtx) -> Vec<Finding> {
-    let framed = header_present(ctx.headers, "x-frame-options")
-        || ctx.headers.to_ascii_lowercase().contains("frame-ancestors");
+    let has_frame_ancestors = header_lines(ctx.headers, "content-security-policy")
+        .iter()
+        .any(|l| l.to_ascii_lowercase().contains("frame-ancestors"));
+    let framed = header_present(ctx.headers, "x-frame-options") || has_frame_ancestors;
     if !framed {
         return vec![Finding::new(
             FRAMEABLE,

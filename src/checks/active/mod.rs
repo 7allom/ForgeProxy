@@ -40,6 +40,7 @@ impl Baseline {
 /// Probe one captured request at the given intensity: every insertion point is fuzzed by the
 /// in-band checks, and the request as a whole by the checks that target a header. `host`/`path`
 /// locate the findings. Returns findings; the caller consolidates.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn audit_in_band(
     base: &BaseRequest,
     host: &str,
@@ -47,7 +48,22 @@ pub fn audit_in_band(
     intensity: crate::checks::Intensity,
     send: &mut Sender,
 ) -> Vec<Finding> {
-    if intensity <= crate::checks::Intensity::PassiveOnly {
+    let never_stop = std::sync::atomic::AtomicBool::new(false);
+    audit_in_band_with_stop(base, host, path, intensity, &never_stop, send)
+}
+
+/// Probe one captured request at the given intensity, checking `stop` between insertion points
+/// and gating heavier checks to `Standard`+ so `Light` stays meaningfully faster.
+pub fn audit_in_band_with_stop(
+    base: &BaseRequest,
+    host: &str,
+    path: &str,
+    intensity: crate::checks::Intensity,
+    stop: &std::sync::atomic::AtomicBool,
+    send: &mut Sender,
+) -> Vec<Finding> {
+    use std::sync::atomic::Ordering;
+    if intensity <= crate::checks::Intensity::PassiveOnly || stop.load(Ordering::Relaxed) {
         return Vec::new();
     }
     // A request with no insertion point of its own is still probed through one appended query
@@ -64,19 +80,30 @@ pub fn audit_in_band(
     let baseline = Baseline::capture(target, send);
     let mut out = Vec::new();
     for point in target.points() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         out.extend(injection::reflected(target, &point, send));
         out.extend(injection::sql_error(target, &point, &baseline, send));
-        out.extend(injection::ssti(target, &point, &baseline, send));
-        out.extend(injection::path_traversal(target, &point, &baseline, send));
-        out.extend(injection::xpath_ldap(target, &point, &baseline, send));
-        out.extend(injection::crlf(target, &point, send));
         out.extend(routing::open_redirect(target, &point, send));
-        out.extend(injection::timing(target, &point, intensity, send));
+        if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
+            out.extend(injection::ssti(target, &point, &baseline, send));
+            out.extend(injection::path_traversal(target, &point, &baseline, send));
+            out.extend(injection::xpath_ldap(target, &point, &baseline, send));
+            out.extend(injection::crlf(target, &point, send));
+        }
+        if intensity >= crate::checks::Intensity::Thorough && !stop.load(Ordering::Relaxed) {
+            out.extend(injection::timing(target, &point, intensity, send));
+        }
     }
-    // Request-wide checks: the Host header a back end may trust, and a prototype-polluting
-    // parameter whose effect shows on a later request.
-    out.extend(routing::host_header(target, send));
-    out.extend(routing::prototype_pollution(target, send));
+    // Request-wide checks: the Host header a back end may trust, and (at Standard+) a
+    // prototype-polluting parameter whose effect shows on a later request.
+    if !stop.load(Ordering::Relaxed) {
+        out.extend(routing::host_header(target, send));
+    }
+    if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
+        out.extend(routing::prototype_pollution(target, send));
+    }
 
     for f in out.iter_mut() {
         f.host = host.to_string();
@@ -88,6 +115,8 @@ pub fn audit_in_band(
 /// Probe the target as an endpoint, not through its parameters: look for sensitive files served
 /// near its path, and -- when it looks like a GraphQL endpoint -- whether introspection and
 /// query batching are open. Runs once per scanned start URL.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub fn audit_endpoint(
     start: &str,
     host: &str,
@@ -95,12 +124,28 @@ pub fn audit_endpoint(
     intensity: crate::checks::Intensity,
     send: &mut Sender,
 ) -> Vec<Finding> {
-    if intensity <= crate::checks::Intensity::PassiveOnly {
+    let never_stop = std::sync::atomic::AtomicBool::new(false);
+    audit_endpoint_scoped(start, host, path, intensity, &|_| true, &never_stop, send)
+}
+
+pub fn audit_endpoint_scoped(
+    start: &str,
+    host: &str,
+    path: &str,
+    intensity: crate::checks::Intensity,
+    in_scope: &dyn Fn(&str) -> bool,
+    stop: &std::sync::atomic::AtomicBool,
+    send: &mut Sender,
+) -> Vec<Finding> {
+    use std::sync::atomic::Ordering;
+    if intensity <= crate::checks::Intensity::PassiveOnly || stop.load(Ordering::Relaxed) {
         return Vec::new();
     }
     let mut out = Vec::new();
-    out.extend(files::exposed_files(start, send));
-    out.extend(apis::graphql(start, send));
+    out.extend(files::exposed_files_scoped(start, in_scope, send));
+    if !stop.load(Ordering::Relaxed) {
+        out.extend(apis::graphql(start, send));
+    }
     for f in out.iter_mut() {
         if f.host.is_empty() {
             f.host = host.to_string();

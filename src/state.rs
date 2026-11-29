@@ -175,9 +175,9 @@ pub enum Job {
     IntruderDone { attack: u64 },
     ScanProgress { task: usize, requests: usize, line: String },
     ScanDone { task: usize, findings: Vec<Finding> },
-    SeqToken(String),
-    SeqMiss(String),
-    SeqDone,
+    SeqToken(u64, String),
+    SeqMiss(u64, String),
+    SeqDone(u64),
     InteractorPoll(Result<crate::interactor::PollRun, String>),
     /// A session registered in the background, ready for the interactions to come back to.
     InteractorSession(Result<crate::interactor::OastSession, String>),
@@ -238,6 +238,8 @@ pub const SETTINGS_DEBOUNCE: std::time::Duration = std::time::Duration::from_mil
 #[serde(default)]
 pub struct UserSettings {
     pub theme: ThemeMode,
+    #[serde(default = "default_zoom_factor")]
+    pub zoom_factor: f32,
     pub editor_font_size: f32,
     pub http_timeout_secs: u64,
     pub proxy_read_timeout_secs: u64,
@@ -302,6 +304,10 @@ pub struct UserSettings {
     pub browser_start_url: String,
 }
 
+fn default_zoom_factor() -> f32 {
+    1.0
+}
+
 fn default_scan_depth() -> usize {
     crate::rules::CRAWL_MAX_LINK_DEPTH
 }
@@ -315,6 +321,7 @@ impl Default for UserSettings {
         UserSettings {
             // one source of truth for which theme a fresh install opens in
             theme: ThemeMode::default(),
+            zoom_factor: default_zoom_factor(),
             editor_font_size: crate::editor::DEFAULT_FONT,
             http_timeout_secs: DEFAULT_HTTP_TIMEOUT,
             proxy_read_timeout_secs: DEFAULT_PROXY_READ_TIMEOUT,
@@ -365,6 +372,7 @@ impl UserSettings {
 
     /// Values brought into their ranges (a hand-edited file can hold anything).
     fn clamped(mut self) -> Self {
+        self.zoom_factor = if self.zoom_factor.is_finite() { self.zoom_factor.clamp(0.75, 2.0) } else { 1.0 };
         let f = Self::FONT_RANGE;
         self.editor_font_size = if self.editor_font_size.is_finite() { self.editor_font_size.clamp(*f.start(), *f.end()) } else { crate::editor::DEFAULT_FONT };
         let h = Self::HTTP_TIMEOUT_RANGE;
@@ -595,6 +603,8 @@ pub struct App {
     pub seq_target_samples: usize,
     pub seq_samples: Vec<String>,
     pub seq_running: bool,
+    /// Bumped on every new Sequencer capture so late tokens from an earlier run are ignored.
+    pub seq_run_id: u64,
     pub seq_stop: Arc<std::sync::atomic::AtomicBool>,
     /// "Manual load": the pasted or loaded text waiting to be read as tokens.
     pub seq_paste: String,
@@ -779,6 +789,12 @@ pub struct App {
     pub history_filter: crate::history::HistoryFilter,
     pub sitemap_path: Option<String>,
 
+    // one-off CLI startup overrides: honored for this session without overwriting settings.json
+    pub cli_proxy_host: Option<String>,
+    pub cli_proxy_port: Option<String>,
+    pub cli_theme: Option<ThemeMode>,
+    pub last_resolved_rules_key: Option<(Vec<crate::rewrite::Rule>, Vec<crate::tooling::ExternalTool>)>,
+
     // screenshot driver
     pub shot_path: Option<String>,
     pub frame: u64,
@@ -809,12 +825,13 @@ impl App {
     ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         // settings.json (not for unit tests or screenshot runs: those mustn't depend on, or
-        // write to, the real config directory); --light overrides the saved theme
-        let (mut settings, settings_warning) = UserSettings::initial(shot_path.is_none());
-        if light {
-            settings.theme = ThemeMode::LightWorkstation;
+        // write to, the real config directory); --light overrides the theme for this session only
+        let (settings, settings_warning) = UserSettings::initial(shot_path.is_none());
+        let cli_theme = light.then_some(ThemeMode::LightWorkstation);
+        theme::apply_theme(&cc.egui_ctx, cli_theme.unwrap_or(settings.theme));
+        if shot_path.is_none() && !cfg!(test) {
+            cc.egui_ctx.set_zoom_factor(settings.zoom_factor);
         }
-        theme::apply_theme(&cc.egui_ctx, settings.theme);
         let (tx, rx) = std::sync::mpsc::channel();
         let history: crate::http::History = Arc::new(Mutex::new(Vec::new()));
         let next_id = Arc::new(Mutex::new(0usize));
@@ -928,6 +945,7 @@ impl App {
             seq_target_samples: 1000,
             seq_samples: Vec::new(),
             seq_running: false,
+            seq_run_id: 0,
             seq_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             seq_paste: String::new(),
             seq_message: String::new(),
@@ -1022,6 +1040,10 @@ impl App {
             history_sel: None,
             history_filter: crate::history::HistoryFilter::default(),
             sitemap_path: None,
+            cli_proxy_host: None,
+            cli_proxy_port: None,
+            cli_theme,
+            last_resolved_rules_key: None,
             shot_path,
             frame: 0,
             shot_requested: false,
@@ -1049,9 +1071,12 @@ impl App {
     fn apply_startup(&mut self, s: &crate::cli::Startup) {
         if let Some(host) = s.bind.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
             self.proxy_host = host.to_string();
+            self.cli_proxy_host = Some(host.to_string());
         }
         if let Some(port) = s.port {
-            self.proxy_port = port.to_string();
+            let p = port.to_string();
+            self.proxy_port = p.clone();
+            self.cli_proxy_port = Some(p);
         }
         if let Some(url) = s.target.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
             self.automation_target = url.to_string();
@@ -1068,14 +1093,16 @@ impl App {
     }
 
     /// Resolve the effective user settings for this project: the global `settings`, with any
-    /// per-project `overrides` applied on top. Everything that reads a user setting at runtime
-    /// (theme, timeouts, upstream proxy, TLS verification) goes through this.
+    /// per-project `overrides` applied on top (clamped to valid ranges).
     pub fn eff(&self) -> UserSettings {
         let mut s = self.settings.clone();
+        if let Some(t) = self.cli_theme {
+            s.theme = t;
+        }
         let o = &self.overrides;
         if let Some(v) = o.theme { s.theme = v; }
-        if let Some(v) = o.http_timeout_secs { s.http_timeout_secs = v; }
-        if let Some(v) = o.proxy_read_timeout_secs { s.proxy_read_timeout_secs = v; }
+        if let Some(v) = o.http_timeout_secs { s.http_timeout_secs = v.clamp(1, 120); }
+        if let Some(v) = o.proxy_read_timeout_secs { s.proxy_read_timeout_secs = v.clamp(5, 3600); }
         if let Some(v) = &o.upstream_proxy { s.upstream_proxy = v.clone(); }
         if let Some(v) = o.verify_upstream_tls { s.protocol.verify_upstream_tls = v; }
         s
@@ -1084,6 +1111,7 @@ impl App {
     /// Set the effective theme: writes to the project override when one is active, else to the
     /// global setting. Used by the menu-bar quick toggle.
     pub fn set_theme(&mut self, look: ThemeMode) {
+        self.cli_theme = None;
         match &mut self.overrides.theme {
             Some(t) => *t = look,
             None => self.settings.theme = look,
@@ -1111,9 +1139,16 @@ impl App {
     }
 
     /// Copy the live former-session settings back into `settings` (before saving on exit).
+    /// One-off CLI `--bind`/`--port` overrides are not persisted unless the user edits them.
     fn collect_user_settings(&mut self) {
-        self.settings.proxy_host = self.proxy_host.clone();
-        self.settings.proxy_port = self.proxy_port.clone();
+        if self.cli_proxy_host.as_deref() != Some(self.proxy_host.as_str()) {
+            self.cli_proxy_host = None;
+            self.settings.proxy_host = self.proxy_host.clone();
+        }
+        if self.cli_proxy_port.as_deref() != Some(self.proxy_port.as_str()) {
+            self.cli_proxy_port = None;
+            self.settings.proxy_port = self.proxy_port.clone();
+        }
         self.settings.int_concurrency = self.int_concurrency;
         self.settings.int_delay_ms = self.int_delay_ms;
         self.settings.int_update_host = self.int_update_host;
@@ -1203,12 +1238,19 @@ impl App {
     /// request, Organizer items, scope rules or Intruder payloads (saved or not).
     pub fn has_project_data(&self) -> bool {
         !self.history.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || self.repeater_tabs.len() > 1
             || self.repeater_tabs.iter().any(|t| t.has_data())
             || !self.organizer.is_empty()
             || !self.findings.is_empty()
+            || self.tasks.iter().any(|t| !t.findings.is_empty())
             || self.target_scope != crate::scope::TargetScope::default()
             || !self.int_payloads.trim().is_empty()
+            || !self.int_payloads_b.trim().is_empty()
+            || !self.interactor_interactions.is_empty()
+            || !self.interactor_payloads.is_empty()
+            || self.overrides != Overrides::default()
+            || self.mr_rules != crate::rewrite::defaults()
     }
 
     /// A temporary (never saved) project holding something a project file would keep:
@@ -1324,9 +1366,22 @@ impl App {
     pub fn apply_interactor_poll(&mut self, res: Result<crate::interactor::PollRun, String>) {
         self.interactor_polling = false;
         let res = res.map(|run| {
-            if let Some(session) = run.session {
-                // what the run registered, or registered again, is the session from now on
-                self.interactor_session = Some(session);
+            if let Some(mut session) = run.session {
+                let same_server = crate::interactor::server_host(&session.server)
+                    == crate::interactor::server_host(&self.interactor_server);
+                if same_server {
+                    // Preserve any payloads handed out while the background poll was in flight.
+                    if let Some(existing) = self.interactor_session.as_ref() {
+                        if existing.correlation_id == session.correlation_id {
+                            for p in &existing.payloads {
+                                if !session.payloads.iter().any(|q| q.unique_id == p.unique_id) {
+                                    session.payloads.push(p.clone());
+                                }
+                            }
+                        }
+                    }
+                    self.interactor_session = Some(session);
+                }
             }
             if !run.note.is_empty() {
                 crate::proxy::log_error(&self.event_log, format!("Interactor: {}", run.note));
@@ -1405,6 +1460,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close(ctx);
+        let mut intruder_dirty = false;
         while let Ok(job) = self.rx.try_recv() {
             match job {
                 Job::Repeater { tab, result: r, elapsed_ms } => {
@@ -1421,7 +1477,7 @@ impl eframe::App for App {
                 Job::Intruder { attack, result } => {
                     if attack == self.int_attack_id {
                         self.int_results.push(result);
-                        self.int_results.sort_by_key(|r| r.request);
+                        intruder_dirty = true;
                     }
                 }
                 Job::IntruderDone { attack } => {
@@ -1432,14 +1488,29 @@ impl eframe::App for App {
                 Job::ScanProgress { task, requests, line } => {
                     if let Some(t) = self.tasks.get_mut(task) {
                         t.requests = requests;
+                        const MAX_TASK_LOG: usize = 5_000;
+                        if t.log.len() >= MAX_TASK_LOG {
+                            let drop_n = t.log.len() - MAX_TASK_LOG + 1;
+                            t.log.drain(..drop_n);
+                        }
                         t.log.push(line);
                     }
                 }
-                Job::SeqToken(t) => self.seq_samples.push(t),
-                Job::SeqMiss(status) => self.seq_message = format!("No token found in a response ({status}). Check the token location."),
-                Job::SeqDone => {
-                    self.seq_running = false;
-                    self.seq_analysis = crate::sequencer::analyze_tokens_with_format(&self.seq_samples, self.seq_format);
+                Job::SeqToken(run, t) => {
+                    if run == self.seq_run_id {
+                        self.seq_samples.push(t);
+                    }
+                }
+                Job::SeqMiss(run, status) => {
+                    if run == self.seq_run_id {
+                        self.seq_message = format!("No token found in a response ({status}). Check the token location.");
+                    }
+                }
+                Job::SeqDone(run) => {
+                    if run == self.seq_run_id {
+                        self.seq_running = false;
+                        self.seq_analysis = crate::sequencer::analyze_tokens_with_format(&self.seq_samples, self.seq_format);
+                    }
                 }
                 Job::ScanDone { task, findings } => {
                     if let Some(t) = self.tasks.get_mut(task) {
@@ -1456,12 +1527,21 @@ impl eframe::App for App {
                 }
             }
         }
+        if intruder_dirty {
+            self.int_results.sort_by_key(|r| r.request);
+        }
 
         // keep the proxy's copies of the match-and-replace rules, the scope and the
-        // "Only in scope" switch current
-        // (External command rules get their program from the user's own registered programs)
-        *self.proxy.rules.lock().unwrap_or_else(|e| e.into_inner()) =
-            crate::rewrite::resolve(&self.mr_rules, &self.settings.external_tools);
+        // "Only in scope" switch current (only re-resolving rules when inputs change)
+        let rules_changed = match &self.last_resolved_rules_key {
+            Some((r, t)) => r != &self.mr_rules || t != &self.settings.external_tools,
+            None => true,
+        };
+        if rules_changed {
+            *self.proxy.rules.lock().unwrap_or_else(|e| e.into_inner()) =
+                crate::rewrite::resolve(&self.mr_rules, &self.settings.external_tools);
+            self.last_resolved_rules_key = Some((self.mr_rules.clone(), self.settings.external_tools.clone()));
+        }
         {
             let mut scope = self.proxy.scope.lock().unwrap_or_else(|e| e.into_inner());
             if *scope != self.target_scope { *scope = self.target_scope.clone(); }
@@ -1488,9 +1568,15 @@ impl eframe::App for App {
         // findings a background run parsed reach the issue store here, on the one thread
         // that may touch it
         crate::actions::drain_tool_findings(self);
-        if self.int_running || self.interactor_polling || self.runs.running() > 0 {
-            // Intruder, Interactor and Automation results arrive from worker threads; keep
-            // the UI moving
+        if self.int_running
+            || self.seq_running
+            || self.interactor_polling
+            || self.interactor_registering
+            || self.repeater_tabs.iter().any(|t| t.waiting)
+            || self.tasks.iter().any(|t| t.running && !matches!(t.kind, TaskKind::LiveCrawl))
+            || self.runs.running() > 0
+        {
+            // Background worker results arrive via channels; keep the UI moving even if proxy is stopped.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if !self.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || self.proxy.running.load(std::sync::atomic::Ordering::SeqCst) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));

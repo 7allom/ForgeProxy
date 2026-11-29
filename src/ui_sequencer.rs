@@ -62,14 +62,14 @@ fn manual_load(app: &mut App, ui: &mut Ui, p: &Palette) {
             app.seq_paste.clear();
             app.seq_message.clear();
         }
-        // what the box holds right now, counted the way the tokens will be read
-        let found = sequencer::tokens_from_text(&app.seq_paste).len();
-        ui.label(RichText::new(match found {
+        // what the box holds right now, counted without allocating a Vec of 20k Strings every frame
+        let found_count = app.seq_paste.lines().filter(|l| !l.trim().is_empty()).count().min(sequencer::MAX_TOKENS);
+        ui.label(RichText::new(match found_count {
             0 => "No tokens yet".to_string(),
             1 => "1 token".to_string(),
             n => format!("{n} tokens"),
-        }).size(theme::FONT_CAPTION).color(if found == 0 { p.disabled } else { p.text }));
-        if found >= sequencer::MAX_TOKENS {
+        }).size(theme::FONT_CAPTION).color(if found_count == 0 { p.disabled } else { p.text }));
+        if found_count >= sequencer::MAX_TOKENS {
             ui.label(RichText::new(format!("(first {} used)", sequencer::MAX_TOKENS)).size(theme::FONT_CAPTION).color(p.disabled));
         }
     });
@@ -95,19 +95,19 @@ fn manual_load(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
 
     ui.add_space(6.0);
-    let found = sequencer::tokens_from_text(&app.seq_paste);
-    let have = !found.is_empty() && !running;
+    let have = app.seq_paste.lines().any(|l| !l.trim().is_empty()) && !running;
     ui.horizontal_wrapped(|ui| {
         let analyse = ui.add_enabled_ui(have, |ui| theme::primary_button(ui, p, "Analyse now")).inner;
         if analyse.on_hover_text("Replace the sample with these tokens, analyse them and show the result").clicked() {
-            app.seq_samples = found.clone();
+            app.seq_samples = sequencer::tokens_from_text(&app.seq_paste);
             app.seq_analysis = sequencer::analyze_tokens_with_format(&app.seq_samples, app.seq_format);
             app.seq_message = format!("Analysed {} tokens", app.seq_samples.len());
             app.seq_sub = TAB_ANALYSIS;
         }
         if theme::plain_button(ui, p, "Append to sample", have).on_hover_text("Add these tokens to the ones already collected").clicked() {
+            let found = sequencer::tokens_from_text(&app.seq_paste);
             let before = app.seq_samples.len();
-            app.seq_samples.extend(found.iter().cloned());
+            app.seq_samples.extend(found);
             app.seq_samples.truncate(sequencer::MAX_TOKENS);
             let added = app.seq_samples.len() - before;
             app.seq_analysis = sequencer::analyze_tokens_with_format(&app.seq_samples, app.seq_format);
@@ -390,17 +390,35 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
         });
 
-        // the detailed bit-level FIPS report from the original engine
+        // the detailed bit-level FIPS report from the original engine (cached across frames)
         if has_fips {
             ui.add_space(10.0);
             egui::CollapsingHeader::new(bold("Detailed FIPS report", theme::FONT_UI).color(p.strong))
                 .id_salt("seq_fips")
                 .show(ui, |ui| {
+                    type FipsCacheKey = (usize, TokenFormat, Option<String>, Option<String>);
+                    let cache_id = egui::Id::new("seq_fips_report_cache");
+                    let key: FipsCacheKey = (
+                        app.seq_samples.len(),
+                        app.seq_format,
+                        app.seq_samples.first().cloned(),
+                        app.seq_samples.last().cloned(),
+                    );
+                    let report = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(FipsCacheKey, String)>(cache_id))
+                        .filter(|(k, _)| *k == key)
+                        .map(|(_, text)| text)
+                        .unwrap_or_else(|| {
+                            let text = sequencer::analyse_with_format(&app.seq_samples, app.seq_format);
+                            ui.ctx().data_mut(|d| d.insert_temp(cache_id, (key, text.clone())));
+                            text
+                        });
                     theme::input_frame(p).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::both().id_salt("seq_fips_scroll").max_height(260.0).show(ui, |ui| {
                             ui.label(
-                                RichText::new(sequencer::analyse_with_format(&app.seq_samples, app.seq_format))
+                                RichText::new(report)
                                     .monospace()
                                     .size(theme::FONT_CODE)
                                     .color(p.text),

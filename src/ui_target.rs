@@ -232,7 +232,9 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
 
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
-        // the requests filed under the selected branch
+        // the requests filed under the selected branch (O(1) lookup by id)
+        let by_id: std::collections::HashMap<usize, &std::sync::Arc<crate::http::HttpEntry>> =
+            all.iter().map(|e| (e.id, e)).collect();
         let ids = app
             .target_selected_node
             .as_ref()
@@ -240,7 +242,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             .unwrap_or_default();
         let rows: Vec<std::sync::Arc<crate::http::HttpEntry>> = ids
             .iter()
-            .filter_map(|id| all.iter().find(|e| e.id == *id))
+            .filter_map(|id| by_id.get(id).copied())
             .filter(|e| filter.keeps_url(&actions::entry_url(e)))
             .cloned()
             .collect();
@@ -248,7 +250,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         // the detail viewer for the selected row, pinned to the bottom
         let detail = app
             .target_selected_history_id
-            .and_then(|id| all.iter().find(|e| e.id == id))
+            .and_then(|id| by_id.get(&id).copied())
             .cloned();
         if let Some(e) = detail {
             let container_h = ui.max_rect().height().max(0.0);

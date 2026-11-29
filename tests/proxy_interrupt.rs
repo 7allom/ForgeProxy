@@ -4,8 +4,26 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Ensures the spawned child process and temporary directory are always cleaned up even if an
+/// assertion panics mid-test.
+struct ChildGuard {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 /// A loopback server that answers every request with `served <path>`. Returns `host:port`.
 fn serve() -> String {
@@ -47,7 +65,7 @@ fn an_interrupted_headless_proxy_saves_its_capture_and_exits_zero() {
     let port = free_port();
 
     // its own config directory, so no saved settings or CA from this machine leak in
-    let mut child = Command::new(env!("CARGO_BIN_EXE_forgeproxy"))
+    let child = Command::new(env!("CARGO_BIN_EXE_forgeproxy"))
         .args(["proxy", "--bind", "127.0.0.1", "--port", &port.to_string(), "--project"])
         .arg(&project)
         .arg("--config")
@@ -57,14 +75,14 @@ fn an_interrupted_headless_proxy_saves_its_capture_and_exits_zero() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("the proxy starts");
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut guard = ChildGuard { child, dir: dir.clone() };
+    let mut stderr = BufReader::new(guard.child.stderr.take().unwrap());
 
     // wait until it says it is listening
     let mut banner = String::new();
     while !banner.contains("Listening on") {
         let mut line = String::new();
         if stderr.read_line(&mut line).unwrap_or(0) == 0 {
-            let _ = child.kill();
             panic!("the proxy ended before listening: {banner}");
         }
         banner.push_str(&line);
@@ -77,16 +95,15 @@ fn an_interrupted_headless_proxy_saves_its_capture_and_exits_zero() {
     let _ = stream.read_to_string(&mut answer);
     assert!(answer.contains("served /interrupted"), "the proxy forwarded the request: {answer:?}");
 
-    let status = Command::new("kill").args(["-INT", &child.id().to_string()]).status().expect("kill runs");
+    let status = Command::new("kill").args(["-INT", &guard.child.id().to_string()]).status().expect("kill runs");
     assert!(status.success());
 
     let asked = Instant::now();
     let exit = loop {
-        if let Some(exit) = child.try_wait().unwrap() {
+        if let Some(exit) = guard.child.try_wait().unwrap() {
             break exit;
         }
         if asked.elapsed() > Duration::from_secs(10) {
-            let _ = child.kill();
             panic!("the proxy did not stop after the interrupt");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -105,5 +122,4 @@ fn an_interrupted_headless_proxy_saves_its_capture_and_exits_zero() {
         .filter_map(|e| e["path"].as_str())
         .collect();
     assert_eq!(paths, ["/interrupted"]);
-    let _ = std::fs::remove_dir_all(&dir);
 }

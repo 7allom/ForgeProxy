@@ -98,13 +98,41 @@ fn profile_dir(kind: &str) -> PathBuf {
     crate::paths::data_dir().join(format!("browser-{kind}"))
 }
 
+/// Format `host` for a `http://{host}:{port}` URL, bracketing bare IPv6 literals.
+fn format_proxy_host(host: &str) -> String {
+    let h = host.trim();
+    if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]")
+    } else {
+        h.to_string()
+    }
+}
+
+/// Build Firefox `user.js` proxy preferences with `host` safely escaped for a JS string literal.
+fn firefox_user_js(host: &str, port: u16) -> Result<String, String> {
+    let clean = host.trim();
+    if clean.is_empty() || clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("Invalid proxy host for browser profile: {host:?}"));
+    }
+    let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!(
+        "user_pref(\"network.proxy.type\", 1);\n\
+         user_pref(\"network.proxy.http\", \"{escaped}\");\nuser_pref(\"network.proxy.http_port\", {port});\n\
+         user_pref(\"network.proxy.ssl\", \"{escaped}\");\nuser_pref(\"network.proxy.ssl_port\", {port});\n\
+         user_pref(\"network.proxy.no_proxies_on\", \"\");\n\
+         user_pref(\"network.proxy.allow_hijacking_localhost\", true);\n\
+         user_pref(\"browser.shell.checkDefaultBrowser\", false);\n"
+    ))
+}
+
 /// Chromium flags for an isolated profile using the proxy; with `spki_pin`, certificates
 /// whose chain includes that key (the root CA's) are accepted. Never
 /// `--ignore-certificate-errors`: every other certificate is still checked as usual.
 pub fn chromium_args(profile: &std::path::Path, host: &str, port: u16, spki_pin: Option<&str>, url: &str) -> Vec<String> {
+    let proxy_host = format_proxy_host(host);
     let mut args = vec![
         format!("--user-data-dir={}", profile.display()),
-        format!("--proxy-server=http://{host}:{port}"),
+        format!("--proxy-server=http://{proxy_host}:{port}"),
         "--proxy-bypass-list=<-loopback>".to_string(),
         "--disable-background-networking".to_string(),
         "--disable-component-update".to_string(),
@@ -117,7 +145,7 @@ pub fn chromium_args(profile: &std::path::Path, host: &str, port: u16, spki_pin:
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-search-engine-choice-screen".to_string(),
-        "--simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT'".to_string(),
+        "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT".to_string(),
         "--disable-signin-scoped-device-id".to_string(),
         "--homepage=about:blank".to_string(),
     ];
@@ -125,6 +153,7 @@ pub fn chromium_args(profile: &std::path::Path, host: &str, port: u16, spki_pin:
         args.push(format!("--ignore-certificate-errors-spki-list={pin}"));
     }
     args.push("--new-window".to_string());
+    args.push("--".to_string());
     args.push(url.to_string());
     args
 }
@@ -145,9 +174,11 @@ pub fn chromium_args_with(
     if extra.is_empty() {
         return args;
     }
-    // the address is last: the extra flags go in front of it
+    // the `--` terminator and address stay last: extra flags go in front of them
     let url_arg = args.pop().expect("the address is always the last argument");
+    let sep_arg = args.pop().expect("option terminator precedes the address");
     args.extend(extra);
+    args.push(sep_arg);
     args.push(url_arg);
     args
 }
@@ -175,12 +206,14 @@ pub fn open_with(host: &str, port: u16, url: &str, spki_pin: Option<&str>, setti
             None => profile_dir("chromium"),
         };
         crate::paths::create_private_dir(&profile).map_err(|e| e.to_string())?; // cookies and sessions: owner-only
-        Command::new(&bin)
+        let mut child = Command::new(&bin)
             .args(chromium_args_with(&profile, host, port, spki_pin, url, &settings.extra_args))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Couldn't start {name}: {e}"))?;
+        // Reap the child asynchronously so closed browsers don't stay zombie processes on Unix.
+        let _ = std::thread::Builder::new().name("browser-reap".into()).spawn(move || { let _ = child.wait(); });
         return Ok(match spki_pin {
             Some(pin) => format!("Opened {name} with an isolated profile, using the proxy at {host}:{port}, trusting the root CA by its SPKI pin {pin}. \
                 (If {name} was already open with this profile, close it first: a running instance keeps its old settings.)"),
@@ -188,26 +221,27 @@ pub fn open_with(host: &str, port: u16, url: &str, spki_pin: Option<&str>, setti
         });
     }
     if let Some((_, bin, _)) = browsers.iter().find(|(_, _, chromium)| !*chromium) {
-        let profile = profile_dir("firefox");
+        let profile = match settings.chosen_profile() {
+            Some(dir) => dir,
+            None => profile_dir("firefox"),
+        };
         crate::paths::create_private_dir(&profile).map_err(|e| e.to_string())?; // cookies and sessions: owner-only
-        let prefs = format!(
-            "user_pref(\"network.proxy.type\", 1);\n\
-             user_pref(\"network.proxy.http\", \"{host}\");\nuser_pref(\"network.proxy.http_port\", {port});\n\
-             user_pref(\"network.proxy.ssl\", \"{host}\");\nuser_pref(\"network.proxy.ssl_port\", {port});\n\
-             user_pref(\"network.proxy.no_proxies_on\", \"\");\n\
-             user_pref(\"network.proxy.allow_hijacking_localhost\", true);\n\
-             user_pref(\"browser.shell.checkDefaultBrowser\", false);\n"
-        );
+        let prefs = firefox_user_js(host, port)?;
         std::fs::write(profile.join("user.js"), prefs).map_err(|e| e.to_string())?;
-        Command::new(&bin)
-            .arg("-no-remote")
-            .arg("-profile")
-            .arg(&profile)
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-no-remote").arg("-profile").arg(&profile);
+        let extra = crate::tooling::tokenize(&settings.extra_args);
+        if !extra.is_empty() {
+            cmd.args(extra);
+        }
+        let mut child = cmd
+            .arg("--")
             .arg(url)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Couldn't start Firefox: {e}"))?;
+        let _ = std::thread::Builder::new().name("browser-reap".into()).spawn(move || { let _ = child.wait(); });
         let note = if spki_pin.is_some() {
             " Firefox can't be told to trust the root CA from the command line: import the exported certificate in its settings (Certificates > Authorities) to use HTTPS interception."
         } else {
@@ -270,7 +304,7 @@ mod tests {
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-search-engine-choice-screen",
-            "--simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT'",
+            "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT",
             "--disable-signin-scoped-device-id",
             "--homepage=about:blank",
             "--ignore-certificate-errors-spki-list=AbC+/x=",
@@ -291,10 +325,11 @@ mod tests {
         let plain = chromium_args(profile, "127.0.0.1", 8080, None, "http://shop.test/");
         let with_extra = chromium_args_with(profile, "127.0.0.1", 8080, None, "http://shop.test/", "--window-size=1280,900 --incognito");
 
-        assert_eq!(with_extra.len(), plain.len() + 2, "two flags were added");
+        assert!(with_extra.len() == plain.len() + 2, "two flags were added");
         assert_eq!(with_extra.last().map(String::as_str), Some("http://shop.test/"), "the address is still last");
+        assert_eq!(with_extra[with_extra.len() - 2], "--", "option terminator precedes address");
         let at = with_extra.iter().position(|a| a == "--window-size=1280,900").expect("the flag is there");
-        assert!(at < with_extra.len() - 1, "and it comes before the address");
+        assert!(at < with_extra.len() - 2, "and it comes before the terminator and address");
         assert_eq!(with_extra[at + 1], "--incognito", "in the order they were written");
         // nothing was lost from the app's own flags
         for arg in &plain {
@@ -303,6 +338,18 @@ mod tests {
 
         // no extra arguments means exactly what it meant before
         assert_eq!(chromium_args_with(profile, "127.0.0.1", 8080, None, "http://shop.test/", "   "), plain);
+    }
+
+    #[test]
+    fn firefox_user_js_escapes_and_validates_host_and_ipv6_brackets_chromium() {
+        let js = firefox_user_js("127.0.0.1", 8080).unwrap();
+        assert!(js.contains("user_pref(\"network.proxy.http\", \"127.0.0.1\");"));
+        assert!(firefox_user_js("127.0.0.1\");evil()//", 8080).unwrap().contains("\\\""));
+        assert!(firefox_user_js("127.0.0.1\nuser_pref(\"x\", true);", 8080).is_err());
+        let args = chromium_args(std::path::Path::new("/tmp/p"), "::1", 8080, None, "-flag");
+        assert!(args.iter().any(|a| a == "--proxy-server=http://[::1]:8080"), "{args:?}");
+        assert_eq!(args[args.len() - 2], "--");
+        assert_eq!(args[args.len() - 1], "-flag");
     }
 
     /// An argument with a space in it is one argument when quoted, and a value that looks like

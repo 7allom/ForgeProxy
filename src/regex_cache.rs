@@ -16,20 +16,32 @@ pub fn get(pattern: &str) -> Option<Regex> {
     get_with(pattern, false)
 }
 
+/// Maximum compiled regex program size (2 MiB) so pathological patterns in untrusted projects
+/// cannot allocate tens of megabytes per cached entry.
+const MAX_COMPILED_SIZE: usize = 2 * 1024 * 1024;
+
 /// The compiled `pattern`, ignoring case when asked. The two forms of a pattern are cached
 /// apart, so a rule switching between them costs one compile, not one per request.
+/// Compilation happens outside the global lock so proxy/UI threads never stall on each other.
 pub fn get_with(pattern: &str, case_insensitive: bool) -> Option<Regex> {
     static CACHE: OnceLock<Mutex<HashMap<(String, bool), Option<Regex>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     let key = (pattern.to_string(), case_insensitive);
-    if let Some(re) = map.get(&key) {
-        return re.clone();
+    {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(re) = map.get(&key) {
+            return re.clone();
+        }
     }
-    if map.len() >= MAX_PATTERNS {
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .size_limit(MAX_COMPILED_SIZE)
+        .build()
+        .ok();
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_PATTERNS && !map.contains_key(&key) {
         map.clear();
     }
-    let re = regex::RegexBuilder::new(pattern).case_insensitive(case_insensitive).build().ok();
     map.insert(key, re.clone());
     re
 }

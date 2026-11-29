@@ -128,6 +128,9 @@ pub type MessageLog = std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<WsMessa
 /// app is handed over instead, and the relay that owns the connection sends it.
 #[derive(Clone, Debug)]
 pub struct LiveLink {
+    /// Monotonic identifier unique to this live connection (even when capture is paused and
+    /// `entry_id == 0`), so closing one connection never removes another.
+    pub link_id: u64,
     /// The history entry of this connection's handshake.
     pub entry_id: usize,
     pub host: String,
@@ -135,6 +138,12 @@ pub struct LiveLink {
     /// When the connection opened: Unix time in milliseconds.
     pub opened: u64,
     pub send: std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+/// Allocate a fresh [`LiveLink::link_id`].
+pub fn next_link_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Every connection the proxy currently has open.
@@ -251,15 +260,18 @@ pub fn negotiated(response_head: &str) -> Negotiated {
         })
         .collect::<Vec<_>>()
         .join(",");
-    let has = |p: &str| accepted.split(&[',', ';'][..]).any(|t| t.trim() == p);
-    if !has("permessage-deflate") {
-        return Negotiated::default();
+    for ext in accepted.split(',') {
+        let mut parts = ext.split(';').map(str::trim);
+        if parts.next().is_some_and(|name| name == "permessage-deflate") {
+            let params: Vec<&str> = parts.collect();
+            return Negotiated {
+                deflate: true,
+                client_no_context_takeover: params.contains(&"client_no_context_takeover"),
+                server_no_context_takeover: params.contains(&"server_no_context_takeover"),
+            };
+        }
     }
-    Negotiated {
-        deflate: true,
-        client_no_context_takeover: has("client_no_context_takeover"),
-        server_no_context_takeover: has("server_no_context_takeover"),
-    }
+    Negotiated::default()
 }
 
 /// The largest message joined back together for reading. A message past this is recorded as
@@ -305,6 +317,11 @@ impl Reassembler {
             inflate: deflate.then(|| flate2::Decompress::new(false)),
             no_context_takeover,
         }
+    }
+
+    /// True while a fragmented data message is still awaiting its final continuation frame.
+    pub fn in_fragment(&self) -> bool {
+        self.partial.is_some()
     }
 
     /// Take one frame. Returns a message when this frame finished one.
@@ -378,9 +395,12 @@ impl Reassembler {
 
         /// How much room to offer the decompressor each time round.
         const CHUNK: usize = 32 * 1024;
+        /// Ceiling on total inflated bytes per message so a decompression bomb cannot stall the relay.
+        const MAX_INFLATE: usize = 32 * 1024 * 1024;
         let mut kept: Vec<u8> = Vec::new();
         let mut scratch: Vec<u8> = Vec::new();
         let mut consumed = 0usize;
+        let mut total_made = 0usize;
         let mut over_cap = false;
         let failed = loop {
             scratch.clear();
@@ -390,11 +410,20 @@ impl Reassembler {
             let used = (inflate.total_in() - was_in) as usize;
             let made = (inflate.total_out() - was_out) as usize;
             consumed += used;
+            total_made = total_made.saturating_add(made);
             let room = MAX_MESSAGE.saturating_sub(kept.len());
             kept.extend_from_slice(&scratch[..room.min(scratch.len())]);
             over_cap |= scratch.len() > room;
+            if total_made > MAX_INFLATE {
+                break true;
+            }
             match outcome {
                 Err(_) => break true,
+                // RFC 7692 §7.2.1 allows a message to end with a final deflate block (BFINAL=1).
+                Ok(flate2::Status::StreamEnd) => {
+                    inflate.reset(false);
+                    break false;
+                }
                 // everything in, and the last round had room to spare: there is no more
                 Ok(_) if consumed >= input.len() && made < CHUNK => break false,
                 // neither taken nor given: it will not finish, so do not spin on it
@@ -467,6 +496,20 @@ pub fn masking_key() -> [u8; 4] {
 /// as a row of replacement boxes, which tells a reader nothing and hides what was sent. A text
 /// frame that is not valid UTF-8 is broken in a way worth seeing, so that falls back to hex too.
 pub fn payload_for(opcode: Opcode, bytes: &[u8]) -> String {
+    if opcode == Opcode::Close && bytes.len() >= 2 {
+        let code = u16::from_be_bytes([bytes[0], bytes[1]]);
+        // Only interpret the first two bytes as an RFC 6455 close status code when they fall in
+        // the protocol's defined/private range (1000..=4999).
+        if (1000..=4999).contains(&code) {
+            if let Ok(reason) = std::str::from_utf8(&bytes[2..]) {
+                return if reason.is_empty() {
+                    code.to_string()
+                } else {
+                    format!("{code} {reason}")
+                };
+            }
+        }
+    }
     let binary = matches!(opcode, Opcode::Binary | Opcode::Reserved(_));
     match (binary, std::str::from_utf8(bytes)) {
         (false, Ok(t)) => t.to_string(),

@@ -17,6 +17,13 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// True when `method` is a plain ASCII HTTP method token safe to emit unquoted in a shell command.
+fn is_safe_curl_method(method: &str) -> bool {
+    !method.is_empty()
+        && !method.starts_with('-')
+        && method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// A recorded request as a runnable `curl` command. `target_origin` ("https://host:port")
 /// supplies the scheme and authority when the request line carries only a path.
 pub fn to_curl(raw_request: &str, target_origin: &str) -> String {
@@ -26,7 +33,13 @@ pub fn to_curl(raw_request: &str, target_origin: &str) -> String {
     } else {
         format!("{}{}", target_origin.trim_end_matches('/'), if path.is_empty() { "/" } else { &path })
     };
-    let mut out = format!("curl -X {} {}", method, shell_quote(&url));
+    let method_arg = if is_safe_curl_method(&method) {
+        method
+    } else {
+        shell_quote(&method)
+    };
+    let url_sep = if url.starts_with('-') { "-- " } else { "" };
+    let mut out = format!("curl -X {method_arg} {url_sep}{}", shell_quote(&url));
     for (k, v) in &headers {
         if SKIP_HEADERS.iter().any(|h| k.eq_ignore_ascii_case(h)) {
             continue;
@@ -110,8 +123,9 @@ pub fn to_har(entries: &[HttpEntry]) -> Result<String, serde_json::Error> {
         .map(|e| {
             let (method, _path, req_headers, req_body) = crate::actions::parse_raw_request(&e.request);
             let url = crate::actions::entry_url(e);
-            // the status comes from the recorded status line ("200 OK"), not the response text
-            let status: i32 = e.status.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(200);
+            // the status comes from the recorded status line ("200 OK"), not the response text;
+            // connection failures and unparseable statuses report 0 rather than faking 200
+            let status: i32 = e.status.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let status_text: String = e.status.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
             let (resp_headers, resp_body) = split_response(&e.response);
             // the stored body is lossy UTF-8; a replacement character marks bytes that were
@@ -179,13 +193,18 @@ pub fn to_har(entries: &[HttpEntry]) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(&har)
 }
 
-/// Escape one CSV field per RFC 4180: wrap in quotes (doubling inner quotes) when it holds a
-/// comma, quote, CR or LF.
+/// Escape one CSV field per RFC 4180 and neutralize spreadsheet formula prefixes (CWE-1236)
+/// so exported traffic/notes cannot execute formulas when opened in Excel or Calc.
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let safe = if matches!(s.as_bytes().first(), Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')) {
+        format!("'{s}")
     } else {
         s.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -242,9 +261,22 @@ impl ReportFormat {
     }
 }
 
-/// Text that cannot be mistaken for markup, for either report.
+/// Text that cannot be mistaken for markup or break XML 1.0 well-formedness.
 fn markup_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            // XML 1.0 forbids C0 controls other than TAB (0x09), LF (0x0A), and CR (0x0D).
+            '\u{0000}'..='\u{0008}' | '\u{000B}' | '\u{000C}' | '\u{000E}'..='\u{001F}' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// `findings` as one report document.
@@ -331,7 +363,7 @@ pub fn write_report(findings: &[Finding], path: &Path) -> std::io::Result<Report
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, report(findings, fmt))?;
+    crate::paths::write_private(path, report(findings, fmt).as_bytes())?;
     Ok(fmt)
 }
 
@@ -511,6 +543,20 @@ mod tests {
                 must_contain: vec!["--data-raw 'name=O'\\''Brien'"],
                 must_not_contain: vec![],
             },
+            CurlCase {
+                name: "crafted non-token HTTP method is shell-quoted",
+                raw_request: "GET;id;# / HTTP/1.1\nHost: a.test\n\n".into(),
+                target_origin: "http://a.test",
+                must_contain: vec!["curl -X 'GET;id;#' 'http://a.test/'"],
+                must_not_contain: vec!["curl -X GET;id;#"],
+            },
+            CurlCase {
+                name: "dash-prefixed URL gets -- option terminator",
+                raw_request: "GET -o/tmp/pwn HTTP/1.1\n\n".into(),
+                target_origin: "",
+                must_contain: vec!["curl -X GET -- '-o/tmp/pwn'"],
+                must_not_contain: vec![],
+            },
         ];
 
         assert_table!(cases, |case| {
@@ -630,14 +676,27 @@ mod tests {
         assert_eq!(resp_headers.len(), 1);
         assert_eq!(resp_headers[0]["name"], "Content-Type");
 
-        // 3. RFC 4180 CSV export escaping
+        // 3. RFC 4180 CSV export escaping + CWE-1236 formula neutralization
         let mut csv_entry = entry(1, "GET", "https://example.com/a?x=1,2", "200 \"OK\", really");
         csv_entry.mime = "text/plain".into();
-        let csv = to_csv(&[csv_entry]);
+        let mut formula_entry = entry(2, "=CMD", "https://example.com/b", "— (connection refused)");
+        formula_entry.mime = "+1+1".into();
+        let csv = to_csv(&[csv_entry, formula_entry.clone()]);
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines[0], "#,Time,Method,URL,Status,Length,MIME,Note");
         assert!(lines[1].contains("\"https://example.com/a?x=1,2\""), "{}", lines[1]);
         assert!(lines[1].contains("\"200 \"\"OK\"\", really\""), "{}", lines[1]);
         assert!(lines[1].ends_with(','));
+        assert!(lines[2].contains("'=CMD"), "formula prefix neutralized: {}", lines[2]);
+        assert!(lines[2].contains("'+1+1"), "plus prefix neutralized: {}", lines[2]);
+
+        // 4. HAR reports status 0 for unparseable/failed entries instead of faking 200
+        let failed_har: serde_json::Value =
+            serde_json::from_str(&to_har(&[formula_entry]).unwrap()).unwrap();
+        assert_eq!(failed_har["log"]["entries"][0]["response"]["status"], 0);
+
+        // 5. XML/HTML markup_escape strips illegal XML 1.0 control chars and escapes quotes
+        let escaped = markup_escape("a\x00b\x08c\td\ne\"f'g");
+        assert_eq!(escaped, "abc\td\ne&quot;f&#39;g");
     }
 }

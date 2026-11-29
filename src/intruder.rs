@@ -227,16 +227,32 @@ pub fn host_marked(template: &str) -> bool {
         .any(|l| l.contains('§') && l.replace('§', "").split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("host")))
 }
 
+/// Does the request's Content-Length header carry payload positions? When the operator is
+/// explicitly fuzzing `Content-Length`, `fill_values` must preserve their substituted value
+/// instead of overwriting it with the computed body length.
+pub fn content_length_marked(template: &str) -> bool {
+    template
+        .split('\n')
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .any(|l| {
+            l.contains('§')
+                && l.replace('§', "")
+                    .split_once(':')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+        })
+}
+
 /// "Auto §": clear existing markers, then mark every parameter value in the query string,
 /// the Cookie header, a form-style body (name=value pairs), or a JSON body.
 pub fn auto_positions(template: &str) -> String {
     let clean = template.replace('§', "");
-    let (head, sep_str, body) = if let Some((h, b)) = clean.split_once("\r\n\r\n") {
-        (h.to_string(), "\r\n\r\n", Some(b.to_string()))
-    } else if let Some((h, b)) = clean.split_once("\n\n") {
-        (h.to_string(), "\n\n", Some(b.to_string()))
-    } else {
-        (clean.clone(), "", None)
+    let (head, sep_str, body) = match (clean.find("\r\n\r\n"), clean.find("\n\n")) {
+        (Some(a), Some(b)) if a <= b => (clean[..a].to_string(), "\r\n\r\n", Some(clean[a + 4..].to_string())),
+        (Some(_), Some(b)) => (clean[..b].to_string(), "\n\n", Some(clean[b + 2..].to_string())),
+        (Some(a), None) => (clean[..a].to_string(), "\r\n\r\n", Some(clean[a + 4..].to_string())),
+        (None, Some(b)) => (clean[..b].to_string(), "\n\n", Some(clean[b + 2..].to_string())),
+        (None, None) => (clean.clone(), "", None),
     };
     let line_sep = if head.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = Vec::new();
@@ -344,7 +360,13 @@ fn split_template(template: &str) -> (Vec<String>, Vec<String>) {
 /// (`None` keeps that position's default). If the request contains a `Content-Length`
 /// header (without `§` markers on that header line itself) and a body separated by a
 /// blank line, `Content-Length` is dynamically updated to match the substituted body length.
-fn fill_values(parts: &[String], defaults: &[String], values: &[Option<String>], encoding: PayloadEncoding) -> String {
+fn fill_values(
+    parts: &[String],
+    defaults: &[String],
+    values: &[Option<String>],
+    encoding: PayloadEncoding,
+    sync_cl: bool,
+) -> String {
     let mut out = String::new();
     for k in 0..defaults.len() {
         out.push_str(parts.get(k).map_or("", |s| s.as_str()));
@@ -356,7 +378,11 @@ fn fill_values(parts: &[String], defaults: &[String], values: &[Option<String>],
         }
     }
     out.push_str(parts.get(defaults.len()).map_or("", |s| s.as_str()));
-    crate::http::sync_content_length(out)
+    if sync_cl {
+        crate::http::sync_content_length(out)
+    } else {
+        out
+    }
 }
 
 
@@ -388,18 +414,21 @@ pub enum PayloadGenerator {
     },
 }
 
+/// Maximum generated payload count for `PayloadGenerator` so huge ranges/products cannot OOM.
+const MAX_GENERATED_PAYLOADS: usize = 1_000_000;
+
 #[allow(dead_code)]
 impl PayloadGenerator {
     pub fn generate(&self) -> Vec<String> {
         match self {
-            PayloadGenerator::SimpleList(list) => list.clone(),
+            PayloadGenerator::SimpleList(list) => list.iter().take(MAX_GENERATED_PAYLOADS).cloned().collect(),
             PayloadGenerator::NumberRange { from, to, step, pad_width, prefix } => {
                 if *step == 0 || (*step > 0 && from > to) || (*step < 0 && from < to) {
                     return Vec::new();
                 }
                 let mut out = Vec::new();
                 let mut cur = *from;
-                while (*step > 0 && cur <= *to) || (*step < 0 && cur >= *to) {
+                while ((*step > 0 && cur <= *to) || (*step < 0 && cur >= *to)) && out.len() < MAX_GENERATED_PAYLOADS {
                     if *pad_width > 0 && cur >= 0 {
                         out.push(format!("{prefix}{cur:0width$}", width = *pad_width));
                     } else {
@@ -418,9 +447,13 @@ impl PayloadGenerator {
                 }
                 let mut acc = vec![String::new()];
                 for (idx, slot) in slots.iter().enumerate() {
-                    let mut next = Vec::with_capacity(acc.len() * slot.len());
-                    for prefix in &acc {
+                    let cap = acc.len().checked_mul(slot.len()).unwrap_or(MAX_GENERATED_PAYLOADS).min(MAX_GENERATED_PAYLOADS);
+                    let mut next = Vec::with_capacity(cap);
+                    'outer: for prefix in &acc {
                         for item in slot {
+                            if next.len() >= MAX_GENERATED_PAYLOADS {
+                                break 'outer;
+                            }
                             if idx == 0 {
                                 next.push(item.clone());
                             } else {
@@ -441,9 +474,13 @@ impl PayloadGenerator {
                 for len in (*min_len).max(1)..=*max_len {
                     let mut level = vec![prefix.clone()];
                     for _ in 0..len {
-                        let mut next = Vec::with_capacity(level.len() * chars.len());
-                        for p in &level {
+                        let cap = level.len().checked_mul(chars.len()).unwrap_or(MAX_GENERATED_PAYLOADS).min(MAX_GENERATED_PAYLOADS);
+                        let mut next = Vec::with_capacity(cap);
+                        'outer: for p in &level {
                             for &ch in &chars {
+                                if next.len() >= MAX_GENERATED_PAYLOADS {
+                                    break 'outer;
+                                }
                                 let mut s = p.clone();
                                 s.push(ch);
                                 next.push(s);
@@ -451,7 +488,12 @@ impl PayloadGenerator {
                         }
                         level = next;
                     }
-                    out.extend(level);
+                    for item in level {
+                        if out.len() >= MAX_GENERATED_PAYLOADS {
+                            return out;
+                        }
+                        out.push(item);
+                    }
                 }
                 out
             }
@@ -512,10 +554,12 @@ pub struct AttackPlan {
     sets: Vec<Vec<String>>,
     len: usize,
     encoding: PayloadEncoding,
+    sync_cl: bool,
 }
 
 impl AttackPlan {
     pub fn new(kind: AttackType, template: &str, sets: &[Vec<String>]) -> Self {
+        let sync_cl = !content_length_marked(template);
         let (parts, defaults) = split_template(template);
         let positions = defaults.len();
         let sets = sets.to_vec();
@@ -538,7 +582,7 @@ impl AttackPlan {
             }
         };
         let len = if driving.is_empty() && !matches!(kind, AttackType::Sniper | AttackType::BatteringRam) { 0 } else { len };
-        AttackPlan { kind, parts, defaults, sets, len, encoding: PayloadEncoding::default() }
+        AttackPlan { kind, parts, defaults, sets, len, encoding: PayloadEncoding::default(), sync_cl }
     }
 
     /// Two payload lists, the shape the current UI produces: Sniper and Battering ram take
@@ -608,7 +652,7 @@ impl AttackPlan {
                 }
             }
         }
-        (label_of(&values), fill_values(&self.parts, &self.defaults, &values, self.encoding))
+        (label_of(&values), fill_values(&self.parts, &self.defaults, &values, self.encoding, self.sync_cl))
     }
 }
 
@@ -625,14 +669,30 @@ pub fn dispatch_headers(raw: &str, update_host: bool) -> Vec<(String, String)> {
     headers
 }
 
-/// How many requests the attack will produce, without building them. `set_a`/`set_b` are
-/// payload-line counts (the two lists the current UI offers).
+/// How many requests the attack will produce, computed in O(1) with zero allocations.
+/// `set_a`/`set_b` are payload-line counts (the two lists the current UI offers).
 pub fn request_count(kind: AttackType, positions: usize, set_a: usize, set_b: usize) -> usize {
-    // a template with only fixed count data: reconstruct enough § markers and dummy lists
-    let template = "§x§".repeat(positions.max(1));
-    let a = vec![String::new(); set_a];
-    let b = vec![String::new(); set_b];
-    AttackPlan::from_two(kind, &template, &a, &b).len()
+    if positions == 0 {
+        return 0;
+    }
+    match kind {
+        AttackType::Sniper => set_a.saturating_mul(positions),
+        AttackType::BatteringRam => set_a,
+        AttackType::Pitchfork => {
+            if positions == 1 || set_b == 0 {
+                set_a
+            } else {
+                set_a.min(set_b)
+            }
+        }
+        AttackType::ClusterBomb => {
+            if positions == 1 || set_b == 0 {
+                set_a
+            } else {
+                set_a.saturating_mul(set_b)
+            }
+        }
+    }
 }
 
 /// Produce all the filled requests for an attack (the runner uses `AttackPlan` lazily

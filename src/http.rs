@@ -116,12 +116,18 @@ pub fn request_facts(raw: &str) -> Option<RequestFacts> {
 
 /// An authority split into its host and port: `a.test:8080` is ("a.test", Some(8080)) and
 /// `[::1]:443` is ("[::1]", Some(443)). A port is only read after the closing bracket of an
-/// IPv6 literal, so `[::1]` keeps all of its colons.
+/// IPv6 literal, so `[::1]` and bare `::1` keep all of their colons.
 pub fn split_authority(authority: &str) -> (&str, Option<u16>) {
+    if !authority.starts_with('[') && authority.matches(':').count() > 1 {
+        return (authority, None);
+    }
     let after_brackets = authority.rsplit_once(']').map_or(authority, |(_, rest)| rest);
     match after_brackets.rsplit_once(':') {
         Some((_, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            (&authority[..authority.len() - port.len() - 1], port.parse().ok())
+            match port.parse::<u16>() {
+                Ok(p) => (&authority[..authority.len() - port.len() - 1], Some(p)),
+                Err(_) => (authority, None),
+            }
         }
         _ => (authority, None),
     }
@@ -131,12 +137,12 @@ pub fn split_authority(authority: &str) -> (&str, Option<u16>) {
 /// without that header, or without a body at all, is returned unchanged: the header is
 /// corrected, never added, so a request that deliberately carries none keeps none.
 pub fn sync_content_length(raw: String) -> String {
-    let (sep, split_idx) = if let Some(idx) = raw.find("\r\n\r\n") {
-        ("\r\n\r\n", idx)
-    } else if let Some(idx) = raw.find("\n\n") {
-        ("\n\n", idx)
-    } else {
-        return raw;
+    let (sep, split_idx) = match (raw.find("\r\n\r\n"), raw.find("\n\n")) {
+        (Some(a), Some(b)) if a <= b => ("\r\n\r\n", a),
+        (Some(_), Some(b)) => ("\n\n", b),
+        (Some(a), None) => ("\r\n\r\n", a),
+        (None, Some(b)) => ("\n\n", b),
+        (None, None) => return raw,
     };
     let head = &raw[..split_idx];
     let body = &raw[split_idx + sep.len()..];
@@ -380,7 +386,7 @@ pub fn send(
             error: Some(e),
         },
     };
-    send_with(&agent, method, url, headers, body, unpack)
+    send_with_limit(&agent, method, url, headers, body, unpack, opts.max_body)
 }
 
 /// Perform a request on an already-built [`agent`], so a caller making many requests (a scan
@@ -394,6 +400,18 @@ pub fn send_with(
     headers: &[(String, String)],
     body: &str,
     unpack: bool,
+) -> SendResult {
+    send_with_limit(agent, method, url, headers, body, unpack, MAX_BODY)
+}
+
+pub fn send_with_limit(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+    unpack: bool,
+    max_body: u64,
 ) -> SendResult {
     let mut req = agent.request(method, url);
     for (k, v) in headers {
@@ -411,37 +429,43 @@ pub fn send_with(
             let status = format!("{} {}", r.status(), r.status_text());
             let version = r.http_version().to_string();
             let mime = r.content_type().to_string();
-            // The header block as the response is recorded. A `transfer-encoding` that framed
-            // the body in chunks is left out: the body is read whole and de-chunked below, so
-            // there are no chunks left for it to describe, and a reader told to expect them
-            // would look for a length in front of the body and find none. Any other
-            // `transfer-encoding` is kept -- it says something about the body that is still
-            // true. Header names arrive from the client lowercased, so they compare as they
-            // are and the block reads in one case throughout.
-            let mut hdr = String::new();
-            let mut has_length = false;
-            for name in r.headers_names() {
-                let Some(v) = r.header(&name) else { continue };
-                if name == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
-                    continue;
-                }
-                has_length |= name == "content-length";
-                hdr.push_str(&format!("{name}: {v}\n"));
-            }
             let encoding = r.header("content-encoding").unwrap_or("").trim().to_ascii_lowercase();
+            let mut raw_headers: Vec<(String, String)> = Vec::new();
+            for name in r.headers_names() {
+                for v in r.all(&name) {
+                    if name == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+                        continue;
+                    }
+                    raw_headers.push((name.clone(), v.to_string()));
+                }
+            }
             let mut raw = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), MAX_BODY), &mut raw);
+            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), max_body), &mut raw);
+            let mut unpacked = false;
             if unpack {
                 if let Some(plain) = unpack_body(&encoding, &raw) {
                     raw = plain;
+                    unpacked = true;
                 }
             }
             let text = String::from_utf8_lossy(&raw).into_owned();
             let length = raw.len();
+            let mut hdr = String::new();
+            let mut has_length = false;
+            for (name, v) in raw_headers {
+                if unpacked && name == "content-encoding" {
+                    continue;
+                }
+                if name == "content-length" {
+                    has_length = true;
+                    if unpacked {
+                        hdr.push_str(&format!("content-length: {}\n", text.len()));
+                        continue;
+                    }
+                }
+                hdr.push_str(&format!("{name}: {v}\n"));
+            }
             if !has_length {
-                // the body as this message carries it, which is the text above: bytes that
-                // were not UTF-8 stand in it as the replacement character, while `length`
-                // keeps the count of what actually came off the wire
                 hdr.push_str(&format!("content-length: {}\n", text.len()));
             }
             SendResult { status, version, body: text, headers: hdr, length, mime, error: None }
@@ -509,15 +533,44 @@ pub fn send_raw(
     opts: &SendOptions,
 ) -> SendResult {
     let mut target = url.to_string();
+    let mut cur_method = method.to_string();
+    let mut cur_headers: Vec<(String, String)> = headers.to_vec();
+    let mut cur_body = body.to_string();
     for _ in 0..=MAX_HOPS {
-        let r = send_raw_once(method, &target, headers, body, unpack, opts);
+        let r = send_raw_once(&cur_method, &target, &cur_headers, &cur_body, unpack, opts);
         if !follow_redirects || r.error.is_some() {
             return r;
         }
         let code = status_code(&r.status);
         let location = header_value(&r.headers, "location");
         match (code, location) {
-            (Some(301..=308), Some(loc)) => target = absolute(&target, &loc),
+            (Some(c @ (301 | 302 | 303 | 307 | 308)), Some(loc)) => {
+                let next = absolute(&target, &loc);
+                let prev_origin = crate::scan::origin_of_url(&target);
+                let next_origin = crate::scan::origin_of_url(&next);
+                if next_origin.is_none() {
+                    return SendResult::transport_error(&format!("Refused redirect to unsupported URL {next}"));
+                }
+                let cross_origin = prev_origin != next_origin;
+                if cross_origin {
+                    cur_headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("authorization")
+                            && !k.eq_ignore_ascii_case("proxy-authorization")
+                            && !k.eq_ignore_ascii_case("cookie")
+                            && !k.eq_ignore_ascii_case("host")
+                    });
+                }
+                if c == 303 || ((c == 301 || c == 302) && cur_method.eq_ignore_ascii_case("POST")) {
+                    if !cur_method.eq_ignore_ascii_case("HEAD") {
+                        cur_method = "GET".to_string();
+                    }
+                    cur_body.clear();
+                    cur_headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
+                    });
+                }
+                target = next;
+            }
             _ => return r,
         }
     }
@@ -533,8 +586,15 @@ fn send_raw_once(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
-    let https = url.starts_with("https://");
-    let (authority, path) = split_url(url);
+    let low = url.trim().to_ascii_lowercase();
+    let https = if low.starts_with("https://") {
+        true
+    } else if low.starts_with("http://") {
+        false
+    } else {
+        return SendResult::transport_error(&format!("{url} must start with http:// or https://"));
+    };
+    let (authority, path) = split_url(url.trim());
     let (host, port) = match split_host_port(&authority, https) {
         Some(hp) => hp,
         None => return SendResult::transport_error(&format!("{url} names no host")),
@@ -543,7 +603,10 @@ fn send_raw_once(
         Ok(r) => r,
         Err(e) => return SendResult::transport_error(&e.to_string()),
     };
-    let wire = request_bytes(method, &path, &authority, headers, body);
+    let wire = match request_bytes(method, &path, &authority, headers, body) {
+        Ok(w) => w,
+        Err(e) => return SendResult::transport_error(&e),
+    };
 
     let tcp = match crate::upstream::connect(route.as_ref(), &host, port, opts.timeout) {
         Ok(t) => t,
@@ -585,27 +648,32 @@ fn exchange(s: &mut (impl std::io::Read + std::io::Write), wire: &[u8], unpack: 
         Err(e) => return SendResult::transport_error(&e),
     };
     let mut raw = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, opts.max_body.saturating_add(1)), &mut raw);
+    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, opts.max_body), &mut raw);
     parse_raw_response(&head, raw, unpack)
 }
 
 /// Read up to and including the blank line that ends the head.
 fn read_head_bytes(r: &mut impl std::io::BufRead) -> Result<String, String> {
+    use std::io::Read;
     let mut head = Vec::new();
     loop {
+        let remaining = (MAX_HEAD + 1).saturating_sub(head.len());
+        if remaining == 0 {
+            return Err("The response head is longer than this client will read".into());
+        }
         let mut line = Vec::new();
-        let n = std::io::BufRead::read_until(r, b'\n', &mut line)
+        let n = std::io::BufRead::read_until(&mut r.by_ref().take(remaining as u64), b'\n', &mut line)
             .map_err(|e| format!("No response: {e}"))?;
         if n == 0 {
             return if head.is_empty() { Err("No response: the connection closed".into()) } else { Ok(String::from_utf8_lossy(&head).into_owned()) };
         }
         let blank = line == b"\r\n" || line == b"\n";
         head.extend_from_slice(&line);
-        if blank {
-            return Ok(String::from_utf8_lossy(&head).into_owned());
-        }
         if head.len() > MAX_HEAD {
             return Err("The response head is longer than this client will read".into());
+        }
+        if blank {
+            return Ok(String::from_utf8_lossy(&head).into_owned());
         }
     }
 }
@@ -688,7 +756,7 @@ fn dechunk(raw: &[u8]) -> Vec<u8> {
         if size == 0 {
             break;
         }
-        let end = (i + size).min(raw.len());
+        let end = i.saturating_add(size).min(raw.len());
         out.extend_from_slice(&raw[i..end]);
         i = end;
         // step over the CRLF that closes the chunk
@@ -701,7 +769,11 @@ fn dechunk(raw: &[u8]) -> Vec<u8> {
 
 /// The request as bytes, with the headers the caller gave and the ones a one-shot exchange
 /// needs: a Host when none was given, and a close so the read ends at the response.
-fn request_bytes(method: &str, path: &str, authority: &str, headers: &[(String, String)], body: &str) -> Vec<u8> {
+fn request_bytes(method: &str, path: &str, authority: &str, headers: &[(String, String)], body: &str) -> Result<Vec<u8>, String> {
+    let has_crlf = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    if has_crlf(method) || has_crlf(path) || has_crlf(authority) || method.chars().any(char::is_whitespace) || path.chars().any(char::is_whitespace) {
+        return Err("Request line contains invalid whitespace or control characters".into());
+    }
     let mut out = format!("{method} {path} HTTP/1.1\r\n");
     let named = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
     if !named("host") {
@@ -711,6 +783,9 @@ fn request_bytes(method: &str, path: &str, authority: &str, headers: &[(String, 
         if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("content-length") {
             continue;
         }
+        if has_crlf(k) || has_crlf(v) {
+            return Err(format!("Header {k:?} contains invalid line-break characters"));
+        }
         out.push_str(&format!("{k}: {v}\r\n"));
     }
     if !body.is_empty() {
@@ -719,7 +794,7 @@ fn request_bytes(method: &str, path: &str, authority: &str, headers: &[(String, 
     out.push_str("Connection: close\r\n\r\n");
     let mut bytes = out.into_bytes();
     bytes.extend_from_slice(body.as_bytes());
-    bytes
+    Ok(bytes)
 }
 
 /// "example.test:8080" split into its host and port, filling in the scheme's default.
@@ -741,26 +816,33 @@ fn split_host_port(authority: &str, https: bool) -> Option<(String, u16)> {
 fn header_value(headers: &str, name: &str) -> Option<String> {
     headers.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().trim_end_matches('\r').to_string())
     })
 }
 
 /// A `Location` resolved against the URL it came from.
 fn absolute(base: &str, location: &str) -> String {
-    if location.contains("://") {
-        return location.to_string();
+    let location = location.trim();
+    if let Some(i) = location.find("://") {
+        let scheme = &location[..i];
+        if !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+            return location.to_string();
+        }
     }
     let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
-    let origin_end = base[scheme_end..].find('/').map_or(base.len(), |i| i + scheme_end);
-    let origin = &base[..origin_end];
+    let base_no_q = base.split(['?', '#']).next().unwrap_or(base);
+    let origin_end = base_no_q[scheme_end..].find('/').map_or(base_no_q.len(), |i| i + scheme_end);
+    let origin = &base_no_q[..origin_end];
+    if let Some(rest) = location.strip_prefix("//") {
+        return format!("{}{}", &base[..scheme_end], rest);
+    }
     if location.starts_with('/') {
         return format!("{origin}{location}");
     }
-    let dir = match base.rfind('/') {
-        Some(i) if i >= origin_end => &base[..=i],
-        _ => origin,
-    };
-    format!("{dir}{location}")
+    match base_no_q.rfind('/') {
+        Some(i) if i >= origin_end => format!("{}{location}", &base_no_q[..=i]),
+        _ => format!("{origin}/{location}"),
+    }
 }
 
 /// Split a URL into (host, path) for the history table.

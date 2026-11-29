@@ -395,10 +395,8 @@ fn request_has_cookie(request: &str) -> bool {
     request.lines().any(|l| l.to_ascii_lowercase().trim_start().starts_with("cookie:"))
 }
 
-/// The session identifiers a response set, as name -> value: the Set-Cookie cookies whose name
-/// looks like a session. Used to tell whether logging in rotated the session.
-fn session_ids(headers: &str) -> std::collections::BTreeMap<String, String> {
-    const SESSION_NAMES: &[&str] = &["sess", "sid", "auth"];
+/// All cookies set by a response (`Set-Cookie`), as name -> value.
+fn all_set_cookies(headers: &str) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
     for line in headers.lines() {
         if !line.to_ascii_lowercase().trim_start().starts_with("set-cookie:") {
@@ -408,13 +406,25 @@ fn session_ids(headers: &str) -> std::collections::BTreeMap<String, String> {
         let cookie = value.split(';').next().unwrap_or("");
         if let Some((name, val)) = cookie.split_once('=') {
             let name = name.trim();
-            let lname = name.to_ascii_lowercase();
-            if SESSION_NAMES.iter().any(|p| lname.contains(p)) {
+            if !name.is_empty() {
                 out.insert(name.to_string(), val.trim().to_string());
             }
         }
     }
     out
+}
+
+/// The session identifiers a response set, as name -> value: the Set-Cookie cookies whose name
+/// looks like a session. Used to tell whether logging in rotated the session.
+fn session_ids(headers: &str) -> std::collections::BTreeMap<String, String> {
+    const SESSION_NAMES: &[&str] = &["sess", "sid", "auth"];
+    all_set_cookies(headers)
+        .into_iter()
+        .filter(|(name, _)| {
+            let lname = name.to_ascii_lowercase();
+            SESSION_NAMES.iter().any(|p| lname.contains(p))
+        })
+        .collect()
 }
 
 /// Active signal: did a benign unique marker come back unchanged in the body?
@@ -723,11 +733,36 @@ impl ScanInteractor {
     /// Wait the settle window, poll the relay once, and turn every interaction that matches a
     /// planted canary into a firm finding. A relay that cannot be reached adds no finding and
     /// no noise.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn collect(self, settle: std::time::Duration, opts: &crate::http::SendOptions) -> Vec<Finding> {
-        if self.probes.is_empty() {
+        let never_stop = std::sync::atomic::AtomicBool::new(false);
+        self.collect_with_stop(settle, opts, &never_stop)
+    }
+
+    /// Wait the settle window (waking early if `stop` is set), poll the relay once, and turn
+    /// every interaction that matches a planted canary into a firm finding.
+    pub fn collect_with_stop(
+        self,
+        settle: std::time::Duration,
+        opts: &crate::http::SendOptions,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Vec<Finding> {
+        use std::sync::atomic::Ordering;
+        if self.probes.is_empty() || stop.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        std::thread::sleep(settle);
+        let started = std::time::Instant::now();
+        while started.elapsed() < settle {
+            if stop.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let left = settle.saturating_sub(started.elapsed());
+            std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let payloads: Vec<String> = self.session.payloads.iter().map(|p| p.payload.clone()).collect();
         let hits = match crate::interactor::run_poll(Some(self.session.clone()), &self.server, &self.token, &payloads, opts) {
             Ok(run) => run.hits,
@@ -808,14 +843,24 @@ fn attempt_login(
     pre: &crate::http::SendResult,
     login: &Login,
     opts: &crate::http::SendOptions,
+    in_scope: &dyn Fn(&str) -> bool,
     history: &mut Vec<crate::http::HttpEntry>,
     next_id: &mut usize,
     sink: &mut ScanSink<'_>,
     findings: &mut Vec<Finding>,
 ) -> Option<Vec<(String, String)>> {
-    let form = crate::crawler::parse_forms(page, &pre.body).into_iter().find(|f| f.has_password())?;
+    let page_origin = origin_of_url(page);
+    let form = crate::crawler::parse_forms(page, &pre.body)
+        .into_iter()
+        .find(|f| f.has_password() && origin_of_url(&f.action) == page_origin && in_scope(&f.action))?;
+    let pre_all = all_set_cookies(&pre.headers);
     let pre_ids = session_ids(&pre.headers);
-    let req = crate::crawler::login_request(&form, &login.username, &login.password);
+    let mut req = crate::crawler::login_request(&form, &login.username, &login.password);
+    // Carry any pre-login cookies (such as session-bound CSRF cookies) onto the login POST.
+    if !pre_all.is_empty() {
+        let joined = pre_all.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
+        req.headers.push(("Cookie".to_string(), joined));
+    }
     // Sent without following redirects: a login almost always answers 303/302 to the landing
     // page, and the session is set by *that* response. Followed, the Set-Cookie is left behind
     // on a hop the caller never sees and the scan carries on anonymously.
@@ -834,8 +879,12 @@ fn attempt_login(
             findings.push(f);
         }
     }
-    // carry the freshest session forward for the authenticated crawl
-    let carry = if post_ids.is_empty() { &pre_ids } else { &post_ids };
+    // Merge all cookies set by the login response over pre-login cookies so non-standard session
+    // cookie names (e.g., `token`, `jwt`, `csrftoken`) also stay authenticated.
+    let mut carry = pre_all;
+    for (n, v) in all_set_cookies(&post.headers) {
+        carry.insert(n, v);
+    }
     let joined = carry.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
     (!joined.is_empty()).then(|| vec![("Cookie".to_string(), joined)])
 }
@@ -973,7 +1022,7 @@ pub fn run_scan(
         record_exchange(&mut history, &mut next_id, "GET", start, std::time::Duration::ZERO, &pre);
         sink("GET", start, std::time::Duration::ZERO, &pre);
         let login = ctx.login.as_ref().expect("checked by wants_login");
-        if let Some(c) = attempt_login(start, &pre, login, opts, &mut history, &mut next_id, sink, &mut findings) {
+        if let Some(c) = attempt_login(start, &pre, login, opts, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
             cookie_header = c;
             logged_in = true;
         }
@@ -981,6 +1030,7 @@ pub fn run_scan(
 
     let mut queue = std::collections::VecDeque::from([(start.to_string(), 0usize)]);
     let mut seen = std::collections::HashSet::from([start.to_string()]);
+    let mut graphql_urls: Vec<String> = Vec::new();
     let mut requests = 0usize;
     while let Some((page, depth)) = queue.pop_front() {
         if requests >= limits.max_pages || stop.load(Ordering::Relaxed) {
@@ -998,7 +1048,7 @@ pub fn run_scan(
         // Still anonymous: this page may be the one holding the login form.
         if wants_login && !logged_in {
             let login = ctx.login.as_ref().expect("checked by wants_login");
-            if let Some(c) = attempt_login(&page, &r, login, opts, &mut history, &mut next_id, sink, &mut findings) {
+            if let Some(c) = attempt_login(&page, &r, login, opts, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
                 cookie_header = c;
                 logged_in = true;
                 // Walk the site again with the session in hand. Pages that answered the
@@ -1011,6 +1061,10 @@ pub fn run_scan(
                 queue.push_back((start.to_string(), 0));
                 continue;
             }
+        }
+
+        if active && page != start && page.to_ascii_lowercase().contains("graphql") && !graphql_urls.contains(&page) {
+            graphql_urls.push(page.clone());
         }
 
         // Forms on the page: a passive anti-CSRF check always, and -- at active intensities -- a
@@ -1068,19 +1122,31 @@ pub fn run_scan(
         // raw response headers (open redirect, CRLF, host-header, exposed files)
         let agent_nf = crate::http::agent(false, opts).ok();
         let mut send = |p: &crate::insertion::PreparedRequest, follow: bool| -> crate::http::SendResult {
+            // Carry the authenticated session cookie on every active probe unless the probe
+            // explicitly supplied its own Cookie header.
+            let mut hdrs = p.headers.clone();
+            if !cookie_header.is_empty() && !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+                hdrs.extend(cookie_header.iter().cloned());
+            }
             let client = if follow { &agent } else { &agent_nf };
             let sent_at = std::time::Instant::now();
             let r = match client {
-                Some(a) => crate::http::send_with(a, &p.method, &p.url, &p.headers, &p.body, true),
-                None => crate::http::send(&p.method, &p.url, &p.headers, &p.body, follow, true, opts),
+                Some(a) => crate::http::send_with_limit(a, &p.method, &p.url, &hdrs, &p.body, true, opts.max_body),
+                None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
             };
             let elapsed = sent_at.elapsed();
             record_exchange(&mut history, &mut next_id, &p.method, &p.url, elapsed, &r);
             sink(&p.method, &p.url, elapsed, &r);
             r
         };
-        findings.extend(crate::checks::active::audit_in_band(&base, &host, &path, limits.intensity, &mut send));
-        findings.extend(crate::checks::active::audit_endpoint(start, &host, &path, limits.intensity, &mut send));
+        findings.extend(crate::checks::active::audit_in_band_with_stop(&base, &host, &path, limits.intensity, stop, &mut send));
+        findings.extend(crate::checks::active::audit_endpoint_scoped(start, &host, &path, limits.intensity, &in_scope, stop, &mut send));
+        for gql in &graphql_urls {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            findings.extend(crate::checks::active::apis::graphql(gql, &mut send));
+        }
         // Each form discovered during the crawl is submitted and audited like any other request,
         // so its fields become insertion points. The list is already deduplicated by signature.
         for ft in form_targets.iter().chain(page_targets.iter()) {
@@ -1088,7 +1154,7 @@ pub fn run_scan(
                 break;
             }
             let (fh, fp) = crate::http::split_url(&ft.url);
-            findings.extend(crate::checks::active::audit_in_band(ft, &fh, &fp, limits.intensity, &mut send));
+            findings.extend(crate::checks::active::audit_in_band_with_stop(ft, &fh, &fp, limits.intensity, stop, &mut send));
         }
     }
 
@@ -1100,7 +1166,7 @@ pub fn run_scan(
                 record_exchange(&mut history, &mut next_id, &ex.method, &ex.url, std::time::Duration::ZERO, &ex.result);
                 sink(&ex.method, &ex.url, std::time::Duration::ZERO, &ex.result);
             }
-            findings.extend(oast.collect(limits.oast_settle, opts));
+            findings.extend(oast.collect_with_stop(limits.oast_settle, opts, stop));
         }
     }
 

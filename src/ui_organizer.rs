@@ -31,6 +31,7 @@ const COLS: [(f32, f32); 9] = [
 /// changed until it has let go.
 enum RowAction {
     Select(usize),
+    SelectOnly(usize),
     Status(usize, OrgStatus),
     Highlight(usize, Option<usize>),
     Note(usize, String),
@@ -50,8 +51,10 @@ pub fn organizer(app: &mut App, ui: &mut Ui, p: &Palette) {
             header_and_filters(app, ui, p, rows.len(), held);
             if held == 0 {
                 let title = if app.org_collection == organizer::INBOX { "Organizer inbox is empty" } else { "This collection is empty" };
-                let _ = theme::empty_state(ui, p, EmptyIcon::Organizer, title,
-                    "Send a message to Organizer from anywhere in the suite, or press Ctrl+O.", None);
+                let chord = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::SendToOrganizer)
+                    .unwrap_or_else(|| crate::hotkeys::command_chord("O"));
+                let hint = format!("Send a message to Organizer from anywhere in the suite, or press {chord}.");
+                let _ = theme::empty_state(ui, p, EmptyIcon::Organizer, title, &hint, None);
                 return;
             }
             table(app, ui, p, &rows, &mut action);
@@ -297,7 +300,6 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
     let height = ui.available_height().max(0.0);
     let sel = app.org_sel;
     let collections = app.org_collections.clone();
-    let items = app.organizer.clone();
     let mut sort_click = None;
     theme::fitted_table(ui, p, "org_table", height, &COLS, |ui, w| {
         // Notes has no column of its own to sort by -- a note is not an order -- so it is
@@ -318,29 +320,44 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
         }
         egui::ScrollArea::vertical().id_salt("org_rows").show_rows(ui, theme::WIDGET_ROW_HEIGHT, rows.len(), |ui, range| {
             for (nth, &i) in rows.iter().enumerate().skip(range.start).take(range.len()) {
-                let it = &items[i];
-                let selected = sel == Some(it.id);
-                let tint = it.highlight.and_then(|h| HIGHLIGHTS.get(h)).map(|(_, c)| *c);
-                let (row, cells) = theme::table_row_cells(ui, p, ("org_row", it.id), w, theme::WIDGET_ROW_HEIGHT, selected, nth % 2 == 1, tint);
+                // Read only the lightweight cell metadata for visible rows instead of cloning
+                // the full request/response bodies of every Organizer item on every frame.
+                let (id, method, host, path, item_status, item_highlight, item_collection, item_note, status, body_len) = {
+                    let it = &app.organizer[i];
+                    (
+                        it.id,
+                        it.method.clone(),
+                        it.host.clone(),
+                        it.path.clone(),
+                        it.status,
+                        it.highlight,
+                        it.collection,
+                        it.note.clone(),
+                        organizer::status_text(&it.response),
+                        organizer::body_length(&it.response),
+                    )
+                };
+                let selected = sel == Some(id);
+                let tint = item_highlight.and_then(|h| HIGHLIGHTS.get(h)).map(|(_, c)| *c);
+                let (row, cells) = theme::table_row_cells(ui, p, ("org_row", id), w, theme::WIDGET_ROW_HEIGHT, selected, nth % 2 == 1, tint);
                 let fg = if selected { p.selection_text } else { p.text };
-                theme::cell_text(ui, cells[0], &it.id.to_string(), fg);
-                theme::cell_text(ui, cells[3], &it.method, if selected { p.selection_text } else { method_color(p, &it.method) });
-                theme::cell_text(ui, cells[4], &it.host, fg);
-                theme::cell_text(ui, cells[5], &it.path, fg);
-                let status = organizer::status_text(&it.response);
+                theme::cell_text(ui, cells[0], &id.to_string(), fg);
+                theme::cell_text(ui, cells[3], &method, if selected { p.selection_text } else { method_color(p, &method) });
+                theme::cell_text(ui, cells[4], &host, fg);
+                theme::cell_text(ui, cells[5], &path, fg);
                 let status_fg = if selected { p.selection_text } else { crate::ui_core::status_color(p, &status) };
                 theme::cell_text(ui, cells[6], &status, status_fg);
-                theme::cell_text(ui, cells[7], &organizer::body_length(&it.response).to_string(), fg);
+                theme::cell_text(ui, cells[7], &body_len.to_string(), fg);
 
                 // The two cells that are chosen from rather than typed in. Both are drawn
                 // after the row, so the pointer finds them first: a click here opens the
                 // chooser and leaves the row's own selection alone.
-                let status_id = ui.id().with(("org_status", it.id));
-                let status_cell = chooser(ui, p, cells[1], status_id, &format!("Status of #{}: {}", it.id, it.status.label()), |ui, area| {
-                    let colour = it.status.color(p);
+                let status_id = ui.id().with(("org_status", id));
+                let status_cell = chooser(ui, p, cells[1], status_id, &format!("Status of #{id}: {}", item_status.label()), |ui, area| {
+                    let colour = item_status.color(p);
                     ui.painter().circle_filled(egui::pos2(area.left() + 4.0, area.center().y), 3.5, colour);
                     let text = egui::Rect::from_min_max(egui::pos2(area.left() + 13.0, area.top()), area.max);
-                    theme::cell_text(ui, text, it.status.label(), if selected { p.selection_text } else { colour });
+                    theme::cell_text(ui, text, item_status.label(), if selected { p.selection_text } else { colour });
                 });
                 if status_cell.clicked() {
                     ui.memory_mut(|m| m.toggle_popup(status_id.with("popup")));
@@ -353,19 +370,19 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     |ui| {
                         ui.set_min_width(132.0);
                         for st in OrgStatus::ALL {
-                            if menu_entry(ui, p, Mark::Dot(st.color(p)), st.label(), st.color(p), st == it.status) {
-                                *action = Some(RowAction::Status(it.id, st));
+                            if menu_entry(ui, p, Mark::Dot(st.color(p)), st.label(), st.color(p), st == item_status) {
+                                *action = Some(RowAction::Status(id, st));
                             }
                         }
                     },
                 );
 
-                let highlight_id = ui.id().with(("org_highlight", it.id));
-                let highlight_label = format!("Highlight of #{}: {}", it.id, organizer::highlight_name(it.highlight));
+                let highlight_id = ui.id().with(("org_highlight", id));
+                let highlight_label = format!("Highlight of #{id}: {}", organizer::highlight_name(item_highlight));
                 let highlight_cell = chooser(ui, p, cells[2], highlight_id, &highlight_label, |ui, area| {
                     swatch(ui, p, egui::Rect::from_center_size(area.center(), egui::Vec2::splat(13.0)), tint);
                 })
-                .on_hover_text(organizer::highlight_name(it.highlight));
+                .on_hover_text(organizer::highlight_name(item_highlight));
                 if highlight_cell.clicked() {
                     ui.memory_mut(|m| m.toggle_popup(highlight_id.with("popup")));
                 }
@@ -376,12 +393,12 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     egui::popup::PopupCloseBehavior::CloseOnClick,
                     |ui| {
                         ui.set_min_width(132.0);
-                        if menu_entry(ui, p, Mark::Swatch(None), "None", p.text, it.highlight.is_none()) {
-                            *action = Some(RowAction::Highlight(it.id, None));
+                        if menu_entry(ui, p, Mark::Swatch(None), "None", p.text, item_highlight.is_none()) {
+                            *action = Some(RowAction::Highlight(id, None));
                         }
                         for (h, (name, colour)) in HIGHLIGHTS.iter().enumerate() {
-                            if menu_entry(ui, p, Mark::Swatch(Some(*colour)), name, p.text, it.highlight == Some(h)) {
-                                *action = Some(RowAction::Highlight(it.id, Some(h)));
+                            if menu_entry(ui, p, Mark::Swatch(Some(*colour)), name, p.text, item_highlight == Some(h)) {
+                                *action = Some(RowAction::Highlight(id, Some(h)));
                             }
                         }
                     },
@@ -391,62 +408,66 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                 // first line instead: a single-line editor draws the line breaks in it as
                 // empty boxes, and typing in one would throw away everything after the first
                 // line. The pane below has room for the whole of it.
-                if let Some((first, _)) = it.note.split_once('\n') {
+                if let Some((first, _)) = item_note.split_once('\n') {
                     theme::cell_text(ui, cells[8], &format!("{first} \u{2026}"), fg);
                 } else {
-                    let mut note = it.note.clone();
+                    let mut note = item_note;
                     let note_rect = cells[8].shrink2(egui::vec2(2.0, 2.0));
                     let note_edit = ui.put(
                         note_rect,
                         egui::TextEdit::singleline(&mut note)
-                            .id_salt(("org_note", it.id))
+                            .id_salt(("org_note", id))
                             .font(egui::FontId::proportional(theme::FONT_UI))
                             .text_color(fg)
                             .hint_text("Note")
                             .frame(false),
                     );
                     if note_edit.changed() {
-                        *action = Some(RowAction::Note(it.id, note.clone()));
+                        *action = Some(RowAction::Note(id, note.clone()));
                     }
                 }
 
-                let url = actions::org_item_url(it);
-                let request = actions::org_item_request(it);
-                let label = format!("Organizer #{} ({} {}{})", it.id, it.method, it.host, it.path);
+                let label = format!("Organizer #{id} ({method} {host}{path})");
                 // the row itself is what is selected, so it is the row that announces itself
                 row.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &label));
-                if row.clicked() || row.secondary_clicked() {
-                    *action = Some(RowAction::Select(it.id));
+                if row.clicked() {
+                    *action = Some(RowAction::Select(id));
+                } else if row.secondary_clicked() {
+                    *action = Some(RowAction::SelectOnly(id));
                 }
                 row.context_menu(|ui| {
-                    crate::ui_tools::show_traffic_context_menu(ui, app, Tab::Organizer, &url, &request, Some(&it.response), &request, None, &label);
+                    if let Some(it) = app.organizer.iter().find(|x| x.id == id).cloned() {
+                        let url = actions::org_item_url(&it);
+                        let request = actions::org_item_request(&it);
+                        crate::ui_tools::show_traffic_context_menu(ui, app, Tab::Organizer, &url, &request, Some(&it.response), &request, None, &label);
+                    }
                     ui.separator();
                     ui.menu_button("Status", |ui| {
                         ui.set_min_width(132.0);
                         for st in OrgStatus::ALL {
-                            if menu_entry(ui, p, Mark::Dot(st.color(p)), st.label(), st.color(p), it.status == st) {
-                                *action = Some(RowAction::Status(it.id, st));
+                            if menu_entry(ui, p, Mark::Dot(st.color(p)), st.label(), st.color(p), item_status == st) {
+                                *action = Some(RowAction::Status(id, st));
                                 ui.close_menu();
                             }
                         }
                     });
                     ui.menu_button("Highlight", |ui| {
                         ui.set_min_width(132.0);
-                        if menu_entry(ui, p, Mark::Swatch(None), "None", p.text, it.highlight.is_none()) {
-                            *action = Some(RowAction::Highlight(it.id, None));
+                        if menu_entry(ui, p, Mark::Swatch(None), "None", p.text, item_highlight.is_none()) {
+                            *action = Some(RowAction::Highlight(id, None));
                             ui.close_menu();
                         }
                         for (h, (name, col)) in HIGHLIGHTS.iter().enumerate() {
-                            if menu_entry(ui, p, Mark::Swatch(Some(*col)), name, p.text, it.highlight == Some(h)) {
-                                *action = Some(RowAction::Highlight(it.id, Some(h)));
+                            if menu_entry(ui, p, Mark::Swatch(Some(*col)), name, p.text, item_highlight == Some(h)) {
+                                *action = Some(RowAction::Highlight(id, Some(h)));
                                 ui.close_menu();
                             }
                         }
                     });
-                    move_to_menu(ui, &collections, it.collection, it.id, action);
+                    move_to_menu(ui, &collections, item_collection, id, action);
                     ui.separator();
                     if ui.button("Remove from Organizer").clicked() {
-                        *action = Some(RowAction::Remove(it.id));
+                        *action = Some(RowAction::Remove(id));
                         ui.close_menu();
                     }
                 });
@@ -661,13 +682,13 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                         theme::input_frame(p).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             egui::ScrollArea::vertical()
-                                .id_salt("org_notes_scroll")
+                                .id_salt(("org_notes_scroll", it.id))
                                 .max_height((h - 10.0).max(32.0))
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     let edit = ui.add(
                                         egui::TextEdit::multiline(&mut note)
-                                            .id_salt("org_notes")
+                                            .id_salt(("org_notes", it.id))
                                             .frame(false)
                                             .desired_width(f32::INFINITY)
                                             .hint_text("Notes"),
@@ -698,6 +719,7 @@ fn apply(app: &mut App, action: RowAction) {
     let find = |app: &App, id: usize| app.organizer.iter().position(|it| it.id == id);
     match action {
         RowAction::Select(id) => app.org_sel = (app.org_sel != Some(id)).then_some(id),
+        RowAction::SelectOnly(id) => app.org_sel = Some(id),
         RowAction::Status(id, st) => {
             if let Some(i) = find(app, id) {
                 app.organizer[i].status = st;

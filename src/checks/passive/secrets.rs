@@ -27,8 +27,35 @@ pub fn directory_listing(ctx: &PassiveCtx) -> Vec<Finding> {
 /// order.
 pub fn password_fields(ctx: &PassiveCtx) -> Vec<Finding> {
     let mut out = Vec::new();
-    if ctx.lbody.contains("type=\"password\"") {
-        if !ctx.lbody.contains("autocomplete=\"off\"") {
+    let mut has_password = false;
+    let mut any_autocomplete_enabled = false;
+    let low = &ctx.lbody;
+    let mut i = 0;
+    while i < low.len() {
+        let Some(rel) = low[i..].find("<input") else { break };
+        let start = i + rel;
+        let end = low[start..].find('>').map(|e| start + e + 1).unwrap_or(low.len());
+        let tag = &low[start..end];
+        i = end;
+        let is_pw = tag.contains("type=\"password\"")
+            || tag.contains("type='password'")
+            || tag.contains("type=password ")
+            || tag.contains("type=password>")
+            || tag.contains("type=password/");
+        if is_pw {
+            has_password = true;
+            let ac_off = tag.contains("autocomplete=\"off\"")
+                || tag.contains("autocomplete='off'")
+                || tag.contains("autocomplete=off")
+                || tag.contains("autocomplete=\"new-password\"")
+                || tag.contains("autocomplete='new-password'");
+            if !ac_off {
+                any_autocomplete_enabled = true;
+            }
+        }
+    }
+    if has_password {
+        if any_autocomplete_enabled {
             out.push(Finding::new(
                 PASSWORD_AUTOCOMPLETE,
                 Confidence::Certain,
@@ -227,7 +254,7 @@ pub fn secret_in_response(ctx: &PassiveCtx) -> Vec<Finding> {
     }
     let pattern = r#"(?:password|passwd|secret|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']([A-Za-z0-9+/_\-]{16,})["']"#;
     if let Some(re) = crate::regex_cache::get_with(pattern, true) {
-        if let Some(caps) = re.captures(ctx.body) {
+        for caps in re.captures_iter(ctx.body) {
             let value = caps.get(1).map(|m| m.as_str()).unwrap_or_default().to_ascii_lowercase();
             let placeholder = ["example", "changeme", "your", "xxxx", "placeholder", "redacted", "dummy", "test", "none", "null"]
                 .iter()

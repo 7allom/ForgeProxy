@@ -346,14 +346,8 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     let shade = if mode.is_dark() { Color32::from_black_alpha(96) } else { Color32::from_black_alpha(40) };
     v.popup_shadow = egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: shade };
     v.window_shadow = egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: shade };
-    // the surface those float on, and the frame around it
-    v.window_fill = p.panel;
+    // the surface floating popups sit on
     v.widgets.open.bg_fill = p.header;
-    // text the user has selected inside a field, which must not vanish into the selection.
-    // egui keeps drawing it in the ordinary text colour, so the fill behind it has to be one
-    // that colour still reads on.
-    v.selection.bg_fill = p.selection_soft;
-    v.selection.stroke = Stroke::new(1.0_f32, p.text);
     // menus, dropdown lists and dialogs carry the same corner as everything else
     v.menu_corner_radius = corner;
     v.window_corner_radius = corner;
@@ -563,8 +557,8 @@ pub fn paint_globe(painter: &egui::Painter, c0: egui::Pos2, rad: f32, col: Color
     painter.add(egui::Shape::ellipse_stroke(c0, egui::vec2(rad * 0.45, rad), s));
 }
 
-/// Small toggle switch, filled in the accent when on, as "Capturing".
-pub fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+/// Small toggle switch, filled in the accent when on, with an explicit accessible label.
+pub fn toggle_labeled(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
     let p = palette(if ui.visuals().dark_mode { ThemeMode::DarkWorkstation } else { ThemeMode::LightWorkstation });
     let p = &p;
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(28.0, 15.0), egui::Sense::click());
@@ -572,12 +566,19 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
         *on = !*on;
         resp.mark_changed();
     }
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "Capturing"));
+    let label_owned = label.to_string();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label_owned.clone()));
     let bg = if *on { p.accent } else { p.hover };
     ui.painter().rect_filled(rect, 7.5, bg);
     let x = if *on { rect.right() - 7.5 } else { rect.left() + 7.5 };
     ui.painter().circle_filled(egui::pos2(x, rect.center().y), 5.0, text_on(bg));
     resp
+}
+
+/// Small toggle switch, filled in the accent when on.
+#[allow(dead_code)]
+pub fn toggle(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    toggle_labeled(ui, on, "Toggle")
 }
 
 #[derive(Clone, Copy)]

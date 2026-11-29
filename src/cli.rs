@@ -833,20 +833,28 @@ pub fn run_subcommand(args: &[String], out: &mut dyn Write, err: &mut dyn Write)
 }
 
 /// The `--config` value among a subcommand's arguments, read on its own so it can be set
-/// before the engine starts. Either form of the flag is accepted.
+/// before the engine starts. Keeps the last occurrence to match `SubArgs::parse`.
 fn sub_config_dir(argv: &[String]) -> Option<PathBuf> {
+    let mut found = None;
     let mut i = 0;
     while i < argv.len() {
         let a = &argv[i];
-        if let Some(v) = a.strip_prefix("--config=") {
-            return (!v.is_empty()).then(|| PathBuf::from(v));
+        if a == "--" {
+            break;
         }
-        if a == "--config" {
-            return argv.get(i + 1).filter(|v| !v.starts_with("--")).map(PathBuf::from);
+        if let Some(v) = a.strip_prefix("--config=") {
+            if !v.is_empty() {
+                found = Some(PathBuf::from(v));
+            }
+        } else if a == "--config" {
+            if let Some(v) = argv.get(i + 1).filter(|v| !v.starts_with("--")) {
+                found = Some(PathBuf::from(v));
+                i += 1;
+            }
         }
         i += 1;
     }
-    None
+    found
 }
 
 /// A subcommand's arguments, read once: valued flags, boolean flags, repeatable valued flags,
@@ -865,14 +873,28 @@ impl SubArgs {
     fn parse(argv: &[String], valued: &[&str], boolean: &[&str], repeatable: &[&str]) -> Result<Self, String> {
         let mut me = SubArgs::default();
         let mut i = 0;
+        let mut end_of_opts = false;
         while i < argv.len() {
             let arg = &argv[i];
+            if end_of_opts {
+                me.positionals.push(arg.clone());
+                i += 1;
+                continue;
+            }
+            if arg == "--" {
+                end_of_opts = true;
+                i += 1;
+                continue;
+            }
             if arg == "-h" || arg == "--help" {
                 me.help = true;
                 i += 1;
                 continue;
             }
             if !arg.starts_with("--") {
+                if arg.starts_with('-') && arg.len() > 1 {
+                    return Err(format!("{arg} is not a flag this subcommand knows."));
+                }
                 me.positionals.push(arg.clone());
                 i += 1;
                 continue;
@@ -884,7 +906,8 @@ impl SubArgs {
             let takes_value = valued.contains(&name.as_str()) || repeatable.contains(&name.as_str());
             if takes_value {
                 let val = match inline {
-                    Some(v) => v,
+                    Some(v) if !v.is_empty() => v,
+                    Some(_) => return Err(needs_value(&name, "a value")),
                     None => match argv.get(i + 1).filter(|v| !v.starts_with("--")) {
                         Some(v) => {
                             i += 1;
@@ -981,7 +1004,7 @@ fn append_history(file: &mut crate::project::ProjectFile, entries: Vec<crate::ht
 }
 
 /// One exchange as a history entry, for keeping in a project.
-fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::http::SendResult) -> crate::http::HttpEntry {
+fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::http::SendResult, elapsed_ms: u64) -> crate::http::HttpEntry {
     let (host, path) = crate::http::split_url(url);
     let graphql = crate::graphql::operation_label(&request);
     crate::http::HttpEntry {
@@ -998,7 +1021,7 @@ fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::htt
         url: url.to_string(),
         truncated: false,
         time: crate::http::now_ms(),
-        elapsed_ms: 0,
+        elapsed_ms,
         graphql,
     }
 }
@@ -1047,6 +1070,13 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(err, "scan needs a URL: forgeproxy scan <url>.");
         return EXIT_FAILED;
     };
+    let intensity = match parsed.value("--intensity") {
+        None => crate::checks::Intensity::default(),
+        Some(v) => match crate::checks::Intensity::parse(v) {
+            Some(level) => level,
+            None => return refuse(err, &format!("--intensity wants passive, light, standard or thorough, not {v:?}.")),
+        },
+    };
     let limits = crate::scan::ScanLimits {
         depth: match parsed.number("--depth", crate::scan::ScanLimits::default().depth) {
             Ok(n) => n,
@@ -1060,11 +1090,18 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             Ok(n) => std::time::Duration::from_millis(n as u64),
             Err(e) => return refuse(err, &e),
         },
-        intensity: parsed
-            .value("--intensity")
-            .map(crate::checks::Intensity::from_name)
-            .unwrap_or_default(),
+        intensity,
     };
+    // Open `--project` before running the scan so its scope gates the crawl/probes and unreadable
+    // project paths fail immediately rather than after the scan finishes.
+    let mut project = match parsed.value("--project") {
+        Some(path) => match open_or_new_project(path, url) {
+            Ok(f) => Some((path.to_string(), f)),
+            Err(e) => return refuse(err, &e),
+        },
+        None => None,
+    };
+    let project_scope = project.as_ref().map(|(_, f)| f.scope());
     let settings = settings_of_config(&parsed, err);
     let opts = settings.send_options();
     let crawl = parsed.has("--crawl");
@@ -1084,11 +1121,18 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         username: parsed.value("--login-user").unwrap_or("").to_string(),
         password: parsed.value("--login-password").unwrap_or("").to_string(),
     };
-    let ctx = crate::scan::ScanContext { scope: None, login: login.is_set().then_some(login) };
+    let ctx = crate::scan::ScanContext {
+        scope: project_scope.as_ref(),
+        login: login.is_set().then_some(login),
+    };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
     }
+    let mut any_ok = false;
     let outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, _elapsed, r| {
+        if r.error.is_none() {
+            any_ok = true;
+        }
         let _ = writeln!(err, "  {method} {u} — {}", r.status);
     });
 
@@ -1104,16 +1148,12 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         print_findings(out, &outcome.findings);
     }
 
-    if let Some(path) = parsed.value("--project") {
-        let mut file = match open_or_new_project(path, url) {
-            Ok(f) => f,
-            Err(e) => return refuse(err, &e),
-        };
+    if let Some((path, file)) = project.as_mut() {
         let mut all = file.imported_findings.clone();
         all.extend(outcome.findings.iter().cloned());
         file.imported_findings = crate::scan::consolidate(all);
-        append_history(&mut file, outcome.history);
-        if let Err(e) = crate::project::write(&file, path) {
+        append_history(file, outcome.history);
+        if let Err(e) = crate::project::write(file, path) {
             return refuse(err, &format!("Couldn't save {path}: {e}"));
         }
         let _ = writeln!(err, "Saved {path}.");
@@ -1127,7 +1167,9 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     }
 
-    if parsed.has("--fail-on-findings") && !outcome.findings.is_empty() {
+    if !any_ok {
+        EXIT_FAILED
+    } else if parsed.has("--fail-on-findings") && !outcome.findings.is_empty() {
         EXIT_FINDINGS
     } else {
         EXIT_OK
@@ -1250,6 +1292,7 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     if !rules.is_empty() {
         let (rh, rb) = crate::rewrite::apply(&rules, false, &r.headers, &r.body);
         r.headers = rh;
+        r.length = rb.len();
         r.body = rb;
     }
 
@@ -1269,7 +1312,13 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     }
 
     if let Some((path, file)) = project.as_mut() {
-        append_history(file, vec![entry_of("Repeater", &method, &url, sent, &r)]);
+        let first_line = sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
+        let recorded_req = if htext.trim().is_empty() {
+            format!("{first_line}\n\n{body}")
+        } else {
+            format!("{first_line}\n{htext}\n\n{body}")
+        };
+        append_history(file, vec![entry_of("Repeater", &method, &url, recorded_req, &r, elapsed_ms as u64)]);
         if let Err(e) = crate::project::write(file, path) {
             return refuse(err, &format!("Couldn't save {path}: {e}"));
         }
@@ -1345,7 +1394,7 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         crate::intruder::AttackType::Sniper
     };
     let threads = match parsed.number("--threads", 10) {
-        Ok(n) => n.max(1),
+        Ok(n) => n.clamp(1, 50),
         Err(e) => return refuse(err, &e),
     };
     let keep = match parse_status_filter(parsed.value("--match-status")) {
@@ -1381,35 +1430,48 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<IntruderRow>::new()));
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opts = settings.send_options();
+    let update_host = settings.int_update_host;
+    let keep_bodies = parsed.value("--project").is_some();
     let mut handles = Vec::new();
     for _ in 0..threads.min(total) {
         let (plan, rows, next, origin, opts) = (plan.clone(), rows.clone(), next.clone(), origin.clone(), opts.clone());
-        handles.push(std::thread::spawn(move || loop {
-            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if i >= total {
-                break;
+        handles.push(std::thread::spawn(move || {
+            let agent = crate::http::agent(false, &opts).ok();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= total {
+                    break;
+                }
+                let (payload, raw) = plan.request(i);
+                let (method, path, _, body) = crate::actions::parse_raw_request(&raw);
+                let headers = crate::intruder::dispatch_headers(&raw, update_host);
+                let path = if path.starts_with('/') { path } else { format!("/{path}") };
+                let full = format!("{origin}{path}");
+                let started = std::time::Instant::now();
+                let mut r = match &agent {
+                    Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                    None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
+                };
+                let elapsed_ms = started.elapsed().as_millis();
+                let req_kept = if keep_bodies { raw } else { String::new() };
+                if !keep_bodies {
+                    r.body.clear();
+                    r.headers.clear();
+                }
+                rows.lock().unwrap_or_else(|e| e.into_inner()).push(IntruderRow {
+                    index: i + 1,
+                    payload,
+                    status: r.status.clone(),
+                    status_code: crate::http::status_code(&r.status),
+                    length: r.length,
+                    elapsed_ms,
+                    error: r.error.clone(),
+                    method,
+                    url: full,
+                    request: req_kept,
+                    result: r,
+                });
             }
-            let (payload, raw) = plan.request(i);
-            let (method, path, _, body) = crate::actions::parse_raw_request(&raw);
-            let headers = crate::intruder::dispatch_headers(&raw, false);
-            let path = if path.starts_with('/') { path } else { format!("/{path}") };
-            let full = format!("{origin}{path}");
-            let started = std::time::Instant::now();
-            let r = crate::http::send(&method, &full, &headers, &body, false, true, &opts);
-            let elapsed_ms = started.elapsed().as_millis();
-            rows.lock().unwrap_or_else(|e| e.into_inner()).push(IntruderRow {
-                index: i + 1,
-                payload,
-                status: r.status.clone(),
-                status_code: crate::http::status_code(&r.status),
-                length: r.length,
-                elapsed_ms,
-                error: r.error.clone(),
-                method,
-                url: full,
-                request: raw,
-                result: r,
-            });
         }));
     }
     for h in handles {
@@ -1454,7 +1516,7 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         };
         let entries = rows
             .iter()
-            .map(|r| entry_of("Intruder", &r.method, &r.url, r.request.clone(), &r.result))
+            .map(|r| entry_of("Intruder", &r.method, &r.url, r.request.clone(), &r.result, r.elapsed_ms as u64))
             .collect();
         append_history(&mut file, entries);
         if let Err(e) = crate::project::write(&file, path) {
@@ -1462,7 +1524,11 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         }
         let _ = writeln!(err, "Saved {path}.");
     }
-    EXIT_OK
+    if !rows.is_empty() && rows.iter().all(|r| r.error.is_some()) {
+        EXIT_FAILED
+    } else {
+        EXIT_OK
+    }
 }
 
 /// One finished Intruder request, before filtering.
@@ -1631,22 +1697,41 @@ fn sub_proxy_until(
         },
     };
 
-    // a store the listener records into and the flush reads out of
-    let history: crate::http::History = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let next_id = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-    // the project may already exist; its rules drive Match & Replace and its traffic is kept
+    // the project may already exist; preserve its existing traffic, rules, scope, TLS passthrough and overrides
     let mut file = match open_or_new_project(&project_path, "Proxy capture") {
         Ok(f) => f,
         Err(e) => return refuse(err, &e),
     };
+    let existing_history_len = file.history.len();
+    let existing_ws_len = file.websocket_messages.len();
+    let next_hist_id = file.history.iter().map(|e| e.id).max().unwrap_or(0);
+    let next_ws_id = file.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
+    let history: crate::http::History = std::sync::Arc::new(std::sync::Mutex::new(
+        file.history.iter().cloned().map(std::sync::Arc::new).collect(),
+    ));
+    let next_id = std::sync::Arc::new(std::sync::Mutex::new(next_hist_id));
     let rules = if file.match_replace.is_empty() { crate::rewrite::defaults() } else { file.match_replace.clone() };
     // External command rules run only programs registered in this machine's settings
     let rules = crate::rewrite::resolve(&rules, &settings.external_tools);
     let tls = load_ca_cache(&config_dir_of(&parsed));
     // the captured WebSocket messages go into the project beside the requests
-    let ws_messages: crate::websocket::MessageLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let shared = crate::proxy::Shared::headless(history.clone(), next_id.clone(), rules, &settings, tls, ws_messages.clone());
-    let addr = format!("{host}:{port}");
+    let ws_messages: crate::websocket::MessageLog = std::sync::Arc::new(std::sync::Mutex::new(
+        file.websocket_messages.iter().cloned().map(std::sync::Arc::new).collect(),
+    ));
+    let mut effective = settings.clone();
+    if let Some(v) = file.overrides.http_timeout_secs { effective.http_timeout_secs = v.clamp(1, 120); }
+    if let Some(v) = file.overrides.proxy_read_timeout_secs { effective.proxy_read_timeout_secs = v.clamp(5, 3600); }
+    if let Some(v) = &file.overrides.upstream_proxy { effective.upstream_proxy = v.clone(); }
+    if let Some(v) = file.overrides.verify_upstream_tls { effective.protocol.verify_upstream_tls = v; }
+    let shared = crate::proxy::Shared::headless(history.clone(), next_id.clone(), rules, &effective, tls, ws_messages.clone());
+    *shared.ws_next_id.lock().unwrap_or_else(|e| e.into_inner()) = next_ws_id;
+    *shared.scope.lock().unwrap_or_else(|e| e.into_inner()) = file.scope();
+    *shared.tls_passthrough.lock().unwrap_or_else(|e| e.into_inner()) = file.tls_passthrough.clone();
+    if !crate::proxy::is_loopback_interface(host) {
+        let _ = writeln!(err, "Warning: {}", crate::proxy::exposed_listener_warning(host));
+    }
+    let port_num: u16 = port.parse().unwrap_or(crate::rules::PROXY_PORT);
+    let addr = crate::upstream::authority(host, port_num);
     let shutdown = match shutdown {
         Some(flag) => flag,
         None => interrupt_flag(err),
@@ -1664,15 +1749,16 @@ fn sub_proxy_until(
         }
     }
 
-    // flush what has been captured into the project, so an ended process still leaves a file
+    // flush what has been captured into the project, keeping existing entries intact
     let flush = |file: &mut crate::project::ProjectFile| -> Result<usize, String> {
         let captured: Vec<crate::http::HttpEntry> =
             history.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| (**e).clone()).collect();
-        let n = captured.len();
+        let added = captured.len().saturating_sub(existing_history_len);
         file.history = captured;
         file.websocket_messages =
             ws_messages.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| (**m).clone()).collect();
-        crate::project::write(file, &project_path).map(|()| n)
+        let _ = existing_ws_len;
+        crate::project::write(file, &project_path).map(|()| added)
     };
 
     let started = std::time::Instant::now();

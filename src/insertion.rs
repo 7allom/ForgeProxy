@@ -334,7 +334,7 @@ fn cookie_pairs(headers: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Rebuild the `Cookie` header with the nth cookie's value set to `value`.
+/// Rebuild the `Cookie` header with the nth non-empty cookie's value set to `value`.
 fn rebuild_cookie(headers: &mut [(String, String)], index: usize, value: &str) {
     for (k, v) in headers.iter_mut() {
         if k.eq_ignore_ascii_case("cookie") {
@@ -346,12 +346,19 @@ fn rebuild_cookie(headers: &mut [(String, String)], index: usize, value: &str) {
                     (lead, body)
                 })
                 .collect();
-            if let Some((lead, body)) = cookies.get_mut(index) {
-                *body = match body.split_once('=') {
-                    Some((n, _)) => format!("{n}={value}"),
-                    None => format!("{body}={value}"),
-                };
-                let _ = lead;
+            let mut seen = 0usize;
+            for (_, body) in &mut cookies {
+                if body.trim().is_empty() {
+                    continue;
+                }
+                if seen == index {
+                    *body = match body.split_once('=') {
+                        Some((n, _)) => format!("{n}={value}"),
+                        None => format!("{body}={value}"),
+                    };
+                    break;
+                }
+                seen += 1;
             }
             *v = cookies.iter().map(|(lead, body)| format!("{lead}{body}")).collect::<Vec<_>>().join(";");
             return;

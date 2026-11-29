@@ -107,11 +107,15 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
     if !app.show_settings {
         // a capture left open by a window that was closed would hold every shortcut down
         app.hotkey_capturing = None;
+        app.ca_confirm_regenerate = false;
         return;
     }
     // and so would one left behind by walking off the page it belongs to
     if app.settings_page != SettingsPage::Hotkeys {
         app.hotkey_capturing = None;
+    }
+    if app.settings_page != SettingsPage::Proxy {
+        app.ca_confirm_regenerate = false;
     }
     let search_id = egui::Id::new("settings_search");
     let mut search: String = ctx.data(|d| d.get_temp(search_id)).unwrap_or_default();
@@ -274,6 +278,9 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette) {
                         setting_card_toggle(ui, p, c.title, c.description, &mut project, |ui| card_body(app, ui, p, info.page, c.title));
                         if project != before {
                             set_override(app, c.title, project);
+                            if c.title == "Theme" {
+                                theme::apply_theme(ui.ctx(), app.eff().theme);
+                            }
                         }
                     }
                     home => {
@@ -522,6 +529,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 for z in [0.8_f32, 1.0, 1.25, 1.5] {
                     let on = (zoom - z).abs() < 0.01;
                     if pill(ui, p, &format!("{z}x"), on).clicked() {
+                        app.settings.zoom_factor = z;
                         ui.ctx().set_zoom_factor(z);
                     }
                 }
@@ -856,7 +864,7 @@ fn storage_limits(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .speed(64.0)
                     .suffix(" KiB"),
             );
-            ui.label(RichText::new(format!("≈ {} MiB", s.max_body_kib / 1024)).size(11.0).color(p.disabled));
+            ui.label(RichText::new(format!("≈ {:.1} MiB", s.max_body_kib as f32 / 1024.0)).size(11.0).color(p.disabled));
         });
         ui.end_row();
 
@@ -1047,7 +1055,7 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.input(|i| {
             i.events.iter().find_map(|e| match e {
                 egui::Event::Key { key, pressed: true, modifiers, .. } => Some(crate::hotkeys::Binding {
-                    ctrl: modifiers.command || modifiers.ctrl,
+                    ctrl: if cfg!(target_os = "macos") { modifiers.command } else { modifiers.command || modifiers.ctrl },
                     alt: modifiers.alt,
                     shift: modifiers.shift,
                     key: *key,
@@ -1086,7 +1094,7 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             let clash = clashing.contains(&meta.id);
             let (row, cells) = theme::table_row_cells(ui, p, ("hotkey", meta.id), w, theme::WIDGET_ROW_HEIGHT, listening, i % 2 == 1, None);
             theme::cell_text(ui, cells[0], meta.label, if listening { p.selection_text } else { p.text });
-            let shown = if listening { "Press keys…".to_string() } else { binding.label() };
+            let shown = if listening { "Press keys…".to_string() } else { binding.display_label() };
             let colour = if listening {
                 p.selection_text
             } else if clash {
@@ -1101,7 +1109,7 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                     cells[2].shrink2(egui::vec2(2.0, 2.0)),
                     egui::Button::new(RichText::new("Reset").size(theme::FONT_CAPTION)).corner_radius(p.corner),
                 );
-                if r.on_hover_text(format!("Back to {}", meta.default.label())).clicked() {
+                if r.on_hover_text(format!("Back to {}", meta.default.display_label())).clicked() {
                     reset = Some(meta.id.to_string());
                 }
             }
@@ -1206,7 +1214,13 @@ fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
         for (label, ext) in [("Export DER", "der"), ("Export PEM", "pem")] {
             if theme::plain_button(ui, p, label, have).on_hover_text(format!("Write forgeproxy-ca.{ext} (certificate only, never private key)")).clicked() {
                 if let Some(ca) = app.ca.clone() {
-                    let dest = std::path::Path::new(app.ca_export_dir.trim()).join(format!("forgeproxy-ca.{ext}"));
+                    let dir = app.ca_export_dir.trim();
+                    let base = if dir.is_empty() {
+                        crate::paths::documents_dir()
+                    } else {
+                        std::path::PathBuf::from(dir)
+                    };
+                    let dest = base.join(format!("forgeproxy-ca.{ext}"));
                     let result = if ext == "der" { ca.export_cert_der(&dest) } else { ca.export_cert_pem(&dest) };
                     app.ca_msg = match result {
                         Ok(()) => { let m = format!("Exported the CA certificate to {}", dest.display()); crate::proxy::log(&app.proxy.events, m.clone()); m }
@@ -1262,6 +1276,7 @@ mod tests {
         // and forgotten in the sidebar is a failure here rather than a page nobody can reach
         for page in [
             SettingsPage::Proxy,
+            SettingsPage::Scanner,
             SettingsPage::Intruder,
             SettingsPage::Repeater,
             SettingsPage::Sequencer,
