@@ -35,8 +35,12 @@ pub enum ToolStdinMode {
 }
 
 impl ToolStdinMode {
-    pub const ALL: [ToolStdinMode; 4] =
-        [ToolStdinMode::None, ToolStdinMode::RawRequest, ToolStdinMode::RawResponse, ToolStdinMode::JsonEnvelope];
+    pub const ALL: [ToolStdinMode; 4] = [
+        ToolStdinMode::None,
+        ToolStdinMode::RawRequest,
+        ToolStdinMode::RawResponse,
+        ToolStdinMode::JsonEnvelope,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             ToolStdinMode::None => "Nothing",
@@ -119,14 +123,20 @@ impl ExternalTool {
     /// The timeout in force. A settings file is hand-editable and can hold anything, so the
     /// figure is brought into range here as well as on load.
     pub fn timeout(&self) -> std::time::Duration {
-        let secs = self.timeout_secs.clamp(*TIMEOUT_RANGE.start(), *TIMEOUT_RANGE.end());
+        let secs = self
+            .timeout_secs
+            .clamp(*TIMEOUT_RANGE.start(), *TIMEOUT_RANGE.end());
         std::time::Duration::from_secs(secs)
     }
 
     /// The name to show for an entry, including one still being filled in.
     pub fn display_name(&self) -> String {
         let name = self.name.trim();
-        if name.is_empty() { "Unnamed program".to_string() } else { name.to_string() }
+        if name.is_empty() {
+            "Unnamed program".to_string()
+        } else {
+            name.to_string()
+        }
     }
 }
 
@@ -218,7 +228,11 @@ impl AutomationPlan {
 
     pub fn display_name(&self) -> String {
         let name = self.name.trim();
-        if name.is_empty() { "Unnamed pipeline".to_string() } else { name.to_string() }
+        if name.is_empty() {
+            "Unnamed pipeline".to_string()
+        } else {
+            name.to_string()
+        }
     }
 }
 
@@ -271,8 +285,14 @@ pub const PLACEHOLDERS: [(&str, &str); 10] = [
     ("{path}", "path and query"),
     ("{req_file}", "a temporary file holding the raw request"),
     ("{res_file}", "a temporary file holding the raw response"),
-    ("{prev_out_file}", "a temporary file holding the previous pipeline step's output"),
-    ("{var:KEY}", "a value given for KEY when the run was started"),
+    (
+        "{prev_out_file}",
+        "a temporary file holding the previous pipeline step's output",
+    ),
+    (
+        "{var:KEY}",
+        "a value given for KEY when the run was started",
+    ),
 ];
 
 /// What one message is, for filling a template in.
@@ -330,7 +350,12 @@ pub fn tokenize(template: &str) -> Vec<String> {
 
 /// Fill all placeholders in a single left-to-right pass so substituted values (such as a URL or
 /// `{var:KEY}` containing `{req_file}` or `{path}`) are never re-expanded by later passes.
-fn fill_one(arg: &str, ctx: &ToolContext, req_file: Option<&str>, res_file: Option<&str>) -> String {
+fn fill_one(
+    arg: &str,
+    ctx: &ToolContext,
+    req_file: Option<&str>,
+    res_file: Option<&str>,
+) -> String {
     if !arg.contains('{') {
         return arg.to_string();
     }
@@ -352,7 +377,12 @@ fn fill_one(arg: &str, ctx: &ToolContext, req_file: Option<&str>, res_file: Opti
         rest = &rest[at..];
         if let Some(after_var) = rest.strip_prefix("{var:") {
             if let Some(end) = after_var.find('}') {
-                out.push_str(ctx.vars.get(after_var[..end].trim()).map(String::as_str).unwrap_or(""));
+                out.push_str(
+                    ctx.vars
+                        .get(after_var[..end].trim())
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                );
                 rest = &after_var[end + 1..];
                 continue;
             }
@@ -375,8 +405,15 @@ fn fill_one(arg: &str, ctx: &ToolContext, req_file: Option<&str>, res_file: Opti
 ///
 /// Substitution is per argument, never across them: whatever a placeholder stands for becomes
 /// part of one argument however many spaces or metacharacters it contains.
-pub fn fill(args: &[String], ctx: &ToolContext, req_file: Option<&str>, res_file: Option<&str>) -> Vec<String> {
-    args.iter().map(|arg| fill_one(arg, ctx, req_file, res_file)).collect()
+pub fn fill(
+    args: &[String],
+    ctx: &ToolContext,
+    req_file: Option<&str>,
+    res_file: Option<&str>,
+) -> Vec<String> {
+    args.iter()
+        .map(|arg| fill_one(arg, ctx, req_file, res_file))
+        .collect()
 }
 
 /// Does this template ask for the request or the response as a file?
@@ -407,8 +444,10 @@ fn headers_of(raw: &str) -> Vec<(String, String)> {
 pub fn json_envelope(ctx: &ToolContext) -> String {
     let part = |raw: &str| {
         let (_, body) = split_message(raw);
-        let headers: Vec<serde_json::Value> =
-            headers_of(raw).into_iter().map(|(k, v)| serde_json::json!([k, v])).collect();
+        let headers: Vec<serde_json::Value> = headers_of(raw)
+            .into_iter()
+            .map(|(k, v)| serde_json::json!([k, v]))
+            .collect();
         // the body is already a Rust string, so it is text by construction; the flag is here
         // for a tool to rely on rather than having to guess
         serde_json::json!({ "headers": headers, "body": body, "body_base64": false })
@@ -441,7 +480,9 @@ fn stdin_bytes(tool: &ExternalTool, ctx: &ToolContext) -> Option<Vec<u8>> {
 fn temp_file(tag: &str, contents: &str) -> std::io::Result<std::path::PathBuf> {
     let dir = crate::paths::data_dir().join("tmp");
     crate::paths::create_private_dir(&dir)?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     let pid = std::process::id();
     let path = dir.join(format!("{tag}-{pid}-{stamp}-{}", unique_tag()));
     crate::paths::write_private(&path, contents.as_bytes())?;
@@ -610,7 +651,11 @@ pub struct RunLog {
 
 impl RunLog {
     pub fn new(repaint: Option<egui::Context>) -> Self {
-        RunLog { runs: Arc::new(Mutex::new(VecDeque::new())), next: Arc::new(AtomicU64::new(1)), repaint }
+        RunLog {
+            runs: Arc::new(Mutex::new(VecDeque::new())),
+            next: Arc::new(AtomicU64::new(1)),
+            repaint,
+        }
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, VecDeque<ToolRun>> {
@@ -679,7 +724,10 @@ impl RunLog {
 
     /// How many runs are still going.
     pub fn running(&self) -> usize {
-        self.guard().iter().filter(|r| r.status == RunStatus::Running).count()
+        self.guard()
+            .iter()
+            .filter(|r| r.status == RunStatus::Running)
+            .count()
     }
 
     pub fn append_stdout(&self, id: u64, text: &str) {
@@ -751,7 +799,11 @@ impl RunLog {
 
     /// Ask a run to stop. The worker notices within one poll and stops the program.
     pub fn request_cancel(&self, id: u64) {
-        let flag = self.guard().iter().find(|r| r.id == id).map(|r| r.cancel.clone());
+        let flag = self
+            .guard()
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.cancel.clone());
         if let Some(flag) = flag {
             flag.store(true, Ordering::SeqCst);
         }
@@ -855,8 +907,10 @@ fn drain_pipe(
                             Err(e) => {
                                 if e.valid_up_to() > 0 {
                                     out.push_str(
-                                        std::str::from_utf8(&pending[consumed..consumed + e.valid_up_to()])
-                                            .expect("valid_up_to is valid UTF-8"),
+                                        std::str::from_utf8(
+                                            &pending[consumed..consumed + e.valid_up_to()],
+                                        )
+                                        .expect("valid_up_to is valid UTF-8"),
                                     );
                                     consumed += e.valid_up_to();
                                 }
@@ -894,7 +948,11 @@ fn execute(
         if let Some(runs) = runs {
             runs.append_stderr(id, &format!("{message}\n"));
         }
-        StepOutcome { status: RunStatus::Failed, exit_code: None, stdout: String::new() }
+        StepOutcome {
+            status: RunStatus::Failed,
+            exit_code: None,
+            stdout: String::new(),
+        }
     };
 
     let (wants_req, wants_res) = wants_files(&tool.args);
@@ -907,21 +965,40 @@ fn execute(
     };
     let req_file = match wants_req.then(|| path_of("request", &ctx.request)) {
         Some(Ok(path)) => Some(path),
-        Some(Err(e)) => return failed(format!("{}: couldn't write the request to a file: {e}", tool.name)),
+        Some(Err(e)) => {
+            return failed(format!(
+                "{}: couldn't write the request to a file: {e}",
+                tool.name
+            ))
+        }
         None => None,
     };
     let res_file = match wants_res.then(|| path_of("response", &ctx.response)) {
         Some(Ok(path)) => Some(path),
-        Some(Err(e)) => return failed(format!("{}: couldn't write the response to a file: {e}", tool.name)),
+        Some(Err(e)) => {
+            return failed(format!(
+                "{}: couldn't write the response to a file: {e}",
+                tool.name
+            ))
+        }
         None => None,
     };
 
-    let argv = fill(&tokenize(&tool.args), ctx, req_file.as_deref(), res_file.as_deref());
+    let argv = fill(
+        &tokenize(&tool.args),
+        ctx,
+        req_file.as_deref(),
+        res_file.as_deref(),
+    );
     let feed = stdin_bytes(tool, ctx);
     let program = tool.command.trim().to_string();
     let mut child = match Command::new(&program)
         .args(&argv)
-        .stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if feed.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -942,7 +1019,14 @@ fn execute(
     let out_kept = Arc::new(Mutex::new(String::new()));
     let (reading, read_done) = std::sync::mpsc::channel::<()>();
     if let Some(pipe) = child.stdout.take() {
-        drain_pipe(pipe, Some(out_kept.clone()), runs.cloned(), id, false, reading.clone());
+        drain_pipe(
+            pipe,
+            Some(out_kept.clone()),
+            runs.cloned(),
+            id,
+            false,
+            reading.clone(),
+        );
     }
     if let Some(pipe) = child.stderr.take() {
         drain_pipe(pipe, None, runs.cloned(), id, true, reading.clone());
@@ -990,17 +1074,27 @@ fn execute(
         // own business, and is left to finish or to be stopped by whatever started it
         let note = match status {
             RunStatus::Cancelled => format!("{}: stopped at your request.", tool.display_name()),
-            _ => format!("{}: stopped after {} second(s).", tool.display_name(), timeout.as_secs()),
+            _ => format!(
+                "{}: stopped after {} second(s).",
+                tool.display_name(),
+                timeout.as_secs()
+            ),
         };
         if let Some(runs) = runs {
             runs.append_stderr(id, &format!("{note}\n"));
         }
-        return StepOutcome { status, exit_code: None, stdout };
+        return StepOutcome {
+            status,
+            exit_code: None,
+            stdout,
+        };
     }
     match exit {
-        Some(status) if status.success() => {
-            StepOutcome { status: RunStatus::Succeeded, exit_code: status.code(), stdout }
-        }
+        Some(status) if status.success() => StepOutcome {
+            status: RunStatus::Succeeded,
+            exit_code: status.code(),
+            stdout,
+        },
         Some(status) => {
             if let Some(runs) = runs {
                 let how = match status.code() {
@@ -1009,9 +1103,17 @@ fn execute(
                 };
                 runs.append_stderr(id, &format!("{how}\n"));
             }
-            StepOutcome { status: RunStatus::Failed, exit_code: status.code(), stdout }
+            StepOutcome {
+                status: RunStatus::Failed,
+                exit_code: status.code(),
+                stdout,
+            }
         }
-        None => StepOutcome { status: RunStatus::Failed, exit_code: None, stdout },
+        None => StepOutcome {
+            status: RunStatus::Failed,
+            exit_code: None,
+            stdout,
+        },
     }
 }
 
@@ -1027,8 +1129,17 @@ fn import_step_findings(outcome: &StepOutcome, ctx: &ToolContext, runs: &RunLog,
 }
 
 /// Run one registered program on `ctx`, off the drawing thread, tracked in `runs`.
-pub fn run_tracked(tool: &ExternalTool, ctx: &ToolContext, runs: &RunLog, events: &crate::proxy::Events) -> u64 {
-    let id = runs.begin(&tool.display_name(), RunOrigin::Program(tool.name.trim().to_string()), ctx);
+pub fn run_tracked(
+    tool: &ExternalTool,
+    ctx: &ToolContext,
+    runs: &RunLog,
+    events: &crate::proxy::Events,
+) -> u64 {
+    let id = runs.begin(
+        &tool.display_name(),
+        RunOrigin::Program(tool.name.trim().to_string()),
+        ctx,
+    );
     let (tool, ctx, runs, events) = (tool.clone(), ctx.clone(), runs.clone(), events.clone());
     std::thread::spawn(move || {
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
@@ -1047,7 +1158,12 @@ struct RunFinishGuard<'a> {
 
 impl<'a> RunFinishGuard<'a> {
     fn new(runs: &'a RunLog, id: u64, started: std::time::Instant) -> Self {
-        Self { runs, id, started, done: false }
+        Self {
+            runs,
+            id,
+            started,
+            done: false,
+        }
     }
     fn disarm(&mut self) {
         self.done = true;
@@ -1057,8 +1173,16 @@ impl<'a> RunFinishGuard<'a> {
 impl Drop for RunFinishGuard<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.runs.append_stderr(self.id, "Internal error: runner thread terminated unexpectedly.\n");
-            self.runs.finish(self.id, RunStatus::Failed, None, self.started.elapsed().as_millis());
+            self.runs.append_stderr(
+                self.id,
+                "Internal error: runner thread terminated unexpectedly.\n",
+            );
+            self.runs.finish(
+                self.id,
+                RunStatus::Failed,
+                None,
+                self.started.elapsed().as_millis(),
+            );
         }
     }
 }
@@ -1080,8 +1204,18 @@ pub fn run_tool_blocking(
         import_step_findings(&outcome, ctx, runs, id);
     }
     guard.disarm();
-    runs.finish(id, outcome.status, outcome.exit_code, started.elapsed().as_millis());
-    report(events, &tool.display_name(), outcome.status, outcome.exit_code);
+    runs.finish(
+        id,
+        outcome.status,
+        outcome.exit_code,
+        started.elapsed().as_millis(),
+    );
+    report(
+        events,
+        &tool.display_name(),
+        outcome.status,
+        outcome.exit_code,
+    );
 }
 
 /// Run `plan`'s steps one after another, off the drawing thread, tracked in `runs`.
@@ -1092,9 +1226,18 @@ pub fn run_plan(
     runs: &RunLog,
     events: &crate::proxy::Events,
 ) -> u64 {
-    let id = runs.begin(&plan.display_name(), RunOrigin::Pipeline(plan.name.trim().to_string()), ctx);
-    let (plan, tools, ctx, runs, events) =
-        (plan.clone(), tools.to_vec(), ctx.clone(), runs.clone(), events.clone());
+    let id = runs.begin(
+        &plan.display_name(),
+        RunOrigin::Pipeline(plan.name.trim().to_string()),
+        ctx,
+    );
+    let (plan, tools, ctx, runs, events) = (
+        plan.clone(),
+        tools.to_vec(),
+        ctx.clone(),
+        runs.clone(),
+        events.clone(),
+    );
     std::thread::spawn(move || {
         run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
     });
@@ -1131,13 +1274,19 @@ pub fn run_plan_blocking(
         let step_no = n + 1;
         if cancel.load(Ordering::SeqCst) {
             outcome_status = RunStatus::Cancelled;
-            runs.note(id, &format!("Stopped at your request before step {step_no}."));
+            runs.note(
+                id,
+                &format!("Stopped at your request before step {step_no}."),
+            );
             break;
         }
         let Some(base) = step.resolve(tools).filter(|t| t.is_runnable()) else {
             runs.append_stderr(
                 id,
-                &format!("Step {step_no}: there is no finished program for {}.\n", step.display_target()),
+                &format!(
+                    "Step {step_no}: there is no finished program for {}.\n",
+                    step.display_target()
+                ),
             );
             outcome_status = RunStatus::Failed;
             if step.on_failure == StepFailurePolicy::Stop {
@@ -1155,17 +1304,24 @@ pub fn run_plan_blocking(
 
         let mut step_ctx = ctx.clone();
         step_ctx.prev_out_file = prev_out.clone();
-        runs.note(id, &format!("Step {step_no} of {total}: {}", tool.display_name()));
+        runs.note(
+            id,
+            &format!("Step {step_no} of {total}: {}", tool.display_name()),
+        );
         let outcome = execute(&tool, &step_ctx, Some(runs), id, &cancel);
         last_code = outcome.exit_code;
         if tool.import_findings {
             import_step_findings(&outcome, &step_ctx, runs, id);
         }
-        runs.note(id, &format!("Step {step_no} {}", outcome.status.label().to_lowercase()));
+        runs.note(
+            id,
+            &format!("Step {step_no} {}", outcome.status.label().to_lowercase()),
+        );
 
         if outcome.status != RunStatus::Succeeded {
             outcome_status = outcome.status;
-            if outcome.status == RunStatus::Cancelled || step.on_failure == StepFailurePolicy::Stop {
+            if outcome.status == RunStatus::Cancelled || step.on_failure == StepFailurePolicy::Stop
+            {
                 break;
             }
         }
@@ -1178,7 +1334,12 @@ pub fn run_plan_blocking(
                     handoffs.0.push(path);
                 }
                 Err(e) => {
-                    runs.append_stderr(id, &format!("Step {step_no}: couldn't keep its output for the next step: {e}\n"));
+                    runs.append_stderr(
+                        id,
+                        &format!(
+                            "Step {step_no}: couldn't keep its output for the next step: {e}\n"
+                        ),
+                    );
                     prev_out.clear();
                 }
             }
@@ -1210,7 +1371,11 @@ pub enum ConflictPolicy {
 }
 
 impl ConflictPolicy {
-    pub const ALL: [ConflictPolicy; 3] = [ConflictPolicy::KeepBoth, ConflictPolicy::Replace, ConflictPolicy::Skip];
+    pub const ALL: [ConflictPolicy; 3] = [
+        ConflictPolicy::KeepBoth,
+        ConflictPolicy::Replace,
+        ConflictPolicy::Skip,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1230,7 +1395,9 @@ impl ConflictPolicy {
     }
 
     pub fn from_word(word: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.word().eq_ignore_ascii_case(word.trim()))
+        Self::ALL
+            .into_iter()
+            .find(|p| p.word().eq_ignore_ascii_case(word.trim()))
     }
 }
 
@@ -1270,7 +1437,11 @@ pub struct MergeReport {
 impl MergeReport {
     /// How many entries actually reached the registry.
     pub fn taken(&self) -> usize {
-        self.tools.iter().chain(self.plans.iter()).filter(|(_, o)| *o != MergeOutcome::Skipped).count()
+        self.tools
+            .iter()
+            .chain(self.plans.iter())
+            .filter(|(_, o)| *o != MergeOutcome::Skipped)
+            .count()
     }
 
     /// One line per entry, for a terminal or a status line.
@@ -1328,7 +1499,9 @@ impl AutomationBundle {
         let mut tools: Vec<ExternalTool> = Vec::new();
         let mut plan = plan.clone();
         for step in &mut plan.steps {
-            let Some(tool) = step.resolve(all_tools) else { continue };
+            let Some(tool) = step.resolve(all_tools) else {
+                continue;
+            };
             // bound by name from here on, so the place it had in this registry means nothing
             // to whoever receives it
             step.tool_name = tool.name.trim().to_string();
@@ -1370,11 +1543,13 @@ impl AutomationBundle {
     pub fn from_json(text: &str) -> Result<Self, String> {
         let doc: serde_json::Value =
             serde_json::from_str(text.trim()).map_err(|e| format!("this is not JSON ({e})."))?;
-        let fields = doc.as_object().ok_or("a bundle is a JSON object, and this is not one.")?;
+        let fields = doc
+            .as_object()
+            .ok_or("a bundle is a JSON object, and this is not one.")?;
         let named = |key: &str| fields.contains_key(key);
         if named("steps") && !named("plans") {
-            let plan: AutomationPlan =
-                serde_json::from_value(doc).map_err(|e| format!("this is not a pipeline ({e})."))?;
+            let plan: AutomationPlan = serde_json::from_value(doc)
+                .map_err(|e| format!("this is not a pipeline ({e})."))?;
             return Ok(AutomationBundle {
                 format_version: BUNDLE_FORMAT_VERSION,
                 name: plan.display_name(),
@@ -1406,21 +1581,28 @@ impl AutomationBundle {
     /// The bundle as the file that is sent: laid out to be read and reviewed before it is
     /// trusted, not packed as small as it will go.
     pub fn to_json(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(self).map(|mut s| {
-            s.push('\n');
-            s
-        })
-        .map_err(|e| e.to_string())
+        serde_json::to_string_pretty(self)
+            .map(|mut s| {
+                s.push('\n');
+                s
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// Is a program of this name already registered?
     pub fn tool_is_registered(settings: &crate::state::UserSettings, name: &str) -> bool {
-        settings.external_tools.iter().any(|t| t.name.trim() == name.trim())
+        settings
+            .external_tools
+            .iter()
+            .any(|t| t.name.trim() == name.trim())
     }
 
     /// Is a pipeline of this name already saved?
     pub fn plan_is_registered(settings: &crate::state::UserSettings, name: &str) -> bool {
-        settings.automation_plans.iter().any(|p| p.name.trim() == name.trim())
+        settings
+            .automation_plans
+            .iter()
+            .any(|p| p.name.trim() == name.trim())
     }
 
     /// Register everything in this bundle, settling each name that is already taken the way
@@ -1430,14 +1612,22 @@ impl AutomationBundle {
     /// it had to be, left where it was if the arriving one was skipped. Every step's place in
     /// the registry is worked out again at the end, so the merged settings are consistent
     /// however the two lists happened to be ordered.
-    pub fn merge_into(&self, settings: &mut crate::state::UserSettings, policy: ConflictPolicy) -> MergeReport {
+    pub fn merge_into(
+        &self,
+        settings: &mut crate::state::UserSettings,
+        policy: ConflictPolicy,
+    ) -> MergeReport {
         let mut report = MergeReport::default();
         // what each program in the bundle is called once it is registered, so the steps that
         // name it can be pointed at the right one
-        let mut landed: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        let mut landed: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         for tool in &self.tools {
             let arrived = tool.name.trim().to_string();
-            let at = settings.external_tools.iter().position(|t| t.name.trim() == arrived);
+            let at = settings
+                .external_tools
+                .iter()
+                .position(|t| t.name.trim() == arrived);
             let outcome = match (at, policy) {
                 (None, _) => {
                     settings.external_tools.push(tool.clone());
@@ -1449,10 +1639,16 @@ impl AutomationBundle {
                 }
                 (Some(_), ConflictPolicy::Skip) => MergeOutcome::Skipped,
                 (Some(_), ConflictPolicy::KeepBoth) => {
-                    let taken: Vec<String> =
-                        settings.external_tools.iter().map(|t| t.name.trim().to_string()).collect();
+                    let taken: Vec<String> = settings
+                        .external_tools
+                        .iter()
+                        .map(|t| t.name.trim().to_string())
+                        .collect();
                     let free = free_name(&arrived, &taken);
-                    settings.external_tools.push(ExternalTool { name: free.clone(), ..tool.clone() });
+                    settings.external_tools.push(ExternalTool {
+                        name: free.clone(),
+                        ..tool.clone()
+                    });
                     MergeOutcome::Renamed(free)
                 }
             };
@@ -1480,7 +1676,10 @@ impl AutomationBundle {
                 }
             }
             let arrived = plan.name.trim().to_string();
-            let at = settings.automation_plans.iter().position(|p| p.name.trim() == arrived);
+            let at = settings
+                .automation_plans
+                .iter()
+                .position(|p| p.name.trim() == arrived);
             let outcome = match (at, policy) {
                 (None, _) => {
                     settings.automation_plans.push(plan);
@@ -1492,8 +1691,11 @@ impl AutomationBundle {
                 }
                 (Some(_), ConflictPolicy::Skip) => MergeOutcome::Skipped,
                 (Some(_), ConflictPolicy::KeepBoth) => {
-                    let taken: Vec<String> =
-                        settings.automation_plans.iter().map(|p| p.name.trim().to_string()).collect();
+                    let taken: Vec<String> = settings
+                        .automation_plans
+                        .iter()
+                        .map(|p| p.name.trim().to_string())
+                        .collect();
                     let free = free_name(&arrived, &taken);
                     plan.name = free.clone();
                     settings.automation_plans.push(plan);
@@ -1517,12 +1719,16 @@ fn free_name(base: &str, taken: &[String]) -> String {
         return base.to_string();
     }
     // `taken` is finite, so some number is free
-    (2..).map(|n| format!("{base} ({n})")).find(|c| free(c)).unwrap_or_else(|| base.to_string())
+    (2..)
+        .map(|n| format!("{base} ({n})"))
+        .find(|c| free(c))
+        .unwrap_or_else(|| base.to_string())
 }
 
 /// Read a bundle from a file.
 pub fn read_bundle(path: &std::path::Path) -> Result<AutomationBundle, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
     AutomationBundle::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -1530,9 +1736,11 @@ pub fn read_bundle(path: &std::path::Path) -> Result<AutomationBundle, String> {
 pub fn write_bundle(bundle: &AutomationBundle, path: &std::path::Path) -> Result<(), String> {
     let json = bundle.to_json()?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
     }
-    crate::paths::write_private(path, json.as_bytes()).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
+    crate::paths::write_private(path, json.as_bytes())
+        .map_err(|e| format!("Couldn't write {}: {e}", path.display()))
 }
 
 /// What a pipeline run with no window behind it came to.
@@ -1552,10 +1760,18 @@ const STREAM_POLL: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// Run one registered program to completion with no drawn app behind it, writing the account
 /// of it to `out` as it arrives. The pipeline runner's own account of itself, for one program.
-pub fn run_tool_streaming(tool: &ExternalTool, ctx: &ToolContext, out: &mut dyn std::io::Write) -> HeadlessOutcome {
+pub fn run_tool_streaming(
+    tool: &ExternalTool,
+    ctx: &ToolContext,
+    out: &mut dyn std::io::Write,
+) -> HeadlessOutcome {
     let runs = RunLog::new(None);
     let events: crate::proxy::Events = Default::default();
-    let id = runs.begin(&tool.display_name(), RunOrigin::Program(tool.name.trim().to_string()), ctx);
+    let id = runs.begin(
+        &tool.display_name(),
+        RunOrigin::Program(tool.name.trim().to_string()),
+        ctx,
+    );
     let worker = {
         let (tool, ctx, runs, events) = (tool.clone(), ctx.clone(), runs.clone(), events.clone());
         std::thread::spawn(move || run_tool_blocking(&tool, &ctx, &runs, id, &events))
@@ -1583,10 +1799,19 @@ pub fn run_plan_streaming(
 ) -> HeadlessOutcome {
     let runs = RunLog::new(None);
     let events: crate::proxy::Events = Default::default();
-    let id = runs.begin(&plan.display_name(), RunOrigin::Pipeline(plan.name.trim().to_string()), ctx);
+    let id = runs.begin(
+        &plan.display_name(),
+        RunOrigin::Pipeline(plan.name.trim().to_string()),
+        ctx,
+    );
     let worker = {
-        let (plan, tools, ctx, runs, events) =
-            (plan.clone(), tools.to_vec(), ctx.clone(), runs.clone(), events.clone());
+        let (plan, tools, ctx, runs, events) = (
+            plan.clone(),
+            tools.to_vec(),
+            ctx.clone(),
+            runs.clone(),
+            events.clone(),
+        );
         std::thread::spawn(move || run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events))
     };
     stream_until_done(&runs, id, worker, out)
@@ -1629,7 +1854,11 @@ fn stream_until_done(
     if let Some(run) = &run {
         pass_on(run, out);
     }
-    let findings = runs.take_findings().into_iter().flat_map(|(_, f)| f).collect();
+    let findings = runs
+        .take_findings()
+        .into_iter()
+        .flat_map(|(_, f)| f)
+        .collect();
     match run {
         Some(run) => HeadlessOutcome {
             status: run.status,
@@ -1639,7 +1868,12 @@ fn stream_until_done(
         },
         // the record cannot go missing (nothing clears it here), but a lost run is a failed
         // one rather than a silent success
-        None => HeadlessOutcome { status: RunStatus::Failed, exit_code: None, elapsed_ms: 0, findings },
+        None => HeadlessOutcome {
+            status: RunStatus::Failed,
+            exit_code: None,
+            elapsed_ms: 0,
+            findings,
+        },
     }
 }
 
@@ -1666,7 +1900,11 @@ fn cwe_of(v: &serde_json::Value) -> Option<u32> {
         serde_json::Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
         serde_json::Value::String(s) => {
             let s = s.trim();
-            let digits = if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cwe-")) { &s[4..] } else { s };
+            let digits = if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cwe-")) {
+                &s[4..]
+            } else {
+                s
+            };
             digits.parse().ok()
         }
         _ => None,
@@ -1712,36 +1950,58 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
             Some(_) => return Err("\"findings\" is there, but it is not a list".to_string()),
             None => return Err("the object has no \"findings\" list".to_string()),
         },
-        _ => return Err("the JSON is neither a list of findings nor an object holding one".to_string()),
+        _ => {
+            return Err(
+                "the JSON is neither a list of findings nor an object holding one".to_string(),
+            )
+        }
     };
 
     let fallback_url = ctx.url.trim();
     let mut out = Vec::new();
     for item in items {
-        let Some(fields) = item.as_object() else { continue };
-        let text_of = |key: &str| {
-            fields.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+        let Some(fields) = item.as_object() else {
+            continue;
         };
-        let Some(title) = text_of("title").or_else(|| text_of("name")) else { continue };
+        let text_of = |key: &str| {
+            fields
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let Some(title) = text_of("title").or_else(|| text_of("name")) else {
+            continue;
+        };
         let url = text_of("url").unwrap_or(fallback_url);
         let (host, path) = crate::http::split_url(url);
         out.push(Finding {
             // "type_index" is what documents written for ForgeProxy 1.0.x called it
             cwe: match fields.get("cwe") {
                 Some(v) => cwe_of(v).unwrap_or(crate::scan::NO_CWE),
-                None => fields.get("type_index").and_then(cwe_of).map_or(crate::scan::NO_CWE, crate::scan::cwe_from_legacy),
+                None => fields
+                    .get("type_index")
+                    .and_then(cwe_of)
+                    .map_or(crate::scan::NO_CWE, crate::scan::cwe_from_legacy),
             },
             name: title.to_string(),
             severity: text_of("severity").map_or(Severity::Info, Severity::from_name),
             confidence: text_of("confidence").map_or(Confidence::Firm, Confidence::from_name),
             host,
             path,
-            detail: text_of("detail").or_else(|| text_of("description")).unwrap_or_default().to_string(),
+            detail: text_of("detail")
+                .or_else(|| text_of("description"))
+                .unwrap_or_default()
+                .to_string(),
             remediation: text_of("remediation").unwrap_or_default().to_string(),
             // a finding that names no exchange of its own belongs to the one the run was
             // started on, which is the only one it can have been about
-            request: text_of("request").unwrap_or(ctx.request.as_str()).to_string(),
-            response: text_of("response").unwrap_or(ctx.response.as_str()).to_string(),
+            request: text_of("request")
+                .unwrap_or(ctx.request.as_str())
+                .to_string(),
+            response: text_of("response")
+                .unwrap_or(ctx.response.as_str())
+                .to_string(),
             point: text_of("point").unwrap_or_default().to_string(),
             payload: text_of("payload").unwrap_or_default().to_string(),
         });
@@ -1790,7 +2050,8 @@ mod tests {
 
     /// A directory of this test's own, named for the test using it.
     fn work_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("forge-automation-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("forge-automation-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a place to work");
         dir
@@ -1805,7 +2066,10 @@ mod tests {
             ("--json", vec!["--json"]),
             ("-a -b -c", vec!["-a", "-b", "-c"]),
             ("  spaced   out  ", vec!["spaced", "out"]),
-            (r#"--note "two words" --flag"#, vec!["--note", "two words", "--flag"]),
+            (
+                r#"--note "two words" --flag"#,
+                vec!["--note", "two words", "--flag"],
+            ),
             (r#"--note 'two words'"#, vec!["--note", "two words"]),
             (r#"--empty "" --after"#, vec!["--empty", "", "--after"]),
         ];
@@ -1829,12 +2093,25 @@ mod tests {
             "http://h.test/?q=>out <in",
         ];
         assert_table!(nasty, |idx, url| {
-            let ctx = ToolContext { url: url.to_string(), ..Default::default() };
+            let ctx = ToolContext {
+                url: url.to_string(),
+                ..Default::default()
+            };
             let argv = fill(&tokenize("--target {url} --done"), &ctx, None, None);
-            assert_eq!(argv.len(), 3, "case #{idx}: still three arguments, got {argv:?}");
+            assert_eq!(
+                argv.len(),
+                3,
+                "case #{idx}: still three arguments, got {argv:?}"
+            );
             assert_eq!(argv[0], "--target", "case #{idx}");
-            assert_eq!(argv[1], url, "case #{idx}: the address arrived whole and unaltered");
-            assert_eq!(argv[2], "--done", "case #{idx}: and nothing leaked into what follows");
+            assert_eq!(
+                argv[1], url,
+                "case #{idx}: the address arrived whole and unaltered"
+            );
+            assert_eq!(
+                argv[2], "--done",
+                "case #{idx}: and nothing leaked into what follows"
+            );
         });
     }
 
@@ -1854,12 +2131,18 @@ mod tests {
             response: "HTTP/1.1 200 OK\r\n\r\nok".into(),
             // `{var:KEY}` is advertised like the rest, so a value for KEY is part of the
             // message this is filled from
-            vars: [("KEY".to_string(), "given".to_string())].into_iter().collect(),
+            vars: [("KEY".to_string(), "given".to_string())]
+                .into_iter()
+                .collect(),
         };
         for (token, _) in PLACEHOLDERS {
             let argv = fill(&tokenize(token), &ctx, Some("/tmp/req"), Some("/tmp/res"));
             assert_eq!(argv.len(), 1, "{token} is one argument");
-            assert!(!argv[0].contains('{'), "{token} was left unfilled: {:?}", argv[0]);
+            assert!(
+                !argv[0].contains('{'),
+                "{token} was left unfilled: {:?}",
+                argv[0]
+            );
             assert!(!argv[0].is_empty(), "{token} filled in as nothing");
         }
         // and one not on the list is left exactly as written, rather than silently blanked
@@ -1873,9 +2156,21 @@ mod tests {
         let labels: Vec<&str> = ToolStdinMode::ALL.iter().map(|m| m.label()).collect();
         assert_eq!(labels.len(), 4);
         for m in ToolStdinMode::ALL {
-            assert_eq!(ToolStdinMode::ALL.iter().filter(|o| o.label() == m.label()).count(), 1, "{:?}", m);
+            assert_eq!(
+                ToolStdinMode::ALL
+                    .iter()
+                    .filter(|o| o.label() == m.label())
+                    .count(),
+                1,
+                "{:?}",
+                m
+            );
         }
-        assert_eq!(ToolStdinMode::default(), ToolStdinMode::None, "a new tool is given nothing until asked");
+        assert_eq!(
+            ToolStdinMode::default(),
+            ToolStdinMode::None,
+            "a new tool is given nothing until asked"
+        );
 
         let ctx = ToolContext {
             method: "GET".into(),
@@ -1885,20 +2180,35 @@ mod tests {
             ..Default::default()
         };
         let feed = |mode| {
-            let tool = ExternalTool { name: "t".into(), command: "true".into(), stdin_mode: mode, ..Default::default() };
+            let tool = ExternalTool {
+                name: "t".into(),
+                command: "true".into(),
+                stdin_mode: mode,
+                ..Default::default()
+            };
             stdin_bytes(&tool, &ctx).map(|b| String::from_utf8_lossy(&b).into_owned())
         };
         assert_eq!(feed(ToolStdinMode::None), None);
-        assert_eq!(feed(ToolStdinMode::RawRequest).as_deref(), Some(ctx.request.as_str()));
-        assert_eq!(feed(ToolStdinMode::RawResponse).as_deref(), Some(ctx.response.as_str()));
+        assert_eq!(
+            feed(ToolStdinMode::RawRequest).as_deref(),
+            Some(ctx.request.as_str())
+        );
+        assert_eq!(
+            feed(ToolStdinMode::RawResponse).as_deref(),
+            Some(ctx.response.as_str())
+        );
 
         // the envelope describes the exchange without the tool having to parse HTTP
-        let json: serde_json::Value = serde_json::from_str(&json_envelope(&ctx)).expect("the envelope is JSON");
+        let json: serde_json::Value =
+            serde_json::from_str(&json_envelope(&ctx)).expect("the envelope is JSON");
         assert_eq!(json["method"], "GET");
         assert_eq!(json["url"], "http://h.test/a");
         assert_eq!(json["request"]["body"], "body-in");
         assert_eq!(json["response"]["body"], "body-out");
-        assert_eq!(json["request"]["headers"][1][0], "X-Tag", "the headers come through as pairs");
+        assert_eq!(
+            json["request"]["headers"][1][0], "X-Tag",
+            "the headers come through as pairs"
+        );
         assert_eq!(json["request"]["headers"][1][1], "one");
         assert_eq!(json["request"]["body_base64"], false);
         // the first line is not a header
@@ -1917,8 +2227,16 @@ mod tests {
             ("named", "   ", false),
         ];
         assert_table!(cases, |idx, (name, command, want)| {
-            let tool = ExternalTool { name: name.into(), command: command.into(), ..Default::default() };
-            assert_eq!(tool.is_runnable(), want, "case #{idx}: {name:?} / {command:?}");
+            let tool = ExternalTool {
+                name: name.into(),
+                command: command.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                tool.is_runnable(),
+                want,
+                "case #{idx}: {name:?} / {command:?}"
+            );
         });
     }
 
@@ -1957,21 +2275,35 @@ mod tests {
         assert_eq!(run.status, RunStatus::Succeeded, "it ran: {}", run.stderr);
         assert_eq!(run.exit_code, Some(0));
 
-        let from_stdin = std::fs::read_to_string(format!("{}.stdin", out.display())).expect("stdin reached it");
-        assert_eq!(from_stdin, ctx.request, "the raw request arrived on standard input");
-        let from_file = std::fs::read_to_string(format!("{}.file", out.display())).expect("the file reached it");
-        assert_eq!(from_file, ctx.request, "and the same message was in the file");
+        let from_stdin =
+            std::fs::read_to_string(format!("{}.stdin", out.display())).expect("stdin reached it");
+        assert_eq!(
+            from_stdin, ctx.request,
+            "the raw request arrived on standard input"
+        );
+        let from_file = std::fs::read_to_string(format!("{}.file", out.display()))
+            .expect("the file reached it");
+        assert_eq!(
+            from_file, ctx.request,
+            "and the same message was in the file"
+        );
 
         // and nothing holding it is left behind in the temporary directory
-        let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(std::env::temp_dir().join("forgeproxy-tools"))
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| std::fs::read_to_string(p).is_ok_and(|held| held.contains(&marker)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(leftovers.is_empty(), "the request file was removed: {leftovers:?}");
+        let leftovers: Vec<std::path::PathBuf> =
+            std::fs::read_dir(std::env::temp_dir().join("forgeproxy-tools"))
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            std::fs::read_to_string(p).is_ok_and(|held| held.contains(&marker))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "the request file was removed: {leftovers:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1981,23 +2313,44 @@ mod tests {
     #[test]
     fn a_tool_that_cannot_run_or_fails_is_reported_matrix() {
         let cases: [(&str, &str, &str, Option<i32>); 2] = [
-            ("missing", "forgeproxy-no-such-program", "couldn't start", None),
+            (
+                "missing",
+                "forgeproxy-no-such-program",
+                "couldn't start",
+                None,
+            ),
             ("failing", "false", "status 1", Some(1)),
         ];
         assert_table!(cases, |idx, (name, command, says, code)| {
             let ctx = ToolContext::default();
-            let tool = ExternalTool { name: name.into(), command: command.into(), ..Default::default() };
+            let tool = ExternalTool {
+                name: name.into(),
+                command: command.into(),
+                ..Default::default()
+            };
             let (runs, events) = harness();
             let id = runs.begin(name, RunOrigin::Program(name.into()), &ctx);
             run_tool_blocking(&tool, &ctx, &runs, id, &events);
             let run = runs.get(id).expect("the run was recorded");
             assert_eq!(run.status, RunStatus::Failed, "case #{idx} ({name})");
             assert_eq!(run.exit_code, code, "case #{idx} ({name})");
-            assert!(run.stderr.contains(name), "case #{idx} ({name}): named in {:?}", run.stderr);
-            assert!(run.stderr.contains(says), "case #{idx} ({name}): said why in {:?}", run.stderr);
+            assert!(
+                run.stderr.contains(name),
+                "case #{idx} ({name}): named in {:?}",
+                run.stderr
+            );
+            assert!(
+                run.stderr.contains(says),
+                "case #{idx} ({name}): said why in {:?}",
+                run.stderr
+            );
             // and the event log heard about it too
             let log = events.lock().unwrap();
-            assert!(log.iter().any(|e| e.message.contains(name)), "case #{idx} ({name}): {:?}", log);
+            assert!(
+                log.iter().any(|e| e.message.contains(name)),
+                "case #{idx} ({name}): {:?}",
+                log
+            );
         });
     }
 
@@ -2015,20 +2368,42 @@ mod tests {
                       "url":"https://shop.test/login","detail":"d","remediation":"r",
                       "cwe":"cwe-384","request":"GET /login HTTP/1.1\r\n\r\n","response":"HTTP/1.1 302\r\n\r\n"}"#;
         let cases: [(&str, String); 2] = [
-            ("an object with a findings list", format!(r#"{{"findings":[{one}]}}"#)),
+            (
+                "an object with a findings list",
+                format!(r#"{{"findings":[{one}]}}"#),
+            ),
             ("a bare list", format!("[{one}]")),
         ];
         assert_table!(cases, |idx, (what, doc)| {
-            let found = parse_findings(&doc, &ctx).unwrap_or_else(|e| panic!("case #{idx} ({what}): {e}"));
+            let found =
+                parse_findings(&doc, &ctx).unwrap_or_else(|e| panic!("case #{idx} ({what}): {e}"));
             assert_eq!(found.len(), 1, "case #{idx} ({what})");
             let f = &found[0];
             assert_eq!(f.name, "Session fixation", "case #{idx} ({what})");
-            assert_eq!(f.severity, Severity::High, "case #{idx} ({what}): however it was cased");
+            assert_eq!(
+                f.severity,
+                Severity::High,
+                "case #{idx} ({what}): however it was cased"
+            );
             assert_eq!(f.confidence, Confidence::Certain, "case #{idx} ({what})");
-            assert_eq!((f.host.as_str(), f.path.as_str()), ("shop.test", "/login"), "case #{idx} ({what})");
-            assert_eq!((f.detail.as_str(), f.remediation.as_str()), ("d", "r"), "case #{idx} ({what})");
-            assert_eq!(f.cwe, 384, "case #{idx} ({what}): a CWE label, however it was cased");
-            assert!(f.request.contains("/login") && f.response.contains("302"), "case #{idx} ({what})");
+            assert_eq!(
+                (f.host.as_str(), f.path.as_str()),
+                ("shop.test", "/login"),
+                "case #{idx} ({what})"
+            );
+            assert_eq!(
+                (f.detail.as_str(), f.remediation.as_str()),
+                ("d", "r"),
+                "case #{idx} ({what})"
+            );
+            assert_eq!(
+                f.cwe, 384,
+                "case #{idx} ({what}): a CWE label, however it was cased"
+            );
+            assert!(
+                f.request.contains("/login") && f.response.contains("302"),
+                "case #{idx} ({what})"
+            );
         });
 
         // every field but the title left out: the run's own address and exchange stand in,
@@ -2036,21 +2411,44 @@ mod tests {
         let bare = parse_findings(r#"[{"name":"Only a name"}]"#, &ctx).expect("it reads");
         assert_eq!(bare.len(), 1);
         let f = &bare[0];
-        assert_eq!(f.name, "Only a name", "\"name\" is accepted in place of \"title\"");
-        assert_eq!(f.severity, Severity::Info, "an unsaid severity is informational");
-        assert_eq!(f.confidence, Confidence::Firm, "an unsaid confidence is firm");
-        assert_eq!((f.host.as_str(), f.path.as_str()), ("shop.test", "/cart"), "the run's own address");
+        assert_eq!(
+            f.name, "Only a name",
+            "\"name\" is accepted in place of \"title\""
+        );
+        assert_eq!(
+            f.severity,
+            Severity::Info,
+            "an unsaid severity is informational"
+        );
+        assert_eq!(
+            f.confidence,
+            Confidence::Firm,
+            "an unsaid confidence is firm"
+        );
+        assert_eq!(
+            (f.host.as_str(), f.path.as_str()),
+            ("shop.test", "/cart"),
+            "the run's own address"
+        );
         assert_eq!(f.request, ctx.request, "and the exchange it was started on");
         assert_eq!(f.response, ctx.response);
         assert_eq!(f.cwe, crate::scan::NO_CWE, "with no weakness class named");
 
         // a plain number is a CWE too, and the 1.0.x "type_index" still reads
-        let numbered = parse_findings(r#"[{"title":"t","cwe":89},{"title":"u","type_index":1049088}]"#, &ctx).expect("reads");
-        assert_eq!((numbered[0].cwe, numbered[1].cwe), (89, crate::scan::SQL_INJECTION.0));
+        let numbered = parse_findings(
+            r#"[{"title":"t","cwe":89},{"title":"u","type_index":1049088}]"#,
+            &ctx,
+        )
+        .expect("reads");
+        assert_eq!(
+            (numbered[0].cwe, numbered[1].cwe),
+            (89, crate::scan::SQL_INJECTION.0)
+        );
         assert!(f.detail.is_empty() && f.remediation.is_empty());
 
         // "description" is read where "detail" is absent
-        let described = parse_findings(r#"[{"title":"t","description":"from description"}]"#, &ctx).expect("reads");
+        let described = parse_findings(r#"[{"title":"t","description":"from description"}]"#, &ctx)
+            .expect("reads");
         assert_eq!(described[0].detail, "from description");
 
         // the sample the Automation tab offers is itself a document this parser accepts
@@ -2094,27 +2492,59 @@ mod tests {
     /// no title is passed over without costing the rest of the document.
     #[test]
     fn malformed_findings_output_is_turned_down_with_a_reason_matrix() {
-        let ctx = ToolContext { url: "http://h.test/".into(), ..Default::default() };
+        let ctx = ToolContext {
+            url: "http://h.test/".into(),
+            ..Default::default()
+        };
         let cases: [(&str, &str, &str); 6] = [
             ("nothing at all", "", "nothing on its standard output"),
-            ("white space only", "   \n  ", "nothing on its standard output"),
+            (
+                "white space only",
+                "   \n  ",
+                "nothing on its standard output",
+            ),
             ("not JSON", "I had a look and it seemed fine", "not JSON"),
-            ("JSON cut short", r#"{"findings":[{"title":"a"}"#, "not JSON"),
-            ("an object with no findings list", r#"{"issues":[]}"#, "no \"findings\" list"),
-            ("findings that is not a list", r#"{"findings":"lots"}"#, "not a list"),
+            (
+                "JSON cut short",
+                r#"{"findings":[{"title":"a"}"#,
+                "not JSON",
+            ),
+            (
+                "an object with no findings list",
+                r#"{"issues":[]}"#,
+                "no \"findings\" list",
+            ),
+            (
+                "findings that is not a list",
+                r#"{"findings":"lots"}"#,
+                "not a list",
+            ),
         ];
         assert_table!(cases, |idx, (what, doc, says)| {
-            let err = parse_findings(doc, &ctx).expect_err(&format!("case #{idx} ({what}) should be refused"));
-            assert!(err.contains(says), "case #{idx} ({what}): expected {says:?} in {err:?}");
+            let err = parse_findings(doc, &ctx)
+                .expect_err(&format!("case #{idx} ({what}) should be refused"));
+            assert!(
+                err.contains(says),
+                "case #{idx} ({what}): expected {says:?} in {err:?}"
+            );
         });
 
         // a document that is a list of something other than findings reads as no findings
-        assert!(parse_findings("[1, 2, 3]", &ctx).expect("a list is a shape it accepts").is_empty());
+        assert!(parse_findings("[1, 2, 3]", &ctx)
+            .expect("a list is a shape it accepts")
+            .is_empty());
         // one bad entry costs that entry alone
-        let mixed = parse_findings(r#"[{"title":"kept"},{"severity":"high"},{"title":"  "},{"name":"also kept"}]"#, &ctx)
-            .expect("it reads");
+        let mixed = parse_findings(
+            r#"[{"title":"kept"},{"severity":"high"},{"title":"  "},{"name":"also kept"}]"#,
+            &ctx,
+        )
+        .expect("it reads");
         let names: Vec<&str> = mixed.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["kept", "also kept"], "the entries with no title were passed over");
+        assert_eq!(
+            names,
+            ["kept", "also kept"],
+            "the entries with no title were passed over"
+        );
     }
 
     /// A program whose output is a findings document has what it reports left on the run for
@@ -2131,14 +2561,21 @@ mod tests {
                 "",
             )
         };
-        let ctx = ToolContext { url: "http://h.test/a".into(), ..Default::default() };
+        let ctx = ToolContext {
+            url: "http://h.test/a".into(),
+            ..Default::default()
+        };
         let (runs, events) = harness();
         let id = runs.begin("reporter", RunOrigin::Program("reporter".into()), &ctx);
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
 
         let run = runs.get(id).expect("recorded");
         assert_eq!(run.status, RunStatus::Succeeded, "{}", run.stderr);
-        assert!(run.stdout.contains("Reported issue"), "the output was kept: {:?}", run.stdout);
+        assert!(
+            run.stdout.contains("Reported issue"),
+            "the output was kept: {:?}",
+            run.stdout
+        );
         let waiting = runs.take_findings();
         assert_eq!(waiting.len(), 1, "one run has findings waiting");
         assert_eq!(waiting[0].0, id);
@@ -2156,8 +2593,16 @@ mod tests {
         let id = runs.begin("chatty", RunOrigin::Program("chatty".into()), &ctx);
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
         let run = runs.get(id).expect("recorded");
-        assert_eq!(run.status, RunStatus::Succeeded, "the program itself was fine");
-        assert!(run.stderr.contains("Findings import"), "but the import is reported: {:?}", run.stderr);
+        assert_eq!(
+            run.status,
+            RunStatus::Succeeded,
+            "the program itself was fine"
+        );
+        assert!(
+            run.stderr.contains("Findings import"),
+            "but the import is reported: {:?}",
+            run.stderr
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2181,12 +2626,21 @@ mod tests {
         let plan = AutomationPlan {
             name: "two steps".into(),
             steps: vec![
-                PipelineStep { tool_index: 0, ..Default::default() },
-                PipelineStep { tool_index: 1, ..Default::default() },
+                PipelineStep {
+                    tool_index: 0,
+                    ..Default::default()
+                },
+                PipelineStep {
+                    tool_index: 1,
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
-        let ctx = ToolContext { url: "http://h.test/a".into(), ..Default::default() };
+        let ctx = ToolContext {
+            url: "http://h.test/a".into(),
+            ..Default::default()
+        };
         let (runs, events) = harness();
         let id = runs.begin("two steps", RunOrigin::Pipeline("two steps".into()), &ctx);
         run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
@@ -2194,18 +2648,38 @@ mod tests {
         let run = runs.get(id).expect("recorded");
         assert_eq!(run.status, RunStatus::Succeeded, "{}", run.stderr);
         let seen = std::fs::read_to_string(&trace).expect("step two wrote its trace");
-        assert!(seen.contains("saw:from-step-one"), "step two was given step one's output: {seen:?}");
+        assert!(
+            seen.contains("saw:from-step-one"),
+            "step two was given step one's output: {seen:?}"
+        );
         let handoff = seen
             .lines()
             .find_map(|l| l.strip_prefix("path:"))
             .expect("step two was told the file's path");
-        assert!(!handoff.is_empty(), "the placeholder was filled in, not left blank");
-        assert!(!std::path::Path::new(handoff).exists(), "and the handoff file was removed: {handoff}");
+        assert!(
+            !handoff.is_empty(),
+            "the placeholder was filled in, not left blank"
+        );
+        assert!(
+            !std::path::Path::new(handoff).exists(),
+            "and the handoff file was removed: {handoff}"
+        );
 
         // both steps are in the run's own account of itself, in order, with their output
-        let (one, two) = (run.stdout.find("Step 1 of 2"), run.stdout.find("Step 2 of 2"));
-        assert!(one.is_some() && two.is_some() && one < two, "the steps are logged in order: {:?}", run.stdout);
-        assert!(run.stdout.contains("from-step-one") && run.stdout.contains("from-step-two"), "{:?}", run.stdout);
+        let (one, two) = (
+            run.stdout.find("Step 1 of 2"),
+            run.stdout.find("Step 2 of 2"),
+        );
+        assert!(
+            one.is_some() && two.is_some() && one < two,
+            "the steps are logged in order: {:?}",
+            run.stdout
+        );
+        assert!(
+            run.stdout.contains("from-step-one") && run.stdout.contains("from-step-two"),
+            "{:?}",
+            run.stdout
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2216,8 +2690,17 @@ mod tests {
         let dir = work_dir("policy");
         let marker = dir.join("reached.txt");
         let tools = vec![
-            ExternalTool { name: "fails".into(), command: "false".into(), ..Default::default() },
-            shell_tool(&dir, "marks", "echo reached >> \"$1\"\n", &marker.display().to_string()),
+            ExternalTool {
+                name: "fails".into(),
+                command: "false".into(),
+                ..Default::default()
+            },
+            shell_tool(
+                &dir,
+                "marks",
+                "echo reached >> \"$1\"\n",
+                &marker.display().to_string(),
+            ),
         ];
         let cases: [(&str, StepFailurePolicy, bool); 2] = [
             ("Stop", StepFailurePolicy::Stop, false),
@@ -2228,17 +2711,31 @@ mod tests {
             let plan = AutomationPlan {
                 name: "p".into(),
                 steps: vec![
-                    PipelineStep { tool_index: 0, on_failure: policy, ..Default::default() },
-                    PipelineStep { tool_index: 1, ..Default::default() },
+                    PipelineStep {
+                        tool_index: 0,
+                        on_failure: policy,
+                        ..Default::default()
+                    },
+                    PipelineStep {
+                        tool_index: 1,
+                        ..Default::default()
+                    },
                 ],
                 ..Default::default()
             };
-            let ctx = ToolContext { url: "http://h.test/a".into(), ..Default::default() };
+            let ctx = ToolContext {
+                url: "http://h.test/a".into(),
+                ..Default::default()
+            };
             let (runs, events) = harness();
             let id = runs.begin("p", RunOrigin::Pipeline("p".into()), &ctx);
             run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
             let run = runs.get(id).expect("recorded");
-            assert_eq!(run.status, RunStatus::Failed, "case #{idx} ({what}): the run did not succeed");
+            assert_eq!(
+                run.status,
+                RunStatus::Failed,
+                "case #{idx} ({what}): the run did not succeed"
+            );
             assert_eq!(
                 marker.exists(),
                 reached,
@@ -2251,7 +2748,10 @@ mod tests {
         // and the policy applies to it as it would to any other
         let plan = AutomationPlan {
             name: "p".into(),
-            steps: vec![PipelineStep { tool_index: 9, ..Default::default() }],
+            steps: vec![PipelineStep {
+                tool_index: 9,
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let ctx = ToolContext::default();
@@ -2260,7 +2760,11 @@ mod tests {
         run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
         let run = runs.get(id).expect("recorded");
         assert_eq!(run.status, RunStatus::Failed);
-        assert!(run.stderr.contains("slot 10"), "it says which slot: {:?}", run.stderr);
+        assert!(
+            run.stderr.contains("slot 10"),
+            "it says which slot: {:?}",
+            run.stderr
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2271,39 +2775,78 @@ mod tests {
         let dir = work_dir("timeout");
         // a program that would sit there for an hour, which neither of these waits for
         let sleeper = shell_tool(&dir, "sleeper", "sleep 3600\n", "");
-        let ctx = ToolContext { url: "http://h.test/a".into(), ..Default::default() };
+        let ctx = ToolContext {
+            url: "http://h.test/a".into(),
+            ..Default::default()
+        };
 
         // its timeout runs out
-        let tool = ExternalTool { timeout_secs: 1, ..sleeper.clone() };
+        let tool = ExternalTool {
+            timeout_secs: 1,
+            ..sleeper.clone()
+        };
         let (runs, events) = harness();
         let id = runs.begin("sleeper", RunOrigin::Program("sleeper".into()), &ctx);
         let started = std::time::Instant::now();
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
         let waited = started.elapsed();
         let run = runs.get(id).expect("recorded");
-        assert_eq!(run.status, RunStatus::TimedOut, "it was stopped: {:?}", run.stderr);
-        assert!(run.stderr.contains("1 second"), "and says why: {:?}", run.stderr);
-        assert!(waited < std::time::Duration::from_secs(20), "it did not wait for the program ({waited:?})");
-        assert!(run.elapsed_ms >= 900, "and the run was timed: {} ms", run.elapsed_ms);
+        assert_eq!(
+            run.status,
+            RunStatus::TimedOut,
+            "it was stopped: {:?}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("1 second"),
+            "and says why: {:?}",
+            run.stderr
+        );
+        assert!(
+            waited < std::time::Duration::from_secs(20),
+            "it did not wait for the program ({waited:?})"
+        );
+        assert!(
+            run.elapsed_ms >= 900,
+            "and the run was timed: {} ms",
+            run.elapsed_ms
+        );
 
         // it is cancelled while it is going
-        let tool = ExternalTool { timeout_secs: 3600, ..sleeper };
+        let tool = ExternalTool {
+            timeout_secs: 3600,
+            ..sleeper
+        };
         let id = runs.begin("sleeper", RunOrigin::Program("sleeper".into()), &ctx);
         let worker = {
-            let (tool, ctx, runs, events) = (tool.clone(), ctx.clone(), runs.clone(), events.clone());
+            let (tool, ctx, runs, events) =
+                (tool.clone(), ctx.clone(), runs.clone(), events.clone());
             std::thread::spawn(move || run_tool_blocking(&tool, &ctx, &runs, id, &events))
         };
         // wait for it to be running, then ask it to stop
         let started = std::time::Instant::now();
-        while runs.get(id).is_some_and(|r| r.elapsed_ms == 0) && started.elapsed() < std::time::Duration::from_secs(10) {
+        while runs.get(id).is_some_and(|r| r.elapsed_ms == 0)
+            && started.elapsed() < std::time::Duration::from_secs(10)
+        {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         runs.request_cancel(id);
         worker.join().expect("the worker finished");
         let run = runs.get(id).expect("recorded");
-        assert_eq!(run.status, RunStatus::Cancelled, "it was stopped at our request: {:?}", run.stderr);
-        assert!(started.elapsed() < std::time::Duration::from_secs(30), "and stopped promptly");
-        assert!(run.status.finished(), "the history no longer shows it as going");
+        assert_eq!(
+            run.status,
+            RunStatus::Cancelled,
+            "it was stopped at our request: {:?}",
+            run.stderr
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "and stopped promptly"
+        );
+        assert!(
+            run.status.finished(),
+            "the history no longer shows it as going"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2312,21 +2855,34 @@ mod tests {
     #[test]
     fn the_run_store_is_bounded_and_clears_only_what_has_finished() {
         let runs = RunLog::new(None);
-        let ctx = ToolContext { url: "http://h.test/a".into(), ..Default::default() };
+        let ctx = ToolContext {
+            url: "http://h.test/a".into(),
+            ..Default::default()
+        };
         for n in 0..MAX_RUNS + 25 {
             let id = runs.begin(&format!("run {n}"), RunOrigin::Program("p".into()), &ctx);
             runs.finish(id, RunStatus::Succeeded, Some(0), 1);
         }
         let kept = runs.snapshot();
-        assert_eq!(kept.len(), MAX_RUNS, "the buffer holds no more than it says");
-        assert_eq!(kept[0].label, "run 25", "and it is the oldest that gave way");
+        assert_eq!(
+            kept.len(),
+            MAX_RUNS,
+            "the buffer holds no more than it says"
+        );
+        assert_eq!(
+            kept[0].label, "run 25",
+            "and it is the oldest that gave way"
+        );
 
         // a run already finished keeps the ending it had: a reader arriving late cannot undo it
         let id = runs.begin("one", RunOrigin::Program("p".into()), &ctx);
         runs.finish(id, RunStatus::Failed, Some(2), 10);
         runs.finish(id, RunStatus::Succeeded, Some(0), 99);
         let run = runs.get(id).expect("recorded");
-        assert_eq!((run.status, run.exit_code, run.elapsed_ms), (RunStatus::Failed, Some(2), 10));
+        assert_eq!(
+            (run.status, run.exit_code, run.elapsed_ms),
+            (RunStatus::Failed, Some(2), 10)
+        );
 
         // clearing drops what has finished and leaves what has not
         let going = runs.begin("going", RunOrigin::Program("p".into()), &ctx);
@@ -2346,8 +2902,14 @@ mod tests {
         };
         let id = runs.begin("big", RunOrigin::Program("p".into()), &big);
         let run = runs.get(id).expect("recorded");
-        assert!(run.context.request.len() < big.request.len(), "the request was cut down");
-        assert!(run.context.request.contains("[output truncated]"), "and says so");
+        assert!(
+            run.context.request.len() < big.request.len(),
+            "the request was cut down"
+        );
+        assert!(
+            run.context.request.contains("[output truncated]"),
+            "and says so"
+        );
     }
 
     /// Output arriving from a program is appended to the run as it comes, and what the run
@@ -2364,15 +2926,29 @@ mod tests {
             "pad=$(printf 'x%.0s' $(seq 1 200))\ni=0\nwhile [ $i -lt 400 ]; do\n  printf 'out %s %s\\n' \"$i\" \"$pad\"\n  printf 'err %s\\n' \"$i\" >&2\n  i=$((i+1))\ndone\n",
             "",
         );
-        let ctx = ToolContext { url: "http://h.test/a".into(), ..Default::default() };
+        let ctx = ToolContext {
+            url: "http://h.test/a".into(),
+            ..Default::default()
+        };
         let (runs, events) = harness();
         let id = runs.begin("loud", RunOrigin::Program("loud".into()), &ctx);
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
         let run = runs.get(id).expect("recorded");
         assert_eq!(run.status, RunStatus::Succeeded, "{}", run.stderr);
-        assert!(run.stdout.len() <= MAX_STREAM_KEPT, "the kept output is bounded: {} bytes", run.stdout.len());
-        assert!(run.stdout.contains("[output truncated]"), "and says it was cut");
-        assert!(run.stderr.contains("err "), "standard error was kept separately: {:?}", run.stderr);
+        assert!(
+            run.stdout.len() <= MAX_STREAM_KEPT,
+            "the kept output is bounded: {} bytes",
+            run.stdout.len()
+        );
+        assert!(
+            run.stdout.contains("[output truncated]"),
+            "and says it was cut"
+        );
+        assert!(
+            run.stderr.contains("err "),
+            "standard error was kept separately: {:?}",
+            run.stderr
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2388,11 +2964,21 @@ mod tests {
             ("longer than an hour", 99_999, *TIMEOUT_RANGE.end()),
         ];
         assert_table!(cases, |idx, (what, set, want)| {
-            let tool = ExternalTool { timeout_secs: set, ..Default::default() };
+            let tool = ExternalTool {
+                timeout_secs: set,
+                ..Default::default()
+            };
             assert_eq!(tool.timeout().as_secs(), want, "case #{idx} ({what})");
         });
-        assert_eq!(ExternalTool::default().timeout_secs, DEFAULT_TIMEOUT_SECS, "a new entry starts in range");
-        assert!(!ExternalTool::default().import_findings, "and does not read its output as findings");
+        assert_eq!(
+            ExternalTool::default().timeout_secs,
+            DEFAULT_TIMEOUT_SECS,
+            "a new entry starts in range"
+        );
+        assert!(
+            !ExternalTool::default().import_findings,
+            "and does not read its output as findings"
+        );
     }
 
     /// A pipeline and its steps round-trip through the settings file, and a step written by a
@@ -2402,26 +2988,62 @@ mod tests {
         let plan = AutomationPlan {
             name: "Collect and report".into(),
             steps: vec![
-                PipelineStep { tool_index: 0, tool_name: String::new(), args_override: "--first {url}".into(), on_failure: StepFailurePolicy::Continue, import_findings: false },
-                PipelineStep { tool_index: 1, tool_name: String::new(), args_override: String::new(), on_failure: StepFailurePolicy::Stop, import_findings: true },
+                PipelineStep {
+                    tool_index: 0,
+                    tool_name: String::new(),
+                    args_override: "--first {url}".into(),
+                    on_failure: StepFailurePolicy::Continue,
+                    import_findings: false,
+                },
+                PipelineStep {
+                    tool_index: 1,
+                    tool_name: String::new(),
+                    args_override: String::new(),
+                    on_failure: StepFailurePolicy::Stop,
+                    import_findings: true,
+                },
             ],
             ..Default::default()
         };
         let json = serde_json::to_string(&plan).expect("it writes");
-        assert_eq!(serde_json::from_str::<AutomationPlan>(&json).expect("it reads"), plan);
+        assert_eq!(
+            serde_json::from_str::<AutomationPlan>(&json).expect("it reads"),
+            plan
+        );
 
         // a step that says only which program to run
         let partial: AutomationPlan =
-            serde_json::from_str(r#"{"name":"p","steps":[{"tool_index":2}]}"#).expect("a partial step still reads");
+            serde_json::from_str(r#"{"name":"p","steps":[{"tool_index":2}]}"#)
+                .expect("a partial step still reads");
         assert_eq!(partial.steps[0].tool_index, 2);
-        assert_eq!(partial.steps[0].on_failure, StepFailurePolicy::Stop, "giving up is the safer default");
+        assert_eq!(
+            partial.steps[0].on_failure,
+            StepFailurePolicy::Stop,
+            "giving up is the safer default"
+        );
         assert!(!partial.steps[0].import_findings);
         assert!(partial.steps[0].args_override.is_empty());
 
         // and what is worth running
         assert!(plan.is_runnable());
-        assert!(!AutomationPlan { name: "named".into(), steps: Vec::new(), ..Default::default() }.is_runnable(), "no steps, nothing to do");
-        assert!(!AutomationPlan { name: "  ".into(), steps: plan.steps.clone(), ..Default::default() }.is_runnable(), "and it needs a name");
+        assert!(
+            !AutomationPlan {
+                name: "named".into(),
+                steps: Vec::new(),
+                ..Default::default()
+            }
+            .is_runnable(),
+            "no steps, nothing to do"
+        );
+        assert!(
+            !AutomationPlan {
+                name: "  ".into(),
+                steps: plan.steps.clone(),
+                ..Default::default()
+            }
+            .is_runnable(),
+            "and it needs a name"
+        );
     }
 }
 
@@ -2432,7 +3054,11 @@ mod bundle_tests {
     use crate::test_utils::assert_table;
 
     fn tool(name: &str, command: &str) -> ExternalTool {
-        ExternalTool { name: name.into(), command: command.into(), ..Default::default() }
+        ExternalTool {
+            name: name.into(),
+            command: command.into(),
+            ..Default::default()
+        }
     }
 
     /// A pipeline whose steps name their programs, as one built in the app does.
@@ -2441,14 +3067,21 @@ mod bundle_tests {
             name: name.into(),
             steps: runs
                 .iter()
-                .map(|n| PipelineStep { tool_name: (*n).to_string(), ..Default::default() })
+                .map(|n| PipelineStep {
+                    tool_name: (*n).to_string(),
+                    ..Default::default()
+                })
                 .collect(),
             ..Default::default()
         }
     }
 
     fn registry(tools: &[ExternalTool], plans: &[AutomationPlan]) -> UserSettings {
-        let mut settings = UserSettings { external_tools: tools.to_vec(), automation_plans: plans.to_vec(), ..Default::default() };
+        let mut settings = UserSettings {
+            external_tools: tools.to_vec(),
+            automation_plans: plans.to_vec(),
+            ..Default::default()
+        };
         let known = settings.external_tools.clone();
         bind_steps(&known, &mut settings.automation_plans);
         settings
@@ -2477,23 +3110,53 @@ mod bundle_tests {
     /// own, and carries them once however many steps share one.
     #[test]
     fn exporting_a_pipeline_carries_the_programs_its_steps_run() {
-        let tools = [tool("Collect", "/bin/collect"), tool("Report", "/bin/report"), tool("Unrelated", "/bin/other")];
-        let settings = registry(&tools, &[plan("Nightly", &["Collect", "Report", "Collect"])]);
-        let bundle = AutomationBundle::from_plan(&settings.automation_plans[0], &settings.external_tools, "a colleague");
+        let tools = [
+            tool("Collect", "/bin/collect"),
+            tool("Report", "/bin/report"),
+            tool("Unrelated", "/bin/other"),
+        ];
+        let settings = registry(
+            &tools,
+            &[plan("Nightly", &["Collect", "Report", "Collect"])],
+        );
+        let bundle = AutomationBundle::from_plan(
+            &settings.automation_plans[0],
+            &settings.external_tools,
+            "a colleague",
+        );
 
         assert_eq!(bundle.format_version, BUNDLE_FORMAT_VERSION);
         assert_eq!(bundle.author, "a colleague");
         let carried: Vec<&str> = bundle.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(carried, ["Collect", "Report"], "each one once, and nothing the steps do not run");
+        assert_eq!(
+            carried,
+            ["Collect", "Report"],
+            "each one once, and nothing the steps do not run"
+        );
         assert_eq!(bundle.plans.len(), 1);
         // the places in the bundle's own list, and the names that bind wherever it lands
         let steps = &bundle.plans[0].steps;
-        assert_eq!(steps.iter().map(|s| s.tool_name.as_str()).collect::<Vec<_>>(), ["Collect", "Report", "Collect"]);
-        assert_eq!(steps.iter().map(|s| s.tool_index).collect::<Vec<_>>(), [0, 1, 0]);
+        assert_eq!(
+            steps
+                .iter()
+                .map(|s| s.tool_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Collect", "Report", "Collect"]
+        );
+        assert_eq!(
+            steps.iter().map(|s| s.tool_index).collect::<Vec<_>>(),
+            [0, 1, 0]
+        );
         // and it survives being written and read back
         let json = bundle.to_json().expect("the bundle as JSON");
-        assert_eq!(AutomationBundle::from_json(&json).expect("read back"), bundle);
-        assert!(json.contains("\n  \"format_version\""), "laid out to be read: {json}");
+        assert_eq!(
+            AutomationBundle::from_json(&json).expect("read back"),
+            bundle
+        );
+        assert!(
+            json.contains("\n  \"format_version\""),
+            "laid out to be read: {json}"
+        );
     }
 
     /// A pipeline imported into a registry that already has programs of its own runs the
@@ -2501,32 +3164,66 @@ mod bundle_tests {
     #[test]
     fn a_pipeline_imported_into_a_full_registry_still_runs_its_own_programs() {
         let theirs = registry(
-            &[tool("Collect", "/bin/collect"), tool("Report", "/bin/report")],
+            &[
+                tool("Collect", "/bin/collect"),
+                tool("Report", "/bin/report"),
+            ],
             &[plan("Nightly", &["Collect", "Report"])],
         );
-        let bundle = AutomationBundle::from_plan(&theirs.automation_plans[0], &theirs.external_tools, "");
+        let bundle =
+            AutomationBundle::from_plan(&theirs.automation_plans[0], &theirs.external_tools, "");
 
         // a registry of our own, with three programs already in it and none of them theirs
         let mut mine = registry(
-            &[tool("Mine one", "/bin/one"), tool("Mine two", "/bin/two"), tool("Mine three", "/bin/three")],
+            &[
+                tool("Mine one", "/bin/one"),
+                tool("Mine two", "/bin/two"),
+                tool("Mine three", "/bin/three"),
+            ],
             &[plan("Ours", &["Mine two"])],
         );
         let report = bundle.merge_into(&mut mine, ConflictPolicy::KeepBoth);
 
-        assert_eq!(report.taken(), 3, "two programs and the pipeline: {:?}", report.lines());
-        let names: Vec<&str> = mine.external_tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["Mine one", "Mine two", "Mine three", "Collect", "Report"]);
+        assert_eq!(
+            report.taken(),
+            3,
+            "two programs and the pipeline: {:?}",
+            report.lines()
+        );
+        let names: Vec<&str> = mine
+            .external_tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Mine one", "Mine two", "Mine three", "Collect", "Report"]
+        );
         assert_eq!(
             runs_of(&mine),
             vec![
                 ("Ours".to_string(), vec!["Mine two".to_string()]),
-                ("Nightly".to_string(), vec!["Collect".to_string(), "Report".to_string()]),
+                (
+                    "Nightly".to_string(),
+                    vec!["Collect".to_string(), "Report".to_string()]
+                ),
             ],
             "every step runs what it names, ours and theirs alike"
         );
         // the places were worked out again for where the programs actually landed
-        let arrived = mine.automation_plans.iter().find(|p| p.name == "Nightly").expect("the pipeline");
-        assert_eq!(arrived.steps.iter().map(|s| s.tool_index).collect::<Vec<_>>(), [3, 4]);
+        let arrived = mine
+            .automation_plans
+            .iter()
+            .find(|p| p.name == "Nightly")
+            .expect("the pipeline");
+        assert_eq!(
+            arrived
+                .steps
+                .iter()
+                .map(|s| s.tool_index)
+                .collect::<Vec<_>>(),
+            [3, 4]
+        );
     }
 
     /// The three ways a name already registered can be settled.
@@ -2566,15 +3263,40 @@ mod bundle_tests {
             },
         ];
         assert_table!(cases, |idx, case| {
-            let theirs = registry(&[tool("Collect", "/bin/theirs")], &[plan("Nightly", &["Collect"])]);
-            let bundle = AutomationBundle::from_plan(&theirs.automation_plans[0], &theirs.external_tools, "");
+            let theirs = registry(
+                &[tool("Collect", "/bin/theirs")],
+                &[plan("Nightly", &["Collect"])],
+            );
+            let bundle = AutomationBundle::from_plan(
+                &theirs.automation_plans[0],
+                &theirs.external_tools,
+                "",
+            );
             let mut mine = registry(&[tool("Collect", "/bin/mine")], &[]);
             let report = bundle.merge_into(&mut mine, case.policy);
 
-            let names: Vec<&str> = mine.external_tools.iter().map(|t| t.name.as_str()).collect();
-            assert_eq!(names, case.tools, "case #{idx} ({}): the registry afterwards", case.policy.label());
-            let collect = mine.external_tools.iter().find(|t| t.name == "Collect").expect("the one named");
-            assert_eq!(collect.command, case.collect_runs, "case #{idx} ({})", case.policy.label());
+            let names: Vec<&str> = mine
+                .external_tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert_eq!(
+                names,
+                case.tools,
+                "case #{idx} ({}): the registry afterwards",
+                case.policy.label()
+            );
+            let collect = mine
+                .external_tools
+                .iter()
+                .find(|t| t.name == "Collect")
+                .expect("the one named");
+            assert_eq!(
+                collect.command,
+                case.collect_runs,
+                "case #{idx} ({})",
+                case.policy.label()
+            );
             assert_eq!(
                 runs_of(&mine),
                 vec![("Nightly".to_string(), vec![case.step_runs.to_string()])],
@@ -2588,16 +3310,31 @@ mod bundle_tests {
                 report.lines()
             );
             // the policy words a command line uses are the same three, and read back
-            assert_eq!(ConflictPolicy::from_word(case.policy.word()), Some(case.policy));
+            assert_eq!(
+                ConflictPolicy::from_word(case.policy.word()),
+                Some(case.policy)
+            );
         });
-        assert_eq!(ConflictPolicy::from_word("  REPLACE "), Some(ConflictPolicy::Replace), "and ignore capitals");
+        assert_eq!(
+            ConflictPolicy::from_word("  REPLACE "),
+            Some(ConflictPolicy::Replace),
+            "and ignore capitals"
+        );
         assert_eq!(ConflictPolicy::from_word("something else"), None);
         // a pipeline whose name is taken is settled the same way
-        let theirs = registry(&[tool("Collect", "/bin/theirs")], &[plan("Nightly", &["Collect"])]);
-        let bundle = AutomationBundle::from_plan(&theirs.automation_plans[0], &theirs.external_tools, "");
+        let theirs = registry(
+            &[tool("Collect", "/bin/theirs")],
+            &[plan("Nightly", &["Collect"])],
+        );
+        let bundle =
+            AutomationBundle::from_plan(&theirs.automation_plans[0], &theirs.external_tools, "");
         let mut mine = registry(&[], &[plan("Nightly", &[])]);
         bundle.merge_into(&mut mine, ConflictPolicy::KeepBoth);
-        let plans: Vec<&str> = mine.automation_plans.iter().map(|p| p.name.as_str()).collect();
+        let plans: Vec<&str> = mine
+            .automation_plans
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
         assert_eq!(plans, ["Nightly", "Nightly (2)"]);
     }
 
@@ -2616,7 +3353,10 @@ mod bundle_tests {
         let json = serde_json::to_string(&p).expect("a pipeline as JSON");
         let bundle = AutomationBundle::from_json(&json).expect("a pipeline alone reads");
         assert_eq!(bundle.plans, [p]);
-        assert!(bundle.tools.is_empty(), "it carries no programs, so its steps bind to registered ones");
+        assert!(
+            bundle.tools.is_empty(),
+            "it carries no programs, so its steps bind to registered ones"
+        );
 
         // and what is not a bundle at all says so
         let cases: [(&str, &str); 5] = [
@@ -2624,11 +3364,18 @@ mod bundle_tests {
             ("[1, 2, 3]", "a JSON object"),
             ("{}", "no programs and no pipelines"),
             (r#"{"tools":[],"plans":[]}"#, "no programs and no pipelines"),
-            (r#"{"format_version":99,"tools":[{"name":"a","command":"b"}]}"#, "does not read"),
+            (
+                r#"{"format_version":99,"tools":[{"name":"a","command":"b"}]}"#,
+                "does not read",
+            ),
         ];
         assert_table!(cases, |idx, (text, says)| {
-            let e = AutomationBundle::from_json(text).expect_err(&format!("case #{idx}: {text:?} is no bundle"));
-            assert!(e.contains(says), "case #{idx}: {text:?} said {e:?}, wanted {says:?}");
+            let e = AutomationBundle::from_json(text)
+                .expect_err(&format!("case #{idx}: {text:?} is no bundle"));
+            assert!(
+                e.contains(says),
+                "case #{idx}: {text:?} said {e:?}, wanted {says:?}"
+            );
         });
     }
 
@@ -2637,44 +3384,72 @@ mod bundle_tests {
     #[test]
     fn a_step_follows_the_program_it_names() {
         let mut settings = registry(
-            &[tool("Collect", "/bin/collect"), tool("Report", "/bin/report")],
+            &[
+                tool("Collect", "/bin/collect"),
+                tool("Report", "/bin/report"),
+            ],
             &[plan("Nightly", &["Report"])],
         );
-        assert_eq!(settings.automation_plans[0].steps[0].tool_index, 1, "bound to where it sits now");
+        assert_eq!(
+            settings.automation_plans[0].steps[0].tool_index, 1,
+            "bound to where it sits now"
+        );
 
         // the registry is reordered: the step still runs what it named
         settings.external_tools.swap(0, 1);
         let tools = settings.external_tools.clone();
         bind_steps(&tools, &mut settings.automation_plans);
-        assert_eq!(settings.automation_plans[0].steps[0].tool_index, 0, "pointed at where it moved to");
-        assert_eq!(runs_of(&settings), vec![("Nightly".to_string(), vec!["Report".to_string()])]);
+        assert_eq!(
+            settings.automation_plans[0].steps[0].tool_index, 0,
+            "pointed at where it moved to"
+        );
+        assert_eq!(
+            runs_of(&settings),
+            vec![("Nightly".to_string(), vec!["Report".to_string()])]
+        );
 
         // the program is renamed: the step is carried with it
         rename_in_steps(&mut settings.automation_plans, "Report", "Write the report");
         settings.external_tools[0].name = "Write the report".into();
         let tools = settings.external_tools.clone();
         bind_steps(&tools, &mut settings.automation_plans);
-        assert_eq!(runs_of(&settings), vec![("Nightly".to_string(), vec!["Write the report".to_string()])]);
+        assert_eq!(
+            runs_of(&settings),
+            vec![("Nightly".to_string(), vec!["Write the report".to_string()])]
+        );
         // renaming to the same thing, or from nothing, changes nothing
         let before = settings.automation_plans.clone();
-        rename_in_steps(&mut settings.automation_plans, "Write the report", "Write the report");
+        rename_in_steps(
+            &mut settings.automation_plans,
+            "Write the report",
+            "Write the report",
+        );
         rename_in_steps(&mut settings.automation_plans, "", "Something");
         assert_eq!(settings.automation_plans, before);
 
         // a step that names nothing -- a plan saved before names were kept -- is read by its
         // place, and gains the name from it
         let mut old = UserSettings {
-            external_tools: vec![tool("Collect", "/bin/collect"), tool("Report", "/bin/report")],
+            external_tools: vec![
+                tool("Collect", "/bin/collect"),
+                tool("Report", "/bin/report"),
+            ],
             automation_plans: vec![AutomationPlan {
                 name: "Older".into(),
-                steps: vec![PipelineStep { tool_index: 1, ..Default::default() }],
+                steps: vec![PipelineStep {
+                    tool_index: 1,
+                    ..Default::default()
+                }],
                 ..Default::default()
             }],
             ..Default::default()
         };
         let tools = old.external_tools.clone();
         bind_steps(&tools, &mut old.automation_plans);
-        assert_eq!(old.automation_plans[0].steps[0].tool_name, "Report", "named from where it pointed");
+        assert_eq!(
+            old.automation_plans[0].steps[0].tool_name, "Report",
+            "named from where it pointed"
+        );
     }
 
     /// A value given for a run reaches the template as exactly one argument, whatever is in it.
@@ -2694,9 +3469,15 @@ mod bundle_tests {
             // the value becomes one argument, spaces, semicolons, pipes and all
             ("--token {var:TOKEN}", &["--token", "a b & c; d | e > f"]),
             // joined to text around it, still one argument
-            ("prefix-{var:TOKEN}-suffix", &["prefix-a b & c; d | e > f-suffix"]),
+            (
+                "prefix-{var:TOKEN}-suffix",
+                &["prefix-a b & c; d | e > f-suffix"],
+            ),
             // twice in one argument
-            ("{var:TOKEN}/{var:TOKEN}", &["a b & c; d | e > f/a b & c; d | e > f"]),
+            (
+                "{var:TOKEN}/{var:TOKEN}",
+                &["a b & c; d | e > f/a b & c; d | e > f"],
+            ),
             // a key given as nothing is nothing, and the argument stays an argument
             ("--blank={var:BLANK}", &["--blank="]),
             // a key never given is nothing too, rather than left as a brace
@@ -2716,6 +3497,9 @@ mod bundle_tests {
         let argv = fill(&tokenize("{var:TOKEN}"), &ctx, None, None);
         assert_eq!(argv.len(), 1, "one argument: {argv:?}");
         // and a template with no variable in it is untouched
-        assert_eq!(fill(&tokenize("--plain value"), &ctx, None, None), ["--plain", "value"]);
+        assert_eq!(
+            fill(&tokenize("--plain value"), &ctx, None, None),
+            ["--plain", "value"]
+        );
     }
 }
