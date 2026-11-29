@@ -2026,10 +2026,12 @@ mod tests {
     /// of their forks inherits the write handle for the moment before it execs, and the
     /// kernel refuses to execute a file another process holds open for writing ("text file
     /// busy"). Nothing here needs the file to be executable, so nothing here asks it to be.
+    #[cfg(unix)]
     const SHELL: &str = "/bin/sh";
 
     /// A shell script in a directory of this test's own, as arguments for [`SHELL`]: the
     /// script's path, and whatever else is given after it.
+    #[cfg(unix)]
     fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
         std::fs::create_dir_all(dir).expect("a place to work");
         let path = dir.join(name);
@@ -2037,13 +2039,69 @@ mod tests {
         path.to_string_lossy().into_owned()
     }
 
-    /// A program entry that runs `body` as a script, with `args` after the script's path.
-    fn shell_tool(dir: &std::path::Path, name: &str, body: &str, args: &str) -> ExternalTool {
-        let path = script(dir, &format!("{name}.sh"), body);
+    /// A program entry that runs `unix_body` as a `/bin/sh` script, with `args` after it.
+    #[cfg(unix)]
+    fn shell_tool(
+        dir: &std::path::Path,
+        name: &str,
+        unix_body: &str,
+        _win_body: &str,
+        args: &str,
+    ) -> ExternalTool {
+        let path = script(dir, &format!("{name}.sh"), unix_body);
+        let full_args = if args.trim().is_empty() {
+            format!("\"{path}\"")
+        } else {
+            format!("\"{path}\" {}", args.trim())
+        };
         ExternalTool {
             name: name.to_string(),
             command: SHELL.to_string(),
-            args: format!("{path} {args}").trim_end().to_string(),
+            args: full_args,
+            ..Default::default()
+        }
+    }
+
+    /// A program entry that runs `win_body` as a PowerShell script, with `args` after it.
+    #[cfg(windows)]
+    fn shell_tool(
+        dir: &std::path::Path,
+        name: &str,
+        _unix_body: &str,
+        win_body: &str,
+        args: &str,
+    ) -> ExternalTool {
+        std::fs::create_dir_all(dir).expect("a place to work");
+        let path = dir.join(format!("{name}.ps1"));
+        std::fs::write(&path, win_body).expect("the script");
+        let script_arg = format!("\"{}\"", path.to_string_lossy());
+        let full_args = if args.trim().is_empty() {
+            format!("-NoProfile -ExecutionPolicy Bypass -File {script_arg}")
+        } else {
+            format!(
+                "-NoProfile -ExecutionPolicy Bypass -File {script_arg} {}",
+                args.trim()
+            )
+        };
+        ExternalTool {
+            name: name.to_string(),
+            command: "powershell".to_string(),
+            args: full_args,
+            ..Default::default()
+        }
+    }
+
+    /// A command that exits with status 1 on both Unix and Windows.
+    fn failing_tool(name: &str) -> ExternalTool {
+        #[cfg(unix)]
+        let (command, args) = ("false".to_string(), String::new());
+        #[cfg(windows)]
+        let (command, args) = ("cmd".to_string(), "/C exit 1".to_string());
+
+        ExternalTool {
+            name: name.to_string(),
+            command,
+            args,
             ..Default::default()
         }
     }
@@ -2265,7 +2323,8 @@ mod tests {
                 &dir,
                 "probe",
                 "# $1 is where to write, $2 is the request file\ncat > \"$1.stdin\"\ncp \"$2\" \"$1.file\"\n",
-                &format!("{} {{req_file}}", out.display()),
+                "$in = [Console]::OpenStandardInput()\r\n$out = [IO.File]::Create($args[0] + '.stdin')\r\n$in.CopyTo($out)\r\n$out.Close()\r\nCopy-Item -LiteralPath $args[1] -Destination ($args[0] + '.file') -Force\r\n",
+                &format!("\"{}\" {{req_file}}", out.display()),
             )
         };
         let (runs, events) = harness();
@@ -2312,22 +2371,17 @@ mod tests {
     /// and say so on the run's standard error rather than being passed over in silence.
     #[test]
     fn a_tool_that_cannot_run_or_fails_is_reported_matrix() {
-        let cases: [(&str, &str, &str, Option<i32>); 2] = [
-            (
-                "missing",
-                "forgeproxy-no-such-program",
-                "couldn't start",
-                None,
-            ),
-            ("failing", "false", "status 1", Some(1)),
+        let missing = ExternalTool {
+            name: "missing".into(),
+            command: "forgeproxy-no-such-program".into(),
+            ..Default::default()
+        };
+        let cases: [(&str, ExternalTool, &str, Option<i32>); 2] = [
+            ("missing", missing, "couldn't start", None),
+            ("failing", failing_tool("failing"), "status 1", Some(1)),
         ];
-        assert_table!(cases, |idx, (name, command, says, code)| {
+        assert_table!(cases, |idx, (name, tool, says, code)| {
             let ctx = ToolContext::default();
-            let tool = ExternalTool {
-                name: name.into(),
-                command: command.into(),
-                ..Default::default()
-            };
             let (runs, events) = harness();
             let id = runs.begin(name, RunOrigin::Program(name.into()), &ctx);
             run_tool_blocking(&tool, &ctx, &runs, id, &events);
@@ -2558,6 +2612,7 @@ mod tests {
                 &dir,
                 "reporter",
                 "cat <<'END'\n{\"findings\":[{\"title\":\"Reported issue\",\"severity\":\"low\"}]}\nEND\n",
+                "[Console]::Out.WriteLine('{\"findings\":[{\"title\":\"Reported issue\",\"severity\":\"low\"}]}')\r\n",
                 "",
             )
         };
@@ -2588,7 +2643,13 @@ mod tests {
         // standard error rather than failing the run
         let tool = ExternalTool {
             import_findings: true,
-            ..shell_tool(&dir, "chatty", "echo not a findings document\n", "")
+            ..shell_tool(
+                &dir,
+                "chatty",
+                "echo not a findings document\n",
+                "[Console]::Out.WriteLine('not a findings document')\r\n",
+                "",
+            )
         };
         let id = runs.begin("chatty", RunOrigin::Program("chatty".into()), &ctx);
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
@@ -2615,12 +2676,19 @@ mod tests {
         // step one says who it is; step two copies what step one wrote, and the file's own
         // path, so the test can see both the handoff and that the file was there
         let tools = vec![
-            shell_tool(&dir, "first", "echo from-step-one\n", ""),
+            shell_tool(
+                &dir,
+                "first",
+                "echo from-step-one\n",
+                "[Console]::Out.WriteLine('from-step-one')\r\n",
+                "",
+            ),
             shell_tool(
                 &dir,
                 "second",
                 "printf 'saw:%s\\n' \"$(cat \"$1\")\" >> \"$2\"\nprintf 'path:%s\\n' \"$1\" >> \"$2\"\necho from-step-two\n",
-                &format!("{{prev_out_file}} {}", trace.display()),
+                "$prev = (Get-Content -LiteralPath $args[0] -Raw).Trim()\r\nAdd-Content -LiteralPath $args[1] -Value \"saw:$prev\"\r\nAdd-Content -LiteralPath $args[1] -Value \"path:$($args[0])\"\r\n[Console]::Out.WriteLine('from-step-two')\r\n",
+                &format!("{{prev_out_file}} \"{}\"", trace.display()),
             ),
         ];
         let plan = AutomationPlan {
@@ -2690,16 +2758,13 @@ mod tests {
         let dir = work_dir("policy");
         let marker = dir.join("reached.txt");
         let tools = vec![
-            ExternalTool {
-                name: "fails".into(),
-                command: "false".into(),
-                ..Default::default()
-            },
+            failing_tool("fails"),
             shell_tool(
                 &dir,
                 "marks",
                 "echo reached >> \"$1\"\n",
-                &marker.display().to_string(),
+                "Add-Content -LiteralPath $args[0] -Value 'reached'\r\n",
+                &format!("\"{}\"", marker.display()),
             ),
         ];
         let cases: [(&str, StepFailurePolicy, bool); 2] = [
@@ -2774,7 +2839,13 @@ mod tests {
     fn a_long_program_is_stopped_by_its_timeout_and_by_a_cancellation() {
         let dir = work_dir("timeout");
         // a program that would sit there for an hour, which neither of these waits for
-        let sleeper = shell_tool(&dir, "sleeper", "sleep 3600\n", "");
+        let sleeper = shell_tool(
+            &dir,
+            "sleeper",
+            "sleep 3600\n",
+            "Start-Sleep -Seconds 3600\r\n",
+            "",
+        );
         let ctx = ToolContext {
             url: "http://h.test/a".into(),
             ..Default::default()
@@ -2924,6 +2995,7 @@ mod tests {
             &dir,
             "loud",
             "pad=$(printf 'x%.0s' $(seq 1 200))\ni=0\nwhile [ $i -lt 400 ]; do\n  printf 'out %s %s\\n' \"$i\" \"$pad\"\n  printf 'err %s\\n' \"$i\" >&2\n  i=$((i+1))\ndone\n",
+            "$pad = 'x' * 200\r\nfor ($i = 0; $i -lt 400; $i++) {\r\n  [Console]::Out.WriteLine(\"out $i $pad\")\r\n  [Console]::Error.WriteLine(\"err $i\")\r\n}\r\n",
             "",
         );
         let ctx = ToolContext {
@@ -3046,7 +3118,6 @@ mod tests {
         );
     }
 }
-
 #[cfg(test)]
 mod bundle_tests {
     use super::*;
