@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - name: Checkout code
@@ -29,6 +29,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      # CLAUDE.md's standard: the whole crate, tests included, builds with no warnings at all
+      - name: Check (warnings are errors)
+        run: cargo check --all-targets --locked
+        env:
+          RUSTFLAGS: -D warnings
 
       - name: Run tests
         run: cargo test --locked

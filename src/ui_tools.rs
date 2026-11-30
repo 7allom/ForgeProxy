@@ -2231,7 +2231,7 @@ fn run_export(fmt: ExportFormat, rows: &[crate::http::HttpEntry]) -> Option<Stri
 }
 
 /// The HTTP history "Export" dropdown: HAR or CSV, of the filtered rows or of everything.
-fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::HttpEntry>], all: &[std::sync::Arc<crate::http::HttpEntry>]) {
+fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::HttpEntry>], history: &crate::http::History) {
     let msg_id = egui::Id::new("history_export_msg");
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -2244,7 +2244,14 @@ fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::
             ];
             for (label, fmt, use_all) in options {
                 if ui.selectable_label(false, label).clicked() {
-                    let src = if use_all { all } else { filtered };
+                    // the whole store is copied only when it is what was asked for
+                    let all_rows;
+                    let src: &[std::sync::Arc<crate::http::HttpEntry>] = if use_all {
+                        all_rows = history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        &all_rows
+                    } else {
+                        filtered
+                    };
                     let rows: Vec<crate::http::HttpEntry> = src.iter().map(|e| (**e).clone()).collect();
                     if let Some(m) = run_export(fmt, &rows) {
                         ui.data_mut(|d| d.insert_temp(msg_id, m));
@@ -2261,19 +2268,61 @@ fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::
     });
 }
 
+/// What the filtered, sorted traffic table was last built from. While none of it changes the
+/// table is not rebuilt: the window repaints on every mouse move and while traffic arrives,
+/// and filtering and sorting tens of thousands of rows each time is what made it lag.
+#[derive(Clone, PartialEq)]
+struct TrafficKey {
+    len: usize,
+    first_id: usize,
+    last_id: usize,
+    filter: crate::history::HistoryFilter,
+    scope: crate::scope::TargetScope,
+    skip: Vec<String>,
+}
+
+#[derive(Clone)]
+struct TrafficRows {
+    key: TrafficKey,
+    rows: std::sync::Arc<Vec<std::sync::Arc<crate::http::HttpEntry>>>,
+    in_view: usize,
+}
+
+/// The rows the table shows, and how many entries the view holds before filtering: from the
+/// cache when nothing it was built from has changed, else rebuilt and cached.
+fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::HttpEntry>>>, usize) {
+    let id = egui::Id::new(("traffic_rows", view as u8));
+    let all = app.history.lock().unwrap_or_else(|e| e.into_inner());
+    let key = TrafficKey {
+        len: all.len(),
+        first_id: all.first().map_or(0, |e| e.id),
+        last_id: all.last().map_or(0, |e| e.id),
+        filter: app.history_filter.clone(),
+        scope: app.target_scope.clone(),
+        skip: app.skip_extensions.clone(),
+    };
+    if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
+        return (c.rows, c.in_view);
+    }
+    let in_view: Vec<&std::sync::Arc<crate::http::HttpEntry>> = all.iter().filter(|e| view != View::ProxyHistory || e.tool == "Proxy").collect();
+    let mut rows: Vec<std::sync::Arc<crate::http::HttpEntry>> =
+        in_view.iter().filter(|e| app.history_filter.matches(e, &app.target_scope, &app.skip_extensions)).map(|e| (*e).clone()).collect();
+    let in_view_len = in_view.len();
+    drop(all);
+    app.history_filter.sort(&mut rows);
+    let rows = std::sync::Arc::new(rows);
+    ctx.data_mut(|d| d.insert_temp(id, TrafficRows { key, rows: rows.clone(), in_view: in_view_len }));
+    (rows, in_view_len)
+}
+
 /// Recorded traffic: all tools (Logger) or Proxy only (HTTP history), with filter ribbon,
 /// sortable table, and resizable request/response inspector pane.
 pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
-    let all = app.history.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let in_view: Vec<std::sync::Arc<crate::http::HttpEntry>> = all.iter().filter(|e| {
-        view != View::ProxyHistory || e.tool == "Proxy"
-    }).cloned().collect();
-    let mut hist: Vec<std::sync::Arc<crate::http::HttpEntry>> = in_view.iter()
-        .filter(|e| app.history_filter.matches(e, &app.target_scope, &app.skip_extensions)).cloned().collect();
-    app.history_filter.sort(&mut hist);
-    crate::ui_proxy::filter_ribbon(app, ui, p, hist.len(), in_view.len());
+    let (hist, in_view_len) = traffic_rows(app, ui.ctx(), view);
+    let hist: &[std::sync::Arc<crate::http::HttpEntry>] = &hist;
+    crate::ui_proxy::filter_ribbon(app, ui, p, hist.len(), in_view_len);
     if view == View::ProxyHistory {
-        export_bar(ui, p, &hist, &all);
+        export_bar(ui, p, hist, &app.history);
     }
     ui.add_space(4.0);
     let source_tab = match view {
@@ -2283,7 +2332,15 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
     let mut menu_pick: Option<(std::sync::Arc<crate::http::HttpEntry>, String, crate::ui_proxy::RowAction)> = None;
     let sel_id = app.history_sel;
     let mut clicked = None;
-    let selected = app.history_sel.and_then(|id| all.iter().find(|e| e.id == id)).cloned();
+    let selected = app.history_sel.and_then(|id| {
+        let all = app.history.lock().unwrap_or_else(|e| e.into_inner());
+        // ids almost always increase along the store, so bisection finds the entry; two
+        // recorders racing can leave a pair out of order, which the plain search still finds
+        match all.binary_search_by_key(&id, |e| e.id) {
+            Ok(i) => Some(all[i].clone()),
+            Err(_) => all.iter().find(|e| e.id == id).cloned(),
+        }
+    });
 
     let avail = ui.available_height();
     if let Some(e) = selected {
