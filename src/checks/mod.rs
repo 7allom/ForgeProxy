@@ -73,6 +73,34 @@ impl<'a> PassiveCtx<'a> {
     pub fn new(host: &'a str, path: &'a str, secure: bool, headers: &'a str, body: &'a str) -> Self {
         Self { host, path, secure, headers, body, lbody: body.to_ascii_lowercase() }
     }
+
+    /// The response is a document a browser renders and can frame: HTML or XHTML, or no
+    /// declared type at all with a body that looks like markup. Header protections that only
+    /// apply to documents (content security policy, framing, referrer policy) are judged on
+    /// these alone, so an image, a stylesheet or a JSON answer is not reported for lacking them.
+    pub fn is_document(&self) -> bool {
+        match header_value(self.headers, "content-type") {
+            Some(ct) => {
+                let ct = ct.to_ascii_lowercase();
+                ct.contains("text/html") || ct.contains("application/xhtml")
+            }
+            None => self.lbody.trim_start().starts_with('<'),
+        }
+    }
+}
+
+/// Shannon entropy of `s` in bits per character: how unpredictable its characters are. Random
+/// keys score high (4+ for Base64-like text); words and identifiers score low.
+pub(crate) fn entropy(s: &str) -> f64 {
+    let mut counts = std::collections::HashMap::new();
+    for c in s.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
+    }
+    let n = s.chars().count() as f64;
+    if n == 0.0 {
+        return 0.0;
+    }
+    counts.values().map(|&c| { let p = c as f64 / n; -p * p.log2() }).sum()
 }
 
 /// A passive check: a captured exchange in, zero or more findings out, no network traffic.

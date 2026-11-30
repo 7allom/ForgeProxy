@@ -5,24 +5,46 @@ use crate::scan::{
     Confidence, Finding, CACHEABLE_HTTPS, CSP_NOT_ENFORCED, FRAMEABLE, HSTS_NOT_ENFORCED,
 };
 
-/// An HTTPS response that does not pin itself to HTTPS with Strict-Transport-Security.
+/// The shortest HSTS lifetime worth the name: a day. `max-age=0` switches HSTS off, and a few
+/// seconds protects nothing.
+const MIN_HSTS_AGE: u64 = 86_400;
+
+/// An HTTPS response that does not pin itself to HTTPS with Strict-Transport-Security, or pins
+/// itself for too short a time to protect anything.
 pub fn hsts(ctx: &PassiveCtx) -> Vec<Finding> {
-    if ctx.secure && !header_present(ctx.headers, "strict-transport-security") {
-        return vec![Finding::new(
-            HSTS_NOT_ENFORCED,
-            Confidence::Certain,
-            ctx.host,
-            ctx.path,
-            "The HTTPS response did not set a Strict-Transport-Security header, so a browser may be \
-             downgraded to plain HTTP by a network attacker.",
-        )];
+    if !ctx.secure {
+        return Vec::new();
     }
-    Vec::new()
+    let detail = match header_value(ctx.headers, "strict-transport-security") {
+        None => "The HTTPS response did not set a Strict-Transport-Security header, so a browser may be \
+                 downgraded to plain HTTP by a network attacker."
+            .to_string(),
+        Some(v) => {
+            let age = v
+                .split(';')
+                .filter_map(|d| d.trim().split_once('='))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("max-age"))
+                .and_then(|(_, a)| a.trim().trim_matches('"').parse::<u64>().ok());
+            match age {
+                Some(a) if a >= MIN_HSTS_AGE => return Vec::new(),
+                Some(a) => format!(
+                    "The Strict-Transport-Security header sets max-age={a}, which {}. Use a max-age of \
+                     at least a year.",
+                    if a == 0 { "switches HSTS off" } else { "expires too soon to protect returning visitors" }
+                ),
+                None => format!("The Strict-Transport-Security header ({v}) has no valid max-age, so browsers ignore it."),
+            }
+        }
+    };
+    vec![Finding::new(HSTS_NOT_ENFORCED, Confidence::Certain, ctx.host, ctx.path, &detail)]
 }
 
 /// A response with no Content-Security-Policy to limit where scripts load from.
 pub fn csp(ctx: &PassiveCtx) -> Vec<Finding> {
-    if !header_present(ctx.headers, "content-security-policy") {
+    // a policy delivered in the page itself counts as well as one in a header
+    let meta_policy = ctx.lbody.contains("http-equiv=\"content-security-policy\"")
+        || ctx.lbody.contains("http-equiv='content-security-policy'");
+    if ctx.is_document() && !header_present(ctx.headers, "content-security-policy") && !meta_policy {
         return vec![Finding::new(
             CSP_NOT_ENFORCED,
             Confidence::Certain,
@@ -38,11 +60,19 @@ pub fn csp(ctx: &PassiveCtx) -> Vec<Finding> {
 /// A response that may be framed by another site, with neither X-Frame-Options nor a
 /// frame-ancestors directive to stop it.
 pub fn frameable(ctx: &PassiveCtx) -> Vec<Finding> {
+    if !ctx.is_document() {
+        return Vec::new();
+    }
     let has_frame_ancestors = header_lines(ctx.headers, "content-security-policy")
         .iter()
         .any(|l| l.to_ascii_lowercase().contains("frame-ancestors"));
-    let framed = header_present(ctx.headers, "x-frame-options") || has_frame_ancestors;
-    if !framed {
+    // only DENY and SAMEORIGIN are honoured: ALLOW-FROM is obsolete and ignored by current
+    // browsers, and anything else is invalid
+    let xfo_ok = header_value(ctx.headers, "x-frame-options").is_some_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        v == "deny" || v == "sameorigin"
+    });
+    if !(xfo_ok || has_frame_ancestors) {
         return vec![Finding::new(
             FRAMEABLE,
             Confidence::Firm,
@@ -55,11 +85,17 @@ pub fn frameable(ctx: &PassiveCtx) -> Vec<Finding> {
     Vec::new()
 }
 
-/// An HTTPS response that caches may keep because Cache-Control: no-store was not set.
+/// An HTTPS response that caches may keep because Cache-Control: no-store was not set. Only
+/// responses that look user-specific count -- a document or API answer that sets a cookie, or
+/// is not marked public -- since caching a public stylesheet or image is the point of caching.
 pub fn cacheable_https(ctx: &PassiveCtx) -> Vec<Finding> {
     if ctx.secure {
         let cc = header_lines(ctx.headers, "cache-control").join(" ").to_ascii_lowercase();
-        if !cc.contains("no-store") {
+        let ct = header_value(ctx.headers, "content-type").unwrap_or_default().to_ascii_lowercase();
+        let dynamic = ctx.is_document() || ct.contains("json") || ct.contains("xml");
+        let sets_cookie = header_present(ctx.headers, "set-cookie");
+        let kept_private = cc.contains("no-store") || (cc.contains("private") && !sets_cookie);
+        if !kept_private && !cc.contains("public") && (dynamic || sets_cookie) {
             return vec![Finding::new(
                 CACHEABLE_HTTPS,
                 Confidence::Certain,
@@ -104,15 +140,30 @@ pub fn cors(ctx: &PassiveCtx) -> Vec<Finding> {
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let acao = acao.trim();
-    if acao == "*" || acao.eq_ignore_ascii_case("null") {
+    if acao.eq_ignore_ascii_case("null") {
         return vec![Finding::new(
             CORS_PERMISSIVE,
             Confidence::Firm,
             ctx.host,
             ctx.path,
-            "Access-Control-Allow-Origin is open to any site, so a page on another origin can read \
-             this response. Restrict it to the origins that need access.",
+            "Access-Control-Allow-Origin is \"null\", which sandboxed frames and local files can claim, \
+             so they can read this response. Name the origins that need access instead.",
         )];
+    }
+    if acao == "*" {
+        // browsers never send credentials to a wildcard, so this only exposes what is public
+        // anyway -- worth knowing about, not a vulnerability on its own
+        let mut f = Finding::new(
+            CORS_PERMISSIVE,
+            Confidence::Firm,
+            ctx.host,
+            ctx.path,
+            "Access-Control-Allow-Origin is open to any site, so a page on another origin can read \
+             this response. Browsers send no credentials with a wildcard, so this matters only if the \
+             response holds data that is not meant to be public (for example on an internal network).",
+        );
+        f.severity = crate::scan::Severity::Info;
+        return vec![f];
     }
     if credentials {
         return vec![Finding::new(
@@ -130,14 +181,16 @@ pub fn cors(ctx: &PassiveCtx) -> Vec<Finding> {
 /// A response with no Referrer-Policy, so the full URL (which may hold identifiers) can leak to
 /// other sites in the Referer header.
 pub fn referrer_policy(ctx: &PassiveCtx) -> Vec<Finding> {
-    if header_value(ctx.headers, "referrer-policy").is_none() {
+    let meta = ctx.lbody.contains("name=\"referrer\"") || ctx.lbody.contains("name='referrer'");
+    if ctx.is_document() && header_value(ctx.headers, "referrer-policy").is_none() && !meta {
         return vec![Finding::new(
             REFERRER_POLICY,
             Confidence::Firm,
             ctx.host,
             ctx.path,
-            "No Referrer-Policy header was set, so the browser may send the full URL of this page to \
-             other sites in the Referer header, leaking anything the URL contains.",
+            "No Referrer-Policy was set. Current browsers default to sending only the origin to other \
+             sites, but older ones send the full URL in the Referer header, leaking anything it \
+             contains. Set an explicit policy such as strict-origin-when-cross-origin.",
         )];
     }
     Vec::new()
@@ -154,8 +207,10 @@ pub fn version_banner(ctx: &PassiveCtx) -> Vec<Finding> {
                     Confidence::Firm,
                     ctx.host,
                     ctx.path,
-                    "A response header named a software version. Removing version numbers from banners \
-                     makes it harder to match the server to published weaknesses.",
+                    &format!(
+                        "A response header named a software version ({name}: {v}). Removing version numbers \
+                         from banners makes it harder to match the server to published weaknesses."
+                    ),
                 )];
             }
         }

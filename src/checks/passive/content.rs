@@ -71,19 +71,68 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     }
 }
 
-/// A secure page that loads an active subresource (script, image, frame) over plain HTTP.
+/// A secure page that loads a subresource over plain HTTP. Active content (scripts,
+/// stylesheets, frames, objects) can rewrite the whole page and is blocked or tampered with;
+/// passive content (images, media) is only replaced or upgraded by current browsers, so it is
+/// reported at a lower severity.
 pub fn mixed_content(ctx: &PassiveCtx) -> Vec<Finding> {
-    if ctx.secure && (ctx.lbody.contains("src=\"http://") || ctx.lbody.contains("src='http://")) {
-        return vec![Finding::new(
-            MIXED_CONTENT,
-            Confidence::Firm,
-            ctx.host,
-            ctx.path,
-            "A page served over HTTPS loads a subresource over plain HTTP. A network attacker can tamper \
-             with the insecure resource, which undermines the security of the whole page.",
-        )];
+    if !ctx.secure {
+        return Vec::new();
     }
-    Vec::new()
+    let insecure = |v: Option<String>| v.is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("http://"));
+    let mut active = Vec::new();
+    let mut passive = Vec::new();
+    for name in ["script", "iframe", "frame", "embed"] {
+        for tag in tags(ctx.body, name) {
+            if insecure(attr(tag, "src")) {
+                active.push(attr(tag, "src").unwrap_or_default());
+            }
+        }
+    }
+    for tag in tags(ctx.body, "object") {
+        if insecure(attr(tag, "data")) {
+            active.push(attr(tag, "data").unwrap_or_default());
+        }
+    }
+    for tag in tags(ctx.body, "link") {
+        let rel = attr(tag, "rel").unwrap_or_default().to_ascii_lowercase();
+        if rel.contains("stylesheet") && insecure(attr(tag, "href")) {
+            active.push(attr(tag, "href").unwrap_or_default());
+        }
+    }
+    for name in ["img", "audio", "video", "source", "track"] {
+        for tag in tags(ctx.body, name) {
+            let srcset_insecure = attr(tag, "srcset").is_some_and(|s| s.split(',').any(|c| c.trim().to_ascii_lowercase().starts_with("http://")));
+            if insecure(attr(tag, "src")) || srcset_insecure {
+                passive.push(attr(tag, "src").or_else(|| attr(tag, "srcset")).unwrap_or_default());
+            }
+        }
+    }
+    let (list, is_active) = if !active.is_empty() { (active, true) } else { (passive, false) };
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let shown: Vec<String> = list.into_iter().take(3).collect();
+    let mut f = Finding::new(
+        MIXED_CONTENT,
+        Confidence::Firm,
+        ctx.host,
+        ctx.path,
+        &format!(
+            "A page served over HTTPS loads {} over plain HTTP ({}). {}",
+            if is_active { "active content (script, stylesheet or frame)" } else { "images or media" },
+            shown.join(", "),
+            if is_active {
+                "A network attacker can tamper with it and take over the whole page."
+            } else {
+                "A network attacker can swap what is shown; current browsers upgrade or block much of this."
+            }
+        ),
+    );
+    if !is_active {
+        f.severity = crate::scan::Severity::Low;
+    }
+    vec![f]
 }
 
 /// An external script loaded without a Subresource Integrity hash to pin its contents.
@@ -145,5 +194,13 @@ mod tests {
         assert_eq!(attr(r#"<script src="x.js" integrity="sha">"#, "integrity").as_deref(), Some("sha"));
         assert_eq!(attr("<script src=x.js >", "src").as_deref(), Some("x.js"));
         assert_eq!(attr("<script defer>", "src"), None);
+    }
+
+    #[test]
+    fn stylesheets_count_as_active_mixed_content_and_images_as_passive() {
+        let css = PassiveCtx::new("a.test", "/", true, "", r#"<link rel="stylesheet" href="http://cdn.test/a.css">"#);
+        assert_eq!(mixed_content(&css)[0].severity, crate::scan::Severity::Medium);
+        let img = PassiveCtx::new("a.test", "/", true, "", "<img src=http://cdn.test/a.png>");
+        assert_eq!(mixed_content(&img)[0].severity, crate::scan::Severity::Low);
     }
 }

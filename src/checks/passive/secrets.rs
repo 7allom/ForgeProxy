@@ -9,7 +9,12 @@ use crate::scan::{
 
 /// A body that reads like an automatic directory index.
 pub fn directory_listing(ctx: &PassiveCtx) -> Vec<Finding> {
-    if ctx.lbody.contains("index of /") || ctx.lbody.contains("directory listing for /") {
+    // the phrase has to be the page's title or heading, as server-generated indexes put it; the
+    // same words in an article or a link text are not an index
+    let titled = ["<title>index of /", "<h1>index of /", "<title>directory listing for /", "<h1>directory listing for /"]
+        .iter()
+        .any(|m| ctx.lbody.contains(m));
+    if titled {
         return vec![Finding::new(
             DIRECTORY_LISTING,
             Confidence::Firm,
@@ -55,7 +60,9 @@ pub fn password_fields(ctx: &PassiveCtx) -> Vec<Finding> {
         }
     }
     if has_password {
-        if any_autocomplete_enabled {
+        // `autocomplete="off"` on the form covers the fields inside it
+        let form_off = ctx.lbody.contains("<form") && (ctx.lbody.contains("autocomplete=\"off\"") || ctx.lbody.contains("autocomplete='off'"));
+        if any_autocomplete_enabled && !form_off {
             out.push(Finding::new(
                 PASSWORD_AUTOCOMPLETE,
                 Confidence::Certain,
@@ -64,15 +71,27 @@ pub fn password_fields(ctx: &PassiveCtx) -> Vec<Finding> {
                 "A password box did not turn off autocomplete, so the browser may store the value.",
             ));
         }
-        if !ctx.secure {
-            out.push(Finding::new(
-                CLEARTEXT_PASSWORD,
-                Confidence::Certain,
-                ctx.host,
-                ctx.path,
-                "A page served over plain HTTP contains a password box, so the password would be \
-                 sent unencrypted.",
-            ));
+        // the password travels wherever the form submits it, which is not always where the page
+        // came from: judge each password form by its own action
+        let page = format!("{}://{}{}", if ctx.secure { "https" } else { "http" }, ctx.host, ctx.path);
+        let forms: Vec<_> = crate::crawler::parse_forms(&page, ctx.body).into_iter().filter(|f| f.has_password()).collect();
+        let detail = match forms.iter().find(|f| f.action.to_ascii_lowercase().starts_with("http://")) {
+            Some(form) => Some(format!(
+                "A form with a password box submits to {} over plain HTTP, so the password would be sent \
+                 unencrypted.",
+                form.action
+            )),
+            // a password box outside any form is sent by script, from a page that itself came
+            // over plain HTTP and can be rewritten in transit
+            None if forms.is_empty() && !ctx.secure => Some(
+                "A page served over plain HTTP contains a password box, so the password can be read or the \
+                 page altered in transit."
+                    .to_string(),
+            ),
+            None => None,
+        };
+        if let Some(detail) = detail {
+            out.push(Finding::new(CLEARTEXT_PASSWORD, Confidence::Certain, ctx.host, ctx.path, &detail));
         }
     }
     out
@@ -80,63 +99,87 @@ pub fn password_fields(ctx: &PassiveCtx) -> Vec<Finding> {
 
 /// Email addresses disclosed in the body.
 pub fn email_disclosed(ctx: &PassiveCtx) -> Vec<Finding> {
-    if contains_email(ctx.body) {
+    let found = emails(ctx.body);
+    if !found.is_empty() {
         return vec![Finding::new(
             EMAIL_DISCLOSED,
             Confidence::Firm,
             ctx.host,
             ctx.path,
-            "The response contained one or more email addresses, which can help an attacker with \
-             phishing or password guessing.",
+            &format!(
+                "The response contained email addresses ({}), which can help an attacker with phishing or \
+                 password guessing.",
+                found.join(", ")
+            ),
         )];
     }
     Vec::new()
 }
 
-/// A private (RFC 1918) IP address disclosed in the body.
+/// A private (RFC 1918), link-local or carrier-grade NAT IP address disclosed in the body.
 pub fn private_ip_disclosed(ctx: &PassiveCtx) -> Vec<Finding> {
-    if contains_private_ip(ctx.body) {
+    let found = private_ips(ctx.body);
+    if !found.is_empty() {
         return vec![Finding::new(
             PRIVATE_IP_DISCLOSED,
             Confidence::Firm,
             ctx.host,
             ctx.path,
-            "The response mentioned a private (internal) IP address, which leaks network layout.",
+            &format!("The response mentioned internal IP addresses ({}), which leaks network layout.", found.join(", ")),
         )];
     }
     Vec::new()
 }
 
-/// A cheap scan for something that reads like an email address: an `@` with an alphanumeric
-/// character before it and a dotted domain after it. Kept deliberately simple rather than a
-/// full address grammar.
-fn contains_email(s: &str) -> bool {
-    let b = s.as_bytes();
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'@' && i > 0 && i + 3 < b.len() && b[i - 1].is_ascii_alphanumeric() {
-            let after = &s[i + 1..];
-            let domain = after.split(['/', ' ', '"', '<', ')', '\n', ',']).next().unwrap_or("");
-            if domain.contains('.') && domain.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
-                return true;
-            }
+/// File extensions that follow an `@` in asset names (`logo@2x.png`) and package specifiers,
+/// and so are never an email address's top-level domain.
+const NOT_TLDS: [&str; 16] = ["png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "js", "mjs", "css", "map", "json", "html", "php", "txt", "woff"];
+
+/// The distinct email addresses in `s` (at most five): a local part, then a domain of dotted
+/// labels ending in an alphabetic top-level domain that is not a file extension. Retina asset
+/// names (`logo@2x.png`) and versioned package specifiers (`name@1.2.3`) do not qualify.
+fn emails(s: &str) -> Vec<String> {
+    let Some(re) = crate::regex_cache::get(r"(?i)\b[a-z0-9][a-z0-9._%+-]*@(?:[a-z0-9-]+\.)+([a-z]{2,24})\b") else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    for c in re.captures_iter(s) {
+        let tld = c.get(1).map_or("", |m| m.as_str()).to_ascii_lowercase();
+        let addr = c.get(0).map_or("", |m| m.as_str()).to_ascii_lowercase();
+        if NOT_TLDS.contains(&tld.as_str()) || out.contains(&addr) {
+            continue;
+        }
+        out.push(addr);
+        if out.len() == 5 {
+            break;
         }
     }
-    false
+    out
 }
 
-/// Whether the text mentions an RFC 1918 private IPv4 address (10/8, 192.168/16, 172.16/12).
-fn contains_private_ip(s: &str) -> bool {
+/// The distinct internal IPv4 addresses in `s` (at most five): RFC 1918, link-local and
+/// carrier-grade NAT. A dotted run longer than four parts (a version number) is not an address.
+fn private_ips(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     for tok in s.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let tok = tok.trim_matches('.');
         let parts: Vec<&str> = tok.split('.').collect();
-        if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
-            let a: u8 = parts[0].parse().unwrap();
-            let b: u8 = parts[1].parse().unwrap();
-            if a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b)) {
-                return true;
+        if parts.len() != 4 || !parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok()) {
+            continue;
+        }
+        let a: u8 = parts[0].parse().unwrap_or(0);
+        let b: u8 = parts[1].parse().unwrap_or(0);
+        let internal = a == 10
+            || (a == 192 && b == 168)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 169 && b == 254)
+            || (a == 100 && (64..=127).contains(&b));
+        if internal && !out.iter().any(|x| x == tok) {
+            out.push(tok.to_string());
+            if out.len() == 5 {
+                break;
             }
         }
     }
-    false
+    out
 }
 
 use crate::scan::{
@@ -220,8 +263,9 @@ pub fn jwt_weakness(ctx: &PassiveCtx) -> Vec<Finding> {
                     Confidence::Firm,
                     ctx.host,
                     ctx.path,
-                    "A web token declaring alg: none (no signature) was present. A server that accepts it \
-                     trusts the token's contents without checking who issued them.",
+                    "The response handed out a web token declaring alg: none (no signature). If the server also \
+                     accepts such tokens back, it trusts their contents without checking who issued them; \
+                     check by sending a modified token.",
                 ));
             }
         } else if parts.len() == 3 && parts[2].is_empty() && !unprotected {
@@ -259,7 +303,11 @@ pub fn secret_in_response(ctx: &PassiveCtx) -> Vec<Finding> {
             let placeholder = ["example", "changeme", "your", "xxxx", "placeholder", "redacted", "dummy", "test", "none", "null"]
                 .iter()
                 .any(|p| value.contains(p));
-            if !placeholder {
+            // a real key is random: it mixes letters with digits and has high entropy, where a
+            // label or a message key ("PasswordRequiredMessage") is a readable word run
+            let raw = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+            let mixed = raw.bytes().any(|b| b.is_ascii_digit()) && raw.bytes().any(|b| b.is_ascii_alphabetic());
+            if !placeholder && mixed && crate::checks::entropy(raw) >= 3.5 {
                 return vec![Finding::new(
                     SECRET_IN_RESPONSE,
                     Confidence::Tentative,
@@ -298,11 +346,13 @@ const TRACE_SIGNATURES: &[&str] = &[
     "nullreferenceexception",
     "fatal error: uncaught",
     "unhandled exception at",
-    "\n    at ",
 ];
 
 pub fn stack_trace(ctx: &PassiveCtx) -> Vec<Finding> {
-    if TRACE_SIGNATURES.iter().any(|s| ctx.lbody.contains(s)) {
+    // a call frame: "at name (file:line)" or "at pkg.Class.method(File.ext:line)" at the start
+    // of an indented line -- not merely a line that begins with the word "at"
+    let frame = crate::regex_cache::get(r"(?m)^\s+at [\w$.<>/]+ ?\(?[^\s()]*:\d+").is_some_and(|re| re.is_match(ctx.body));
+    if frame || TRACE_SIGNATURES.iter().any(|s| ctx.lbody.contains(s)) {
         return vec![Finding::new(
             STACK_TRACE,
             Confidence::Firm,
@@ -313,4 +363,46 @@ pub fn stack_trace(ctx: &PassiveCtx) -> Vec<Finding> {
         )];
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_names_and_package_versions_are_not_emails() {
+        assert!(emails("<img src=logo@2x.png> react@18.2.0 @babel/core").is_empty());
+        assert_eq!(emails("write to Ops.Team@corp.example.com"), vec!["ops.team@corp.example.com"]);
+    }
+
+    #[test]
+    fn version_numbers_are_not_internal_addresses() {
+        assert!(private_ips("version 10.2.0.0.1 and 8.8.8.8").is_empty());
+        assert_eq!(private_ips("upstream 10.0.0.5 and 169.254.169.254"), vec!["10.0.0.5", "169.254.169.254"]);
+    }
+
+    #[test]
+    fn prose_starting_with_at_is_not_a_stack_trace() {
+        let prose = PassiveCtx::new("a.test", "/", true, "", "<p>\n    at the end of the day</p>");
+        assert!(stack_trace(&prose).is_empty());
+        let js = PassiveCtx::new("a.test", "/", true, "", "Error: x\n    at render (app.js:10:5)");
+        assert_eq!(stack_trace(&js).len(), 1);
+    }
+
+    #[test]
+    fn a_message_key_is_not_a_secret() {
+        let label = PassiveCtx::new("a.test", "/", true, "", r#"{"password":"PasswordRequiredMessage"}"#);
+        assert!(secret_in_response(&label).is_empty());
+        let key = PassiveCtx::new("a.test", "/", true, "", r#"{"api_key":"sk7Qz9Lm2Xv4Rt8Wn3Pb6Yc1"}"#);
+        assert_eq!(secret_in_response(&key).len(), 1);
+    }
+
+    #[test]
+    fn a_page_over_http_posting_to_https_is_not_cleartext() {
+        let body = r#"<form action="https://a.test/login" method=post><input type=password name=p></form>"#;
+        let ctx = PassiveCtx::new("a.test", "/", false, "", body);
+        assert!(!password_fields(&ctx).iter().any(|f| f.cwe == CLEARTEXT_PASSWORD.0));
+        let ctx = PassiveCtx::new("a.test", "/", false, "", r#"<form method=post><input type=password name=p></form>"#);
+        assert!(password_fields(&ctx).iter().any(|f| f.cwe == CLEARTEXT_PASSWORD.0));
+    }
 }
