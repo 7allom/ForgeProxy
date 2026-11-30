@@ -1139,7 +1139,8 @@ pub fn run_scan(
             sink(&p.method, &p.url, elapsed, &r);
             r
         };
-        findings.extend(crate::checks::active::audit_in_band_with_stop(&base, &host, &path, limits.intensity, stop, &mut send));
+        let mut host_wide_done = std::collections::HashSet::new();
+        findings.extend(crate::checks::active::audit_in_band_with_stop(&base, &host, &path, limits.intensity, stop, &mut host_wide_done, &mut send));
         findings.extend(crate::checks::active::audit_endpoint_scoped(start, &host, &path, limits.intensity, &in_scope, stop, &mut send));
         for gql in &graphql_urls {
             if stop.load(Ordering::Relaxed) {
@@ -1154,7 +1155,7 @@ pub fn run_scan(
                 break;
             }
             let (fh, fp) = crate::http::split_url(&ft.url);
-            findings.extend(crate::checks::active::audit_in_band_with_stop(ft, &fh, &fp, limits.intensity, stop, &mut send));
+            findings.extend(crate::checks::active::audit_in_band_with_stop(ft, &fh, &fp, limits.intensity, stop, &mut host_wide_done, &mut send));
         }
     }
 

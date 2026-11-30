@@ -37,45 +37,101 @@ pub fn exposed_files(start: &str, send: &mut Sender) -> Vec<Finding> {
     exposed_files_scoped(start, &|_| true, send)
 }
 
-/// Same as [`exposed_files`], honoring a caller-supplied scope predicate so root probes
-/// cannot leave a path-scoped engagement.
+/// The directories a file may be exposed under, nearest last: the origin root, then each
+/// directory on the way to `url`'s path, at most `MAX_LEVELS` of them. An application mounted
+/// at `/app/` keeps its `.env` at `/app/.env`, not at the origin root.
+pub fn probe_bases(url: &str) -> Vec<String> {
+    const MAX_LEVELS: usize = 3;
+    let origin = origin(url);
+    let path = url[origin.len()..].split(['?', '#']).next().unwrap_or("");
+    let dirs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // the last segment is a file unless the path ends in a slash
+    let dir_count = if path.ends_with('/') { dirs.len() } else { dirs.len().saturating_sub(1) };
+    let mut out = vec![origin.clone()];
+    let mut cur = origin;
+    for seg in dirs.iter().take(dir_count.min(MAX_LEVELS)) {
+        cur = format!("{cur}/{seg}");
+        out.push(cur.clone());
+    }
+    out
+}
+
+/// Same as [`exposed_files`], honoring a caller-supplied scope predicate so probes cannot leave
+/// a path-scoped engagement. Every directory from the origin down to the target is tried, and a
+/// file only counts when its signature matches and its body is not the same page a request for
+/// a file that cannot exist gets back (a soft 404 of any content type).
 pub fn exposed_files_scoped(start: &str, in_scope: &dyn Fn(&str) -> bool, send: &mut Sender) -> Vec<Finding> {
-    let origin = origin(start);
+    let get = |url: &str| PreparedRequest { method: "GET".into(), url: url.to_string(), headers: Vec::new(), body: String::new() };
     let mut out = Vec::new();
-    for probe in PROBES {
-        let url = format!("{origin}{}", probe.path);
-        if !in_scope(&url) {
-            continue;
-        }
-        let r = send(
-            &PreparedRequest { method: "GET".into(), url: url.clone(), headers: Vec::new(), body: String::new() },
-            false,
-        );
-        if !r.status.starts_with("200") {
-            continue;
-        }
-        let low = r.body.to_ascii_lowercase();
-        // a page that looks like HTML is almost always a soft error, not the raw file
-        if low.contains("<html") || low.contains("<!doctype") {
-            continue;
-        }
-        let matched = if let Some(pat) = probe.signature.strip_prefix("re:") {
-            crate::regex_cache::get(pat).is_some_and(|re| re.is_match(&r.body))
-        } else {
-            r.body.contains(probe.signature)
-        };
-        if matched {
-            let (host, path) = crate::http::split_url(&url);
-            let mut f = Finding::new(
-                EXPOSED_FILE,
-                Confidence::Firm,
-                &host,
-                &path,
-                &format!("A sensitive file is exposed at {}: {}. Block access to it or remove it from the web root.", probe.path, probe.note),
-            );
-            f.point = probe.path.to_string();
-            out.push(f);
+    for base in probe_bases(start) {
+        // what this directory answers for a name that is certainly not there
+        let missing = format!("{base}/{}.txt", crate::insertion::nonce());
+        let soft = in_scope(&missing).then(|| send(&get(&missing), false)).filter(|r| r.status.starts_with("200")).map(|r| r.body);
+        for probe in PROBES {
+            let url = format!("{base}{}", probe.path);
+            if !in_scope(&url) {
+                continue;
+            }
+            let req = get(&url);
+            let r = send(&req, false);
+            if !r.status.starts_with("200") {
+                continue;
+            }
+            if soft.as_deref().is_some_and(|s| s == r.body) {
+                continue;
+            }
+            let low = r.body.to_ascii_lowercase();
+            // a page that looks like HTML is almost always a soft error, not the raw file
+            if low.contains("<html") || low.contains("<!doctype") {
+                continue;
+            }
+            let matched = if let Some(pat) = probe.signature.strip_prefix("re:") {
+                crate::regex_cache::get(pat).is_some_and(|re| re.is_match(&r.body))
+            } else {
+                r.body.contains(probe.signature)
+            };
+            if matched {
+                let (host, path) = crate::http::split_url(&url);
+                let mut f = Finding::new(
+                    EXPOSED_FILE,
+                    Confidence::Firm,
+                    &host,
+                    &path,
+                    &format!("A sensitive file is exposed at {path}: {}. Block access to it or remove it from the web root.", probe.note),
+                );
+                f.point = path.clone();
+                f.request = req.to_raw();
+                f.response = r.raw_response();
+                out.push(f);
+            }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_reach_every_directory_down_to_the_target() {
+        assert_eq!(probe_bases("https://a.test/app/admin/x.php?y=1"), vec!["https://a.test", "https://a.test/app", "https://a.test/app/admin"]);
+        assert_eq!(probe_bases("https://a.test/app/"), vec!["https://a.test", "https://a.test/app"]);
+        assert_eq!(probe_bases("https://a.test"), vec!["https://a.test"]);
+    }
+
+    #[test]
+    fn a_plain_text_soft_404_is_not_an_exposed_file() {
+        // every missing path answers 200 with the same text, which happens to look like an env file
+        let mut srv = |_: &PreparedRequest, _f: bool| crate::http::SendResult {
+            status: "200 OK".into(),
+            version: "HTTP/1.1".into(),
+            body: "NOT_FOUND=1\n".into(),
+            headers: String::new(),
+            length: 12,
+            mime: "text/plain".into(),
+            error: None,
+        };
+        assert!(exposed_files("https://a.test/", &mut srv).is_empty());
+    }
 }

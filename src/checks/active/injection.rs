@@ -2,7 +2,8 @@
 //! server evaluates, a database/XPath/LDAP error drawn out, a file read through a path, and a
 //! header split through CR/LF. Every vector is built at run time from its parts -- no attack
 //! string is stored in the source -- and every finding is confirmed against a baseline or by an
-//! exact, improbable marker before it is raised.
+//! exact, improbable marker before it is raised -- except where a single error message is the
+//! only signal (database, XPath, LDAP errors), which is reported as tentative.
 
 use crate::checks::active::{Baseline, Sender};
 use crate::insertion::{BaseRequest, InsertionPoint, PointKind};
@@ -11,8 +12,55 @@ use crate::scan::{
     LDAP_INJECTION, PATH_TRAVERSAL, REFLECTED_XSS, SQL_INJECTION, SSTI, XPATH_INJECTION,
 };
 
+/// Whether a response would be rendered as a document by a browser: an HTML or XHTML type, or
+/// no declared type at all (which a browser sniffs). JSON, plain text, images and the like
+/// echo a value without ever running it, so a reflection there is not cross-site scripting.
+fn renders_as_html(r: &crate::http::SendResult) -> bool {
+    match crate::checks::header_value(&r.headers, "content-type") {
+        None => true,
+        Some(ct) => {
+            let ct = ct.to_ascii_lowercase();
+            ct.trim().is_empty() || ct.contains("text/html") || ct.contains("application/xhtml")
+        }
+    }
+}
+
+/// Elements and constructs whose content is inert text: markup reflected inside them is not
+/// parsed as markup unless the element is closed first, which the probe does not try.
+const INERT: [(&str, &str); 5] =
+    [("<textarea", "</textarea"), ("<title", "</title"), ("<!--", "-->"), ("<noscript", "</noscript"), ("<xmp", "</xmp")];
+
+/// Is byte offset `at` of `body` inside an inert element or an HTML comment?
+fn in_inert_context(body: &str, at: usize) -> bool {
+    let before = body[..at].to_ascii_lowercase();
+    INERT.iter().any(|(open, close)| match (before.rfind(open), before.rfind(close)) {
+        (Some(o), Some(c)) => o > c,
+        (Some(_), None) => true,
+        _ => false,
+    })
+}
+
+/// When `at` lies inside a quoted attribute value of an open tag, the quote character that
+/// opened that value.
+fn attribute_quote(body: &str, at: usize) -> Option<char> {
+    let before = &body[..at];
+    let tag_open = before.rfind('<')?;
+    if before.rfind('>').is_some_and(|close| close > tag_open) {
+        return None;
+    }
+    let inside = &before[tag_open..];
+    // the last `=` followed by a quote opens the value the marker sits in, provided that
+    // quote has not been closed again before the marker
+    let eq = inside.rfind(['"', '\''])?;
+    let quote = inside[eq..].chars().next()?;
+    let opened = inside[..eq].trim_end().ends_with('=');
+    (opened && !inside[eq + 1..].contains(quote)).then_some(quote)
+}
+
 /// A value reflected into the page. When the markup-significant characters come back unencoded
-/// the value lands in HTML unescaped (reflected cross-site scripting); otherwise a plain marker
+/// in a document a browser renders, the value lands in HTML unescaped (reflected cross-site
+/// scripting). A value reflected inside a quoted attribute is also tried with that quote alone,
+/// which escapes the attribute even where angle brackets are encoded. Otherwise a plain marker
 /// reflected and confirmed with a second is reported as the weaker "input returned" signal.
 pub fn reflected(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) -> Vec<Finding> {
     let n = crate::insertion::nonce();
@@ -20,24 +68,66 @@ pub fn reflected(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) 
     // is written in the source
     let probe = format!("{}{}{}{}", '"', '<', n, '>');
     let r = send(&base.apply(point, &probe), true);
-    if r.body.contains(&probe) {
-        let mut f = Finding::new(
-            REFLECTED_XSS,
-            Confidence::Firm,
-            "",
-            "",
-            &format!(
-                "A value sent in the {} was reflected into the page with its angle brackets and quote \
-                 left unencoded, so it lands in the markup unescaped. That is reflected cross-site \
-                 scripting; encode the value for its output context.",
-                point.label()
-            ),
-        );
-        f.point = point.label();
-        f.payload = probe;
-        return vec![f];
+    let html = renders_as_html(&r);
+    if html {
+        if let Some(at) = r.body.find(&probe) {
+            let inert = in_inert_context(&r.body, at);
+            let mut f = Finding::new(
+                REFLECTED_XSS,
+                if inert { Confidence::Tentative } else { Confidence::Firm },
+                "",
+                "",
+                &format!(
+                    "A value sent in the {} was reflected into the page with its angle brackets and quote \
+                     left unencoded, so it lands in the markup unescaped. That is reflected cross-site \
+                     scripting; encode the value for its output context.{}",
+                    point.label(),
+                    if inert {
+                        " The reflection sits inside an element whose content is not parsed as markup \
+                         (such as a textarea, title or comment); check whether that element can be closed."
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            f.point = point.label();
+            f.payload = probe;
+            return vec![f];
+        }
     }
     if reflects_marker(&r.body, &n) {
+        // the marker came back but its brackets did not: if it sits inside a quoted attribute,
+        // that quote alone is enough to leave the attribute and add one of its own
+        if html {
+            // where a plain marker lands, without characters of the probe's own changing it
+            let plain = crate::insertion::nonce();
+            let located = send(&base.apply(point, &plain), true);
+            let quote = located.body.match_indices(&plain).find_map(|(at, _)| attribute_quote(&located.body, at));
+            if let Some(q) = quote {
+                let n2 = crate::insertion::nonce();
+                let breakout = format!("{n2}{q}");
+                let r2 = send(&base.apply(point, &breakout), true);
+                let escaped = r2.body.match_indices(&breakout).any(|(at, _)| attribute_quote(&r2.body, at).is_some());
+                if escaped {
+                    let mut f = Finding::new(
+                        REFLECTED_XSS,
+                        Confidence::Firm,
+                        "",
+                        "",
+                        &format!(
+                            "A value sent in the {} is reflected inside a quoted HTML attribute, and the quote \
+                             character that delimits that attribute comes back unencoded. A value can close \
+                             the attribute and add an event handler of its own, which is reflected cross-site \
+                             scripting even though angle brackets are encoded. Encode quotes in attribute values.",
+                            point.label()
+                        ),
+                    );
+                    f.point = point.label();
+                    f.payload = breakout;
+                    return vec![f];
+                }
+            }
+        }
         let n2 = crate::insertion::nonce();
         if reflects_marker(&send(&base.apply(point, &n2), true).body, &n2) {
             let mut f = Finding::new(
@@ -46,9 +136,10 @@ pub fn reflected(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) 
                 "",
                 "",
                 &format!(
-                    "A value sent in the {} came back unchanged in the page (encoded, or in a context \
+                    "A value sent in the {} came back unchanged in the {} (encoded, or in a context \
                      where it is harmless as sent). Check how it is encoded wherever it is output.",
-                    point.label()
+                    point.label(),
+                    if html { "page" } else { "response, which is not served as HTML" }
                 ),
             );
             f.point = point.label();
@@ -60,30 +151,35 @@ pub fn reflected(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) 
 }
 
 /// A database error message drawn out by probing `point` that the baseline did not already show.
+/// A single-quoted and then a double-quoted context are tried, since a value can sit in either.
+/// One probe is not confirmation, so the finding is tentative.
 pub fn sql_error(base: &BaseRequest, point: &InsertionPoint, baseline: &Baseline, send: &mut Sender) -> Vec<Finding> {
     if sql_error_signature(&baseline.result.body).is_some() {
         return Vec::new();
     }
-    // a lone quote and a parenthesis -- the characters that break an unparameterised query --
-    // after the value that was there, built from parts
-    let marker = crate::insertion::nonce();
-    let probe = format!("{}{}{}", marker, '\'', ')');
-    let r = send(&base.apply(point, &probe), true);
-    let Some(sig) = sql_error_signature(&r.body) else { return Vec::new() };
-    let mut f = Finding::new(
-        SQL_INJECTION,
-        Confidence::Tentative,
-        "",
-        "",
-        &format!(
-            "Probing the {} drew a database error message ({sig}) the unmodified response did not \
-             show. That can point to SQL injection and reveals details about the database.",
-            point.label()
-        ),
-    );
-    f.point = point.label();
-    f.payload = probe;
-    vec![f]
+    // a quote and a parenthesis -- the characters that break an unparameterised query -- after
+    // the value that was there, built from parts
+    for quote in ['\'', '"'] {
+        let marker = crate::insertion::nonce();
+        let probe = format!("{}{}{}", marker, quote, ')');
+        let r = send(&base.apply(point, &probe), true);
+        let Some(sig) = sql_error_signature(&r.body) else { continue };
+        let mut f = Finding::new(
+            SQL_INJECTION,
+            Confidence::Tentative,
+            "",
+            "",
+            &format!(
+                "Probing the {} drew a database error message ({sig}) the unmodified response did not \
+                 show. That can point to SQL injection and reveals details about the database.",
+                point.label()
+            ),
+        );
+        f.point = point.label();
+        f.payload = probe;
+        return vec![f];
+    }
+    Vec::new()
 }
 
 /// A template expression the server evaluates: a product of two fixed numbers appears in the
@@ -125,38 +221,47 @@ pub fn ssti(base: &BaseRequest, point: &InsertionPoint, baseline: &Baseline, sen
 }
 
 /// A file read through a path: a traversal vector pulls a system file whose signature the
-/// baseline did not show.
+/// baseline did not show. A Unix account file and a Windows configuration file are both tried,
+/// each reached by relative traversal in a few encodings and by its absolute path.
 pub fn path_traversal(base: &BaseRequest, point: &InsertionPoint, baseline: &Baseline, send: &mut Sender) -> Vec<Finding> {
-    // the passwd-style signature: a user line ending in uid/gid 0 for root
-    let Some(sig) = crate::regex_cache::get("(?m)^[a-z_][a-z0-9_-]*:[^:]*:0:0:") else { return Vec::new() };
-    if sig.is_match(&baseline.result.body) {
-        return Vec::new();
-    }
-    // a system file name assembled at run time, reached through a few traversal encodings
-    let target = ["etc", "passwd"].join("/");
-    let vectors = [
-        format!("{}{target}", "../".repeat(8)),
-        format!("{}{target}", "..%2f".repeat(8)),
-        format!("{}{target}", "....//".repeat(8)),
+    // (file path assembled at run time, signature that proves its contents came back)
+    let targets = [
+        // a user line ending in uid/gid 0 for root
+        (["etc", "passwd"].join("/"), "(?m)^[a-z_][a-z0-9_-]*:[^:]*:0:0:"),
+        // the section headers every copy of this Windows file carries
+        (["windows", "win.ini"].join("/"), "(?im)^\\[(fonts|extensions|mci extensions|files)\\]"),
     ];
-    for v in vectors {
-        let r = send(&base.apply(point, &v), true);
-        if sig.is_match(&r.body) {
-            let mut f = Finding::new(
-                PATH_TRAVERSAL,
-                Confidence::Firm,
-                "",
-                "",
-                &format!(
-                    "A path traversal in the {} returned the contents of a system file that the \
-                     unmodified response did not contain. The parameter is used to build a file path \
-                     without restricting it to an allowed directory.",
-                    point.label()
-                ),
-            );
-            f.point = point.label();
-            f.payload = v;
-            return vec![f];
+    for (target, signature) in targets {
+        let Some(sig) = crate::regex_cache::get(signature) else { continue };
+        if sig.is_match(&baseline.result.body) {
+            continue;
+        }
+        let vectors = [
+            format!("{}{target}", "../".repeat(8)),
+            format!("{}{target}", "..%2f".repeat(8)),
+            format!("{}{target}", "....//".repeat(8)),
+            format!("{}{}", "..\\".repeat(8), target.replace('/', "\\")),
+            format!("/{target}"),
+        ];
+        for v in vectors {
+            let r = send(&base.apply(point, &v), true);
+            if sig.is_match(&r.body) {
+                let mut f = Finding::new(
+                    PATH_TRAVERSAL,
+                    Confidence::Firm,
+                    "",
+                    "",
+                    &format!(
+                        "A path sent in the {} returned the contents of a system file that the \
+                         unmodified response did not contain. The parameter is used to build a file path \
+                         without restricting it to an allowed directory.",
+                        point.label()
+                    ),
+                );
+                f.point = point.label();
+                f.payload = v;
+                return vec![f];
+            }
         }
     }
     Vec::new()
@@ -212,7 +317,10 @@ pub fn crlf(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) -> Ve
     // value, then CR, LF and a header line -- assembled from control characters at run time
     let probe = format!("v{}{}{header_name}: 1", '\r', '\n');
     let r = send(&base.apply(point, &probe), false);
-    if r.headers.to_ascii_lowercase().contains(&header_name) {
+    // the probe's header has to come back as a header of its own -- its name at the start of a
+    // line -- not merely inside the value of a Location or Set-Cookie that echoes the URL
+    let split = r.headers.lines().any(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(&header_name)));
+    if split {
         let mut f = Finding::new(
             CRLF_INJECTION,
             Confidence::Firm,
@@ -265,38 +373,41 @@ fn timing_probe(
     delay_s: u64,
     threshold: f64,
 ) -> Vec<Finding> {
-    let baseline = timed(send, &base.apply(point, "1"));
+    // the slowest of three ordinary requests: a single fast sample on an endpoint whose latency
+    // wanders would make any slow response look like a delay the probe caused
+    let baseline = (0..3).map(|_| timed(send, &base.apply(point, "1"))).fold(0.0_f64, f64::max);
 
     // database sleep calls and a shell sleep, each composed at run time around the delay so no
     // whole vector is written as a literal in the source
-    let quote = '\'';
-    let dash = "-- -";
-    let sql: [(&str, String); 3] = [
-        (crate::scan::TIMED_SQL_INJECTION.1, format!("1{quote} AND {}({delay_s}){dash}", "SLEEP")),
-        (crate::scan::TIMED_SQL_INJECTION.1, format!("1{quote}||{}({delay_s}){dash}", "pg_sleep")),
-        (crate::scan::TIMED_SQL_INJECTION.1, format!("1 {}({delay_s})", "SLEEP")),
+    type Vector = fn(u64) -> String;
+    let sql: [Vector; 3] = [
+        |d| format!("1{} AND {}({d}){}", '\'', "SLEEP", "-- -"),
+        |d| format!("1{}||{}({d}){}", '\'', "pg_sleep", "-- -"),
+        |d| format!("1 {}({d})", "SLEEP"),
     ];
-    let shell_open = format!("{}{}", '$', '(');
-    let cmd: [(&str, String); 2] = [
-        (crate::scan::TIMED_COMMAND_INJECTION.1, format!("1{} {} {delay_s}", ';', "sleep")),
-        (crate::scan::TIMED_COMMAND_INJECTION.1, format!("1{shell_open}{} {delay_s})", "sleep")),
+    let cmd: [Vector; 2] = [
+        |d| format!("1{} {} {d}", ';', "sleep"),
+        |d| format!("1{}{}{} {d})", '$', '(', "sleep"),
     ];
+    let vectors = sql.iter().map(|v| (crate::scan::TIMED_SQL_INJECTION, v)).chain(cmd.iter().map(|v| (crate::scan::TIMED_COMMAND_INJECTION, v)));
 
-    for (name, payload) in sql.iter().chain(cmd.iter()) {
-        let dt = timed(send, &base.apply(point, payload));
+    for (def, vector) in vectors {
+        let payload = vector(delay_s);
+        let dt = timed(send, &base.apply(point, &payload));
         if dt - baseline < threshold {
             continue;
         }
-        // confirm: the delay reproduces, and a zero-delay control does not
-        let again = timed(send, &base.apply(point, payload));
+        // confirm: the delay reproduces...
+        let again = timed(send, &base.apply(point, &payload));
         if again - baseline < threshold {
             continue;
         }
-        let def = if *name == crate::scan::TIMED_SQL_INJECTION.1 {
-            crate::scan::TIMED_SQL_INJECTION
-        } else {
-            crate::scan::TIMED_COMMAND_INJECTION
-        };
+        // ...and the same vector asking for no delay at all comes back at ordinary speed, so
+        // it is the delay value that the back end acted on, not the shape of the request
+        let control = timed(send, &base.apply(point, &vector(0)));
+        if control - baseline >= threshold {
+            continue;
+        }
         let mut f = Finding::new(
             def,
             Confidence::Firm,
@@ -304,14 +415,15 @@ fn timing_probe(
             "",
             &format!(
                 "A payload sent in the {} made the response take about {delay_s} seconds longer than the \
-                 baseline, twice over. The back end executed the delay, which confirms {} injection even \
-                 though nothing is shown in the response.",
+                 baseline, twice over, while the same payload asking for no delay came back at ordinary \
+                 speed. The back end executed the delay, which confirms {} injection even though nothing \
+                 is shown in the response.",
                 point.label(),
                 if def.0 == crate::scan::TIMED_SQL_INJECTION.0 { "SQL" } else { "OS command" },
             ),
         );
         f.point = point.label();
-        f.payload = payload.clone();
+        f.payload = payload;
         return vec![f];
     }
     Vec::new()
@@ -342,8 +454,13 @@ mod tests {
         // a server that pauses briefly when the value carries a sleep call
         let mut slow = |p: &PreparedRequest, _f: bool| {
             let v = crate::codec::url_decode(p.url.split_once("q=").map(|x| x.1).unwrap_or(""));
-            if v.to_ascii_lowercase().contains("sleep") {
-                std::thread::sleep(std::time::Duration::from_millis(60));
+            // a server that waits only when asked to wait for a non-zero time
+            let low = v.to_ascii_lowercase();
+            if let Some(at) = low.find("sleep") {
+                let digits: String = low[at..].chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+                if digits.parse::<u64>().unwrap_or(0) > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                }
             }
             ok()
         };
@@ -368,5 +485,111 @@ mod tests {
         };
         assert!(timing(&base, &point, crate::checks::Intensity::Standard, &mut send).is_empty());
         assert_eq!(calls, 0, "no timing probes below Thorough");
+    }
+
+    /// A response with the given content type, header block and body.
+    fn typed(ct: Option<&str>, body: String) -> SendResult {
+        SendResult {
+            status: "200 OK".into(),
+            version: "HTTP/1.1".into(),
+            length: body.len(),
+            body,
+            headers: ct.map(|c| format!("content-type: {c}\n")).unwrap_or_default(),
+            mime: String::new(),
+            error: None,
+        }
+    }
+
+    fn q(p: &PreparedRequest) -> String {
+        crate::codec::url_decode(p.url.split_once("q=").map(|x| x.1).unwrap_or(""))
+    }
+
+    #[test]
+    fn a_json_echo_is_input_returned_not_cross_site_scripting() {
+        let base = BaseRequest::get("https://a.test/api?q=1");
+        let point = base.points().into_iter().next().unwrap();
+        let mut json = |p: &PreparedRequest, _f: bool| typed(Some("application/json"), format!("{{\"q\":\"{}\"}}", q(p)));
+        let f = reflected(&base, &point, &mut json);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cwe, crate::scan::INPUT_REFLECTED.0, "JSON is never rendered as markup");
+        // no content type at all is sniffed by browsers, so it still counts
+        let mut bare = |p: &PreparedRequest, _f: bool| typed(None, format!("<p>{}</p>", q(p)));
+        assert_eq!(reflected(&base, &point, &mut bare)[0].cwe, crate::scan::REFLECTED_XSS.0);
+    }
+
+    #[test]
+    fn a_reflection_inside_a_textarea_is_tentative() {
+        let base = BaseRequest::get("https://a.test/s?q=1");
+        let point = base.points().into_iter().next().unwrap();
+        let mut srv = |p: &PreparedRequest, _f: bool| typed(Some("text/html"), format!("<textarea>{}</textarea>", q(p)));
+        let f = reflected(&base, &point, &mut srv);
+        assert_eq!(f[0].cwe, crate::scan::REFLECTED_XSS.0);
+        assert_eq!(f[0].confidence, Confidence::Tentative);
+    }
+
+    #[test]
+    fn an_unencoded_quote_in_an_attribute_is_cross_site_scripting() {
+        let base = BaseRequest::get("https://a.test/s?q=1");
+        let point = base.points().into_iter().next().unwrap();
+        // angle brackets encoded, quotes left alone, value placed in a double-quoted attribute
+        let mut srv = |p: &PreparedRequest, _f: bool| {
+            let v = q(p).replace('<', "&lt;").replace('>', "&gt;");
+            typed(Some("text/html"), format!("<input value=\"{v}\">"))
+        };
+        let f = reflected(&base, &point, &mut srv);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cwe, crate::scan::REFLECTED_XSS.0, "{f:?}");
+        // with the quote encoded too, it is only reflected
+        let mut safe = |p: &PreparedRequest, _f: bool| {
+            let v = q(p).replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+            typed(Some("text/html"), format!("<input value=\"{v}\">"))
+        };
+        assert_eq!(reflected(&base, &point, &mut safe)[0].cwe, crate::scan::INPUT_REFLECTED.0);
+    }
+
+    #[test]
+    fn a_redirect_that_echoes_the_url_is_not_header_injection() {
+        let base = BaseRequest::get("https://a.test/r?q=1");
+        let point = base.points().into_iter().next().unwrap();
+        // the whole (encoded) request URL comes back in Location: the probe's header name is in
+        // a header value, never a header of its own
+        let mut srv = |p: &PreparedRequest, _f: bool| SendResult {
+            status: "302 Found".into(),
+            version: "HTTP/1.1".into(),
+            body: String::new(),
+            headers: format!("location: {}\n", p.url),
+            length: 0,
+            mime: String::new(),
+            error: None,
+        };
+        assert!(crlf(&base, &point, &mut srv).is_empty());
+    }
+
+    #[test]
+    fn path_traversal_finds_the_windows_file_too() {
+        let base = BaseRequest::get("https://a.test/f?q=home");
+        let point = base.points().into_iter().next().unwrap();
+        let baseline = Baseline { result: ok() };
+        let mut srv = |p: &PreparedRequest, _f: bool| {
+            let v = q(p).to_ascii_lowercase().replace('\\', "/");
+            if v.contains("windows/win.ini") { typed(Some("text/plain"), "; for 16-bit app support\n[fonts]\n".into()) } else { ok() }
+        };
+        let f = path_traversal(&base, &point, &baseline, &mut srv);
+        assert_eq!(f.len(), 1);
+    }
+
+    #[test]
+    fn a_slow_endpoint_that_ignores_the_delay_value_is_not_reported() {
+        let base = BaseRequest::get("https://a.test/?q=1");
+        let point = base.points().into_iter().next().unwrap();
+        // every request mentioning the function is slow, whatever delay it asks for: the
+        // zero-delay control is just as slow, so nothing is confirmed
+        let mut srv = |p: &PreparedRequest, _f: bool| {
+            if q(p).to_ascii_lowercase().contains("sleep") {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            ok()
+        };
+        assert!(timing_probe(&base, &point, &mut srv, 1, 0.03).is_empty());
     }
 }

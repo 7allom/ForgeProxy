@@ -49,17 +49,38 @@ pub fn audit_in_band(
     send: &mut Sender,
 ) -> Vec<Finding> {
     let never_stop = std::sync::atomic::AtomicBool::new(false);
-    audit_in_band_with_stop(base, host, path, intensity, &never_stop, send)
+    audit_in_band_with_stop(base, host, path, intensity, &never_stop, &mut Default::default(), send)
+}
+
+/// The most recent exchange a check made through a [`Sender`], kept so the finding it raises can
+/// carry the request that triggered it and the response that proved it.
+type LastExchange = std::cell::RefCell<Option<(String, String)>>;
+
+/// Give each finding that has no evidence yet the exchange that was made last: the probe whose
+/// response the check confirmed on.
+fn with_evidence(mut found: Vec<Finding>, last: &LastExchange) -> Vec<Finding> {
+    if let Some((req, resp)) = last.borrow().as_ref() {
+        for f in found.iter_mut().filter(|f| f.request.is_empty()) {
+            f.request = req.clone();
+            f.response = resp.clone();
+        }
+    }
+    found
 }
 
 /// Probe one captured request at the given intensity, checking `stop` between insertion points
 /// and gating heavier checks to `Standard`+ so `Light` stays meaningfully faster.
+///
+/// `host_wide_done` holds the origins whose host-wide checks (the Host header, prototype
+/// pollution) have already run in this scan: they test the server, not this request, so they run
+/// once per origin rather than once per audited request.
 pub fn audit_in_band_with_stop(
     base: &BaseRequest,
     host: &str,
     path: &str,
     intensity: crate::checks::Intensity,
     stop: &std::sync::atomic::AtomicBool,
+    host_wide_done: &mut std::collections::HashSet<String>,
     send: &mut Sender,
 ) -> Vec<Finding> {
     use std::sync::atomic::Ordering;
@@ -67,9 +88,11 @@ pub fn audit_in_band_with_stop(
         return Vec::new();
     }
     // A request with no insertion point of its own is still probed through one appended query
-    // parameter, so a parameterless page is audited as it was before the point model.
+    // parameter, so a parameterless page is audited as it was before the point model. Findings
+    // on it say the parameter was the scanner's, not the application's.
     let owned;
-    let target = if base.points().is_empty() {
+    let added = base.points().is_empty();
+    let target = if added {
         let url = if base.url.contains('?') { format!("{}&q=1", base.url) } else { format!("{}?q=1", base.url) };
         owned = BaseRequest { method: base.method.clone(), url, headers: base.headers.clone(), body: base.body.clone() };
         &owned
@@ -77,37 +100,51 @@ pub fn audit_in_band_with_stop(
         base
     };
 
+    let last: LastExchange = std::cell::RefCell::new(None);
+    let mut send = |p: &PreparedRequest, follow: bool| {
+        let r = send(p, follow);
+        *last.borrow_mut() = Some((p.to_raw(), r.raw_response()));
+        r
+    };
+    let send: &mut Sender = &mut send;
+
     let baseline = Baseline::capture(target, send);
     let mut out = Vec::new();
     for point in target.points() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        out.extend(injection::reflected(target, &point, send));
-        out.extend(injection::sql_error(target, &point, &baseline, send));
-        out.extend(routing::open_redirect(target, &point, send));
+        out.extend(with_evidence(injection::reflected(target, &point, send), &last));
+        out.extend(with_evidence(injection::sql_error(target, &point, &baseline, send), &last));
+        out.extend(with_evidence(routing::open_redirect(target, &point, send), &last));
         if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
-            out.extend(injection::ssti(target, &point, &baseline, send));
-            out.extend(injection::path_traversal(target, &point, &baseline, send));
-            out.extend(injection::xpath_ldap(target, &point, &baseline, send));
-            out.extend(injection::crlf(target, &point, send));
+            out.extend(with_evidence(injection::ssti(target, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::path_traversal(target, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::xpath_ldap(target, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::crlf(target, &point, send), &last));
         }
         if intensity >= crate::checks::Intensity::Thorough && !stop.load(Ordering::Relaxed) {
-            out.extend(injection::timing(target, &point, intensity, send));
+            out.extend(with_evidence(injection::timing(target, &point, intensity, send), &last));
         }
     }
-    // Request-wide checks: the Host header a back end may trust, and (at Standard+) a
+    // Host-wide checks: the Host header a back end may trust, and (at Thorough) a
     // prototype-polluting parameter whose effect shows on a later request.
-    if !stop.load(Ordering::Relaxed) {
-        out.extend(routing::host_header(target, send));
-    }
-    if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
-        out.extend(routing::prototype_pollution(target, send));
+    let origin = crate::scan::origin_of_url(&target.url).map(|(s, h, p)| format!("{s}://{h}:{p}")).unwrap_or_default();
+    if !stop.load(Ordering::Relaxed) && host_wide_done.insert(origin) {
+        out.extend(with_evidence(routing::host_header(target, send), &last));
+        // a successful pollution probe changes the running server for everyone, so it waits for
+        // the intensity whose description says the scan may change the target's state
+        if intensity >= crate::checks::Intensity::Thorough && !stop.load(Ordering::Relaxed) {
+            out.extend(with_evidence(routing::prototype_pollution(target, send), &last));
+        }
     }
 
     for f in out.iter_mut() {
         f.host = host.to_string();
         f.path = path.to_string();
+        if added && f.point.starts_with("query parameter \"q\"") {
+            f.point = "query parameter \"q\" (added by the scanner; the page takes no parameters)".into();
+        }
     }
     out
 }
@@ -141,10 +178,17 @@ pub fn audit_endpoint_scoped(
     if intensity <= crate::checks::Intensity::PassiveOnly || stop.load(Ordering::Relaxed) {
         return Vec::new();
     }
+    let last: LastExchange = std::cell::RefCell::new(None);
+    let mut send = |p: &PreparedRequest, follow: bool| {
+        let r = send(p, follow);
+        *last.borrow_mut() = Some((p.to_raw(), r.raw_response()));
+        r
+    };
     let mut out = Vec::new();
-    out.extend(files::exposed_files_scoped(start, in_scope, send));
+    // each exposed file carries the exchange that found it already
+    out.extend(files::exposed_files_scoped(start, in_scope, &mut send));
     if !stop.load(Ordering::Relaxed) {
-        out.extend(apis::graphql(start, send));
+        out.extend(with_evidence(apis::graphql(start, &mut send), &last));
     }
     for f in out.iter_mut() {
         if f.host.is_empty() {
@@ -355,5 +399,32 @@ mod tests {
         let f = audit_in_band(&base, "a.test", "/", crate::checks::Intensity::PassiveOnly, &mut send);
         assert!(f.is_empty());
         assert_eq!(calls, 0, "passive-only makes no active requests");
+    }
+
+    #[test]
+    fn active_findings_carry_the_exchange_that_proved_them() {
+        let base = BaseRequest::get("https://a.test/s?q=x");
+        let mut srv = |p: &PreparedRequest, _f: bool| resp("200 OK", "content-type: text/html\n", &format!("<p>{}</p>", query_value(p, "q")));
+        let f = audit_in_band(&base, "a.test", "/s", crate::checks::Intensity::Light, &mut srv);
+        let xss = f.iter().find(|f| f.cwe == crate::scan::REFLECTED_XSS.0).expect("reflected XSS");
+        assert!(xss.request.starts_with("GET /s?q="), "{}", xss.request);
+        assert!(xss.response.contains(&xss.payload), "the response shows the reflection");
+    }
+
+    #[test]
+    fn host_wide_checks_run_once_per_origin() {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let mut done = std::collections::HashSet::new();
+        let mut host_probes = 0;
+        let mut srv = |p: &PreparedRequest, _f: bool| {
+            if p.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-host")) {
+                host_probes += 1;
+            }
+            resp("200 OK", "", "x")
+        };
+        for page in ["https://a.test/one?a=1", "https://a.test/two?b=1"] {
+            audit_in_band_with_stop(&BaseRequest::get(page), "a.test", "/", crate::checks::Intensity::Light, &never, &mut done, &mut srv);
+        }
+        assert_eq!(host_probes, 1);
     }
 }

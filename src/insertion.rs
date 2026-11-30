@@ -75,6 +75,24 @@ pub struct PreparedRequest {
     pub body: String,
 }
 
+impl PreparedRequest {
+    /// The request as an HTTP/1.1 message, the way history and evidence show it: request line,
+    /// Host, the request's headers, a blank line and the body.
+    pub fn to_raw(&self) -> String {
+        let (host, path) = crate::http::split_url(&self.url);
+        let mut out = format!("{} {} HTTP/1.1\n", self.method, if path.is_empty() { "/" } else { &path });
+        if !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            out.push_str(&format!("Host: {host}\n"));
+        }
+        for (k, v) in &self.headers {
+            out.push_str(&format!("{k}: {v}\n"));
+        }
+        out.push('\n');
+        out.push_str(&self.body);
+        out
+    }
+}
+
 /// A captured request an active check probes.
 #[derive(Clone, Debug)]
 pub struct BaseRequest {

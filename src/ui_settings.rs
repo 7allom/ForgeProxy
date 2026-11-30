@@ -432,7 +432,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 Intensity::PassiveOnly => "Passive checks only: headers, cookies, and body inspected with no active requests.",
                 Intensity::Light => "Passive checks plus a light active pass over each page's parameters.",
                 Intensity::Standard => "Balanced active fuzzing with confirmation and out-of-band checks when a relay is configured.",
-                Intensity::Thorough => "Everything in Standard plus slower timing-based probes.",
+                Intensity::Thorough => "Everything in Standard plus slower timing-based probes and a prototype-pollution probe that can change the running target.",
             };
             ui.label(RichText::new(note).size(theme::FONT_CAPTION).color(p.disabled));
         }
