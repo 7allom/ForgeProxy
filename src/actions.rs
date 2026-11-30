@@ -518,10 +518,10 @@ pub fn record_bg_full(
         status: r.status.clone(),
         length: r.length,
         mime: r.mime.clone(),
-        request,
+        request: request.into(),
         // the status line, the headers, then the body after a blank line -- and, when the
         // connection failed instead, the note `http::send` puts in place of a response
-        response: r.raw_response(),
+        response: r.recorded_response(),
         url: url.to_string(),
         truncated: false,
         time: http::now_ms(),
@@ -849,11 +849,13 @@ pub fn history_name(e: &HttpEntry) -> String {
     format!("{} history", e.tool)
 }
 
-/// Turn a recorded entry into a full raw request (Proxy entries already are one).
+/// Turn a recorded entry into a full raw request (Proxy entries already are one), as text for
+/// the editors: a body that is not UTF-8 shows its other bytes as U+FFFD.
 pub fn raw_request(e: &HttpEntry) -> String {
-    let first = e.request.lines().next().unwrap_or("");
+    let text = e.request.text();
+    let first = text.lines().next().unwrap_or("");
     if first.split_whitespace().count() >= 3 {
-        return e.request.clone();
+        return text.into_owned();
     }
     let path = if e.path.is_empty() { "/".to_string() } else { e.path.clone() };
     format!("{} {} HTTP/1.1\nHost: {}\nUser-Agent: {}\nAccept: */*\nConnection: close\n\n", e.method, path, e.host, http::USER_AGENT)
@@ -913,7 +915,7 @@ pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
         SendTo::Intruder => send_to_intruder(app, &entry_url(e), &raw_request(e)),
         SendTo::Sequencer => send_to_sequencer(app, &entry_url(e), &raw_request(e)),
         SendTo::Comparer => {
-            crate::comparer::add(app, format!("{} #{} (Response)", history_name(e), e.id), e.response.as_bytes());
+            crate::comparer::add(app, format!("{} #{} (Response)", history_name(e), e.id), e.response.bytes());
             app.tab = Tab::Comparer;
         }
         SendTo::ComparerRequest => {
@@ -921,12 +923,12 @@ pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
             app.tab = Tab::Comparer;
         }
         SendTo::Decoder => {
-            let text = if !e.request.trim().is_empty() { raw_request(e) } else { e.response.clone() };
+            let text = if !e.request.text().trim().is_empty() { raw_request(e) } else { e.response.text().into_owned() };
             send_text_to_decoder(app, text);
         }
-        SendTo::Organizer => send_to_organizer(app, &entry_url(e), &raw_request(e), &e.response),
+        SendTo::Organizer => send_to_organizer(app, &entry_url(e), &raw_request(e), &e.response.text()),
         SendTo::Scope => app.target_scope.add(&scope_prefix(e)),
-        SendTo::External(i) => run_external_tool(app, i, &entry_url(e), &raw_request(e), &e.response),
+        SendTo::External(i) => run_external_tool(app, i, &entry_url(e), &raw_request(e), &e.response.text()),
     }
 }
 
@@ -995,7 +997,7 @@ pub fn automation_context(app: &App) -> crate::tooling::ToolContext {
     match entry {
         Some(e) => {
             let target = if url.is_empty() { entry_url(e) } else { url };
-            tool_context(&target, &raw_request(e), &e.response)
+            tool_context(&target, &raw_request(e), &e.response.text())
         }
         None => tool_context(&url, "", ""),
     }
@@ -1517,7 +1519,7 @@ mod tests {
         let mut requests: Vec<String> = app
             .int_results
             .iter()
-            .map(|res| hist.iter().find(|e| e.id == res.history_id).unwrap().request.clone())
+            .map(|res| hist.iter().find(|e| e.id == res.history_id).unwrap().request.text().into_owned())
             .collect();
         requests.sort();
         assert!(requests[0].starts_with("POST /p HTTP/1.1"), "{}", requests[0]);
@@ -1771,7 +1773,7 @@ mod tests {
             assert_eq!(org.method, fx.method, "case #{idx} ({desc}): Organizer method");
             assert_eq!(org.url, expected_url, "case #{idx} ({desc}): Organizer url");
             assert_eq!(org.request, raw_req, "case #{idx} ({desc}): Organizer request bit-for-bit");
-            assert_eq!(org.response, entry.response, "case #{idx} ({desc}): Organizer response bit-for-bit");
+            assert_eq!(org.response, entry.response.text(), "case #{idx} ({desc}): Organizer response bit-for-bit");
 
             // 5. Send to Decoder
             let mut app = MockAppBuilder::new().build();
@@ -1937,14 +1939,14 @@ mod tests {
             assert_eq!(e.url, format!("http://127.0.0.1:{port}/login"), "{what}: url");
             assert_eq!(e.status, case.status, "{what}: status");
             assert_eq!(e.length, "page body".len(), "{what}: response length");
-            assert_eq!(e.request, app.seq_template, "{what}: the raw request it sent");
+            assert_eq!(e.request, http::Message::from(&app.seq_template), "{what}: the raw request it sent");
             assert_eq!(
-                e.response.lines().next(),
+                e.response.text().lines().next(),
                 Some(format!("HTTP/1.1 {}", case.status).as_str()),
                 "{what}: the recorded response opens with a wire-format status line ({:?})",
                 e.response
             );
-            assert!(e.response.ends_with("page body"), "{what}: the response body ({:?})", e.response);
+            assert!(e.response.text().ends_with("page body"), "{what}: the response body ({:?})", e.response);
             assert!(e.time > 0, "{what}: recorded with the time it happened");
             assert!(
                 (10..60_000).contains(&e.elapsed_ms),
@@ -2122,7 +2124,7 @@ mod tests {
         let fixture = crate::test_utils::HttpFixture::get("shop.test", "/cart").with_response("200 OK", "cart");
         let url = fixture.url();
         let entry = fixture.into_history_entry(7, "Proxy");
-        let request = entry.request.clone();
+        let request = entry.request.text().into_owned();
 
         struct Case {
             name: &'static str,

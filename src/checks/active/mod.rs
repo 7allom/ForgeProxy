@@ -213,6 +213,7 @@ mod tests {
             status: status.into(),
             version: "HTTP/1.1".into(),
             body: body.into(),
+            raw_body: None,
             headers: headers.into(),
             length: body.len(),
             mime: "text/html".into(),

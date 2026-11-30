@@ -3,6 +3,95 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// A recorded request or response exactly as its bytes stood: uploads, images, protobuf and any
+/// other body that is not UTF-8 come back unchanged. Text is worked out only where something
+/// reads it -- a viewer, the search, a passive check -- and a message that already is UTF-8
+/// (nearly all heads, and most bodies) is lent out as it is rather than copied.
+///
+/// Cheap to clone: the bytes are shared.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct Message(Arc<[u8]>);
+
+impl Message {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The message as text, with any byte that is not UTF-8 shown as U+FFFD. Borrowed when the
+    /// message is UTF-8 already.
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.0)
+    }
+}
+
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.text(), f)
+    }
+}
+
+impl From<Vec<u8>> for Message {
+    fn from(v: Vec<u8>) -> Self {
+        Message(v.into())
+    }
+}
+
+impl From<&[u8]> for Message {
+    fn from(v: &[u8]) -> Self {
+        Message(v.into())
+    }
+}
+
+impl From<String> for Message {
+    fn from(s: String) -> Self {
+        Message(s.into_bytes().into())
+    }
+}
+
+impl From<&str> for Message {
+    fn from(s: &str) -> Self {
+        Message(s.as_bytes().into())
+    }
+}
+
+impl From<&String> for Message {
+    fn from(s: &String) -> Self {
+        Message(s.as_bytes().into())
+    }
+}
+
+/// Saved as a plain string when the message is UTF-8 -- which is how every project written
+/// before messages were bytes already holds it, so those still read -- and as `{"b64": "..."}`
+/// when it is not.
+impl serde::Serialize for Message {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match std::str::from_utf8(&self.0) {
+            Ok(text) => s.serialize_str(text),
+            Err(_) => {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry("b64", &crate::codec::base64_encode(&self.0, false, true))?;
+                m.end()
+            }
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Message {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Text(String),
+            Bytes { b64: String },
+        }
+        Ok(match Saved::deserialize(d)? {
+            Saved::Text(t) => t.into(),
+            Saved::Bytes { b64 } => crate::codec::base64_decode(&b64).into(),
+        })
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct HttpEntry {
     pub id: usize,
@@ -13,8 +102,10 @@ pub struct HttpEntry {
     pub status: String,
     pub length: usize,
     pub mime: String,
-    pub request: String,
-    pub response: String,
+    /// The request as it was sent, byte for byte.
+    pub request: Message,
+    /// The response as it was recorded (de-chunked and decompressed), byte for byte.
+    pub response: Message,
     /// Full address of the request (scheme, host, path).
     #[serde(default)]
     pub url: String,
@@ -262,7 +353,12 @@ pub struct SendResult {
     /// The version the response named itself by, as its status line spells it ("HTTP/1.1",
     /// "HTTP/1.0"). Empty when no response came back at all.
     pub version: String,
+    /// The body as text: what the checks, the matchers and the tools' text views read. A body
+    /// that is not UTF-8 shows its other bytes as U+FFFD here, and keeps them in `raw_body`.
     pub body: String,
+    /// The body's bytes, when they are not UTF-8 (so `body` could not hold them). `None` when
+    /// `body` is the body exactly.
+    pub raw_body: Option<Vec<u8>>,
     /// The response's header block, one `name: value` line each, as the response is recorded
     /// rather than as it arrived: see [`SendResult::raw_response`] for what that means.
     pub headers: String,
@@ -299,6 +395,31 @@ impl SendResult {
             head.push_str(headers);
         }
         format!("{head}\n\n{}", self.body)
+    }
+
+    /// The response as history records it: [`SendResult::raw_response`], but with the body's
+    /// own bytes, so an image or a protobuf answer is kept as it came.
+    pub fn recorded_response(&self) -> Message {
+        match &self.raw_body {
+            None => self.raw_response().into(),
+            Some(bytes) => {
+                let text = self.raw_response();
+                let head = &text.as_bytes()[..text.len() - self.body.len()];
+                [head, bytes].concat().into()
+            }
+        }
+    }
+}
+
+/// A body read off the wire, as [`SendResult`] carries it: text, plus the bytes themselves when
+/// they are not UTF-8.
+fn body_text(data: Vec<u8>) -> (String, Option<Vec<u8>>) {
+    match String::from_utf8(data) {
+        Ok(text) => (text, None),
+        Err(e) => {
+            let bytes = e.into_bytes();
+            (String::from_utf8_lossy(&bytes).into_owned(), Some(bytes))
+        }
     }
 }
 
@@ -394,6 +515,7 @@ pub fn send(
             status: "— (transport error)".into(),
             version: String::new(),
             body: format!("Request not sent: {e}"),
+            raw_body: None,
             headers: String::new(),
             length: 0,
             mime: String::new(),
@@ -463,8 +585,8 @@ pub fn send_with_limit(
                     unpacked = true;
                 }
             }
-            let text = String::from_utf8_lossy(&raw).into_owned();
             let length = raw.len();
+            let (text, raw_body) = body_text(raw);
             let mut hdr = String::new();
             let mut has_length = false;
             for (name, v) in raw_headers {
@@ -474,21 +596,22 @@ pub fn send_with_limit(
                 if name == "content-length" {
                     has_length = true;
                     if unpacked {
-                        hdr.push_str(&format!("content-length: {}\n", text.len()));
+                        hdr.push_str(&format!("content-length: {length}\n"));
                         continue;
                     }
                 }
                 hdr.push_str(&format!("{name}: {v}\n"));
             }
             if !has_length {
-                hdr.push_str(&format!("content-length: {}\n", text.len()));
+                hdr.push_str(&format!("content-length: {length}\n"));
             }
-            SendResult { status, version, body: text, headers: hdr, length, mime, error: None }
+            SendResult { status, version, body: text, raw_body, headers: hdr, length, mime, error: None }
         }
         Err(e) => SendResult {
             status: "— (transport error)".into(),
             version: String::new(),
             body: format!("Request failed: {e}"),
+            raw_body: None,
             headers: String::new(),
             length: 0,
             mime: String::new(),
@@ -505,6 +628,7 @@ impl SendResult {
             status: "— (transport error)".into(),
             version: String::new(),
             body: note.to_string(),
+            raw_body: None,
             headers: String::new(),
             length: 0,
             mime: String::new(),
@@ -739,7 +863,8 @@ fn parse_raw_response(head: &str, raw: Vec<u8>, unpack: bool) -> SendResult {
             data = plain;
         }
     }
-    let text = String::from_utf8_lossy(&data).into_owned();
+    let body_len = data.len();
+    let (text, raw_body) = body_text(data);
     let mime = kept
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
@@ -752,16 +877,16 @@ fn parse_raw_response(head: &str, raw: Vec<u8>, unpack: bool) -> SendResult {
     let mut wrote_length = false;
     for (name, value) in &kept {
         if name.eq_ignore_ascii_case("content-length") {
-            headers.push_str(&format!("{name}: {}\n", text.len()));
+            headers.push_str(&format!("{name}: {body_len}\n"));
             wrote_length = true;
         } else {
             headers.push_str(&format!("{name}: {value}\n"));
         }
     }
     if !wrote_length {
-        headers.push_str(&format!("Content-Length: {}\n", text.len()));
+        headers.push_str(&format!("Content-Length: {body_len}\n"));
     }
-    SendResult { status, version, body: text, headers, length: wire_len, mime, error: None }
+    SendResult { status, version, body: text, raw_body, headers, length: wire_len, mime, error: None }
 }
 
 /// Join a chunked body. A malformed chunk ends the body where it stops, which is what a
@@ -1420,7 +1545,7 @@ mod client_tests {
     fn entry_with(id: usize, path: &str) -> HttpEntry {
         HttpEntry {
             id, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: path.into(),
-            status: "200 OK".into(), length: 0, mime: String::new(), request: String::new(), response: String::new(),
+            status: "200 OK".into(), length: 0, mime: String::new(), request: Default::default(), response: Default::default(),
             url: format!("http://shop.test{path}"), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
         }
     }

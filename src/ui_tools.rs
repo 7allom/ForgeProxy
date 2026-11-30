@@ -715,17 +715,18 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             });
                             ui.add_space(4.0);
                             let h = (ui.available_height() - 24.0).max(40.0);
+                            let (req_t, resp_t) = (e.request.text(), e.response.text());
                             let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
                                 cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                                let req_v = editor::message_view(&mut cols[0], p, &format!("int_req_{id}"), &e.request, h);
+                                let req_v = editor::message_view(&mut cols[0], p, &format!("int_req_{id}"), &req_t, h);
                                 cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                                let resp_v = editor::message_view(&mut cols[1], p, &format!("int_resp_{id}"), &e.response, h);
+                                let resp_v = editor::message_view(&mut cols[1], p, &format!("int_resp_{id}"), &resp_t, h);
                                 (req_v, resp_v)
                             });
                             let e_url = actions::entry_url(&e);
                             let e_req = actions::raw_request(&e);
-                            attach_view_context_menu(&out_req, &e.request, app, Tab::Intruder, &e_url, &e_req, Some(&e.response), &format!("Intruder #{} request", e.id));
-                            attach_view_context_menu(&out_resp, &e.response, app, Tab::Intruder, &e_url, &e_req, Some(&e.response), &format!("Intruder #{} response", e.id));
+                            attach_view_context_menu(&out_req, &req_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} request", e.id));
+                            attach_view_context_menu(&out_resp, &resp_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} response", e.id));
                         }
                         None => { ui.label(RichText::new("This request is no longer in history.").size(theme::FONT_UI).color(p.disabled)); }
                     });
@@ -2370,19 +2371,20 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                 ui.add_space(4.0);
                 let name = format!("{} #{}", actions::history_name(&e), e.id);
                 // Inspector sits outside any ScrollArea as a sibling right panel
-                crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "history", &e.id.to_string(), &e.request, Some(&e.response));
+                let (req_t, resp_t) = (e.request.text(), e.response.text());
+                crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "history", &e.id.to_string(), &req_t, Some(&resp_t));
                 let h = (ui.available_height() - 24.0).max(40.0);
                 let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
                     cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                    let req_v = editor::message_view(&mut cols[0], p, "tv_req", &e.request, h);
+                    let req_v = editor::message_view(&mut cols[0], p, "tv_req", &req_t, h);
                     cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                    let resp_v = editor::message_view(&mut cols[1], p, "tv_resp", &e.response, h);
+                    let resp_v = editor::message_view(&mut cols[1], p, "tv_resp", &resp_t, h);
                     (req_v, resp_v)
                 });
                 let e_url = actions::entry_url(&e);
                 let e_req = actions::raw_request(&e);
-                attach_view_context_menu(&out_req, &e.request, app, source_tab, &e_url, &e_req, Some(&e.response), &format!("{name} request"));
-                attach_view_context_menu(&out_resp, &e.response, app, source_tab, &e_url, &e_req, Some(&e.response), &format!("{name} response"));
+                attach_view_context_menu(&out_req, &req_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
+                attach_view_context_menu(&out_resp, &resp_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
             });
     }
 

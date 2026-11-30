@@ -420,7 +420,8 @@ pub fn passive_audit_history<'a>(entries: impl IntoIterator<Item = &'a crate::ht
         // A cookie-authenticated WebSocket handshake: the browser attaches the cookie across
         // sites, and a WebSocket is not covered by the same-origin rules that guard fetch, so
         // unless the server checks Origin another site can open an authenticated socket.
-        if is_ws_handshake(&e.request) && request_has_cookie(&e.request) {
+        let request = e.request.text();
+        if is_ws_handshake(&request) && request_has_cookie(&request) {
             let mut f = Finding::new(CSWSH, Confidence::Tentative, &e.host, &e.path,
                 "A WebSocket handshake carried a session cookie, so the connection is authenticated by \
                  the cookie alone. Unless the server verifies the Origin header, another site can open \
@@ -428,11 +429,13 @@ pub fn passive_audit_history<'a>(entries: impl IntoIterator<Item = &'a crate::ht
             f.point = "WebSocket handshake".to_string();
             out.push(f);
         }
-        if e.response.trim().is_empty() {
+        // the passive checks read the response as text
+        let response = e.response.text();
+        if response.trim().is_empty() {
             continue;
         }
         let secure = e.url.starts_with("https");
-        let (headers, body) = split_recorded_response(&e.response);
+        let (headers, body) = split_recorded_response(&response);
         out.extend(passive_checks(&e.host, &e.path, secure, headers, body));
     }
     consolidate(out)
@@ -1142,8 +1145,8 @@ fn record_exchange(
         status: r.status.clone(),
         length: r.length,
         mime: r.mime.clone(),
-        request: request.to_string(),
-        response: r.raw_response(),
+        request: request.into(),
+        response: r.recorded_response(),
         url: url.to_string(),
         truncated: false,
         time: crate::http::now_ms(),

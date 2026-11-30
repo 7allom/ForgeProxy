@@ -771,7 +771,7 @@ pub fn scope_menu_pick_for(
         app,
         &crate::actions::entry_url(e),
         &crate::actions::raw_request(e),
-        &e.response,
+        &e.response.text(),
     );
     if pick.is_some() { ui.close_menu(); }
     pick
@@ -802,7 +802,7 @@ mod filter_tests {
     fn entry(url: &str, status: &str) -> HttpEntry {
         let (host, path) = crate::http::split_url(url);
         HttpEntry { id: 0, tool: "Proxy".into(), method: "GET".into(), host, path, status: status.into(), length: 0,
-            mime: "text/html".into(), request: String::new(), response: String::new(), url: url.into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new() }
+            mime: "text/html".into(), request: Default::default(), response: Default::default(), url: url.into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new() }
     }
 
     #[test]
@@ -1082,7 +1082,7 @@ mod tests {
         app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
             id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/socket".into(),
             status: "101 Switching Protocols".into(), length: 0, mime: String::new(),
-            request: "GET /socket HTTP/1.1\nHost: shop.test\n\n".into(), response: String::new(),
+            request: "GET /socket HTTP/1.1\nHost: shop.test\n\n".into(), response: Default::default(),
             url: "http://shop.test/socket".into(), truncated: false, time: 1000, elapsed_ms: 1, graphql: String::new(),
         }));
         for (id, direction, payload) in [
@@ -1201,7 +1201,7 @@ mod tests {
             app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
                 id, tool: "Proxy".into(), method: "POST".into(), url: "http://shop.test/graphql".into(),
                 host: "shop.test".into(), path: "/graphql".into(), status: "200 OK".into(), length: 0,
-                mime: "application/json".into(), request: String::new(), response: String::new(),
+                mime: "application/json".into(), request: Default::default(), response: Default::default(),
                 truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: op.into(),
             }));
         }
@@ -1223,7 +1223,7 @@ mod tests {
             let (host, path) = ("shop.test".to_string(), path.to_string());
             app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
                 id, tool: "Proxy".into(), method: "GET".into(), url: format!("http://{host}{path}"), host, path, status: status.into(), length,
-                mime: "HTML".into(), request: String::new(), response: String::new(), truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: String::new(),
+                mime: "HTML".into(), request: Default::default(), response: Default::default(), truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: String::new(),
             }));
         }
         frame(&ctx, &mut app, vec![]);

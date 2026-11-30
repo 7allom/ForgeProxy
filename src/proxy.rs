@@ -824,8 +824,9 @@ fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request: bool) -> R
 /// The response as history keeps it: the head as sent to the client (with LF line endings) and
 /// the body, de-chunked and decompressed when it was compressed -- with the head made to agree,
 /// as the tools record their own responses -- and cut at `limit` bytes. A streamed response
-/// keeps what arrived before it was handed on, and says so.
-fn recorded_response(final_head: &str, body: &[u8], streamed: bool, streamed_len: usize, limit: usize) -> (String, String) {
+/// keeps what arrived before it was handed on, and says so. The body is kept as bytes, so an
+/// image or a protobuf message is recorded exactly as it came.
+fn recorded_response(final_head: &str, body: &[u8], streamed: bool, streamed_len: usize, limit: usize) -> (String, Vec<u8>) {
     let head = final_head.replace("\r\n", "\n").trim_end().to_string();
     let chunked = header_has_token(&head, "transfer-encoding", "chunked");
     let joined;
@@ -848,21 +849,12 @@ fn recorded_response(final_head: &str, body: &[u8], streamed: bool, streamed_len
         }
         None => (head, body),
     };
-    let kept = &body[..body.len().min(limit)];
-    let mut text = String::from_utf8_lossy(kept).into_owned();
-    // binary bytes widen as replacement characters: the text kept is held to the limit too
-    if text.len() > limit {
-        let mut cut = limit;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-    }
+    let mut text = body[..body.len().min(limit)].to_vec();
     if body.len() > limit {
-        text.push_str(&format!("\n\n[{} more bytes not kept: over the body limit in Settings > Proxy > Storage and limits]", body.len() - limit));
+        text.extend_from_slice(format!("\n\n[{} more bytes not kept: over the body limit in Settings > Proxy > Storage and limits]", body.len() - limit).as_bytes());
     }
     if streamed {
-        text.push_str(&format!("\n\n[Streamed to the client: {streamed_len} bytes in all; only what arrived before streaming began is kept here]"));
+        text.extend_from_slice(format!("\n\n[Streamed to the client: {streamed_len} bytes in all; only what arrived before streaming began is kept here]").as_bytes());
     }
     (head, text)
 }
@@ -925,8 +917,8 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
                 status: crate::http::CONNECTION_FAILED.into(),
                 length: 0,
                 mime: String::new(),
-                request: format!("CONNECT {target} HTTP/1.1\nHost: {target}"),
-                response: format!("Could not connect to {target}: {e}\n\n(The browser was sent 502 Bad Gateway.)"),
+                request: format!("CONNECT {target} HTTP/1.1\nHost: {target}").into(),
+                response: format!("Could not connect to {target}: {e}\n\n(The browser was sent 502 Bad Gateway.)").into(),
                 url: url.clone(),
                 truncated: false,
                 time: crate::http::now_ms(),
@@ -950,7 +942,7 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
         status: "200 (Tunnel)".into(),
         length: 0,
         mime: String::new(),
-        request: format!("CONNECT {target} HTTP/1.1\nHost: {target}"),
+        request: format!("CONNECT {target} HTTP/1.1\nHost: {target}").into(),
         response: "HTTP/1.1 200 Connection established\n\nThe HTTPS traffic inside this tunnel is passed through unchanged.".into(),
         url,
         truncated: false,
@@ -1279,8 +1271,8 @@ fn record_handshake(sh: &Shared, head: &str, answer_head: &str, path: &str, at: 
             status: status.to_string(),
             length,
             mime: String::new(),
-            request,
-            response,
+            request: request.into(),
+            response: response.into(),
             url: url.to_string(),
             truncated: false,
             time: started,
@@ -1835,6 +1827,15 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     // worked out here, with the request as it was finally sent, so the table can filter and
     // sort on it without re-reading every body each frame
     let graphql = crate::graphql::operation_label(&raw);
+    // history keeps the body that went out: a binary one is in `raw` only as a note (Intercept
+    // edits text), so the note gives way to the bytes themselves
+    let recorded_request: crate::http::Message = match &text_body {
+        Some(_) => raw.into(),
+        None => match raw.strip_suffix(placeholder.as_str()) {
+            Some(head) => [head.as_bytes(), &body].concat().into(),
+            None => raw.into(),
+        },
+    };
     sh.recorder().record(|id| HttpEntry {
         id,
         tool: "Proxy".into(),
@@ -1844,10 +1845,10 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
         status,
         length,
         mime,
-        request: raw,
+        request: recorded_request,
         // head and body separated by a blank line, as every other tool records them: the
         // Pretty view, the Inspector and the Sequencer all find a response's body by it
-        response: format!("{}\n\n{}", shown_head, shown_body),
+        response: [format!("{shown_head}\n\n").into_bytes(), shown_body].concat().into(),
         url,
         truncated,
         time: crate::http::now_ms(),
@@ -2093,7 +2094,7 @@ mod tests {
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].status, "200 OK");
         assert_eq!(h[0].path, "/hello?x=1");
-        assert!(!h[0].request.to_ascii_lowercase().contains("proxy-connection"));
+        assert!(!h[0].request.text().to_ascii_lowercase().contains("proxy-connection"));
         sh.stop.store(true, Ordering::SeqCst);
     }
 
@@ -2223,8 +2224,8 @@ mod tests {
         let sent = seen.lock().unwrap().clone();
         assert!(sent.contains(&want), "the wire carries the corrected length: {sent:?}");
         assert!(sent.ends_with(longer), "and the edited body in full: {sent:?}");
-        assert!(entry.request.contains(&want), "history agrees with it: {:?}", entry.request);
-        assert!(entry.request.ends_with(longer), "and keeps the edited body: {:?}", entry.request);
+        assert!(entry.request.text().contains(&want), "history agrees with it: {:?}", entry.request);
+        assert!(entry.request.text().ends_with(longer), "and keeps the edited body: {:?}", entry.request);
     }
 
     /// POST `body` to `target` through the proxy on another thread.
@@ -2254,15 +2255,16 @@ mod tests {
         let entry = sh.history.lock().unwrap().first().cloned().expect("the exchange was recorded");
         sh.stop.store(true, Ordering::SeqCst);
 
-        let (head, found) = entry.response.split_once("\n\n").expect("head and body are separated");
+        let response = entry.response.text();
+        let (head, found) = response.split_once("\n\n").expect("head and body are separated");
         assert!(head.starts_with("HTTP/1.1 200 OK"), "the head is the response head: {head:?}");
         assert_eq!(found, body, "and the body is the body");
         // which is what lets Pretty recognise it and lay it out
-        let (pretty, kind) = crate::viewer::pretty_message(&entry.response);
+        let (pretty, kind) = crate::viewer::pretty_message(&response);
         assert_eq!(kind, crate::viewer::BodyKind::Json, "Pretty sees JSON: {:?}", entry.response);
         assert!(pretty.contains("\n  \"order\": 8821,"), "and indents it: {pretty:?}");
         // the request side has always been a whole message; it stays one
-        assert!(entry.request.contains("\n\n"), "the request too: {:?}", entry.request);
+        assert!(entry.request.text().contains("\n\n"), "the request too: {:?}", entry.request);
     }
 
     /// An upstream that answers every request with the same JSON body.
@@ -2307,7 +2309,7 @@ mod tests {
         assert_eq!(entry.method, "POST", "the table shows the method the rule produced");
         assert_eq!(entry.path, "/api/v2/users?page=2", "and the path");
         assert_eq!(entry.url, format!("http://127.0.0.1:{up}/api/v2/users?page=2"), "and the URL built from it");
-        assert!(entry.request.starts_with("POST /api/v2/users?page=2 HTTP/1.1"), "as does the request kept with it");
+        assert!(entry.request.text().starts_with("POST /api/v2/users?page=2 HTTP/1.1"), "as does the request kept with it");
     }
 
     /// Send `path` through the proxy on another thread; returns its join handle.
@@ -2736,8 +2738,8 @@ mod tests {
         assert_eq!((h[0].method.as_str(), h[0].status.as_str(), h[0].mime.as_str()), ("GET", "200 OK", "text/plain"));
         assert_eq!(h[1].url, format!("https://127.0.0.1:{up}/two"));
         assert_eq!(h[1].length, b2.len());
-        assert!(h[1].request.contains("hello"), "decrypted body recorded");
-        assert!(h[0].request.contains("X-Forge: yes"), "request rules apply to HTTPS too");
+        assert!(h[1].request.text().contains("hello"), "decrypted body recorded");
+        assert!(h[0].request.text().contains("X-Forge: yes"), "request rules apply to HTTPS too");
         assert!(h.iter().all(|e| e.method != "CONNECT"), "no opaque tunnel entry");
         drop(h);
         sh.stop.store(true, Ordering::SeqCst);
@@ -2758,7 +2760,7 @@ mod tests {
         }
         wait_for(|| sh.history.lock().unwrap().len() == 2);
         let h = sh.history.lock().unwrap();
-        assert!(h[0].response.ends_with("got GET /a HTTP/1.1 body="), "history keeps the plain body: {}", h[0].response);
+        assert!(h[0].response.text().ends_with("got GET /a HTTP/1.1 body="), "history keeps the plain body: {:?}", h[0].response);
         assert_eq!(h[0].length, "got GET /a HTTP/1.1 body=".len());
         drop(h);
         sh.stop.store(true, Ordering::SeqCst);
@@ -2785,7 +2787,7 @@ mod tests {
         wait_for(|| !sh.history.lock().unwrap().is_empty());
         let h = sh.history.lock().unwrap();
         assert_eq!(h[0].length, 9);
-        assert!(h[0].response.ends_with("\nWikipedia"));
+        assert!(h[0].response.text().ends_with("\nWikipedia"));
         drop(h);
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -2846,7 +2848,7 @@ mod tests {
         assert!(h[0].truncated);
         assert_eq!(h[0].length, size);
         let limit = sh.body_limit.load(Ordering::Relaxed);
-        assert!(h[0].response.contains("[Streamed to the client:") && h[0].response.len() < limit + 4096, "history keeps at most the body limit, and says it was streamed");
+        assert!(h[0].response.text().contains("[Streamed to the client:") && h[0].response.bytes().len() < limit + 4096, "history keeps at most the body limit, and says it was streamed");
         drop(h);
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -3372,7 +3374,7 @@ mod tests {
         wait_for(|| !sh.history.lock().unwrap().is_empty());
         let hist = sh.history.lock().unwrap().clone();
         assert_eq!(hist[0].status, "400 Bad Request");
-        assert!(hist[0].response.ends_with("no"), "and was recorded with it: {:?}", hist[0].response);
+        assert!(hist[0].response.text().ends_with("no"), "and was recorded with it: {:?}", hist[0].response);
         assert_eq!(hist[0].length, 2, "with the length of what came back");
         assert!(sh.ws_messages.lock().unwrap().is_empty(), "and nothing was captured for a connection that never opened");
         sh.stop.store(true, Ordering::SeqCst);
@@ -3722,7 +3724,27 @@ mod tests {
         assert!(sent.ends_with(&body), "body changed in transit");
         let text = String::from_utf8_lossy(&sent);
         assert!(text.contains(&format!("Content-Length: {}\r\n", body.len())), "{text}");
-        assert!(sh.history.lock().unwrap()[0].request.contains("[binary body: 9 bytes"));
+        // history keeps the body that went out, not the note Intercept shows in its place
+        let recorded = sh.history.lock().unwrap()[0].request.clone();
+        assert!(recorded.bytes().ends_with(&body), "history keeps the bytes: {recorded:?}");
+        assert!(recorded.bytes().starts_with(b"POST /up HTTP/1.1\n"), "{recorded:?}");
+        assert!(!recorded.text().contains("[binary body"), "{recorded:?}");
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn binary_responses_are_recorded_byte_exact() {
+        let body: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x00, 0xff, 0xfe, 0x80, 0xc3];
+        let mut resp = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        resp.extend_from_slice(&body);
+        let (up, _got) = capture_upstream(resp);
+        let sh = shared();
+        let pp = running_proxy(&sh);
+        let got = bytes_through(pp, format!("GET http://127.0.0.1:{up}/logo.png HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes());
+        assert!(got.ends_with(&body), "the client gets the image unchanged");
+        let recorded = sh.history.lock().unwrap()[0].response.clone();
+        assert!(recorded.bytes().ends_with(&[b"\n\n".as_slice(), &body].concat()), "history keeps the image's bytes: {recorded:?}");
+        assert!(std::str::from_utf8(recorded.bytes()).is_err());
         sh.stop.store(true, Ordering::SeqCst);
     }
 
@@ -4141,7 +4163,7 @@ mod tests {
             body.len(),
             1024,
         );
-        assert_eq!(text, "<p>hello secret page</p>");
+        assert_eq!(text, b"<p>hello secret page</p>");
         assert!(!head.to_ascii_lowercase().contains("content-encoding") && head.contains("Content-Length: 24"), "{head}");
     }
 

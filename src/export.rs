@@ -118,26 +118,36 @@ fn split_response(response: &str) -> (Vec<(String, String)>, String) {
     (headers, body)
 }
 
+/// [`split_response`] on a recorded message, with the body as the bytes that were recorded
+/// rather than as text: a binary body comes back exactly.
+fn split_response_bytes(response: &crate::http::Message) -> (Vec<(String, String)>, &[u8]) {
+    let text = response.text();
+    let (headers, body) = split_response(&text);
+    // the body is the end of the text; the head before it is the same bytes in the message
+    // whenever the head itself is UTF-8, which leaves the body's own bytes after it
+    let head = &text[..text.len() - body.len()];
+    let bytes = response.bytes();
+    let body_bytes = if bytes.starts_with(head.as_bytes()) { &bytes[head.len()..] } else { &bytes[bytes.len().min(head.len())..] };
+    (headers, body_bytes)
+}
+
 /// History as a HAR 1.2 archive (pretty-printed JSON).
 pub fn to_har(entries: &[HttpEntry]) -> Result<String, serde_json::Error> {
     let har_entries: Vec<serde_json::Value> = entries
         .iter()
         .map(|e| {
-            let (method, _path, req_headers, req_body) = crate::actions::parse_raw_request(&e.request);
+            let (method, _path, req_headers, req_body) = crate::actions::parse_raw_request(&e.request.text());
             let url = crate::actions::entry_url(e);
             // the status comes from the recorded status line ("200 OK"), not the response text;
             // connection failures and unparseable statuses report 0 rather than faking 200
             let status: i32 = e.status.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
             let status_text: String = e.status.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
-            let (resp_headers, resp_body) = split_response(&e.response);
-            // the stored body is lossy UTF-8; a replacement character marks bytes that were
-            // binary, so flag the content as base64 per the HAR 1.2 spec rather than emitting
-            // mojibake as plain text
-            let binary = resp_body.contains('\u{FFFD}');
-            let (content_text, content_encoding): (String, Option<&str>) = if binary {
-                (crate::codec::base64_encode(resp_body.as_bytes(), false, true), Some("base64"))
-            } else {
-                (resp_body.clone(), None)
+            let (resp_headers, resp_body) = split_response_bytes(&e.response);
+            // a body that is not UTF-8 (an image, protobuf...) goes in as base64, as HAR 1.2
+            // provides, so the archive carries its exact bytes rather than mojibake
+            let (content_text, content_encoding): (String, Option<&str>) = match std::str::from_utf8(resp_body) {
+                Ok(text) => (text.to_string(), None),
+                Err(_) => (crate::codec::base64_encode(resp_body, false, true), Some("base64")),
             };
             let mut content = serde_json::json!({
                 "size": resp_body.len(),
@@ -688,7 +698,8 @@ mod tests {
 
         let mut bin_entry = entry(2, "GET", "https://example.com/img", "200 OK");
         bin_entry.mime = "image/png".into();
-        bin_entry.response = "200 OK\nContent-Type: image/png\n\nPNG\u{FFFD}\u{FFFD}data".into();
+        let bin_body: &[u8] = &[0x89, b'P', b'N', b'G', 0x00, 0xff, 0xfe, b'd'];
+        bin_entry.response = [b"200 OK\nContent-Type: image/png\n\n".as_slice(), bin_body].concat().into();
 
         let mut json_404_entry = entry(3, "GET", "https://example.com/a", "404 Not Found");
         json_404_entry.request = "GET /a HTTP/1.1\r\nHost: example.com\r\n\r\n".into();
@@ -712,13 +723,13 @@ mod tests {
         assert!(entries[0]["response"]["content"].get("encoding").is_none());
         assert!(entries[0]["startedDateTime"].as_str().unwrap().contains('T'));
 
-        // Entry 1: binary body with replacement char -> base64
-        let bin_body = "PNG\u{FFFD}\u{FFFD}data";
+        // Entry 1: a binary body goes in as base64 of its exact bytes
         assert_eq!(entries[1]["response"]["content"]["encoding"], "base64");
         assert_eq!(
             entries[1]["response"]["content"]["text"],
-            crate::codec::base64_encode(bin_body.as_bytes(), false, true)
+            crate::codec::base64_encode(bin_body, false, true)
         );
+        assert_eq!(crate::codec::base64_decode(entries[1]["response"]["content"]["text"].as_str().unwrap()), bin_body, "and decodes back to them");
         assert_eq!(entries[1]["response"]["content"]["size"], bin_body.len());
 
         // Entry 2: 404 Not Found with colon in JSON body

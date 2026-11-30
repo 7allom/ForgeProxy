@@ -106,9 +106,9 @@ impl RuleCondition {
                 entry.status_code().is_some_and(|code| code >= *min && code <= *max)
             }
             RuleCondition::HeaderPresent { name, value, in_response } => {
-                let raw = if *in_response { &entry.response } else { &entry.request };
+                let raw = if *in_response { entry.response.text() } else { entry.request.text() };
                 // the earliest blank line ends the head, whichever line ending it is written in
-                let (head, _) = crate::actions::split_head_body(raw);
+                let (head, _) = crate::actions::split_head_body(&raw);
                 head.lines().skip(1).any(|line| {
                     let Some((k, v)) = line.split_once(':') else { return false };
                     if !k.trim().eq_ignore_ascii_case(name.trim()) {

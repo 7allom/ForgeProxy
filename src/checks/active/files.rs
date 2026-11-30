@@ -127,6 +127,7 @@ mod tests {
             status: "200 OK".into(),
             version: "HTTP/1.1".into(),
             body: "NOT_FOUND=1\n".into(),
+            raw_body: None,
             headers: String::new(),
             length: 12,
             mime: "text/plain".into(),

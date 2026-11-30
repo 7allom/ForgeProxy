@@ -295,7 +295,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                     ui.add_space(4.0);
-                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "sitemap", &e.id.to_string(), &e.request, Some(&e.response));
+                    let (req_t, resp_t) = (e.request.text(), e.response.text());
+                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "sitemap", &e.id.to_string(), &req_t, Some(&resp_t));
                     let name = format!("{} #{}", actions::history_name(&e), e.id);
                     // Bound the message columns inside a vertical ScrollArea so the TopBottomPanel
                     // holds whatever height it was dragged to without content-driven drift.
@@ -303,15 +304,15 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         let view_h = (ui.available_height() - 24.0).max(60.0);
                         let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
                             cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                            let req_v = editor::message_view(&mut cols[0], p, "sm_req", &e.request, view_h);
+                            let req_v = editor::message_view(&mut cols[0], p, "sm_req", &req_t, view_h);
                             cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                            let resp_v = editor::message_view(&mut cols[1], p, "sm_resp", &e.response, view_h);
+                            let resp_v = editor::message_view(&mut cols[1], p, "sm_resp", &resp_t, view_h);
                             (req_v, resp_v)
                         });
                         let e_url = actions::entry_url(&e);
                         let e_req = actions::raw_request(&e);
-                        crate::ui_tools::attach_view_context_menu(&out_req, &e.request, app, crate::state::Tab::Target, &e_url, &e_req, Some(&e.response), &format!("{name} request"));
-                        crate::ui_tools::attach_view_context_menu(&out_resp, &e.response, app, crate::state::Tab::Target, &e_url, &e_req, Some(&e.response), &format!("{name} response"));
+                        crate::ui_tools::attach_view_context_menu(&out_req, &req_t, app, crate::state::Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
+                        crate::ui_tools::attach_view_context_menu(&out_resp, &resp_t, app, crate::state::Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
                     });
                 });
         }
@@ -389,7 +390,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 app,
                                 &actions::entry_url(e),
                                 &actions::raw_request(e),
-                                &e.response,
+                                &e.response.text(),
                             );
                         });
                     }

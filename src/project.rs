@@ -322,7 +322,7 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
                 return e;
             }
             let mut e = std::sync::Arc::unwrap_or_clone(e);
-            e.graphql = crate::graphql::operation_label(&e.request);
+            e.graphql = crate::graphql::operation_label(&e.request.text());
             std::sync::Arc::new(e)
         })
         .collect();
@@ -727,7 +727,7 @@ mod tests {
         let mut app = crate::state::App::new(&cc, Some("/dev/null".into()), None, false);
         app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
             id: 1, tool: "Proxy".into(), method: "GET".into(), host: "h".into(), path: "/".into(), status: "200 OK".into(),
-            length: 0, mime: String::new(), request: String::new(), response: String::new(), url: String::new(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            length: 0, mime: String::new(), request: Default::default(), response: Default::default(), url: String::new(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
         }));
         *app.next_id.lock().unwrap() = 1;
         app.target_scope.add("https://shop.test");
@@ -769,7 +769,7 @@ mod tests {
             status: "200 OK".into(),
             length: 2,
             mime: "text/html".into(),
-            request: format!("GET {path} HTTP/1.1\nHost: {host}\n\n"),
+            request: format!("GET {path} HTTP/1.1\nHost: {host}\n\n").into(),
             response: "HTTP/1.1 200 OK\n\nok".into(),
             url: format!("http://{host}{path}"),
             truncated: false,
@@ -809,8 +809,8 @@ mod tests {
 
         // the messages come back whole, which is what the detail pane under the table reads
         let first = loaded.history.lock().unwrap()[0].clone();
-        assert_eq!(first.request, "GET /cart HTTP/1.1\nHost: shop.test\n\n");
-        assert_eq!(first.response, "HTTP/1.1 200 OK\n\nok");
+        assert_eq!(first.request, "GET /cart HTTP/1.1\nHost: shop.test\n\n".into());
+        assert_eq!(first.response, "HTTP/1.1 200 OK\n\nok".into());
         assert_eq!(first.url, "http://shop.test/cart");
         assert_eq!((first.status.as_str(), first.length, first.mime.as_str()), ("200 OK", 2, "text/html"));
         assert_eq!((first.time, first.elapsed_ms), (1_700_000_000, 12));
@@ -828,6 +828,42 @@ mod tests {
         assert_eq!((e.id, e.tool.as_str(), e.host.as_str()), (9, "Proxy", "h.test"));
         assert!(e.url.is_empty(), "with no address recorded");
         assert_eq!((e.truncated, e.time, e.elapsed_ms), (false, 0, 0));
+    }
+
+    /// Messages are bytes. One that is not UTF-8 is saved as `{"b64": ...}` and reads back
+    /// byte for byte; one that is text is still saved as a plain string, which is also how
+    /// every project from before messages were bytes holds it, so those keep opening.
+    #[test]
+    fn binary_and_text_messages_survive_a_save_and_old_string_projects_still_read() {
+        // a body that is not UTF-8, worked out here rather than written into the fixture
+        let body: Vec<u8> = (0..=255u8).rev().collect();
+        let response: Vec<u8> = [b"HTTP/1.1 200 OK\nContent-Type: image/png\n\n".as_slice(), &body].concat();
+        assert!(std::str::from_utf8(&response).is_err(), "the fixture really is binary");
+        let entry = crate::http::HttpEntry {
+            id: 3, tool: "Proxy".into(), method: "GET".into(), host: "h.test".into(), path: "/logo.png".into(),
+            status: "200 OK".into(), length: body.len(), mime: "image/png".into(),
+            request: "GET /logo.png HTTP/1.1\nHost: h.test\n\n".into(), response: response.clone().into(),
+            url: "http://h.test/logo.png".into(), truncated: false, time: 1, elapsed_ms: 2, graphql: String::new(),
+        };
+        let mut f = ProjectFile::fresh("bytes");
+        f.history.push(std::sync::Arc::new(entry));
+        let dir = std::env::temp_dir().join(format!("forge-bytes-{}", std::process::id()));
+        let path = dir.join("p.forge").display().to_string();
+        write(&f, &path).expect("it saves");
+        let text = std::fs::read_to_string(&path).expect("the file is JSON text");
+        assert!(text.contains("\"b64\""), "the binary response is saved as base64");
+        assert!(text.contains("\"request\": \"GET /logo.png"), "the text request is still a plain string");
+        let back = read(&path).expect("and reads back");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back.history[0].response.bytes(), response.as_slice(), "byte for byte");
+        assert_eq!(back.history[0].request.text(), "GET /logo.png HTTP/1.1\nHost: h.test\n\n");
+
+        // and an entry exactly as an older build wrote it, with strings for both messages
+        let old = r#"{"id":9,"tool":"Proxy","method":"GET","host":"h.test","path":"/","status":"200 OK",
+            "length":2,"mime":"","request":"GET / HTTP/1.1\n\n","response":"HTTP/1.1 200 OK\n\nok"}"#;
+        let e: crate::http::HttpEntry = serde_json::from_str(old).expect("an older entry still reads");
+        assert_eq!(e.request.bytes(), b"GET / HTTP/1.1\n\n");
+        assert_eq!(e.response.text(), "HTTP/1.1 200 OK\n\nok");
     }
 
     /// Captured WebSocket messages belong in the project beside the traffic, and a project

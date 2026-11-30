@@ -1665,7 +1665,7 @@ mod close_tests {
 
     fn entry() -> crate::http::HttpEntry {
         crate::http::HttpEntry { id: 1, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/".into(), status: "200 OK".into(),
-            length: 0, mime: String::new(), request: String::new(), response: String::new(), url: "http://a.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new() }
+            length: 0, mime: String::new(), request: Default::default(), response: Default::default(), url: "http://a.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new() }
     }
 
     #[test]

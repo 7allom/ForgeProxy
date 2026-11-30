@@ -123,9 +123,12 @@ impl HistoryFilter {
             return true;
         }
         let mut fields = vec![e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status.as_str(), e.mime.as_str(), e.graphql.as_str()];
+        // a message is searched as text: bytes that are not UTF-8 read as U+FFFD
+        let (request, response);
         if self.search_messages {
-            fields.push(e.request.as_str());
-            fields.push(e.response.as_str());
+            (request, response) = (e.request.text(), e.response.text());
+            fields.push(&request);
+            fields.push(&response);
         }
         if self.is_regex {
             return match self.search_regex() {
