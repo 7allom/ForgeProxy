@@ -38,6 +38,7 @@ ctrlc = { version = "3.4", features = ["termination"] }
 brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 dirs = "6"  # the platform's known folders (Documents may be redirected or localised)
+rusqlite = { version = "0.37", features = ["bundled"] }  # the project store: traffic on disk, bodies read when opened
 
 [dev-dependencies]
 egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }

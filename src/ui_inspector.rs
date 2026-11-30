@@ -597,11 +597,13 @@ mod ui_tests {
         let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
         app.tab = crate::state::Tab::Proxy;
         app.proxy_sub = 1;
-        app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
-            id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/".into(),
-            status: "200 OK".into(), length: response.len(), mime: "application/octet-stream".into(),
-            request: request.into(), response: response.into(), url: "http://shop.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
-        }));
+        app.history.push(crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/".into(),
+                status: "200 OK".into(), length: response.len(), mime: "application/octet-stream".into(), url: "http://shop.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            },
+            request: request.into(), response: response.into(),
+        });
         app.history_sel = Some(1);
         (ctx, app)
     }
@@ -714,10 +716,10 @@ mod ui_tests {
     /// History with two entries, the first selected, the Inspector shown.
     fn two_entries() -> (egui::Context, App) {
         let (ctx, mut app) = app_on_history("GET /?q=first HTTP/1.1\nHost: a.test\n\n", "HTTP/1.1 200 OK\nX-Token: one\n\nfirst body text");
-        let mut second = (*app.history.lock().unwrap()[0]).clone();
+        let mut second = app.history.entries().remove(0);
         second.id = 2;
         second.request = "GET /?q=second HTTP/1.1\nHost: a.test\n\n".into();
-        app.history.lock().unwrap().push(std::sync::Arc::new(second));
+        app.history.push(second);
         app.inspector.show_inspector = true;
         (ctx, app)
     }

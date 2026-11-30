@@ -809,6 +809,8 @@ pub struct App {
     // traffic filter bar (HTTP history, site map, Logger)
     /// HTTP history / Logger / site map filter ribbon and sort order.
     pub history_filter: crate::history::HistoryFilter,
+    /// "Search request and response": reads the messages on disk on a worker.
+    pub message_search: crate::history::MessageSearch,
     pub sitemap_path: Option<String>,
 
     // one-off CLI startup overrides: honored for this session without overwriting settings.json
@@ -855,7 +857,7 @@ impl App {
             cc.egui_ctx.set_zoom_factor(settings.zoom_factor);
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let history: crate::http::History = Arc::new(Mutex::new(Vec::new()));
+        let history = crate::store::Store::temporary();
         let next_id = Arc::new(Mutex::new(0usize));
         let capture_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let entry_limit = Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_entries));
@@ -1063,6 +1065,7 @@ impl App {
             event_log: events,
             history_sel: None,
             history_filter: crate::history::HistoryFilter::default(),
+            message_search: Default::default(),
             sitemap_path: None,
             cli_proxy_host: None,
             cli_proxy_port: None,
@@ -1256,12 +1259,12 @@ impl App {
     /// Something a project file would keep is in the app: captured history, a Repeater
     /// Whether any traffic has been captured yet, so a passive audit of it has something to read.
     pub fn has_traffic(&self) -> bool {
-        !self.history.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.history.is_empty()
     }
 
     /// request, Organizer items, scope rules or Intruder payloads (saved or not).
     pub fn has_project_data(&self) -> bool {
-        !self.history.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !self.history.is_empty()
             || !self.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || self.repeater_tabs.len() > 1
             || self.repeater_tabs.iter().any(|t| t.has_data())
@@ -1609,6 +1612,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         crate::actions::sync_site_map(self);
+        // a write the traffic store could not make (disk full, say) is said once, in the log
+        if let Some(e) = self.history.take_error() {
+            crate::proxy::log_error(&self.proxy.events, e);
+        }
         crate::ui_core::frame(self, ctx);
         self.flush_user_settings(ctx);
 
@@ -1664,8 +1671,11 @@ mod close_tests {
     }
 
     fn entry() -> crate::http::HttpEntry {
-        crate::http::HttpEntry { id: 1, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/".into(), status: "200 OK".into(),
-            length: 0, mime: String::new(), request: Default::default(), response: Default::default(), url: "http://a.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new() }
+        crate::http::HttpEntry {
+            row: crate::http::EntryRow { id: 1, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/".into(), status: "200 OK".into(),
+                length: 0, mime: String::new(), url: "http://a.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            }, request: Default::default(), response: Default::default(),
+        }
     }
 
     #[test]
@@ -1678,7 +1688,7 @@ mod close_tests {
     fn what_counts_as_unsaved() {
         let (_, mut app) = new_app();
         assert!(!app.has_unsaved_data(), "a fresh temporary project has nothing to lose");
-        app.history.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(entry()));
+        app.history.push(entry());
         assert!(app.has_unsaved_data());
         app.project_path = Some("/tmp/x.forge".into());
         assert!(!app.has_unsaved_data(), "saved projects are written on exit anyway");
@@ -1697,7 +1707,7 @@ mod close_tests {
         assert!(!frame(&ctx, &mut app, true).contains(&egui::ViewportCommand::CancelClose));
         assert!(!app.show_exit_save_dialog);
         // history in a temporary project: cancelled, and the dialog shows
-        app.history.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(entry()));
+        app.history.push(entry());
         assert!(frame(&ctx, &mut app, true).contains(&egui::ViewportCommand::CancelClose));
         assert!(app.show_exit_save_dialog);
         // "Discard & Exit" sets force_exit: the next close goes through
@@ -1709,7 +1719,7 @@ mod close_tests {
     #[test]
     fn save_then_exit() {
         let (ctx, mut app) = new_app();
-        app.history.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(entry()));
+        app.history.push(entry());
         // "Save Project": the Save As dialog is open, nothing happens yet
         app.exit_after_save = true;
         app.project_dialog = Some(ProjectDialog::SaveAs);
@@ -1721,7 +1731,7 @@ mod close_tests {
         assert!(app.force_exit && !app.exit_after_save);
         // the Save As dialog was cancelled instead: stay in the app
         let (ctx, mut app) = new_app();
-        app.history.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(entry()));
+        app.history.push(entry());
         app.exit_after_save = true;
         assert!(frame(&ctx, &mut app, false).is_empty());
         assert!(!app.force_exit && !app.exit_after_save);

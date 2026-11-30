@@ -1,0 +1,500 @@
+//! The traffic store: every recorded exchange, kept in a SQLite database on disk.
+//!
+//! Memory holds only the rows the tables, the site map and the filters read ([`EntryRow`]: the
+//! columns, no bodies). Requests and responses stay on disk until something opens one, and the
+//! few opened last are kept in a small cache, so a long engagement's traffic costs disk space
+//! rather than memory.
+//!
+//! The store is one shared handle (`Clone` shares it) that lives as long as the app: opening
+//! another project points the same handle at another database, so every recorder already
+//! holding it carries on recording into the right place.
+
+use crate::http::{EntryRow, HttpEntry, Message};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// How many bytes of opened requests and responses the cache keeps (the newest one opened is
+/// kept whatever its size).
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS entries (
+        id INTEGER PRIMARY KEY,
+        row TEXT NOT NULL,
+        request BLOB NOT NULL,
+        response BLOB NOT NULL
+    );
+";
+
+#[derive(Clone)]
+pub struct Store(Arc<Inner>);
+
+struct Inner {
+    /// In recording order, which is id order but for two recorders racing.
+    rows: Mutex<Vec<Arc<EntryRow>>>,
+    db: Mutex<Db>,
+    cache: Mutex<Cache>,
+}
+
+struct Db {
+    /// `None` when no database could be opened: bodies are then kept in `fallback`.
+    conn: Option<Connection>,
+    path: Option<PathBuf>,
+    /// A database the app made for a temporary project: deleted when it is let go of.
+    temporary: bool,
+    /// Bodies with nowhere else to go: no database, or a write that failed (disk full).
+    fallback: HashMap<usize, (Message, Message)>,
+    /// The last write that failed, until someone takes it to report.
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: VecDeque<Arc<HttpEntry>>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn get(&mut self, id: usize) -> Option<Arc<HttpEntry>> {
+        let i = self.entries.iter().position(|e| e.id == id)?;
+        let e = self.entries.remove(i)?;
+        self.entries.push_back(e.clone());
+        Some(e)
+    }
+
+    fn put(&mut self, e: Arc<HttpEntry>) {
+        self.bytes += e.request.bytes().len() + e.response.bytes().len();
+        self.entries.push_back(e);
+        while self.bytes > CACHE_BYTES && self.entries.len() > 1 {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes -= old.request.bytes().len() + old.response.bytes().len();
+            }
+        }
+    }
+
+    fn forget(&mut self, ids: &[usize]) {
+        self.entries.retain(|e| !ids.contains(&e.id));
+        self.bytes = self.entries.iter().map(|e| e.request.bytes().len() + e.response.bytes().len()).sum();
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Db {
+    fn none() -> Db {
+        Db { conn: None, path: None, temporary: false, fallback: HashMap::new(), error: None }
+    }
+
+    /// Let go of the database, deleting it (and SQLite's side files) when it was temporary.
+    fn close(&mut self) {
+        self.conn = None;
+        if self.temporary {
+            if let Some(path) = self.path.take() {
+                for p in side_files(&path) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        self.path = None;
+        self.temporary = false;
+        self.fallback.clear();
+    }
+
+    fn insert(&mut self, e: &HttpEntry) {
+        let written = match &self.conn {
+            Some(conn) => insert_entry(conn, e).map_err(|err| err.to_string()),
+            None => Err(String::new()),
+        };
+        if let Err(err) = written {
+            if !err.is_empty() {
+                self.error = Some(format!("Couldn't write entry #{} to the project database: {err}. It is kept in memory instead.", e.id));
+            }
+            self.fallback.insert(e.id, (e.request.clone(), e.response.clone()));
+        }
+    }
+
+    fn delete(&mut self, ids: &[usize]) {
+        for id in ids {
+            self.fallback.remove(id);
+        }
+        if let Some(conn) = &self.conn {
+            let gone = (|| -> rusqlite::Result<()> {
+                let tx = conn.unchecked_transaction()?;
+                {
+                    let mut st = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
+                    for id in ids {
+                        st.execute(params![*id as i64])?;
+                    }
+                }
+                tx.commit()
+            })();
+            if let Err(err) = gone {
+                self.error = Some(format!("Couldn't remove old entries from the project database: {err}"));
+            }
+        }
+    }
+}
+
+/// The database file and the journal files SQLite keeps beside it.
+fn side_files(path: &Path) -> [PathBuf; 3] {
+    let with = |suffix: &str| {
+        let mut s = path.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    [path.to_path_buf(), with("-wal"), with("-shm")]
+}
+
+fn insert_entry(conn: &Connection, e: &HttpEntry) -> rusqlite::Result<()> {
+    let row = serde_json::to_string(&e.row).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    conn.prepare_cached("INSERT OR REPLACE INTO entries (id, row, request, response) VALUES (?1, ?2, ?3, ?4)")?
+        .execute(params![e.id as i64, row, e.request.bytes(), e.response.bytes()])?;
+    Ok(())
+}
+
+/// Open (or create) a database for the store: the tables, and a write-ahead journal so the
+/// window and the searches can read while the recorders write.
+fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn)
+}
+
+/// Where temporary projects keep their traffic: the app's data folder (the system's
+/// temporary folder under test).
+fn temporary_dir() -> PathBuf {
+    if cfg!(test) {
+        std::env::temp_dir().join("forgeproxy-test-stores")
+    } else {
+        crate::paths::data_dir().join("tmp")
+    }
+}
+
+fn temporary_path() -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    temporary_dir().join(format!("temporary-{}-{nanos:08x}-{n}.forge", std::process::id()))
+}
+
+impl Store {
+    /// A store for a temporary project: a new database in the app's data folder, deleted when
+    /// the project is closed. When none can be made the store keeps bodies in memory, and
+    /// [`Store::take_error`] says why.
+    pub fn temporary() -> Store {
+        let store = Store(Arc::new(Inner { rows: Mutex::new(Vec::new()), db: Mutex::new(Db::none()), cache: Mutex::new(Cache::default()) }));
+        store.reset_temporary();
+        store
+    }
+
+    /// Start over on a new, empty temporary database (a new temporary project).
+    pub fn reset_temporary(&self) {
+        let mut rows = self.rows();
+        let mut db = self.db();
+        db.close();
+        let path = temporary_path();
+        let opened = crate::paths::create_private_dir(&temporary_dir()).map_err(|e| e.to_string()).and_then(|()| open_db(&path).map_err(|e| e.to_string()));
+        match opened {
+            Ok(conn) => {
+                db.conn = Some(conn);
+                db.path = Some(path);
+                db.temporary = true;
+            }
+            Err(e) => db.error = Some(format!("Couldn't create a database for the temporary project ({e}); traffic is kept in memory")),
+        }
+        rows.clear();
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
+    }
+
+    /// The rows, in recording order. Hold the guard briefly: recorders wait on it.
+    pub fn rows(&self) -> MutexGuard<'_, Vec<Arc<EntryRow>>> {
+        self.0.rows.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn db(&self) -> MutexGuard<'_, Db> {
+        self.0.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows().is_empty()
+    }
+
+    /// The row of entry `id`, if it is still in the store.
+    pub fn row(&self, id: usize) -> Option<Arc<EntryRow>> {
+        let rows = self.rows();
+        // ids almost always increase along the store, so bisection finds the row; two
+        // recorders racing can leave a pair out of order, which the plain search still finds
+        match rows.binary_search_by_key(&id, |r| r.id) {
+            Ok(i) => Some(rows[i].clone()),
+            Err(_) => rows.iter().find(|r| r.id == id).cloned(),
+        }
+    }
+
+    /// Add an entry: its row stays in memory, its request and response go to disk.
+    pub fn push(&self, entry: HttpEntry) {
+        let mut rows = self.rows();
+        self.push_locked(&mut rows, entry);
+    }
+
+    fn push_locked(&self, rows: &mut Vec<Arc<EntryRow>>, entry: HttpEntry) {
+        self.db().insert(&entry);
+        rows.push(Arc::new(entry.row.clone()));
+        // the newest entry is the one most likely to be opened next
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).put(Arc::new(entry));
+    }
+
+    /// Add an entry to a store that keeps at most `limit`. Once full, either the oldest entries
+    /// go (`drop_oldest`) or nothing is added and `false` comes back.
+    pub fn push_bounded(&self, entry: HttpEntry, limit: usize, drop_oldest: bool) -> bool {
+        let limit = limit.max(1);
+        let mut rows = self.rows();
+        if rows.len() >= limit {
+            if !drop_oldest {
+                return false;
+            }
+            // a ring buffer by index: the oldest entries go first, and only once the store is
+            // full, so an ordinary session never copies the whole of it
+            let over = rows.len() + 1 - limit;
+            let gone: Vec<usize> = rows.drain(..over).map(|r| r.id).collect();
+            self.db().delete(&gone);
+            self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget(&gone);
+        }
+        self.push_locked(&mut rows, entry);
+        true
+    }
+
+    /// Empty the store (the database stays where it is).
+    #[cfg(test)]
+    pub fn clear(&self) {
+        let mut rows = self.rows();
+        let ids: Vec<usize> = rows.iter().map(|r| r.id).collect();
+        rows.clear();
+        let mut db = self.db();
+        db.fallback.clear();
+        if let Some(conn) = &db.conn {
+            if let Err(e) = conn.execute("DELETE FROM entries", []) {
+                db.error = Some(format!("Couldn't clear the project database: {e}"));
+            }
+        }
+        drop(db);
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget(&ids);
+    }
+
+    /// Entry `id` whole: its row, and its request and response read from disk (or the cache).
+    pub fn load(&self, id: usize) -> Option<Arc<HttpEntry>> {
+        if let Some(e) = self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+            return Some(e);
+        }
+        let row = self.row(id)?;
+        let bodies = {
+            let db = self.db();
+            match db.fallback.get(&id) {
+                Some((req, resp)) => Some((req.clone(), resp.clone())),
+                None => db.conn.as_ref().and_then(|conn| {
+                    conn.prepare_cached("SELECT request, response FROM entries WHERE id = ?1")
+                        .and_then(|mut st| {
+                            st.query_row(params![id as i64], |r| Ok((Message::from(r.get_ref(0)?.as_blob()?), Message::from(r.get_ref(1)?.as_blob()?))))
+                                .optional()
+                        })
+                        .ok()
+                        .flatten()
+                }),
+            }
+        };
+        let (request, response) = bodies.unwrap_or_default();
+        let entry = Arc::new(HttpEntry { row: (*row).clone(), request, response });
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).put(entry.clone());
+        Some(entry)
+    }
+
+    /// Every entry still in the store, oldest first, read one at a time: what an export or an
+    /// audit of the whole history goes through, so all of it is never in memory at once.
+    /// Reads on a connection of its own, so the recorders are not held up meanwhile.
+    pub fn for_each(&self, f: impl FnMut(HttpEntry)) {
+        self.for_each_where(|_| true, f)
+    }
+
+    /// [`Store::for_each`], for the entries whose row passes `keep` only (their bodies alone
+    /// are read).
+    pub fn for_each_where(&self, keep: impl Fn(&EntryRow) -> bool, mut f: impl FnMut(HttpEntry)) {
+        let rows: Vec<Arc<EntryRow>> = self.rows().iter().filter(|r| keep(r)).cloned().collect();
+        let (path, fallback) = {
+            let db = self.db();
+            (db.path.clone(), db.fallback.clone())
+        };
+        let reader = path.and_then(|p| Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok());
+        let mut stmt = reader.as_ref().and_then(|c| c.prepare("SELECT request, response FROM entries WHERE id = ?1").ok());
+        for row in rows {
+            let bodies = match fallback.get(&row.id) {
+                Some(b) => Some(b.clone()),
+                None => stmt.as_mut().and_then(|st| {
+                    st.query_row(params![row.id as i64], |r| Ok((Message::from(r.get_ref(0)?.as_blob()?), Message::from(r.get_ref(1)?.as_blob()?))))
+                        .optional()
+                        .ok()
+                        .flatten()
+                }),
+            };
+            let (request, response) = bodies.unwrap_or_default();
+            f(HttpEntry { row: (*row).clone(), request, response });
+        }
+    }
+
+    /// Every entry, whole. For the small stores of tests and one-off tools: an app session
+    /// goes through [`Store::for_each`] or [`Store::load`] instead.
+    pub fn entries(&self) -> Vec<HttpEntry> {
+        let mut out = Vec::new();
+        self.for_each(|e| out.push(e));
+        out
+    }
+
+    /// The ids of entries after `after_id` whose request or response `matches`, read from disk
+    /// one message at a time on a connection of its own (so it can run off the window's thread
+    /// while recording goes on). Messages are handed over as their bytes.
+    pub fn search_messages(&self, after_id: usize, matches: impl Fn(&[u8]) -> bool) -> Vec<usize> {
+        let (path, fallback) = {
+            let db = self.db();
+            (db.path.clone(), db.fallback.iter().filter(|(id, _)| **id > after_id).map(|(id, b)| (*id, b.clone())).collect::<Vec<_>>())
+        };
+        let mut hits: Vec<usize> = fallback.into_iter().filter(|(_, (req, resp))| matches(req.bytes()) || matches(resp.bytes())).map(|(id, _)| id).collect();
+        if let Some(conn) = path.and_then(|p| Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()) {
+            let found = (|| -> rusqlite::Result<Vec<usize>> {
+                let mut st = conn.prepare("SELECT id, request, response FROM entries WHERE id > ?1 ORDER BY id")?;
+                let mut rows = st.query(params![after_id as i64])?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    if matches(r.get_ref(1)?.as_blob()?) || matches(r.get_ref(2)?.as_blob()?) {
+                        out.push(r.get::<_, i64>(0)? as usize);
+                    }
+                }
+                Ok(out)
+            })();
+            hits.extend(found.unwrap_or_default());
+        }
+        hits.sort_unstable();
+        hits
+    }
+
+    /// The last thing that went wrong writing to the database, once.
+    pub fn take_error(&self) -> Option<String> {
+        self.db().error.take()
+    }
+
+    /// Where the database is, if there is one.
+    #[cfg(test)]
+    pub fn path(&self) -> Option<PathBuf> {
+        self.db().path.clone()
+    }
+}
+
+impl Cache {
+    fn forget_all(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: usize, request: impl Into<Message>, response: impl Into<Message>) -> HttpEntry {
+        HttpEntry {
+            row: EntryRow { id, tool: "Proxy".into(), method: "GET".into(), host: "h.test".into(), path: format!("/{id}"), ..Default::default() },
+            request: request.into(),
+            response: response.into(),
+        }
+    }
+
+    #[test]
+    fn bodies_live_on_disk_and_come_back_exactly() {
+        let store = Store::temporary();
+        let path = store.path().expect("a database on disk");
+        let binary: Vec<u8> = (0..=255u8).collect();
+        store.push(entry(1, "GET /1 HTTP/1.1\n\n", binary.clone()));
+        store.push(entry(2, "GET /2 HTTP/1.1\n\n", "HTTP/1.1 200 OK\n\nhi"));
+        // drop the cache, so the bodies really are read back from the file
+        store.0.cache.lock().unwrap().forget_all();
+        let one = store.load(1).expect("entry 1");
+        assert_eq!(one.response.bytes(), &binary[..], "binary bodies come back byte for byte");
+        assert_eq!(one.path, "/1");
+        assert_eq!(store.load(2).unwrap().response.text(), "HTTP/1.1 200 OK\n\nhi");
+        assert!(store.load(3).is_none());
+        let on_disk: i64 = Connection::open(&path).unwrap().query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).unwrap();
+        assert_eq!(on_disk, 2);
+        drop(store);
+        assert!(!path.exists(), "a temporary project's database goes when the project does");
+    }
+
+    #[test]
+    fn a_full_store_drops_its_oldest_from_disk_too_or_refuses() {
+        let store = Store::temporary();
+        for id in 1..=3 {
+            assert!(store.push_bounded(entry(id, "q", "r"), 2, true));
+        }
+        assert_eq!(store.rows().iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(store.load(1).is_none());
+        let left: i64 = Connection::open(store.path().unwrap()).unwrap().query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 2, "the dropped entry's bodies are gone from the file");
+        assert!(!store.push_bounded(entry(4, "q", "r"), 2, false), "a store that keeps its oldest takes no more");
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn the_cache_is_held_to_its_size() {
+        let store = Store::temporary();
+        let big = vec![b'x'; CACHE_BYTES / 2 + 1];
+        for id in 1..=4 {
+            store.push(entry(id, "q", big.clone()));
+        }
+        let cache = store.0.cache.lock().unwrap();
+        assert!(cache.bytes <= CACHE_BYTES, "{} bytes cached", cache.bytes);
+        assert_eq!(cache.entries.back().map(|e| e.id), Some(4), "the newest stays");
+        drop(cache);
+        assert_eq!(store.load(1).unwrap().response.bytes().len(), big.len(), "what left the cache is read from disk");
+    }
+
+    #[test]
+    fn searches_and_walks_read_from_disk() {
+        let store = Store::temporary();
+        store.push(entry(1, "GET /a HTTP/1.1\nCookie: sid=one\n\n", "ok"));
+        store.push(entry(2, "GET /b HTTP/1.1\n\n", vec![0xff, b'n', b'e', b'e', b'd', b'l', b'e']));
+        store.push(entry(3, "GET /c HTTP/1.1\n\n", "nothing"));
+        let has = |needle: &'static [u8]| move |b: &[u8]| b.windows(needle.len()).any(|w| w == needle);
+        assert_eq!(store.search_messages(0, has(b"sid=one")), vec![1]);
+        assert_eq!(store.search_messages(0, has(b"needle")), vec![2], "binary messages are searched too");
+        assert_eq!(store.search_messages(2, has(b"needle")), Vec::<usize>::new(), "only after the id asked for");
+        let mut seen = Vec::new();
+        store.for_each(|e| seen.push((e.id, e.response.bytes().len())));
+        assert_eq!(seen, vec![(1, 2), (2, 7), (3, 7)]);
+        let mut picked = Vec::new();
+        store.for_each_where(|r| r.id != 2, |e| picked.push(e.id));
+        assert_eq!(picked, vec![1, 3], "only the rows asked for are read");
+        store.clear();
+        assert!(store.is_empty() && store.load(1).is_none() && store.search_messages(0, has(b"sid")).is_empty());
+    }
+
+    #[test]
+    fn without_a_database_bodies_stay_in_memory() {
+        let store = Store::temporary();
+        store.db().close();
+        store.push(entry(7, "GET / HTTP/1.1\n\n", "kept"));
+        store.0.cache.lock().unwrap().forget_all();
+        assert_eq!(store.load(7).unwrap().response.text(), "kept");
+        assert_eq!(store.entries().len(), 1);
+    }
+}

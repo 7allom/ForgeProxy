@@ -24,7 +24,7 @@ pub fn target(app: &mut App, ui: &mut Ui, p: &Palette) {
         1 => target_scope(app, ui, p),
         2 => target_issues(app, ui, p),
         _ => {
-            if app.history.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            if app.history.is_empty() {
                 let (_, open) = theme::empty_state(ui, p, EmptyIcon::SiteMap, "Site map URL view is empty",
                     "The site map shows the contents of your target applications and any issues found. \
                      Run a scan from the Dashboard or send requests from Repeater to populate it.", Some("New scan"));
@@ -697,7 +697,7 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
             let mut row_click = None;
             let mut sort_click = None;
             let detail = app.int_result_sel.map(|id| {
-                (id, app.history.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.id == id).cloned())
+                (id, app.history.load(id))
             });
             let avail_after_header = ui.available_height().max(0.0);
             if let Some((id, entry)) = detail {
@@ -799,8 +799,7 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
             ui.allocate_rect(window_area, egui::Sense::hover());
         });
     if let Some((id, to)) = attack_pick {
-        let entry = app.history.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.id == id).cloned();
-        if let Some(e) = entry {
+        if let Some(e) = app.history.load(id) {
             actions::send_to(app, &e, to);
         }
     }
@@ -2193,7 +2192,7 @@ pub fn logger(app: &mut App, ui: &mut Ui, p: &Palette) {
         theme::icon_help(ui, p).on_hover_text(limits);
     });
     ui.add_space(4.0);
-    if app.history.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+    if app.history.is_empty() {
         let _ = theme::empty_state(ui, p, EmptyIcon::Logger, "Logger is empty",
             "HTTP requests sent by Proxy, Repeater, Intruder, Scanner, and Sequencer appear here.", None);
     } else {
@@ -2212,27 +2211,39 @@ enum ExportFormat {
 
 /// Pick a file and write the chosen rows to it, returning a status line to show. `None` when
 /// the save dialog is dismissed.
-fn run_export(fmt: ExportFormat, rows: &[crate::http::HttpEntry]) -> Option<String> {
+fn run_export(fmt: ExportFormat, rows: &[std::sync::Arc<crate::http::EntryRow>], store: &crate::http::History) -> Option<String> {
     let (ext, name) = match fmt {
         ExportFormat::Har => ("har", "history.har"),
         ExportFormat::Csv => ("csv", "history.csv"),
     };
     let path = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(name).save_file()?;
-    let contents = match fmt {
-        ExportFormat::Har => match crate::export::to_har(rows) {
-            Ok(s) => s,
-            Err(e) => return Some(format!("Couldn't build HAR: {e}")),
-        },
-        ExportFormat::Csv => crate::export::to_csv(rows),
+    let written = match fmt {
+        // the messages are read from the store one at a time and written straight out
+        ExportFormat::Har => (|| -> std::io::Result<()> {
+            let ids: std::collections::HashSet<usize> = rows.iter().map(|r| r.id).collect();
+            let mut w = crate::export::HarWriter::new(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
+            let mut failed = None;
+            store.for_each_where(|r| ids.contains(&r.id), |e| {
+                if failed.is_none() {
+                    failed = w.add(&e).err();
+                }
+            });
+            match failed {
+                Some(e) => Err(e),
+                None => w.finish().map(|_| ()),
+            }
+        })(),
+        // a CSV holds the table's columns only, which are in memory already
+        ExportFormat::Csv => std::fs::write(&path, crate::export::to_csv(rows)),
     };
-    Some(match std::fs::write(&path, contents) {
+    Some(match written {
         Ok(()) => format!("Exported {} requests to {}", rows.len(), path.display()),
         Err(e) => format!("Couldn't write {}: {e}", path.display()),
     })
 }
 
 /// The HTTP history "Export" dropdown: HAR or CSV, of the filtered rows or of everything.
-fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::HttpEntry>], history: &crate::http::History) {
+fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::EntryRow>], history: &crate::http::History) {
     let msg_id = egui::Id::new("history_export_msg");
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -2245,16 +2256,15 @@ fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::
             ];
             for (label, fmt, use_all) in options {
                 if ui.selectable_label(false, label).clicked() {
-                    // the whole store is copied only when it is what was asked for
+                    // only the rows are copied (no bodies), and only when everything was asked for
                     let all_rows;
-                    let src: &[std::sync::Arc<crate::http::HttpEntry>] = if use_all {
-                        all_rows = history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let src: &[std::sync::Arc<crate::http::EntryRow>] = if use_all {
+                        all_rows = history.rows().clone();
                         &all_rows
                     } else {
                         filtered
                     };
-                    let rows: Vec<crate::http::HttpEntry> = src.iter().map(|e| (**e).clone()).collect();
-                    if let Some(m) = run_export(fmt, &rows) {
+                    if let Some(m) = run_export(fmt, src, history) {
                         ui.data_mut(|d| d.insert_temp(msg_id, m));
                     }
                     ui.close_menu();
@@ -2280,20 +2290,28 @@ struct TrafficKey {
     filter: crate::history::HistoryFilter,
     scope: crate::scope::TargetScope,
     skip: Vec<String>,
+    /// The message search's results as of this build (their address: a new set each time
+    /// the search finds more).
+    hits: usize,
 }
 
 #[derive(Clone)]
 struct TrafficRows {
     key: TrafficKey,
-    rows: std::sync::Arc<Vec<std::sync::Arc<crate::http::HttpEntry>>>,
+    rows: std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>,
     in_view: usize,
 }
 
-/// The rows the table shows, and how many entries the view holds before filtering: from the
-/// cache when nothing it was built from has changed, else rebuilt and cached.
-fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::HttpEntry>>>, usize) {
+/// The rows the table shows, how many entries the view holds before filtering, and whether a
+/// search of the messages is still reading: from the cache when nothing it was built from has
+/// changed, else rebuilt and cached.
+fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>, usize, bool) {
     let id = egui::Id::new(("traffic_rows", view as u8));
-    let all = app.history.lock().unwrap_or_else(|e| e.into_inner());
+    let repaint = ctx.clone();
+    let message_hits = app.message_search.hits(&app.history_filter, &app.history, move || repaint.request_repaint());
+    let searching = message_hits.as_ref().is_some_and(|h| h.searching);
+    let hits = message_hits.as_ref().map(|h| h.hits.clone());
+    let all = app.history.rows();
     let key = TrafficKey {
         len: all.len(),
         first_id: all.first().map_or(0, |e| e.id),
@@ -2301,27 +2319,31 @@ fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<V
         filter: app.history_filter.clone(),
         scope: app.target_scope.clone(),
         skip: app.skip_extensions.clone(),
+        hits: hits.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
     };
     if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
-        return (c.rows, c.in_view);
+        return (c.rows, c.in_view, searching);
     }
-    let in_view: Vec<&std::sync::Arc<crate::http::HttpEntry>> = all.iter().filter(|e| view != View::ProxyHistory || e.tool == "Proxy").collect();
-    let mut rows: Vec<std::sync::Arc<crate::http::HttpEntry>> =
-        in_view.iter().filter(|e| app.history_filter.matches(e, &app.target_scope, &app.skip_extensions)).map(|e| (*e).clone()).collect();
+    let in_view: Vec<&std::sync::Arc<crate::http::EntryRow>> = all.iter().filter(|e| view != View::ProxyHistory || e.tool == "Proxy").collect();
+    let mut rows: Vec<std::sync::Arc<crate::http::EntryRow>> = in_view
+        .iter()
+        .filter(|e| app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, hits.as_deref()))
+        .map(|e| (*e).clone())
+        .collect();
     let in_view_len = in_view.len();
     drop(all);
     app.history_filter.sort(&mut rows);
     let rows = std::sync::Arc::new(rows);
     ctx.data_mut(|d| d.insert_temp(id, TrafficRows { key, rows: rows.clone(), in_view: in_view_len }));
-    (rows, in_view_len)
+    (rows, in_view_len, searching)
 }
 
 /// Recorded traffic: all tools (Logger) or Proxy only (HTTP history), with filter ribbon,
 /// sortable table, and resizable request/response inspector pane.
 pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
-    let (hist, in_view_len) = traffic_rows(app, ui.ctx(), view);
-    let hist: &[std::sync::Arc<crate::http::HttpEntry>] = &hist;
-    crate::ui_proxy::filter_ribbon(app, ui, p, hist.len(), in_view_len);
+    let (hist, in_view_len, searching) = traffic_rows(app, ui.ctx(), view);
+    let hist: &[std::sync::Arc<crate::http::EntryRow>] = &hist;
+    crate::ui_proxy::filter_ribbon(app, ui, p, hist.len(), in_view_len, searching);
     if view == View::ProxyHistory {
         export_bar(ui, p, hist, &app.history);
     }
@@ -2330,18 +2352,12 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
         View::ProxyHistory => Tab::Proxy,
         View::Logger => Tab::Logger,
     };
-    let mut menu_pick: Option<(std::sync::Arc<crate::http::HttpEntry>, String, crate::ui_proxy::RowAction)> = None;
+    let mut menu_pick: Option<(std::sync::Arc<crate::http::EntryRow>, String, crate::ui_proxy::RowAction)> = None;
     let sel_id = app.history_sel;
     let mut clicked = None;
-    let selected = app.history_sel.and_then(|id| {
-        let all = app.history.lock().unwrap_or_else(|e| e.into_inner());
-        // ids almost always increase along the store, so bisection finds the entry; two
-        // recorders racing can leave a pair out of order, which the plain search still finds
-        match all.binary_search_by_key(&id, |e| e.id) {
-            Ok(i) => Some(all[i].clone()),
-            Err(_) => all.iter().find(|e| e.id == id).cloned(),
-        }
-    });
+    // the open entry's request and response are read from the store (its cache, after the
+    // first frame); no other row's are
+    let selected = app.history_sel.and_then(|id| app.history.load(id));
 
     let avail = ui.available_height();
     if let Some(e) = selected {

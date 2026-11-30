@@ -451,7 +451,7 @@ fn direction_color(p: &Palette, d: crate::websocket::Direction) -> egui::Color32
 }
 
 fn history(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let has = app.history.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|e| e.tool == "Proxy");
+    let has = app.history.rows().iter().any(|e| e.tool == "Proxy");
     if !has {
         let (_, open) = theme::empty_state(ui, p, EmptyIcon::History, "HTTP history is empty",
             "This shows all HTTP traffic between the proxy browser and your target applications, even while intercept is off.", Some("Open browser"));
@@ -654,7 +654,7 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// The filter ribbon: search (with clear and Regex), Scope only, Hide static, Hide failed,
 /// the status-class pills and "Showing X of Y requests". `shown` and `total` are the rows
 /// left after filtering and the rows the view has.
-pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, total: usize) {
+pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, total: usize, searching: bool) {
     let f = &mut app.history_filter;
     egui::Frame::new()
         .fill(p.panel)
@@ -708,6 +708,10 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
                 theme::chrome_divider(ui, p);
                 let col = if shown < total { p.accent } else { p.disabled };
                 ui.label(RichText::new(format!("Showing {shown} of {total} requests")).size(theme::FONT_CAPTION).color(col));
+                if searching {
+                    ui.add(egui::Spinner::new().size(theme::FONT_CAPTION));
+                    ui.label(RichText::new("Searching messages…").size(theme::FONT_CAPTION).color(p.disabled));
+                }
                 if !f.is_default_filter() && theme::plain_button(ui, p, "Reset", true).on_hover_text("Reset filters").clicked() {
                     f.reset_filter();
                 }
@@ -727,7 +731,7 @@ pub enum RowAction { AddToScope, RemoveFromScope, Send(crate::actions::SendTo) }
 /// change the app while it is drawing, so they are returned for `scope_menu_apply` to carry
 /// out; a registered program is started where it is picked, which needs nothing undrawn.
 #[allow(dead_code)]
-pub fn scope_menu_pick(ui: &mut Ui, app: &mut App, e: &crate::http::HttpEntry, prefix: &str) -> Option<RowAction> {
+pub fn scope_menu_pick(ui: &mut Ui, app: &mut App, e: &crate::http::EntryRow, prefix: &str) -> Option<RowAction> {
     scope_menu_pick_for(ui, app, e, prefix, crate::state::Tab::Proxy)
 }
 
@@ -735,7 +739,7 @@ pub fn scope_menu_pick(ui: &mut Ui, app: &mut App, e: &crate::http::HttpEntry, p
 pub fn scope_menu_pick_for(
     ui: &mut Ui,
     app: &mut App,
-    e: &crate::http::HttpEntry,
+    e: &crate::http::EntryRow,
     prefix: &str,
     source_tab: crate::state::Tab,
 ) -> Option<RowAction> {
@@ -760,28 +764,38 @@ pub fn scope_menu_pick_for(
         }
     }
     ui.separator();
-    if ui.button("Copy as cURL").on_hover_text("Copy the request as a curl command").clicked() {
-        ui.ctx().copy_text(crate::actions::entry_as_curl(e));
+    // the row's messages are read from the store only while its menu is open
+    let full = app.history.load(e.id);
+    if ui.add_enabled(full.is_some(), egui::Button::new("Copy as cURL")).on_hover_text("Copy the request as a curl command").clicked() {
+        if let Some(full) = &full {
+            ui.ctx().copy_text(crate::actions::entry_as_curl(full));
+        }
         ui.close_menu();
     }
     // the same programs the editors and viewers offer, so a row's menu is not the poorer for
     // being a row's menu
-    crate::ui_tools::append_external_tools_menu(
-        ui,
-        app,
-        &crate::actions::entry_url(e),
-        &crate::actions::raw_request(e),
-        &e.response.text(),
-    );
+    if let Some(full) = &full {
+        crate::ui_tools::append_external_tools_menu(
+            ui,
+            app,
+            &crate::actions::entry_url(e),
+            &crate::actions::raw_request(full),
+            &full.response.text(),
+        );
+    }
     if pick.is_some() { ui.close_menu(); }
     pick
 }
 
-pub fn scope_menu_apply(app: &mut App, e: &crate::http::HttpEntry, prefix: &str, action: RowAction) {
+pub fn scope_menu_apply(app: &mut App, e: &crate::http::EntryRow, prefix: &str, action: RowAction) {
     match action {
         RowAction::AddToScope => app.target_scope.add(prefix),
         RowAction::RemoveFromScope => app.target_scope.remove(prefix, &crate::actions::entry_url(e)),
-        RowAction::Send(to) => crate::actions::send_to(app, e, to),
+        RowAction::Send(to) => {
+            if let Some(full) = app.history.load(e.id) {
+                crate::actions::send_to(app, &full, to);
+            }
+        }
     }
 }
 
@@ -797,12 +811,15 @@ mod filter_tests {
         assert!(launch_warning(true, false).unwrap().contains("without a root CA"));
     }
     use crate::history::{status_class, HistoryFilter};
-    use crate::http::HttpEntry;
+    use crate::http::{EntryRow, HttpEntry};
 
     fn entry(url: &str, status: &str) -> HttpEntry {
         let (host, path) = crate::http::split_url(url);
-        HttpEntry { id: 0, tool: "Proxy".into(), method: "GET".into(), host, path, status: status.into(), length: 0,
-            mime: "text/html".into(), request: Default::default(), response: Default::default(), url: url.into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new() }
+        HttpEntry {
+            row: EntryRow { id: 0, tool: "Proxy".into(), method: "GET".into(), host, path, status: status.into(), length: 0,
+                mime: "text/html".into(), url: url.into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            }, request: Default::default(), response: Default::default(),
+        }
     }
 
     #[test]
@@ -826,11 +843,11 @@ mod filter_tests {
         let tunnel = entry("https://a.test/", "200 (Tunnel)");
         let failed = entry("https://c.test/", crate::http::CONNECTION_FAILED);
         let hide_failed = HistoryFilter { hide_no_response: true, ..Default::default() };
-        assert!(hide_failed.matches(&tunnel, &scope, &skip));
-        assert!(!hide_failed.matches(&failed, &scope, &skip));
+        assert!(hide_failed.matches(&tunnel, &scope, &skip, None));
+        assert!(!hide_failed.matches(&failed, &scope, &skip, None));
         let no_2xx = HistoryFilter { show_2xx: false, ..Default::default() };
-        assert!(!no_2xx.matches(&tunnel, &scope, &skip));
-        assert!(no_2xx.matches(&failed, &scope, &skip), "rows without a status aren't affected by the status pills");
+        assert!(!no_2xx.matches(&tunnel, &scope, &skip, None));
+        assert!(no_2xx.matches(&failed, &scope, &skip, None), "rows without a status aren't affected by the status pills");
     }
 }
 
@@ -985,7 +1002,7 @@ mod tests {
         let entry = crate::test_utils::HttpFixture::get("shop.test", "/orders")
             .with_response("200 OK", "{\"orders\":[]}")
             .into_history_entry(1, "Proxy");
-        app.history.lock().unwrap().push(std::sync::Arc::new(entry));
+        app.history.push(entry);
         (ctx, app)
     }
 
@@ -1079,12 +1096,14 @@ mod tests {
     fn ws_app() -> (egui::Context, App) {
         let (ctx, mut app) = intercept_app();
         app.proxy_sub = 2; // WebSockets
-        app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
-            id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/socket".into(),
-            status: "101 Switching Protocols".into(), length: 0, mime: String::new(),
+        app.history.push(crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/socket".into(),
+                status: "101 Switching Protocols".into(), length: 0, mime: String::new(),
+                url: "http://shop.test/socket".into(), truncated: false, time: 1000, elapsed_ms: 1, graphql: String::new(),
+            },
             request: "GET /socket HTTP/1.1\nHost: shop.test\n\n".into(), response: Default::default(),
-            url: "http://shop.test/socket".into(), truncated: false, time: 1000, elapsed_ms: 1, graphql: String::new(),
-        }));
+        });
         for (id, direction, payload) in [
             (1usize, crate::websocket::Direction::ClientToServer, "{\"type\":\"subscribe\"}"),
             (2, crate::websocket::Direction::ServerToClient, "{\"type\":\"data\"}"),
@@ -1198,12 +1217,14 @@ mod tests {
         let (ctx, mut app) = intercept_app();
         app.proxy_sub = 1; // HTTP history
         for (id, op) in [(1, "query Me"), (2, "mutation SignIn")] {
-            app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
-                id, tool: "Proxy".into(), method: "POST".into(), url: "http://shop.test/graphql".into(),
-                host: "shop.test".into(), path: "/graphql".into(), status: "200 OK".into(), length: 0,
-                mime: "application/json".into(), request: Default::default(), response: Default::default(),
-                truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: op.into(),
-            }));
+            app.history.push(crate::http::HttpEntry {
+                row: crate::http::EntryRow {
+                    id, tool: "Proxy".into(), method: "POST".into(), url: "http://shop.test/graphql".into(),
+                    host: "shop.test".into(), path: "/graphql".into(), status: "200 OK".into(), length: 0,
+                    mime: "application/json".into(),
+                    truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: op.into(),
+                }, request: Default::default(), response: Default::default(),
+            });
         }
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
@@ -1221,10 +1242,12 @@ mod tests {
         app.proxy_sub = 1; // HTTP history
         for (id, path, status, length) in [(1, "/a", "404 Not Found", 30), (2, "/logo.png", "200 OK", 500), (3, "/b", "200 OK", 10)] {
             let (host, path) = ("shop.test".to_string(), path.to_string());
-            app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
-                id, tool: "Proxy".into(), method: "GET".into(), url: format!("http://{host}{path}"), host, path, status: status.into(), length,
-                mime: "HTML".into(), request: Default::default(), response: Default::default(), truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: String::new(),
-            }));
+            app.history.push(crate::http::HttpEntry {
+                row: crate::http::EntryRow {
+                    id, tool: "Proxy".into(), method: "GET".into(), url: format!("http://{host}{path}"), host, path, status: status.into(), length,
+                    mime: "HTML".into(), truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: String::new(),
+                }, request: Default::default(), response: Default::default(),
+            });
         }
         frame(&ctx, &mut app, vec![]);
         assert!(try_find(&frame(&ctx, &mut app, vec![]), "Showing 3 of 3 requests").is_some());
@@ -1233,7 +1256,7 @@ mod tests {
         assert_eq!((app.history_filter.sort_column, app.history_filter.sort_ascending), (Some(crate::history::HistorySortColumn::Length), true));
         click(&ctx, &mut app, "Length");
         assert!(!app.history_filter.sort_ascending);
-        let ids: Vec<usize> = app.history.lock().unwrap().iter().map(|e| e.id).collect();
+        let ids: Vec<usize> = app.history.entries().iter().map(|e| e.id).collect();
         assert_eq!(ids, [1, 2, 3], "sorting the table never reorders the recorded history");
         // pills: hide 4xx, hide static assets
         click(&ctx, &mut app, "4xx");

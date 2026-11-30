@@ -23,6 +23,7 @@ mod hotkeys;
 mod menus;
 mod windows;
 mod proxy;
+mod store;
 mod browser;
 mod ca;
 mod checks;

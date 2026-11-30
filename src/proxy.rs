@@ -7,7 +7,7 @@
 //!   steps as plain HTTP (rules, Intercept, history). Otherwise the tunnel is passed through
 //!   unchanged and recorded as one CONNECT entry.
 
-use crate::http::{HttpEntry, History};
+use crate::http::{EntryRow, HttpEntry, History};
 use crate::rewrite::{self, Rule};
 use crate::rules;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -909,22 +909,24 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
             log_error(&sh.events, format!("Tunnel to {target} failed: {e}"));
             // recorded without a status: the target never answered (the 502 is ours)
             sh.recorder().record(|id| HttpEntry {
-                id,
-                tool: "Proxy".into(),
-                method: "CONNECT".into(),
-                host: host.clone(),
-                path: String::new(),
-                status: crate::http::CONNECTION_FAILED.into(),
-                length: 0,
-                mime: String::new(),
+                row: EntryRow {
+                    id,
+                    tool: "Proxy".into(),
+                    method: "CONNECT".into(),
+                    host: host.clone(),
+                    path: String::new(),
+                    status: crate::http::CONNECTION_FAILED.into(),
+                    length: 0,
+                    mime: String::new(),
+                    url: url.clone(),
+                    truncated: false,
+                    time: crate::http::now_ms(),
+                    // the connection failed: there was nothing to time
+                    elapsed_ms: 0,
+                    graphql: String::new(),
+                },
                 request: format!("CONNECT {target} HTTP/1.1\nHost: {target}").into(),
                 response: format!("Could not connect to {target}: {e}\n\n(The browser was sent 502 Bad Gateway.)").into(),
-                url: url.clone(),
-                truncated: false,
-                time: crate::http::now_ms(),
-                // the connection failed: there was nothing to time
-                elapsed_ms: 0,
-                graphql: String::new(),
             });
             return;
         }
@@ -933,23 +935,25 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
         return;
     }
     sh.recorder().record(|id| HttpEntry {
-        id,
-        tool: "Proxy".into(),
-        method: "CONNECT".into(),
-        host: host.clone(),
-        path: String::new(),
-        // the CONNECT handshake's answer; the HTTPS inside stays encrypted
-        status: "200 (Tunnel)".into(),
-        length: 0,
-        mime: String::new(),
+        row: EntryRow {
+            id,
+            tool: "Proxy".into(),
+            method: "CONNECT".into(),
+            host: host.clone(),
+            path: String::new(),
+            // the CONNECT handshake's answer; the HTTPS inside stays encrypted
+            status: "200 (Tunnel)".into(),
+            length: 0,
+            mime: String::new(),
+            url,
+            truncated: false,
+            time: crate::http::now_ms(),
+            // the tunnel stays open after this: what it carries is not one exchange to time
+            elapsed_ms: 0,
+            graphql: String::new(),
+        },
         request: format!("CONNECT {target} HTTP/1.1\nHost: {target}").into(),
         response: "HTTP/1.1 200 Connection established\n\nThe HTTPS traffic inside this tunnel is passed through unchanged.".into(),
-        url,
-        truncated: false,
-        time: crate::http::now_ms(),
-        // the tunnel stays open after this: what it carries is not one exchange to time
-        elapsed_ms: 0,
-        graphql: String::new(),
     });
     let early = reader.buffer().to_vec();
     let mut client_r = reader.into_inner();
@@ -1263,21 +1267,23 @@ fn record_handshake(sh: &Shared, head: &str, answer_head: &str, path: &str, at: 
     };
     sh.recorder()
         .record(|id| HttpEntry {
-            id,
-            tool: "Proxy".into(),
-            method: "GET".into(),
-            host: at.host.clone(),
-            path: path.to_string(),
-            status: status.to_string(),
-            length,
-            mime: String::new(),
+            row: EntryRow {
+                id,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                host: at.host.clone(),
+                path: path.to_string(),
+                status: status.to_string(),
+                length,
+                mime: String::new(),
+                url: url.to_string(),
+                truncated: false,
+                time: started,
+                elapsed_ms: crate::http::now_ms().saturating_sub(started),
+                graphql: String::new(),
+            },
             request: request.into(),
             response: response.into(),
-            url: url.to_string(),
-            truncated: false,
-            time: started,
-            elapsed_ms: crate::http::now_ms().saturating_sub(started),
-            graphql: String::new(),
         })
         .unwrap_or(0)
 }
@@ -1837,23 +1843,25 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
         },
     };
     sh.recorder().record(|id| HttpEntry {
-        id,
-        tool: "Proxy".into(),
-        method,
-        host: host.clone(),
-        path: path.clone(),
-        status,
-        length,
-        mime,
+        row: EntryRow {
+            id,
+            tool: "Proxy".into(),
+            method,
+            host: host.clone(),
+            path: path.clone(),
+            status,
+            length,
+            mime,
+            url,
+            truncated,
+            time: crate::http::now_ms(),
+            elapsed_ms,
+            graphql,
+        },
         request: recorded_request,
         // head and body separated by a blank line, as every other tool records them: the
         // Pretty view, the Inspector and the Sequencer all find a response's body by it
         response: [format!("{shown_head}\n\n").into_bytes(), shown_body].concat().into(),
-        url,
-        truncated,
-        time: crate::http::now_ms(),
-        elapsed_ms,
-        graphql,
     });
     // a streamed response ended the connection (it had no length to frame it by)
     written && !truncated
@@ -1866,7 +1874,7 @@ mod tests {
 
     fn shared() -> Shared {
         Shared {
-            history: Arc::new(Mutex::new(Vec::new())),
+            history: crate::store::Store::temporary(),
             next_id: Arc::new(Mutex::new(0)),
             capture_paused: Arc::new(AtomicBool::new(false)),
             entry_limit: Arc::new(std::sync::atomic::AtomicUsize::new(crate::rules::MAX_RECORDED_REQUESTS)),
@@ -2090,7 +2098,7 @@ mod tests {
         let resp = through_proxy(pp, &format!("http://127.0.0.1:{up}/hello?x=1"));
         assert!(resp.contains("got GET /hello?x=1 HTTP/1.1"), "{resp}");
         assert!(!resp.contains("Set-Cookie"), "response rule should remove the cookie header");
-        let h = sh.history.lock().unwrap();
+        let h = sh.history.entries();
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].status, "200 OK");
         assert_eq!(h[0].path, "/hello?x=1");
@@ -2111,13 +2119,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let resp = through_proxy(pp, &format!("http://127.0.0.1:{up}/while-paused"));
         assert!(resp.contains("got GET /while-paused HTTP/1.1"), "the browser still got its response: {resp}");
-        assert!(sh.history.lock().unwrap().is_empty(), "and nothing was recorded");
+        assert!(sh.history.entries().is_empty(), "and nothing was recorded");
         assert_eq!(*sh.next_id.lock().unwrap(), 0, "nor was an entry id spent");
 
         sh.capture_paused.store(false, Ordering::SeqCst);
         let resp = through_proxy(pp, &format!("http://127.0.0.1:{up}/after-resuming"));
         assert!(resp.contains("got GET /after-resuming HTTP/1.1"), "{resp}");
-        let h = sh.history.lock().unwrap();
+        let h = sh.history.entries();
         assert_eq!(h.len(), 1, "recording picked up again");
         assert_eq!(h[0].path, "/after-resuming");
         drop(h);
@@ -2184,7 +2192,7 @@ mod tests {
         h.reply.send(Decision::Forward(edit(h.raw))).unwrap();
         let _ = t.join().unwrap();
         sh.stop.store(true, Ordering::SeqCst);
-        let entry = sh.history.lock().unwrap().first().map(|e| (**e).clone());
+        let entry = sh.history.entries().into_iter().next();
         entry.expect("the forwarded request was recorded")
     }
 
@@ -2252,7 +2260,7 @@ mod tests {
         start(sh.clone(), format!("127.0.0.1:{pp}")).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         let _ = through_proxy(pp, &format!("http://127.0.0.1:{up}/v1/orders"));
-        let entry = sh.history.lock().unwrap().first().cloned().expect("the exchange was recorded");
+        let entry = sh.history.entries().first().cloned().expect("the exchange was recorded");
         sh.stop.store(true, Ordering::SeqCst);
 
         let response = entry.response.text();
@@ -2299,7 +2307,7 @@ mod tests {
         start(sh.clone(), format!("127.0.0.1:{pp}")).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         let _ = through_proxy(pp, &format!("http://127.0.0.1:{up}/api/v1/users?page=2"));
-        let entry = sh.history.lock().unwrap().first().cloned().expect("the exchange was recorded");
+        let entry = sh.history.entries().first().cloned().expect("the exchange was recorded");
         sh.stop.store(true, Ordering::SeqCst);
 
         let sent = seen.lock().unwrap().clone();
@@ -2355,7 +2363,7 @@ mod tests {
         assert!(h.raw.starts_with("GET /in/page HTTP/1.1"));
         h.reply.send(Decision::Forward(h.raw.clone())).unwrap();
         assert!(inside.join().unwrap().contains("got GET /in/page HTTP/1.1"));
-        let paths: Vec<String> = sh.history.lock().unwrap().iter().map(|e| e.path.clone()).collect();
+        let paths: Vec<String> = sh.history.entries().iter().map(|e| e.path.clone()).collect();
         assert_eq!(paths, ["/out", "/in/page"]);
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -2483,11 +2491,11 @@ mod tests {
         let reply = raw_through(pp, &format!("CONNECT 127.0.0.1:{tport} HTTP/1.1\r\nHost: 127.0.0.1:{tport}\r\n\r\n"));
         assert!(reply.starts_with("HTTP/1.1 200 Connection established"), "{reply}");
         let mut waited = 0;
-        while sh.history.lock().unwrap().is_empty() && waited < 100 {
+        while sh.history.entries().is_empty() && waited < 100 {
             std::thread::sleep(Duration::from_millis(20));
             waited += 1;
         }
-        let h = sh.history.lock().unwrap();
+        let h = sh.history.entries();
         assert_eq!(h[0].method, "CONNECT");
         assert_eq!(h[0].status, "200 (Tunnel)");
         assert_eq!(h[0].status_code(), Some(200));
@@ -2510,11 +2518,11 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
         // ...but history records that the target never answered
         let mut waited = 0;
-        while sh.history.lock().unwrap().len() < 2 && waited < 100 {
+        while sh.history.entries().len() < 2 && waited < 100 {
             std::thread::sleep(Duration::from_millis(20));
             waited += 1;
         }
-        let h = sh.history.lock().unwrap();
+        let h = sh.history.entries();
         assert_eq!(h.len(), 2);
         for e in h.iter() {
             assert_eq!(e.status, crate::http::CONNECTION_FAILED, "{} {}", e.method, e.url);
@@ -2706,7 +2714,7 @@ mod tests {
         let payloads: Vec<String> = sh.ws_messages.lock().unwrap().iter().map(|m| m.payload.clone()).collect();
         assert!(payloads.contains(&"over tls".to_string()), "{payloads:?}");
         assert!(payloads.contains(&"browser inside tls".to_string()), "{payloads:?}");
-        let hist = sh.history.lock().unwrap().clone();
+        let hist = sh.history.entries().clone();
         assert!(hist.iter().any(|e| e.status.starts_with("101") && e.url.starts_with("https://")), "recorded as an https handshake");
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -2732,8 +2740,8 @@ mod tests {
         assert_eq!(b1, "got GET /one?x=1 HTTP/1.1 body=");
         let (_, b2) = https_round_trip(&mut io, &format!("POST /two HTTP/1.1\r\nHost: 127.0.0.1:{up}\r\nContent-Length: 5\r\n\r\nhello"));
         assert_eq!(b2, "got POST /two HTTP/1.1 body=hello");
-        wait_for(|| sh.history.lock().unwrap().len() == 2);
-        let h = sh.history.lock().unwrap();
+        wait_for(|| sh.history.entries().len() == 2);
+        let h = sh.history.entries();
         assert_eq!(h[0].url, format!("https://127.0.0.1:{up}/one?x=1"));
         assert_eq!((h[0].method.as_str(), h[0].status.as_str(), h[0].mime.as_str()), ("GET", "200 OK", "text/plain"));
         assert_eq!(h[1].url, format!("https://127.0.0.1:{up}/two"));
@@ -2758,8 +2766,8 @@ mod tests {
             assert!(!head.to_ascii_lowercase().contains("transfer-encoding"), "{head}");
             assert_eq!(body, format!("got GET {path} HTTP/1.1 body="));
         }
-        wait_for(|| sh.history.lock().unwrap().len() == 2);
-        let h = sh.history.lock().unwrap();
+        wait_for(|| sh.history.entries().len() == 2);
+        let h = sh.history.entries();
         assert!(h[0].response.text().ends_with("got GET /a HTTP/1.1 body="), "history keeps the plain body: {:?}", h[0].response);
         assert_eq!(h[0].length, "got GET /a HTTP/1.1 body=".len());
         drop(h);
@@ -2784,8 +2792,8 @@ mod tests {
         let resp = through_proxy(pp, &format!("http://127.0.0.1:{up}/w"));
         assert!(resp.contains("Content-Length: 9\r\n") && resp.ends_with("\r\n\r\nWikipedia"), "{resp}");
         assert!(!resp.to_ascii_lowercase().contains("transfer-encoding"));
-        wait_for(|| !sh.history.lock().unwrap().is_empty());
-        let h = sh.history.lock().unwrap();
+        wait_for(|| !sh.history.entries().is_empty());
+        let h = sh.history.entries();
         assert_eq!(h[0].length, 9);
         assert!(h[0].response.text().ends_with("\nWikipedia"));
         drop(h);
@@ -2843,8 +2851,8 @@ mod tests {
         let head = String::from_utf8_lossy(&got[..split]).to_ascii_lowercase();
         assert!(head.contains(&format!("content-length: {size}")) && head.contains("connection: close"), "{head}");
         assert!(got[split..] == pattern(size)[..], "every byte arrives, in order");
-        wait_for(|| !sh.history.lock().unwrap().is_empty());
-        let h = sh.history.lock().unwrap();
+        wait_for(|| !sh.history.entries().is_empty());
+        let h = sh.history.entries();
         assert!(h[0].truncated);
         assert_eq!(h[0].length, size);
         let limit = sh.body_limit.load(Ordering::Relaxed);
@@ -2885,8 +2893,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&got[..split]).to_ascii_lowercase().contains("connection: close"));
         assert_eq!(got.len() - split, size);
         assert!(got[split..] == pattern(size)[..]);
-        wait_for(|| !sh.history.lock().unwrap().is_empty());
-        assert!(sh.history.lock().unwrap()[0].truncated);
+        wait_for(|| !sh.history.entries().is_empty());
+        assert!(sh.history.entries()[0].truncated);
         sh.stop.store(true, Ordering::SeqCst);
     }
 
@@ -2898,7 +2906,7 @@ mod tests {
         // the client trusts a different root: it rejects the proxy's certificate
         assert!(https_client(pp, "127.0.0.1:9", "127.0.0.1", &other).is_err());
         wait_for(|| sh.events.lock().unwrap().iter().any(|e| e.level == Level::Error && e.message.contains("TLS handshake with the client failed")));
-        assert!(sh.history.lock().unwrap().is_empty());
+        assert!(sh.history.entries().is_empty());
         sh.stop.store(true, Ordering::SeqCst);
     }
 
@@ -2914,8 +2922,8 @@ mod tests {
         let (head, body) = https_round_trip(&mut io, "GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 502 Bad Gateway"), "{head}");
         assert!(body.contains("TLS connection to 127.0.0.1"), "{body}");
-        wait_for(|| sh.history.lock().unwrap().len() == 1);
-        assert_eq!(sh.history.lock().unwrap()[0].status, crate::http::CONNECTION_FAILED);
+        wait_for(|| sh.history.entries().len() == 1);
+        assert_eq!(sh.history.entries()[0].status, crate::http::CONNECTION_FAILED);
         assert!(sh.events.lock().unwrap().iter().any(|e| e.level == Level::Error && e.message.contains("TLS connection to")));
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -2928,8 +2936,8 @@ mod tests {
         sh.decrypt_https.store(false, Ordering::SeqCst);
         let reply = raw_through(pp, &format!("CONNECT 127.0.0.1:{tport} HTTP/1.1\r\nHost: 127.0.0.1:{tport}\r\n\r\n"));
         assert!(reply.starts_with("HTTP/1.1 200 Connection established"));
-        wait_for(|| !sh.history.lock().unwrap().is_empty());
-        assert_eq!(sh.history.lock().unwrap()[0].status, "200 (Tunnel)");
+        wait_for(|| !sh.history.entries().is_empty());
+        assert_eq!(sh.history.entries()[0].status, "200 (Tunnel)");
         drop(target);
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -3089,8 +3097,8 @@ mod tests {
         let mut echoed = [0u8; 16];
         c.read_exact(&mut echoed).unwrap();
         assert_eq!(&echoed, b"not a TLS record");
-        wait_for(|| !sh.history.lock().unwrap().is_empty());
-        assert_eq!(sh.history.lock().unwrap()[0].status, "200 (Tunnel)");
+        wait_for(|| !sh.history.entries().is_empty());
+        assert_eq!(sh.history.entries()[0].status, "200 (Tunnel)");
         assert!(sh.events.lock().unwrap().iter().any(|e| e.level == Level::Info && e.message == "TLS passthrough enabled for 127.0.0.1; tunneling opaque TCP"));
         assert!(sh.tls.lock().unwrap().as_ref().unwrap().len() == 0, "no certificate was issued");
         sh.stop.store(true, Ordering::SeqCst);
@@ -3277,7 +3285,7 @@ mod tests {
         );
 
         // and the handshake itself is in history, so the connection can be found
-        let hist = sh.history.lock().unwrap().clone();
+        let hist = sh.history.entries().clone();
         assert_eq!(hist.len(), 1, "one entry for the handshake");
         assert!(hist[0].status.starts_with("101"), "{:?}", hist[0].status);
         assert_eq!(kept[0].entry_id, hist[0].id, "the messages point back at it");
@@ -3371,8 +3379,8 @@ mod tests {
         let _ = c.read_to_end(&mut body);
         assert_eq!(String::from_utf8_lossy(&body), "no", "the refusal's body reached the browser");
 
-        wait_for(|| !sh.history.lock().unwrap().is_empty());
-        let hist = sh.history.lock().unwrap().clone();
+        wait_for(|| !sh.history.entries().is_empty());
+        let hist = sh.history.entries().clone();
         assert_eq!(hist[0].status, "400 Bad Request");
         assert!(hist[0].response.text().ends_with("no"), "and was recorded with it: {:?}", hist[0].response);
         assert_eq!(hist[0].length, 2, "with the length of what came back");
@@ -3725,7 +3733,7 @@ mod tests {
         let text = String::from_utf8_lossy(&sent);
         assert!(text.contains(&format!("Content-Length: {}\r\n", body.len())), "{text}");
         // history keeps the body that went out, not the note Intercept shows in its place
-        let recorded = sh.history.lock().unwrap()[0].request.clone();
+        let recorded = sh.history.entries()[0].request.clone();
         assert!(recorded.bytes().ends_with(&body), "history keeps the bytes: {recorded:?}");
         assert!(recorded.bytes().starts_with(b"POST /up HTTP/1.1\n"), "{recorded:?}");
         assert!(!recorded.text().contains("[binary body"), "{recorded:?}");
@@ -3742,7 +3750,7 @@ mod tests {
         let pp = running_proxy(&sh);
         let got = bytes_through(pp, format!("GET http://127.0.0.1:{up}/logo.png HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes());
         assert!(got.ends_with(&body), "the client gets the image unchanged");
-        let recorded = sh.history.lock().unwrap()[0].response.clone();
+        let recorded = sh.history.entries()[0].response.clone();
         assert!(recorded.bytes().ends_with(&[b"\n\n".as_slice(), &body].concat()), "history keeps the image's bytes: {recorded:?}");
         assert!(std::str::from_utf8(recorded.bytes()).is_err());
         sh.stop.store(true, Ordering::SeqCst);
@@ -3996,7 +4004,7 @@ mod tests {
             assert!(resp.contains("Connection: close\r\n"));
         }
         assert!(got.recv_timeout(Duration::from_millis(300)).is_err(), "nothing reaches the server");
-        assert!(sh.history.lock().unwrap().is_empty());
+        assert!(sh.history.entries().is_empty());
         sh.stop.store(true, Ordering::SeqCst);
     }
 

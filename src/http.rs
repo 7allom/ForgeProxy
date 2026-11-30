@@ -92,8 +92,11 @@ impl<'de> serde::Deserialize<'de> for Message {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct HttpEntry {
+/// What the traffic tables, the site map and the filters read of a recorded exchange: every
+/// column, and none of the bodies. The store keeps these in memory and leaves the request and
+/// response on disk until something opens them (see [`crate::store::Store::load`]).
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EntryRow {
     pub id: usize,
     pub tool: String,
     pub method: String,
@@ -102,10 +105,6 @@ pub struct HttpEntry {
     pub status: String,
     pub length: usize,
     pub mime: String,
-    /// The request as it was sent, byte for byte.
-    pub request: Message,
-    /// The response as it was recorded (de-chunked and decompressed), byte for byte.
-    pub response: Message,
     /// Full address of the request (scheme, host, path).
     #[serde(default)]
     pub url: String,
@@ -129,6 +128,33 @@ pub struct HttpEntry {
     pub graphql: String,
 }
 
+/// A recorded exchange whole: its row, and the request and response themselves. It reads as
+/// its row (`entry.host`, `entry.status_code()`), so whatever takes an [`EntryRow`] takes one
+/// of these too.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct HttpEntry {
+    /// Saved flattened, so a project file holds the same fields side by side it always has.
+    #[serde(flatten)]
+    pub row: EntryRow,
+    /// The request as it was sent, byte for byte.
+    pub request: Message,
+    /// The response as it was recorded (de-chunked and decompressed), byte for byte.
+    pub response: Message,
+}
+
+impl std::ops::Deref for HttpEntry {
+    type Target = EntryRow;
+    fn deref(&self) -> &EntryRow {
+        &self.row
+    }
+}
+
+impl std::ops::DerefMut for HttpEntry {
+    fn deref_mut(&mut self) -> &mut EntryRow {
+        &mut self.row
+    }
+}
+
 /// Now, as Unix time in milliseconds (an `HttpEntry::time`).
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -141,7 +167,7 @@ pub const USER_AGENT: &str = concat!("ForgeProxy/", env!("CARGO_PKG_VERSION"));
 /// Recorded status of a request whose connection failed (no HTTP response at all).
 pub const CONNECTION_FAILED: &str = "— (connection failed)";
 
-impl HttpEntry {
+impl EntryRow {
     /// The HTTP status code, or None when no response came back (connection or transport
     /// failure, or still pending). HTTPS tunnels count as 200: the proxy answered the
     /// CONNECT with "200 Connection established".
@@ -262,9 +288,8 @@ pub fn sync_content_length(raw: String) -> String {
     format!("{}{sep}{body}", updated_head.join(line_sep))
 }
 
-/// Recorded traffic. Entries are shared (`Arc`): the UI takes a snapshot each frame by
-/// copying pointers, never request or response bodies.
-pub type History = Arc<Mutex<Vec<Arc<HttpEntry>>>>;
+/// Recorded traffic: rows in memory, requests and responses on disk (see [`crate::store`]).
+pub type History = crate::store::Store;
 
 /// The traffic store every tool records into -- Proxy, Repeater, Intruder, Scanner and
 /// Sequencer -- with the ids it hands out and the switch that pauses recording. Workers are
@@ -290,7 +315,7 @@ impl Recorder {
     #[cfg(test)]
     pub fn new(limit: usize) -> Self {
         Self {
-            history: Arc::new(Mutex::new(Vec::new())),
+            history: crate::store::Store::temporary(),
             next_id: Arc::new(Mutex::new(0)),
             paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             limit: Arc::new(std::sync::atomic::AtomicUsize::new(limit)),
@@ -326,22 +351,15 @@ impl Recorder {
         };
         // built before the store is locked: formatting a large response must not hold up the
         // window's snapshot of the history, nor every other tool recording at the same time
-        let built = Arc::new(entry(id));
+        let built = entry(id);
         let limit = self.limit.load(std::sync::atomic::Ordering::Relaxed).max(1);
-        let mut kept = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() >= limit {
-            if self.pause_when_full.load(std::sync::atomic::Ordering::Relaxed) {
-                // the store is full and the oldest entries are the ones worth keeping: stop
-                // recording instead, and say so by setting the capture switch the Logger shows
-                self.paused.store(true, std::sync::atomic::Ordering::Relaxed);
-                return None;
-            }
-            // a ring buffer by index: the oldest entries go first, and only once the store is
-            // full, so an ordinary session never copies the whole of it
-            let over = kept.len() + 1 - limit;
-            kept.drain(..over);
+        let keep_oldest = self.pause_when_full.load(std::sync::atomic::Ordering::Relaxed);
+        if !self.history.push_bounded(built, limit, !keep_oldest) {
+            // the store is full and the oldest entries are the ones worth keeping: stop
+            // recording instead, and say so by setting the capture switch the Logger shows
+            self.paused.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
         }
-        kept.push(built);
         Some(id)
     }
 }
@@ -1544,9 +1562,11 @@ mod client_tests {
     /// One recorded exchange, distinguishable by its path.
     fn entry_with(id: usize, path: &str) -> HttpEntry {
         HttpEntry {
-            id, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: path.into(),
-            status: "200 OK".into(), length: 0, mime: String::new(), request: Default::default(), response: Default::default(),
-            url: format!("http://shop.test{path}"), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            row: EntryRow {
+                id, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: path.into(),
+                status: "200 OK".into(), length: 0, mime: String::new(),
+                url: format!("http://shop.test{path}"), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            }, request: Default::default(), response: Default::default(),
         }
     }
 
@@ -1557,7 +1577,7 @@ mod client_tests {
         for i in 1..=5 {
             assert!(rec.record(|id| entry_with(id, &format!("/p{i}"))).is_some(), "entry {i} was recorded");
         }
-        let kept = rec.history.lock().unwrap();
+        let kept = rec.history.entries();
         assert_eq!(kept.len(), 3, "only the limit is held");
         let paths: Vec<String> = kept.iter().map(|e| e.path.clone()).collect();
         assert_eq!(paths, ["/p3", "/p4", "/p5"], "and it is the newest that are held");
@@ -1574,7 +1594,7 @@ mod client_tests {
         }
         assert!(rec.record(|id| entry_with(id, "/over")).is_none(), "the one past the limit is not recorded");
         assert!(rec.paused(), "and the capture switch is set, which is what the Logger shows");
-        let kept = rec.history.lock().unwrap();
+        let kept = rec.history.entries();
         assert_eq!(kept.len(), 3);
         let paths: Vec<String> = kept.iter().map(|e| e.path.clone()).collect();
         assert_eq!(paths, ["/p1", "/p2", "/p3"], "the oldest are the ones kept");
@@ -1587,12 +1607,12 @@ mod client_tests {
         for i in 1..=4 {
             let _ = rec.record(|id| entry_with(id, &format!("/p{i}")));
         }
-        assert_eq!(rec.history.lock().unwrap().len(), 2);
+        assert_eq!(rec.history.entries().len(), 2);
         rec.limit.store(5, std::sync::atomic::Ordering::Relaxed);
         for i in 5..=7 {
             let _ = rec.record(|id| entry_with(id, &format!("/p{i}")));
         }
-        assert_eq!(rec.history.lock().unwrap().len(), 5, "the new limit took effect on the same recorder");
+        assert_eq!(rec.history.entries().len(), 5, "the new limit took effect on the same recorder");
     }
 
     /// A raw server that answers with exactly the bytes it is given, so a test can say what

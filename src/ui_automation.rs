@@ -1070,8 +1070,8 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// The last few recorded exchanges, newest first, as (history id, label).
 fn recent_targets(app: &App) -> Vec<(usize, String)> {
-    let history = app.history.lock().unwrap_or_else(|e| e.into_inner());
-    history
+    app.history
+        .rows()
         .iter()
         .rev()
         .take(QUICK_PICK_ROWS)
@@ -1080,8 +1080,7 @@ fn recent_targets(app: &App) -> Vec<(usize, String)> {
 }
 
 fn target_url_of(app: &App, id: usize) -> Option<String> {
-    let history = app.history.lock().unwrap_or_else(|e| e.into_inner());
-    history.iter().find(|e| e.id == id).map(|e| crate::actions::entry_url(e))
+    app.history.row(id).map(|e| crate::actions::entry_url(&e))
 }
 
 // ---------------------------------------------------------------- console

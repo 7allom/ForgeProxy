@@ -2,8 +2,9 @@
 //! Both work on the rows about to be drawn; the recorded history itself is never changed
 //! or reordered.
 
-use crate::http::HttpEntry;
-use std::sync::Arc;
+use crate::http::EntryRow;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 /// Columns the history table can be sorted by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,12 +65,12 @@ impl Default for HistoryFilter {
 
 /// The response's status class (2 for "200 OK" and for HTTPS tunnels), or None when no
 /// response came back: a connection or transport failure, or still pending.
-pub fn status_class(e: &HttpEntry) -> Option<u8> {
+pub fn status_class(e: &EntryRow) -> Option<u8> {
     e.status_code().map(|c| (c / 100) as u8)
 }
 
 /// A request for a static file: its path's extension is in `skip_extensions`.
-pub fn is_static_asset(e: &HttpEntry, skip_extensions: &[String]) -> bool {
+pub fn is_static_asset(e: &EntryRow, skip_extensions: &[String]) -> bool {
     !crate::rules::would_intercept(&e.path, skip_extensions)
 }
 
@@ -95,8 +96,9 @@ impl HistoryFilter {
         self.is_regex && !self.search_term.trim().is_empty() && self.search_regex().is_none()
     }
 
-    /// Does the row pass every filter?
-    pub fn matches(&self, e: &HttpEntry, scope: &crate::scope::TargetScope, skip_extensions: &[String]) -> bool {
+    /// Does the row pass every filter? `message_hits` holds the ids whose request or response
+    /// holds the search (see [`MessageSearch`]); a row's own columns are searched here.
+    pub fn matches(&self, e: &EntryRow, scope: &crate::scope::TargetScope, skip_extensions: &[String], message_hits: Option<&HashSet<usize>>) -> bool {
         if self.only_in_scope && !scope.is_in_scope(&crate::actions::entry_url(e)) {
             return false;
         }
@@ -111,34 +113,48 @@ impl HistoryFilter {
             Some(5) if !self.show_5xx => return false,
             _ => {}
         }
-        self.search_matches(e)
+        self.search_matches(e, message_hits)
     }
 
     /// The search term against method, host, path, status and MIME type: any field
     /// containing it (ignoring case), or matching it as a regex. An empty term, or a regex
     /// that doesn't compile, matches everything.
-    fn search_matches(&self, e: &HttpEntry) -> bool {
+    fn search_matches(&self, e: &EntryRow, message_hits: Option<&HashSet<usize>>) -> bool {
         let q = self.search_term.trim();
         if q.is_empty() {
             return true;
         }
-        let mut fields = vec![e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status.as_str(), e.mime.as_str(), e.graphql.as_str()];
-        // a message is searched as text: bytes that are not UTF-8 read as U+FFFD
-        let (request, response);
-        if self.search_messages {
-            (request, response) = (e.request.text(), e.response.text());
-            fields.push(&request);
-            fields.push(&response);
-        }
-        if self.is_regex {
-            return match self.search_regex() {
+        let fields = [e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status.as_str(), e.mime.as_str(), e.graphql.as_str()];
+        let in_columns = if self.is_regex {
+            match self.search_regex() {
                 Some(re) => fields.iter().any(|f| re.is_match(f)),
-                None => true,
-            };
+                None => return true,
+            }
+        } else {
+            let q = q.to_lowercase();
+            fields.iter().any(|f| contains_ignore_case(f, &q))
+        };
+        in_columns || (self.search_messages && message_hits.is_some_and(|h| h.contains(&e.id)))
+    }
+
+    /// What searching inside the messages looks for, as a test on a message's bytes (read as
+    /// text: bytes that are not UTF-8 count as U+FFFD). `None` when the messages are not being
+    /// searched, or the search is empty or a regex that doesn't compile.
+    pub fn message_matcher(&self) -> Option<impl Fn(&[u8]) -> bool + Send + 'static> {
+        let q = self.search_term.trim();
+        if !self.search_messages || q.is_empty() {
+            return None;
         }
-        let q = q.to_lowercase();
-        // ASCII-insensitive containment without lower-casing a whole message for every row
-        fields.iter().any(|f| contains_ignore_case(f, &q))
+        let re = if self.is_regex { Some(self.search_regex()?) } else { None };
+        let lower = q.to_lowercase();
+        Some(move |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            match &re {
+                Some(re) => re.is_match(&text),
+                // ASCII-insensitive containment without lower-casing a whole message
+                None => contains_ignore_case(&text, &lower),
+            }
+        })
     }
 
     /// Click on a column header: the same column flips the order, another one sorts by it
@@ -153,7 +169,7 @@ impl HistoryFilter {
     }
 
     /// Sort rows for display (stable; ties keep capture order).
-    pub fn sort(&self, rows: &mut [Arc<HttpEntry>]) {
+    pub fn sort(&self, rows: &mut [Arc<EntryRow>]) {
         let Some(col) = self.sort_column else { return };
         sort_rows(rows, col, self.sort_ascending);
     }
@@ -170,10 +186,10 @@ fn contains_ignore_case(hay: &str, needle_lower: &str) -> bool {
     hay.to_lowercase().contains(needle_lower)
 }
 
-pub fn sort_rows(rows: &mut [Arc<HttpEntry>], col: HistorySortColumn, ascending: bool) {
+pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: bool) {
     use std::cmp::Ordering;
     // text columns are compared by a key worked out once per row, not on every comparison
-    let text_key = |e: &HttpEntry| -> String {
+    let text_key = |e: &EntryRow| -> String {
         match col {
             HistorySortColumn::Tool => e.tool.to_lowercase(),
             HistorySortColumn::Method => e.method.to_lowercase(),
@@ -222,6 +238,70 @@ pub fn sort_rows(rows: &mut [Arc<HttpEntry>], col: HistorySortColumn, ascending:
 }
 
 /// "14:05:09" (UTC) for the Time column; empty for entries recorded before times were kept.
+/// "Search request and response" over the traffic store. The messages are on disk, so the
+/// search reads them there on a worker thread and hands back the ids that hold it; once it
+/// has read everything it carries on from where it stopped as more traffic is recorded, so a
+/// live capture does not start it over. Changing the search starts it again.
+#[derive(Clone, Default)]
+pub struct MessageSearch(Arc<Mutex<SearchState>>);
+
+#[derive(Default)]
+struct SearchState {
+    /// The search the hits are for: its text, and whether it is a regex.
+    key: Option<(String, bool)>,
+    hits: Arc<HashSet<usize>>,
+    /// Every entry up to this id has been searched.
+    searched_to: usize,
+    running: bool,
+    /// Counts up with every new search, so a worker still reading for an old one is ignored.
+    generation: u64,
+}
+
+/// Where a search of the messages stands.
+#[derive(Clone)]
+pub struct MessageHits {
+    pub hits: Arc<HashSet<usize>>,
+    /// Still reading: more rows may yet match.
+    pub searching: bool,
+}
+
+impl MessageSearch {
+    /// The ids whose messages hold `filter`'s search, as far as it has got, starting or
+    /// continuing the search on a worker when there is more to read. `None` when the messages
+    /// are not being searched. `done` is called from the worker each time it finishes, so the
+    /// window can redraw with what it found.
+    pub fn hits(&self, filter: &HistoryFilter, store: &crate::store::Store, done: impl Fn() + Send + 'static) -> Option<MessageHits> {
+        let matcher = filter.message_matcher()?;
+        let key = (filter.search_term.trim().to_string(), filter.is_regex);
+        let last_id = store.rows().last().map_or(0, |r| r.id);
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // a new search, or a store that started over (another project, or cleared)
+        if st.key.as_ref() != Some(&key) || last_id < st.searched_to {
+            st.generation += 1;
+            *st = SearchState { key: Some(key), generation: st.generation, ..SearchState::default() };
+        }
+        if !st.running && st.searched_to < last_id {
+            st.running = true;
+            let (after, generation) = (st.searched_to, st.generation);
+            let (state, store) = (self.0.clone(), store.clone());
+            std::thread::spawn(move || {
+                let found = store.search_messages(after, matcher);
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation == generation {
+                    let mut hits = (*st.hits).clone();
+                    hits.extend(found.into_iter().filter(|id| *id <= last_id));
+                    st.hits = Arc::new(hits);
+                    st.searched_to = last_id;
+                    st.running = false;
+                    drop(st);
+                    done();
+                }
+            });
+        }
+        Some(MessageHits { hits: st.hits.clone(), searching: st.running })
+    }
+}
+
 pub fn time_of_day(ms: u64) -> String {
     if ms == 0 {
         return String::new();
@@ -233,6 +313,7 @@ pub fn time_of_day(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::HttpEntry;
     use crate::scope::{ScopeRule, TargetScope};
     use crate::test_utils::{assert_table, HttpFixture};
 
@@ -252,7 +333,7 @@ mod tests {
         crate::rules::default_skip_extensions()
     }
 
-    fn rows() -> Vec<Arc<HttpEntry>> {
+    fn rows() -> Vec<Arc<EntryRow>> {
         // id, status, time, length
         [
             (1, "404 Not Found", 3000, 50),
@@ -266,12 +347,12 @@ mod tests {
             let mut e = entry(id, "http://a.test/", status);
             e.time = time;
             e.length = length;
-            Arc::new(e)
+            Arc::new(e.row)
         })
         .collect()
     }
 
-    fn ids(rows: &[Arc<HttpEntry>]) -> Vec<usize> {
+    fn ids(rows: &[Arc<EntryRow>]) -> Vec<usize> {
         rows.iter().map(|e| e.id).collect()
     }
 
@@ -286,26 +367,26 @@ mod tests {
 
         let mut f = HistoryFilter::default();
         f.search_term = "signin".into();
-        assert!(f.matches(&rows[0], &scope, &skip()), "a search matches the operation, whatever its case");
+        assert!(f.matches(&rows[0], &scope, &skip(), None), "a search matches the operation, whatever its case");
 
         f.search_term = "mutation".into();
-        assert!(f.matches(&rows[0], &scope, &skip()), "and matches the kind on its own");
+        assert!(f.matches(&rows[0], &scope, &skip(), None), "and matches the kind on its own");
 
         f.search_term = "signup".into();
-        assert!(!f.matches(&rows[0], &scope, &skip()), "and does not match an operation that isn't there");
+        assert!(!f.matches(&rows[0], &scope, &skip(), None), "and does not match an operation that isn't there");
     }
 
     /// Sorting by the operation groups a GraphQL session by what it was doing.
     #[test]
     fn rows_sort_by_their_operation() {
         let labels = ["query Me", "mutation SignIn", "", "query Cart"];
-        let mut rows: Vec<Arc<HttpEntry>> = labels
+        let mut rows: Vec<Arc<EntryRow>> = labels
             .iter()
             .enumerate()
             .map(|(i, label)| {
                 let mut e = entry(i + 1, "http://a.test/graphql", "200 OK");
                 e.graphql = (*label).into();
-                Arc::new(e)
+                Arc::new(e.row)
             })
             .collect();
         sort_rows(&mut rows, HistorySortColumn::Operation, true);
@@ -362,12 +443,12 @@ mod tests {
             for _ in 0..case.insert_count {
                 store.record(|id| entry(id, "http://a.test/", "200 OK"));
             }
-            let mut log = store.history.lock().unwrap().clone();
             if case.clear_after {
-                store.history.lock().unwrap().clear();
-                log = store.history.lock().unwrap().clone();
+                store.history.clear();
             }
+            let log = store.history.rows().clone();
             assert_eq!(ids(&log), case.expected_ids, "case '{}'", case.name);
+            assert_eq!(store.history.entries().len(), log.len(), "case '{}': the disk holds the same entries", case.name);
         });
 
         // and nothing is recorded at all, nor any id spent, while capture is paused
@@ -377,7 +458,7 @@ mod tests {
         assert_eq!(store.record(|id| entry(id, "http://a.test/", "200 OK")), None, "paused: not recorded");
         store.paused.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(store.record(|id| entry(id, "http://a.test/", "200 OK")), Some(2), "and no id was spent while paused");
-        assert_eq!(ids(&store.history.lock().unwrap()), vec![1, 2]);
+        assert_eq!(ids(&store.history.rows()), vec![1, 2]);
 
         // 2. Filter reset preserves active sort column and sort direction
         let mut f = HistoryFilter {
@@ -459,8 +540,8 @@ mod tests {
         ];
 
         assert_table!(sort_cases, |case| {
-            let history: Vec<Arc<HttpEntry>> = rows();
-            let mut view: Vec<Arc<HttpEntry>> = history.clone();
+            let history: Vec<Arc<EntryRow>> = rows();
+            let mut view: Vec<Arc<EntryRow>> = history.clone();
             HistoryFilter {
                 sort_column: case.column,
                 sort_ascending: case.ascending,
@@ -763,7 +844,7 @@ mod tests {
 
         assert_table!(cases, |case| {
             assert_eq!(
-                case.filter.matches(&case.entry, &case.scope, &case.skip_ext),
+                case.filter.matches(&case.entry, &case.scope, &case.skip_ext, None),
                 case.expected,
                 "case '{}'",
                 case.name
@@ -776,22 +857,72 @@ mod tests {
         assert!(!HistoryFilter { search_term: "(unclosed".into(), is_regex: false, ..Default::default() }.regex_error());
     }
 
+    /// The messages are on disk: "Search request and response" reads them there, on a worker,
+    /// and the table then keeps the rows whose request or response holds the search.
     #[test]
     fn a_search_can_reach_inside_the_messages() {
-        let e = HttpEntry {
-            method: "POST".into(),
-            host: "a.test".into(),
-            path: "/login".into(),
-            request: "POST /login HTTP/1.1\nAuthorization: Bearer tok_ABC123\n\n".into(),
-            response: "HTTP/1.1 200 OK\n\n{\"session\":\"xyz\"}".into(),
-            ..crate::test_utils::HttpFixture::get("a.test", "/").into_history_entry(1, "Proxy")
-        };
+        let mut e = crate::test_utils::HttpFixture::get("a.test", "/").into_history_entry(1, "Proxy");
+        (e.method, e.host, e.path) = ("POST".into(), "a.test".into(), "/login".into());
+        e.request = "POST /login HTTP/1.1\nAuthorization: Bearer tok_ABC123\n\n".into();
+        e.response = [b"HTTP/1.1 200 OK\n\n\xff{\"session\":\"xyz\"}".as_slice()].concat().into();
+        let mut other = crate::test_utils::HttpFixture::get("a.test", "/").into_history_entry(2, "Proxy");
+        other.request = "GET / HTTP/1.1\n\n".into();
+        let store = crate::store::Store::temporary();
+        store.push(e);
+        store.push(other);
         let scope = crate::scope::TargetScope::default();
+        // waits for the worker the search starts, then filters the rows with what it found
+        let shown = |f: &HistoryFilter| -> Vec<usize> {
+            let search = MessageSearch::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut hits = search.hits(f, &store, move || { let _ = tx.send(()); });
+            if hits.as_ref().is_some_and(|h| h.searching) {
+                rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the search finishes");
+                hits = search.hits(f, &store, || {});
+            }
+            let hits = hits.map(|h| h.hits);
+            store.rows().iter().filter(|r| f.matches(r, &scope, &[], hits.as_deref())).map(|r| r.id).collect()
+        };
         let mut f = HistoryFilter { search_term: "tok_abc".into(), ..HistoryFilter::default() };
-        assert!(!f.matches(&e, &scope, &[]), "the columns alone do not hold it");
+        assert_eq!(shown(&f), Vec::<usize>::new(), "the columns alone do not hold it");
         f.search_messages = true;
-        assert!(f.matches(&e, &scope, &[]), "the request does");
+        assert_eq!(shown(&f), vec![1], "the request does");
         f.search_term = "SESSION".into();
-        assert!(f.matches(&e, &scope, &[]), "and so does the response, whatever the case");
+        assert_eq!(shown(&f), vec![1], "and so does the response, whatever the case, binary bytes and all");
+        f.search_term = r"tok_[a-z]+\d{3}".into();
+        f.is_regex = true;
+        assert_eq!(shown(&f), vec![1], "a regex reaches the messages too");
     }
+
+    /// Once a search has read the store it carries on from there as traffic arrives, and a
+    /// store that starts over (another project) is searched afresh.
+    #[test]
+    fn a_message_search_follows_new_traffic() {
+        let store = crate::store::Store::temporary();
+        let msg = |id: usize, body: &str| {
+            let mut e = crate::test_utils::HttpFixture::get("a.test", "/").into_history_entry(id, "Proxy");
+            e.response = format!("HTTP/1.1 200 OK\n\n{body}").into();
+            e
+        };
+        store.push(msg(1, "needle"));
+        let f = HistoryFilter { search_term: "needle".into(), search_messages: true, ..HistoryFilter::default() };
+        let search = MessageSearch::default();
+        let settled = || loop {
+            let h = search.hits(&f, &store, || {}).expect("searching the messages");
+            if !h.searching {
+                break h.hits;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(settled().iter().copied().collect::<Vec<_>>(), vec![1]);
+        store.push(msg(2, "hay"));
+        store.push(msg(3, "more needle"));
+        let mut found: Vec<usize> = settled().iter().copied().collect();
+        found.sort_unstable();
+        assert_eq!(found, vec![1, 3], "the new entries were searched, the old hits kept");
+        store.reset_temporary();
+        store.push(msg(1, "hay"));
+        assert!(settled().is_empty(), "a store that started over is searched afresh");
+    }
+
 }

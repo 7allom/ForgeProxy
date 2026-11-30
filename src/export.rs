@@ -3,7 +3,7 @@
 //! [`HttpEntry`] and [`crate::scan::Finding`]; the UI picks files (via `rfd`) and copies text
 //! to the clipboard, and the command line writes them straight to a path.
 
-use crate::http::HttpEntry;
+use crate::http::{EntryRow, HttpEntry};
 use crate::scan::Finding;
 use std::path::Path;
 
@@ -131,78 +131,104 @@ fn split_response_bytes(response: &crate::http::Message) -> (Vec<(String, String
     (headers, body_bytes)
 }
 
-/// History as a HAR 1.2 archive (pretty-printed JSON).
+/// History as a HAR 1.2 archive (pretty-printed JSON), held in memory: for tests. The app
+/// writes archives with [`HarWriter`], one entry at a time.
+#[cfg(test)]
 pub fn to_har(entries: &[HttpEntry]) -> Result<String, serde_json::Error> {
-    let har_entries: Vec<serde_json::Value> = entries
-        .iter()
-        .map(|e| {
-            let (method, _path, req_headers, req_body) = crate::actions::parse_raw_request(&e.request.text());
-            let url = crate::actions::entry_url(e);
-            // the status comes from the recorded status line ("200 OK"), not the response text;
-            // connection failures and unparseable statuses report 0 rather than faking 200
-            let status: i32 = e.status.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let status_text: String = e.status.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
-            let (resp_headers, resp_body) = split_response_bytes(&e.response);
-            // a body that is not UTF-8 (an image, protobuf...) goes in as base64, as HAR 1.2
-            // provides, so the archive carries its exact bytes rather than mojibake
-            let (content_text, content_encoding): (String, Option<&str>) = match std::str::from_utf8(resp_body) {
-                Ok(text) => (text.to_string(), None),
-                Err(_) => (crate::codec::base64_encode(resp_body, false, true), Some("base64")),
-            };
-            let mut content = serde_json::json!({
-                "size": resp_body.len(),
-                "mimeType": e.mime,
-                "text": content_text,
-            });
-            if let Some(enc) = content_encoding {
-                content["encoding"] = serde_json::json!(enc);
-            }
-            let mut request = serde_json::json!({
-                "method": method,
-                "url": url,
-                "httpVersion": "HTTP/1.1",
-                "cookies": [],
-                "headers": har_headers(&req_headers),
-                "queryString": [],
-                "headersSize": -1,
-                "bodySize": req_body.len(),
-            });
-            if !req_body.is_empty() {
-                let mime = req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default();
-                request["postData"] = serde_json::json!({ "mimeType": mime, "text": req_body });
-            }
-            serde_json::json!({
-                "startedDateTime": iso_8601(e.time),
-                // how long the request took, which is 0 for an entry that was never timed
-                "time": e.elapsed_ms,
-                "request": request,
-                "response": {
-                    "status": status,
-                    "statusText": status_text,
-                    "httpVersion": "HTTP/1.1",
-                    "cookies": [],
-                    "headers": har_headers(&resp_headers),
-                    "content": content,
-                    "redirectURL": "",
-                    "headersSize": -1,
-                    "bodySize": e.length,
-                },
-                "cache": {},
-                // the whole exchange is one span here: the tools time the send and the read
-                // together, and splitting that into three made-up numbers would say more
-                // than is known
-                "timings": { "send": -1, "wait": e.elapsed_ms, "receive": -1 },
-            })
-        })
-        .collect();
-    let har = serde_json::json!({
-        "log": {
-            "version": "1.2",
-            "creator": { "name": "ForgeProxy", "version": env!("CARGO_PKG_VERSION") },
-            "entries": har_entries,
-        }
+    let mut w = HarWriter::new(Vec::new()).map_err(serde_json::Error::io)?;
+    for e in entries {
+        w.add(e).map_err(serde_json::Error::io)?;
+    }
+    let out = w.finish().map_err(serde_json::Error::io)?;
+    Ok(String::from_utf8(out).expect("serde_json writes UTF-8"))
+}
+
+/// A HAR 1.2 archive written as it goes, one entry at a time: an export of the whole store reads
+/// each exchange from disk, writes it out and lets go of it, so it never holds them all.
+pub struct HarWriter<W: std::io::Write> {
+    out: W,
+    first: bool,
+}
+
+impl<W: std::io::Write> HarWriter<W> {
+    pub fn new(mut out: W) -> std::io::Result<Self> {
+        let creator = serde_json::json!({ "name": "ForgeProxy", "version": env!("CARGO_PKG_VERSION") });
+        write!(out, "{{\n  \"log\": {{\n    \"version\": \"1.2\",\n    \"creator\": {creator},\n    \"entries\": [")?;
+        Ok(HarWriter { out, first: true })
+    }
+
+    pub fn add(&mut self, e: &HttpEntry) -> std::io::Result<()> {
+        self.out.write_all(if self.first { b"\n" } else { b",\n" })?;
+        self.first = false;
+        serde_json::to_writer_pretty(&mut self.out, &har_entry(e)).map_err(std::io::Error::other)
+    }
+
+    pub fn finish(mut self) -> std::io::Result<W> {
+        self.out.write_all(b"\n    ]\n  }\n}\n")?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+/// One exchange as a HAR 1.2 entry.
+fn har_entry(e: &HttpEntry) -> serde_json::Value {
+    let (method, _path, req_headers, req_body) = crate::actions::parse_raw_request(&e.request.text());
+    let url = crate::actions::entry_url(e);
+    // the status comes from the recorded status line ("200 OK"), not the response text;
+    // connection failures and unparseable statuses report 0 rather than faking 200
+    let status: i32 = e.status.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let status_text: String = e.status.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
+    let (resp_headers, resp_body) = split_response_bytes(&e.response);
+    // a body that is not UTF-8 (an image, protobuf...) goes in as base64, as HAR 1.2
+    // provides, so the archive carries its exact bytes rather than mojibake
+    let (content_text, content_encoding): (String, Option<&str>) = match std::str::from_utf8(resp_body) {
+        Ok(text) => (text.to_string(), None),
+        Err(_) => (crate::codec::base64_encode(resp_body, false, true), Some("base64")),
+    };
+    let mut content = serde_json::json!({
+        "size": resp_body.len(),
+        "mimeType": e.mime,
+        "text": content_text,
     });
-    serde_json::to_string_pretty(&har)
+    if let Some(enc) = content_encoding {
+        content["encoding"] = serde_json::json!(enc);
+    }
+    let mut request = serde_json::json!({
+        "method": method,
+        "url": url,
+        "httpVersion": "HTTP/1.1",
+        "cookies": [],
+        "headers": har_headers(&req_headers),
+        "queryString": [],
+        "headersSize": -1,
+        "bodySize": req_body.len(),
+    });
+    if !req_body.is_empty() {
+        let mime = req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone()).unwrap_or_default();
+        request["postData"] = serde_json::json!({ "mimeType": mime, "text": req_body });
+    }
+    serde_json::json!({
+        "startedDateTime": iso_8601(e.time),
+        // how long the request took, which is 0 for an entry that was never timed
+        "time": e.elapsed_ms,
+        "request": request,
+        "response": {
+            "status": status,
+            "statusText": status_text,
+            "httpVersion": "HTTP/1.1",
+            "cookies": [],
+            "headers": har_headers(&resp_headers),
+            "content": content,
+            "redirectURL": "",
+            "headersSize": -1,
+            "bodySize": e.length,
+        },
+        "cache": {},
+        // the whole exchange is one span here: the tools time the send and the read
+        // together, and splitting that into three made-up numbers would say more
+        // than is known
+        "timings": { "send": -1, "wait": e.elapsed_ms, "receive": -1 },
+    })
 }
 
 /// Escape one CSV field per RFC 4180 and neutralize spreadsheet formula prefixes (CWE-1236)
@@ -222,9 +248,10 @@ fn csv_field(s: &str) -> String {
 
 /// History as CSV: `#,Time,Method,URL,Status,Length,MIME,Note`. `Note` is always empty (history
 /// rows carry no note), kept so the columns line up with the Organizer's export.
-pub fn to_csv(entries: &[HttpEntry]) -> String {
+pub fn to_csv<E: std::ops::Deref<Target = EntryRow>>(entries: &[E]) -> String {
     let mut out = String::from("#,Time,Method,URL,Status,Length,MIME,Note\r\n");
     for e in entries {
+        let e: &EntryRow = e;
         let cells = [
             e.id.to_string(),
             crate::codec::format_unix_utc((e.time / 1000) as i64),

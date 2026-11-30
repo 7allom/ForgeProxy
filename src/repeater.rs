@@ -299,9 +299,11 @@ mod tests {
         assert!(app.repeater_tabs[0].request.contains("/mine"), "the existing tab is untouched");
         // from history: the same path
         let e = crate::http::HttpEntry {
-            id: 7, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/x".into(), status: "200 OK".into(),
-            length: 0, mime: String::new(), request: "GET /x HTTP/1.1\nHost: a.test\n\n".into(), response: Default::default(),
-            url: "http://a.test/x".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            row: crate::http::EntryRow {
+                id: 7, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/x".into(), status: "200 OK".into(),
+                length: 0, mime: String::new(),
+                url: "http://a.test/x".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            }, request: "GET /x HTTP/1.1\nHost: a.test\n\n".into(), response: Default::default(),
         };
         crate::actions::send_to(&mut app, &e, crate::actions::SendTo::Repeater);
         assert_eq!((titles(&app), app.active_repeater_tab), (vec!["1", "2", "3"], 2));

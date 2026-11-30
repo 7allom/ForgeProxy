@@ -1825,23 +1825,25 @@ mod chrome_tests {
     fn with_traffic(app: &mut App) {
         for (i, path) in ["/", "/cart", "/pay"].iter().enumerate() {
             let id = i + 1;
-            app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
-                id,
-                tool: "Proxy".into(),
-                method: "GET".into(),
-                host: "shop.test".into(),
-                path: (*path).into(),
-                status: "200 OK".into(),
-                length: 2,
-                mime: "text/html".into(),
+            app.history.push(crate::http::HttpEntry {
+                row: crate::http::EntryRow {
+                    id,
+                    tool: "Proxy".into(),
+                    method: "GET".into(),
+                    host: "shop.test".into(),
+                    path: (*path).into(),
+                    status: "200 OK".into(),
+                    length: 2,
+                    mime: "text/html".into(),
+                    url: format!("http://shop.test{path}"),
+                    truncated: false,
+                    time: 0,
+                    elapsed_ms: 1,
+                    graphql: String::new(),
+                },
                 request: format!("GET {path} HTTP/1.1\nHost: shop.test\n\n").into(),
                 response: "HTTP/1.1 200 OK\ncontent-length: 2\n\nok".into(),
-                url: format!("http://shop.test{path}"),
-                truncated: false,
-                time: 0,
-                elapsed_ms: 1,
-                graphql: String::new(),
-            }));
+            });
         }
         *app.next_id.lock().unwrap() = 3;
     }
@@ -2292,7 +2294,6 @@ mod kittest_ui_tests {
     fn populate_realistic_app(app: &mut App) {
         let prev_tab = app.tab;
         {
-            let mut hist = app.history.lock().unwrap_or_else(|e| e.into_inner());
             for (i, (method, path, status)) in [
                 ("GET", "/", "200 OK"),
                 ("POST", "/api/v1/login", "200 OK"),
@@ -2303,23 +2304,25 @@ mod kittest_ui_tests {
             .enumerate()
             {
                 let id = i + 1;
-                hist.push(std::sync::Arc::new(crate::http::HttpEntry {
-                    id,
-                    tool: "Proxy".into(),
-                    method: method.into(),
-                    host: "app.example.test".into(),
-                    path: path.into(),
-                    status: status.into(),
-                    length: 64,
-                    mime: "application/json".into(),
+                app.history.push(crate::http::HttpEntry {
+                    row: crate::http::EntryRow {
+                        id,
+                        tool: "Proxy".into(),
+                        method: method.into(),
+                        host: "app.example.test".into(),
+                        path: path.into(),
+                        status: status.into(),
+                        length: 64,
+                        mime: "application/json".into(),
+                        url: format!("http://app.example.test{path}"),
+                        truncated: false,
+                        time: 1_700_000_000 + i as u64,
+                        elapsed_ms: 12 + i as u64,
+                        graphql: String::new(),
+                    },
                     request: format!("{method} {path} HTTP/1.1\r\nHost: app.example.test\r\n\r\n").into(),
                     response: format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{{\"ok\":true}}").into(),
-                    url: format!("http://app.example.test{path}"),
-                    truncated: false,
-                    time: 1_700_000_000 + i as u64,
-                    elapsed_ms: 12 + i as u64,
-                    graphql: String::new(),
-                }));
+                });
             }
         }
         *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 4;

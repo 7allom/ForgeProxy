@@ -100,7 +100,7 @@ pub fn snapshot(app: &App) -> ProjectFile {
         scope_exclude: Vec::new(),
         scope_advanced: false,
         match_replace: app.mr_rules.clone(),
-        history: app.history.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        history: app.history.entries().into_iter().map(std::sync::Arc::new).collect(),
         websocket_messages: app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         tasks: app.tasks.iter().cloned().map(|mut t| { t.running = false; t }).collect(),
         organizer: app.organizer.clone(),
@@ -241,7 +241,8 @@ pub fn stop_running_work(app: &mut App) {
 pub fn reset(app: &mut App) {
     use crate::state::*;
     stop_running_work(app);
-    app.history.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // a new temporary project gets a database of its own; the last one's is let go of
+    app.history.reset_temporary();
     *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     // without this a new project opens holding the last one's captured messages
     app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -314,20 +315,16 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.project_name = f.name;
     // a project saved before operations were kept holds the requests but not the operations;
     // reading them back off the requests here is what stops the column opening blank
-    let history_vec: Vec<std::sync::Arc<crate::http::HttpEntry>> = f
-        .history
-        .into_iter()
-        .map(|e| {
-            if !e.graphql.is_empty() {
-                return e;
-            }
-            let mut e = std::sync::Arc::unwrap_or_clone(e);
+    app.history.reset_temporary();
+    let mut max_id = 0;
+    for e in f.history {
+        let mut e = std::sync::Arc::unwrap_or_clone(e);
+        if e.graphql.is_empty() {
             e.graphql = crate::graphql::operation_label(&e.request.text());
-            std::sync::Arc::new(e)
-        })
-        .collect();
-    let max_id = history_vec.iter().map(|e| e.id).max().unwrap_or(0);
-    *app.history.lock().unwrap_or_else(|e| e.into_inner()) = history_vec;
+        }
+        max_id = max_id.max(e.id);
+        app.history.push(e);
+    }
     *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = max_id;
     app.history_sel = None;
     app.site_map = crate::target::SiteMap::default();
@@ -725,10 +722,12 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         // a screenshot path keeps the proxy listener off
         let mut app = crate::state::App::new(&cc, Some("/dev/null".into()), None, false);
-        app.history.lock().unwrap().push(std::sync::Arc::new(crate::http::HttpEntry {
-            id: 1, tool: "Proxy".into(), method: "GET".into(), host: "h".into(), path: "/".into(), status: "200 OK".into(),
-            length: 0, mime: String::new(), request: Default::default(), response: Default::default(), url: String::new(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
-        }));
+        app.history.push(crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id: 1, tool: "Proxy".into(), method: "GET".into(), host: "h".into(), path: "/".into(), status: "200 OK".into(),
+                length: 0, mime: String::new(), url: String::new(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            }, request: Default::default(), response: Default::default(),
+        });
         *app.next_id.lock().unwrap() = 1;
         app.target_scope.add("https://shop.test");
         app.add_repeater_tab("GET", "https://x.test/", "GET / HTTP/1.1\n\n");
@@ -740,7 +739,7 @@ mod tests {
         reset(&mut app);
         assert!(!app.has_project_data());
         assert!(!app.has_unsaved_data());
-        assert!(app.history.lock().unwrap().is_empty());
+        assert!(app.history.entries().is_empty());
         assert_eq!(*app.next_id.lock().unwrap(), 0);
         assert_eq!(app.repeater_tabs, crate::repeater::default_tabs());
         assert_eq!(app.active_repeater_tab, 0);
@@ -761,21 +760,23 @@ mod tests {
             crate::state::App::new(&cc, Some("/dev/null".into()), None, false)
         };
         let entry = |id: usize, tool: &str, host: &str, path: &str| crate::http::HttpEntry {
-            id,
-            tool: tool.into(),
-            method: "GET".into(),
-            host: host.into(),
-            path: path.into(),
-            status: "200 OK".into(),
-            length: 2,
-            mime: "text/html".into(),
+            row: crate::http::EntryRow {
+                id,
+                tool: tool.into(),
+                method: "GET".into(),
+                host: host.into(),
+                path: path.into(),
+                status: "200 OK".into(),
+                length: 2,
+                mime: "text/html".into(),
+                url: format!("http://{host}{path}"),
+                truncated: false,
+                time: 1_700_000_000,
+                elapsed_ms: 12,
+                graphql: String::new(),
+            },
             request: format!("GET {path} HTTP/1.1\nHost: {host}\n\n").into(),
             response: "HTTP/1.1 200 OK\n\nok".into(),
-            url: format!("http://{host}{path}"),
-            truncated: false,
-            time: 1_700_000_000,
-            elapsed_ms: 12,
-            graphql: String::new(),
         };
 
         // the store is behind a lock, so filling it needs no mutable borrow of the app
@@ -786,7 +787,7 @@ mod tests {
             entry(2, "Repeater", "api.test", "/v1/users"),
             entry(3, "Intruder", "shop.test", "/pay"),
         ] {
-            app.history.lock().unwrap().push(std::sync::Arc::new(e));
+            app.history.push(e);
         }
         *app.next_id.lock().unwrap() = 3;
 
@@ -797,8 +798,7 @@ mod tests {
 
         let kept: Vec<(usize, String, String, String)> = loaded
             .history
-            .lock()
-            .unwrap()
+            .entries()
             .iter()
             .map(|e| (e.id, e.tool.clone(), e.host.clone(), e.path.clone()))
             .collect();
@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(kept[2], (3, "Intruder".into(), "shop.test".into(), "/pay".into()));
 
         // the messages come back whole, which is what the detail pane under the table reads
-        let first = loaded.history.lock().unwrap()[0].clone();
+        let first = loaded.history.entries()[0].clone();
         assert_eq!(first.request, "GET /cart HTTP/1.1\nHost: shop.test\n\n".into());
         assert_eq!(first.response, "HTTP/1.1 200 OK\n\nok".into());
         assert_eq!(first.url, "http://shop.test/cart");
@@ -840,10 +840,12 @@ mod tests {
         let response: Vec<u8> = [b"HTTP/1.1 200 OK\nContent-Type: image/png\n\n".as_slice(), &body].concat();
         assert!(std::str::from_utf8(&response).is_err(), "the fixture really is binary");
         let entry = crate::http::HttpEntry {
-            id: 3, tool: "Proxy".into(), method: "GET".into(), host: "h.test".into(), path: "/logo.png".into(),
-            status: "200 OK".into(), length: body.len(), mime: "image/png".into(),
+            row: crate::http::EntryRow {
+                id: 3, tool: "Proxy".into(), method: "GET".into(), host: "h.test".into(), path: "/logo.png".into(),
+                status: "200 OK".into(), length: body.len(), mime: "image/png".into(),
+                url: "http://h.test/logo.png".into(), truncated: false, time: 1, elapsed_ms: 2, graphql: String::new(),
+            },
             request: "GET /logo.png HTTP/1.1\nHost: h.test\n\n".into(), response: response.clone().into(),
-            url: "http://h.test/logo.png".into(), truncated: false, time: 1, elapsed_ms: 2, graphql: String::new(),
         };
         let mut f = ProjectFile::fresh("bytes");
         f.history.push(std::sync::Arc::new(entry));
@@ -936,7 +938,7 @@ mod tests {
         let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
         apply_all(&mut app, f);
 
-        let kept = app.history.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = app.history.entries();
         assert_eq!(kept[0].graphql, "mutation SignIn", "and the load works it out from the request");
     }
 
@@ -965,7 +967,7 @@ mod tests {
         let mut app = crate::state::App::new(&cc, Some("/dev/null".into()), None, false);
         apply_all(&mut app, f);
         assert_eq!(app.project_name, "older");
-        let kept = app.history.lock().unwrap();
+        let kept = app.history.entries();
         assert_eq!(kept.len(), 1, "the entry survived the load");
         assert_eq!((kept[0].id, kept[0].path.as_str()), (4, "/pay"));
     }

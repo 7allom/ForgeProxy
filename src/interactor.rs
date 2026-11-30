@@ -1989,7 +1989,7 @@ mod tests {
         }
 
         // and none of either exchange was recorded as traffic
-        let recorded = app.history.lock().unwrap_or_else(|e| e.into_inner());
+        let recorded = app.history.entries();
         assert!(
             recorded.is_empty(),
             "the relay exchange reached the shared traffic store: {:?}",

@@ -414,9 +414,16 @@ fn split_recorded_response(raw: &str) -> (&str, &str) {
 /// Audit traffic already captured in the proxy history with the passive checks, making no new
 /// requests. Every recorded response is inspected and the findings consolidated, so a scan is
 /// not needed to surface the passive issues in what has already been browsed.
+#[cfg(test)]
 pub fn passive_audit_history<'a>(entries: impl IntoIterator<Item = &'a crate::http::HttpEntry>) -> Vec<Finding> {
+    consolidate(entries.into_iter().flat_map(passive_audit_entry).collect())
+}
+
+/// The passive findings in one recorded exchange, before they are consolidated with the rest:
+/// what an audit that reads the store one entry at a time collects.
+pub fn passive_audit_entry(e: &crate::http::HttpEntry) -> Vec<Finding> {
     let mut out = Vec::new();
-    for e in entries {
+    {
         // A cookie-authenticated WebSocket handshake: the browser attaches the cookie across
         // sites, and a WebSocket is not covered by the same-origin rules that guard fetch, so
         // unless the server checks Origin another site can open an authenticated socket.
@@ -432,13 +439,13 @@ pub fn passive_audit_history<'a>(entries: impl IntoIterator<Item = &'a crate::ht
         // the passive checks read the response as text
         let response = e.response.text();
         if response.trim().is_empty() {
-            continue;
+            return out;
         }
         let secure = e.url.starts_with("https");
         let (headers, body) = split_recorded_response(&response);
         out.extend(passive_checks(&e.host, &e.path, secure, headers, body));
     }
-    consolidate(out)
+    out
 }
 
 /// Whether a recorded request is a WebSocket upgrade handshake.
@@ -1137,21 +1144,23 @@ fn record_exchange(
     *next_id += 1;
     let (host, path) = crate::http::split_url(url);
     history.push(crate::http::HttpEntry {
-        id: *next_id,
-        tool: "Scanner".into(),
-        method: method.into(),
-        host,
-        path,
-        status: r.status.clone(),
-        length: r.length,
-        mime: r.mime.clone(),
+        row: crate::http::EntryRow {
+            id: *next_id,
+            tool: "Scanner".into(),
+            method: method.into(),
+            host,
+            path,
+            status: r.status.clone(),
+            length: r.length,
+            mime: r.mime.clone(),
+            url: url.to_string(),
+            truncated: false,
+            time: crate::http::now_ms(),
+            elapsed_ms: elapsed.as_millis() as u64,
+            graphql: String::new(),
+        },
         request: request.into(),
         response: r.recorded_response(),
-        url: url.to_string(),
-        truncated: false,
-        time: crate::http::now_ms(),
-        elapsed_ms: elapsed.as_millis() as u64,
-        graphql: String::new(),
     });
 }
 
@@ -1790,21 +1799,23 @@ mod tests {
     #[test]
     fn passive_audit_of_captured_traffic_finds_issues_without_new_requests() {
         let entry = |url: &str, response: &str| crate::http::HttpEntry {
-            id: 1,
-            tool: "Proxy".into(),
-            method: "GET".into(),
-            host: "a.test".into(),
-            path: "/".into(),
-            status: "200 OK".into(),
-            length: 0,
-            mime: "text/html".into(),
+            row: crate::http::EntryRow {
+                id: 1,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                host: "a.test".into(),
+                path: "/".into(),
+                status: "200 OK".into(),
+                length: 0,
+                mime: "text/html".into(),
+                url: url.into(),
+                truncated: false,
+                time: 0,
+                elapsed_ms: 0,
+                graphql: String::new(),
+            },
             request: "GET /".into(),
             response: response.into(),
-            url: url.into(),
-            truncated: false,
-            time: 0,
-            elapsed_ms: 0,
-            graphql: String::new(),
         };
         let entries = vec![
             entry("https://a.test/", "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nServer: acme/1.2\r\n\r\n<p>hi</p>"),
@@ -1827,21 +1838,23 @@ mod tests {
     #[test]
     fn cookie_authenticated_websocket_handshake_is_flagged_as_cswsh() {
         let entry = |request: &str| crate::http::HttpEntry {
-            id: 1,
-            tool: "Proxy".into(),
-            method: "GET".into(),
-            host: "a.test".into(),
-            path: "/ws".into(),
-            status: "101 Switching Protocols".into(),
-            length: 0,
-            mime: String::new(),
+            row: crate::http::EntryRow {
+                id: 1,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                host: "a.test".into(),
+                path: "/ws".into(),
+                status: "101 Switching Protocols".into(),
+                length: 0,
+                mime: String::new(),
+                url: "https://a.test/ws".into(),
+                truncated: false,
+                time: 0,
+                elapsed_ms: 0,
+                graphql: String::new(),
+            },
             request: request.into(),
             response: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".into(),
-            url: "https://a.test/ws".into(),
-            truncated: false,
-            time: 0,
-            elapsed_ms: 0,
-            graphql: String::new(),
         };
         let with_cookie = entry("GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: sid=abc\r\n\r\n");
         let no_cookie = entry("GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");

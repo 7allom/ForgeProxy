@@ -67,15 +67,15 @@ fn node_menu(ui: &mut Ui, p: &Palette, node: &SiteMapNode, tools: &[(usize, Stri
     pick
 }
 
-fn apply_node_action(app: &mut App, all: &[std::sync::Arc<crate::http::HttpEntry>], action: NodeAction, ctx: &egui::Context) {
+fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
     match action {
         NodeAction::AddHostToScope(id) => {
-            if let Some(e) = all.iter().find(|e| e.id == id) {
-                app.target_scope.add(&actions::scope_prefix(e));
+            if let Some(e) = app.history.row(id) {
+                app.target_scope.add(&actions::scope_prefix(&e));
             }
         }
         NodeAction::Send(id, to) => {
-            if let Some(e) = all.iter().find(|e| e.id == id).cloned() {
+            if let Some(e) = app.history.load(id) {
                 actions::send_to(app, &e, to);
             }
         }
@@ -192,7 +192,8 @@ pub(crate) const SITE_MAP_COLS: [(f32, f32); 8] = [(50.0, 0.0), (72.0, 0.0), (70
     (170.0, 0.0), (200.0, 1.0), (130.0, 0.0), (170.0, 0.0), (80.0, 0.0)];
 
 pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let all = app.history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // the rows only: a request or response is read from the store when it is opened
+    let all = app.history.rows().clone();
     let mut pick_node: Option<String> = None;
     let mut menu: Option<NodeAction> = None;
 
@@ -233,14 +234,14 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
 
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
         // the requests filed under the selected branch (O(1) lookup by id)
-        let by_id: std::collections::HashMap<usize, &std::sync::Arc<crate::http::HttpEntry>> =
+        let by_id: std::collections::HashMap<usize, &std::sync::Arc<crate::http::EntryRow>> =
             all.iter().map(|e| (e.id, e)).collect();
         let ids = app
             .target_selected_node
             .as_ref()
             .map(|n| app.site_map.collect_history_ids(n))
             .unwrap_or_default();
-        let rows: Vec<std::sync::Arc<crate::http::HttpEntry>> = ids
+        let rows: Vec<std::sync::Arc<crate::http::EntryRow>> = ids
             .iter()
             .filter_map(|id| by_id.get(id).copied())
             .filter(|e| filter.keeps_url(&actions::entry_url(e)))
@@ -250,8 +251,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         // the detail viewer for the selected row, pinned to the bottom
         let detail = app
             .target_selected_history_id
-            .and_then(|id| by_id.get(&id).copied())
-            .cloned();
+            .filter(|id| by_id.contains_key(id))
+            .and_then(|id| app.history.load(id));
         if let Some(e) = detail {
             let container_h = ui.max_rect().height().max(0.0);
             let detail_tallest = (container_h * 0.7).max(0.0);
@@ -377,21 +378,27 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 }
                             }
                             ui.separator();
-                            if ui.button("Copy as cURL").clicked() {
-                                ui.ctx().copy_text(actions::entry_as_curl(e));
+                            // the row's messages are read from the store only while its menu is open
+                            let full = app.history.load(e.id);
+                            if ui.add_enabled(full.is_some(), egui::Button::new("Copy as cURL")).clicked() {
+                                if let Some(full) = &full {
+                                    ui.ctx().copy_text(actions::entry_as_curl(full));
+                                }
                                 ui.close_menu();
                             }
                             if ui.button("Copy URL").clicked() {
                                 ui.ctx().copy_text(actions::entry_url(e));
                                 ui.close_menu();
                             }
-                            crate::ui_tools::append_external_tools_menu(
-                                ui,
-                                app,
-                                &actions::entry_url(e),
-                                &actions::raw_request(e),
-                                &e.response.text(),
-                            );
+                            if let Some(full) = &full {
+                                crate::ui_tools::append_external_tools_menu(
+                                    ui,
+                                    app,
+                                    &actions::entry_url(e),
+                                    &actions::raw_request(full),
+                                    &full.response.text(),
+                                );
+                            }
                         });
                     }
                 });
@@ -412,7 +419,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     }
     if let Some(a) = menu {
-        apply_node_action(app, &all, a, ui.ctx());
+        apply_node_action(app, a, ui.ctx());
     }
 }
 

@@ -1,7 +1,7 @@
 //! Shared test harness: fluent `MockAppBuilder`, `HttpFixture` request/response builders,
 //! and the `assert_table!` table-driven test runner macro.
 
-use crate::http::HttpEntry;
+use crate::http::{EntryRow, HttpEntry};
 use crate::state::{App, Tab};
 use eframe::egui;
 use std::sync::Arc;
@@ -101,9 +101,8 @@ impl MockAppBuilder {
             app.add_repeater_tab(&method, &url, &req);
         }
         if !self.history_entries.is_empty() {
-            let mut hist = app.history.lock().unwrap_or_else(|e| e.into_inner());
             for entry in self.history_entries {
-                hist.push(Arc::new(entry));
+                app.history.push(entry);
             }
         }
         (ctx, app)
@@ -260,21 +259,23 @@ impl HttpFixture {
         let host = self.authority();
         let graphql = crate::graphql::operation_label(&req);
         HttpEntry {
-            id,
-            tool: tool.into(),
-            method: self.method,
-            host,
-            path: self.path,
-            status: self.status,
-            length: self.response_body.len(),
-            mime: "text/plain".into(),
+            row: EntryRow {
+                id,
+                tool: tool.into(),
+                method: self.method,
+                host,
+                path: self.path,
+                status: self.status,
+                length: self.response_body.len(),
+                mime: "text/plain".into(),
+                url,
+                truncated: false,
+                time: 0,
+                elapsed_ms: 0,
+                graphql,
+            },
             request: req.into(),
             response: resp.into(),
-            url,
-            truncated: false,
-            time: 0,
-            elapsed_ms: 0,
-            graphql,
         }
     }
 }

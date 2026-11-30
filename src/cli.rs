@@ -1008,21 +1008,23 @@ fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::htt
     let (host, path) = crate::http::split_url(url);
     let graphql = crate::graphql::operation_label(&request);
     crate::http::HttpEntry {
-        id: 0,
-        tool: tool.into(),
-        method: method.into(),
-        host,
-        path,
-        status: r.status.clone(),
-        length: r.length,
-        mime: r.mime.clone(),
+        row: crate::http::EntryRow {
+            id: 0,
+            tool: tool.into(),
+            method: method.into(),
+            host,
+            path,
+            status: r.status.clone(),
+            length: r.length,
+            mime: r.mime.clone(),
+            url: url.to_string(),
+            truncated: false,
+            time: crate::http::now_ms(),
+            elapsed_ms,
+            graphql,
+        },
         request: request.into(),
         response: r.recorded_response(),
-        url: url.to_string(),
-        truncated: false,
-        time: crate::http::now_ms(),
-        elapsed_ms,
-        graphql,
     }
 }
 
@@ -1734,9 +1736,10 @@ fn sub_proxy_until(
     let existing_ws_len = file.websocket_messages.len();
     let next_hist_id = file.history.iter().map(|e| e.id).max().unwrap_or(0);
     let next_ws_id = file.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
-    let history: crate::http::History = std::sync::Arc::new(std::sync::Mutex::new(
-        file.history.clone(),
-    ));
+    let history = crate::store::Store::temporary();
+    for e in std::mem::take(&mut file.history) {
+        history.push(std::sync::Arc::unwrap_or_clone(e));
+    }
     let next_id = std::sync::Arc::new(std::sync::Mutex::new(next_hist_id));
     let rules = if file.match_replace.is_empty() { crate::rewrite::defaults() } else { file.match_replace.clone() };
     // External command rules run only programs registered in this machine's settings
@@ -1779,7 +1782,7 @@ fn sub_proxy_until(
 
     // flush what has been captured into the project, keeping existing entries intact
     let flush = |file: &mut crate::project::ProjectFile| -> Result<usize, String> {
-        let captured: Vec<std::sync::Arc<crate::http::HttpEntry>> = history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let captured: Vec<std::sync::Arc<crate::http::HttpEntry>> = history.entries().into_iter().map(std::sync::Arc::new).collect();
         let added = captured.len().saturating_sub(existing_history_len);
         file.history = captured;
         file.websocket_messages = ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();

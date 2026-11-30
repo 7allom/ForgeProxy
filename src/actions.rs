@@ -1,6 +1,6 @@
 //! Request sending, the Intruder runner, and small parsing/diff helpers.
 
-use crate::http::{self, HttpEntry};
+use crate::http::{self, EntryRow, HttpEntry};
 use crate::intruder;
 use crate::rewrite;
 use crate::rules;
@@ -225,11 +225,11 @@ pub fn start_attack(app: &mut App) {
 /// new requests, and show the findings as a finished task. A quick way to surface the passive
 /// issues in whatever has been browsed without starting a crawl.
 pub fn audit_traffic_passively(app: &mut App) {
-    // the entries are shared, not copied, and the checks run on a worker: a full store is tens
-    // of thousands of responses, and the window has to keep drawing meanwhile
-    let entries: Vec<Arc<http::HttpEntry>> = app.history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // the checks run on a worker that reads the store one entry at a time: a full store is tens
+    // of thousands of responses on disk, and the window has to keep drawing meanwhile
+    let store = app.history.clone();
     let id = crate::state::next_task_id();
-    let n = entries.len();
+    let n = store.len();
     app.tasks.push(Task {
         id,
         stop: None,
@@ -246,7 +246,9 @@ pub fn audit_traffic_passively(app: &mut App) {
     app.tab = crate::state::Tab::Dashboard;
     let tx = app.tx.clone();
     std::thread::spawn(move || {
-        let findings = scan::passive_audit_history(entries.iter().map(|e| &**e));
+        let mut found = Vec::new();
+        store.for_each(|e| found.extend(scan::passive_audit_entry(&e)));
+        let findings = scan::consolidate(found);
         let _ = tx.send(Job::ScanDone { task: id, findings });
     });
 }
@@ -510,23 +512,25 @@ pub fn record_bg_full(
     let (host, path) = http::split_url(url);
     let graphql = crate::graphql::operation_label(&request);
     rec.record(|id| HttpEntry {
-        id,
-        tool: tool.into(),
-        method: method.into(),
-        host,
-        path,
-        status: r.status.clone(),
-        length: r.length,
-        mime: r.mime.clone(),
+        row: EntryRow {
+            id,
+            tool: tool.into(),
+            method: method.into(),
+            host,
+            path,
+            status: r.status.clone(),
+            length: r.length,
+            mime: r.mime.clone(),
+            url: url.to_string(),
+            truncated: false,
+            time: http::now_ms(),
+            elapsed_ms: elapsed.as_millis() as u64,
+            graphql,
+        },
         request: request.into(),
         // the status line, the headers, then the body after a blank line -- and, when the
         // connection failed instead, the note `http::send` puts in place of a response
         response: r.recorded_response(),
-        url: url.to_string(),
-        truncated: false,
-        time: http::now_ms(),
-        elapsed_ms: elapsed.as_millis() as u64,
-        graphql,
     })
     .unwrap_or(0)
 }
@@ -845,7 +849,7 @@ pub fn org_item_url(it: &crate::state::OrgItem) -> String {
 }
 
 /// "Proxy history", "Repeater history"... for labels of items taken from history.
-pub fn history_name(e: &HttpEntry) -> String {
+pub fn history_name(e: &EntryRow) -> String {
     format!("{} history", e.tool)
 }
 
@@ -867,7 +871,7 @@ pub fn raw_request(e: &HttpEntry) -> String {
 /// the map from scratch.
 pub fn sync_site_map(app: &mut App) {
     let (rebuild, snapshot) = {
-        let hist = app.history.lock().unwrap_or_else(|e| e.into_inner());
+        let hist = app.history.rows();
         let last_id = hist.last().map(|e| e.id).unwrap_or(0);
         // `site_map_cursor` tracks the last indexed HttpEntry::id so ring-buffer eviction
         // (where `hist.len()` stays constant) still indexes newly arriving entries, while a
@@ -901,7 +905,7 @@ pub fn entry_as_curl(e: &HttpEntry) -> String {
     crate::export::to_curl(&raw_request(e), &origin_of(&entry_url(e)))
 }
 
-pub fn entry_url(e: &HttpEntry) -> String {
+pub fn entry_url(e: &EntryRow) -> String {
     if !e.url.is_empty() {
         return e.url.clone();
     }
@@ -989,15 +993,14 @@ pub fn run_external_tool(app: &App, index: usize, url: &str, request: &str, resp
 /// from, or the most recent recorded one for the same address, or the address alone.
 pub fn automation_context(app: &App) -> crate::tooling::ToolContext {
     let url = app.automation_target.trim().to_string();
-    let history = app.history.lock().unwrap_or_else(|e| e.into_inner());
-    let picked = app.automation_source.and_then(|id| history.iter().find(|e| e.id == id));
-    let entry = picked.or_else(|| {
-        (!url.is_empty()).then(|| history.iter().rev().find(|e| entry_url(e) == url)).flatten()
+    let picked = app.automation_source.filter(|id| app.history.row(*id).is_some());
+    let id = picked.or_else(|| {
+        (!url.is_empty()).then(|| app.history.rows().iter().rev().find(|e| entry_url(e) == url).map(|e| e.id)).flatten()
     });
-    match entry {
+    match id.and_then(|id| app.history.load(id)) {
         Some(e) => {
-            let target = if url.is_empty() { entry_url(e) } else { url };
-            tool_context(&target, &raw_request(e), &e.response.text())
+            let target = if url.is_empty() { entry_url(&e) } else { url };
+            tool_context(&target, &raw_request(&e), &e.response.text())
         }
         None => tool_context(&url, "", ""),
     }
@@ -1105,7 +1108,7 @@ pub fn drain_tool_findings(app: &mut App) {
 }
 
 /// The scope prefix for an entry: its origin ("https://host:port/").
-pub fn scope_prefix(e: &HttpEntry) -> String {
+pub fn scope_prefix(e: &EntryRow) -> String {
     origin_of(&entry_url(e)) + "/"
 }
 
@@ -1515,7 +1518,7 @@ mod tests {
 
         // the recorded history entry holds the full raw request: request line, the custom
         // header, and the substituted body (not just "METHOD url")
-        let hist = app.history.lock().unwrap();
+        let hist = app.history.entries();
         let mut requests: Vec<String> = app
             .int_results
             .iter()
@@ -1883,7 +1886,7 @@ mod tests {
 
     /// The recorded entries, in the order they were recorded.
     fn recorded(app: &App) -> Vec<HttpEntry> {
-        app.history.lock().unwrap().iter().map(|e| (**e).clone()).collect()
+        app.history.entries()
     }
 
     /// Recorded entries as one line each, for an assertion that fails to say what it found.
@@ -2048,11 +2051,13 @@ mod tests {
             ..Default::default()
         }];
         let e = crate::http::HttpEntry {
-            id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/cart".into(),
-            status: "200 OK".into(), length: 2, mime: "text/html".into(),
+            row: crate::http::EntryRow {
+                id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/cart".into(),
+                status: "200 OK".into(), length: 2, mime: "text/html".into(),
+                url: "http://shop.test/cart".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+            },
             request: "GET /cart HTTP/1.1\r\nHost: shop.test\r\n\r\n".into(),
             response: "HTTP/1.1 200 OK\r\n\r\nok".into(),
-            url: "http://shop.test/cart".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
         };
         // routed by index; the work happens on a thread, so what is checked here is that the
         // dispatch accepts it and leaves the app alone (no tab change, nothing recorded)

@@ -65,8 +65,8 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(6.0);
         match task.kind {
             TaskKind::LiveCrawl => {
-                let items: Vec<std::sync::Arc<crate::http::HttpEntry>> = if task.capturing {
-                    app.history.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|e| e.tool == "Proxy").cloned().collect()
+                let items: Vec<std::sync::Arc<crate::http::EntryRow>> = if task.capturing {
+                    app.history.rows().iter().filter(|e| e.tool == "Proxy").cloned().collect()
                 } else { Vec::new() };
                 live_task(app, ui, p, &task, &items)
             }
@@ -201,11 +201,11 @@ fn details_card(ui: &mut Ui, p: &Palette, id: &str, sections: &[(&str, Vec<(&str
         });
 }
 
-fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std::sync::Arc<crate::http::HttpEntry>]) {
+fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std::sync::Arc<crate::http::EntryRow>]) {
     ui.add_space(6.0);
     let mut open_browser = false;
-    let mut picked: Option<&crate::http::HttpEntry> = None;
-    let mut menu_pick: Option<(std::sync::Arc<crate::http::HttpEntry>, String, crate::ui_proxy::RowAction)> = None;
+    let mut picked: Option<&crate::http::EntryRow> = None;
+    let mut menu_pick: Option<(std::sync::Arc<crate::http::EntryRow>, String, crate::ui_proxy::RowAction)> = None;
     let added = items.iter().map(|e| (e.host.clone(), e.path.clone())).collect::<std::collections::HashSet<_>>().len();
     details_card(ui, p, "live_task_details", &[
         ("Task configuration", vec![
