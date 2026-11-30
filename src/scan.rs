@@ -313,17 +313,73 @@ impl Finding {
     }
 }
 
-/// One issue per (CWE, name, host, path), highest severity first.
+/// Issues that describe how a host answers rather than one page: a missing header on one
+/// document is missing on all of them. They are reported once per host, saying how many
+/// responses showed it, instead of once per URL.
+const HOST_LEVEL: [IssueDef; 7] = [
+    HSTS_NOT_ENFORCED,
+    CSP_NOT_ENFORCED,
+    FRAMEABLE,
+    CONTENT_TYPE_OPTIONS,
+    REFERRER_POLICY,
+    VERSION_BANNER,
+    CACHEABLE_HTTPS,
+];
+
+/// How sure a confidence is, for keeping the stronger of two findings.
+fn confidence_rank(c: Confidence) -> u8 {
+    match c {
+        Confidence::Certain => 3,
+        Confidence::Firm => 2,
+        Confidence::Tentative => 1,
+    }
+}
+
+/// One issue per (CWE, name, host, path, point), highest severity first; host-wide header issues
+/// once per host. Where the same issue arrives twice, the one held with the stronger confidence
+/// is kept. Paths are compared without their query string, so `/list?page=2` is the same place
+/// as `/list?page=3` for a passive finding.
 ///
 /// The name is part of the key as well as the CWE number. A CWE names a class of weakness, so
 /// two different checks can share one, and findings reported by a program often carry no CWE
-/// at all while naming different things -- keying on the
-/// number alone would merge two unrelated issues into one.
-pub fn consolidate(mut fs: Vec<Finding>) -> Vec<Finding> {
-    let mut seen = std::collections::HashSet::new();
-    fs.retain(|f| seen.insert((f.cwe, f.name.clone(), f.host.clone(), f.path.clone(), f.point.clone())));
-    fs.sort_by(|a, b| b.severity.cmp(&a.severity));
-    fs
+/// at all while naming different things -- keying on the number alone would merge two
+/// unrelated issues into one.
+pub fn consolidate(fs: Vec<Finding>) -> Vec<Finding> {
+    let mut index: std::collections::HashMap<(u32, String, String, String, String), usize> = std::collections::HashMap::new();
+    let mut counts: Vec<usize> = Vec::new();
+    let mut out: Vec<Finding> = Vec::new();
+    for f in fs {
+        let host_level = HOST_LEVEL.iter().any(|d| d.0 == f.cwe && d.1 == f.name);
+        let path = if host_level {
+            String::new()
+        } else if f.point.is_empty() {
+            f.path.split('?').next().unwrap_or(&f.path).to_string()
+        } else {
+            f.path.clone()
+        };
+        let key = (f.cwe, f.name.clone(), f.host.clone(), path, f.point.clone());
+        match index.get(&key) {
+            Some(&i) => {
+                counts[i] += 1;
+                if confidence_rank(f.confidence) > confidence_rank(out[i].confidence) {
+                    out[i] = f;
+                }
+            }
+            None => {
+                index.insert(key, out.len());
+                counts.push(1);
+                out.push(f);
+            }
+        }
+    }
+    for (f, n) in out.iter_mut().zip(counts) {
+        let host_level = HOST_LEVEL.iter().any(|d| d.0 == f.cwe && d.1 == f.name);
+        if host_level && n > 1 && !f.detail.contains(" more responses from this host") {
+            f.detail.push_str(&format!(" Seen on {} more responses from this host (first at {}).", n - 1, f.path));
+        }
+    }
+    out.sort_by(|a, b| b.severity.cmp(&a.severity));
+    out
 }
 
 /// Passive audit of one request/response pair. `secure` = request was over HTTPS.
@@ -417,14 +473,59 @@ fn all_set_cookies(headers: &str) -> std::collections::BTreeMap<String, String> 
 /// The session identifiers a response set, as name -> value: the Set-Cookie cookies whose name
 /// looks like a session. Used to tell whether logging in rotated the session.
 fn session_ids(headers: &str) -> std::collections::BTreeMap<String, String> {
-    const SESSION_NAMES: &[&str] = &["sess", "sid", "auth"];
+    const SESSION_NAMES: &[&str] = &["sess", "sid", "auth", "token", "jwt", "login", "identity"];
     all_set_cookies(headers)
         .into_iter()
         .filter(|(name, _)| {
             let lname = name.to_ascii_lowercase();
-            SESSION_NAMES.iter().any(|p| lname.contains(p))
+            // anti-forgery and OAuth state cookies are not the session, however they are named
+            let not_session = lname.contains("csrf") || lname.contains("xsrf") || lname.contains("oauth") || lname.contains("state");
+            !not_session && SESSION_NAMES.iter().any(|p| lname.contains(p))
         })
         .collect()
+}
+
+/// Fold the cookies a response set into the `Cookie` header a scan carries, so a session the
+/// site refreshes, or a cookie it sets later in the crawl, goes on every following request. A
+/// cookie set to an empty value is dropped, which is how sites usually clear one.
+fn merge_cookies(cookie_header: &mut Vec<(String, String)>, response_headers: &str) {
+    let set = all_set_cookies(response_headers);
+    if set.is_empty() {
+        return;
+    }
+    let mut jar: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (_, v) in cookie_header.iter() {
+        for pair in v.split(';') {
+            if let Some((n, val)) = pair.trim().split_once('=') {
+                jar.insert(n.trim().to_string(), val.trim().to_string());
+            }
+        }
+    }
+    for (n, v) in set {
+        if v.is_empty() {
+            jar.remove(&n);
+        } else {
+            jar.insert(n, v);
+        }
+    }
+    let joined = jar.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
+    cookie_header.clear();
+    if !joined.is_empty() {
+        cookie_header.push(("Cookie".to_string(), joined));
+    }
+}
+
+/// A link that signs the user out: following it mid-crawl would turn every later request into
+/// an anonymous one.
+fn is_logout_link(url: &str) -> bool {
+    let path = crate::http::split_url(url).1.to_ascii_lowercase();
+    ["logout", "log-out", "log_out", "signout", "sign-out", "sign_out", "logoff"].iter().any(|w| path.contains(w))
+}
+
+/// A link to a static file (image, font, stylesheet, script): not a page to crawl or audit.
+fn is_static_link(url: &str) -> bool {
+    let path = crate::http::split_url(url).1;
+    !crate::rules::would_intercept(&path, &crate::rules::default_skip_extensions())
 }
 
 /// Active signal: did a benign unique marker come back unchanged in the body?
@@ -510,45 +611,85 @@ pub fn origin_of_url(url: &str) -> Option<(String, String, u16)> {
     (!host.is_empty()).then_some((scheme, host, port))
 }
 
-/// Links (href / src) in a page, resolved against `base` and kept only when they have the
-/// same scheme, host and port as `base` (compared parsed, not as text: a look-alike host or
-/// a `user@` prefix doesn't count).
-pub fn extract_links(base: &str, body: &str) -> Vec<String> {
-    let Some(base_origin) = origin_of_url(base) else { return Vec::new() };
-    let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
-    let origin_end = base[scheme_end..].find('/').map(|i| i + scheme_end).unwrap_or(base.len());
-    let origin = &base[..origin_end];
-    let dir = match base.rfind('/') {
-        Some(i) if i >= origin_end => &base[..=i],
-        _ => "",
+/// Every link (href and src attributes, quoted or not, in any letter case, and meta-refresh
+/// targets) in a page, resolved against `base` -- or against the page's `<base href>` when it
+/// has one -- with entities decoded and dot segments folded. Any origin; the caller decides
+/// which of them are fair game.
+pub fn page_links(base: &str, body: &str) -> Vec<String> {
+    let low = body.to_ascii_lowercase();
+    // the value of an attribute starting at byte `at` (just after its `=`)
+    let value_at = |at: usize| -> Option<&str> {
+        let rest = body[at..].trim_start();
+        let first = rest.chars().next()?;
+        if first == '"' || first == '\'' {
+            let inner = &rest[1..];
+            Some(&inner[..inner.find(first)?])
+        } else {
+            Some(&rest[..rest.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(rest.len())])
+        }
     };
-    let mut out = Vec::new();
-    for attr in ["href=\"", "src=\"", "href='", "src='"] {
-        let quote = attr.chars().last().unwrap();
-        let mut rest = body;
-        while let Some(i) = rest.find(attr) {
-            rest = &rest[i + attr.len()..];
-            let Some(end) = rest.find(quote) else { break };
-            let link = rest[..end].trim();
-            rest = &rest[end..];
-            let link = link.split('#').next().unwrap_or("");
-            if link.is_empty() || link.starts_with("javascript:") || link.starts_with("mailto:") {
+    // a <base href> moves where relative links point
+    let base_owned;
+    let base = match low.find("<base").and_then(|t| low[t..].find("href=").map(|h| t + h + 5)).and_then(value_at) {
+        Some(b) => {
+            base_owned = crate::crawler::resolve_url(base, b).unwrap_or_else(|| base.to_string());
+            base_owned.as_str()
+        }
+        None => base,
+    };
+    let mut out: Vec<String> = Vec::new();
+    for key in ["href", "src"] {
+        let mut from = 0;
+        while let Some(i) = low[from..].find(key) {
+            let at = from + i;
+            from = at + key.len();
+            // an attribute name of its own, not the tail of `data-src` or `xhref`...
+            if !low[..at].ends_with(|c: char| c.is_whitespace()) {
                 continue;
             }
-            let abs = if link.starts_with("http://") || link.starts_with("https://") {
-                link.to_string()
-            } else if let Some(stripped) = link.strip_prefix("//") {
-                format!("{}{}", &base[..scheme_end], stripped)
-            } else if link.starts_with('/') {
-                format!("{origin}{link}")
-            } else if !dir.is_empty() {
-                format!("{dir}{link}")
-            } else {
-                format!("{origin}/{link}")
-            };
-            if origin_of_url(&abs).as_ref() == Some(&base_origin) && !out.contains(&abs) {
-                out.push(abs);
+            // ...followed by `=`, with or without spaces around it
+            let after = &low[at + key.len()..];
+            let gap = after.len() - after.trim_start().len();
+            if !after[gap..].starts_with('=') {
+                continue;
             }
+            let Some(v) = value_at(at + key.len() + gap + 1) else { continue };
+            if let Some(url) = crate::crawler::resolve_url(base, v) {
+                if !out.contains(&url) {
+                    out.push(url);
+                }
+            }
+        }
+    }
+    // <meta http-equiv="refresh" content="0; url=/next">
+    let mut from = 0;
+    while let Some(i) = low[from..].find("http-equiv") {
+        let at = from + i;
+        let end = low[at..].find('>').map_or(low.len(), |e| at + e);
+        if low[at..end].contains("refresh") {
+            if let Some(u) = low[at..end].find("url=") {
+                let raw: String = body[at + u + 4..end].chars().take_while(|c| !matches!(c, '"' | '\'' | '>')).collect();
+                if let Some(url) = crate::crawler::resolve_url(base, raw.trim()) {
+                    if !out.contains(&url) {
+                        out.push(url);
+                    }
+                }
+            }
+        }
+        from = end;
+    }
+    out
+}
+
+/// Links in a page on the same scheme, host and port as `base` (compared parsed, not as text: a
+/// look-alike host or a `user@` prefix doesn't count), fragment dropped.
+pub fn extract_links(base: &str, body: &str) -> Vec<String> {
+    let Some(base_origin) = origin_of_url(base) else { return Vec::new() };
+    let mut out = Vec::new();
+    for link in page_links(base, body) {
+        let link = link.split('#').next().unwrap_or(&link).to_string();
+        if origin_of_url(&link).as_ref() == Some(&base_origin) && !out.contains(&link) {
+            out.push(link);
         }
     }
     out
@@ -590,7 +731,9 @@ pub const DEFAULT_OAST_SETTLE: std::time::Duration = std::time::Duration::from_s
 /// it took, and its result. A command line turns this into a running account; the drawn app
 /// records the exchange to history and reports progress from the same callback, so both drivers
 /// share one engine. The scan also keeps every exchange in [`ScanOutcome::history`].
-pub type ScanSink<'a> = dyn FnMut(&str, &str, std::time::Duration, &crate::http::SendResult) + 'a;
+/// The arguments are the method, the URL, the request as it was sent (request line, headers and
+/// body), how long it took, and the result.
+pub type ScanSink<'a> = dyn FnMut(&str, &str, &str, std::time::Duration, &crate::http::SendResult) + 'a;
 
 /// What a headless scan found and fetched.
 pub struct ScanOutcome {
@@ -640,6 +783,9 @@ struct OobProbe {
 pub struct ProbeExchange {
     pub method: String,
     pub url: String,
+    /// The request as sent: request line, headers and body.
+    pub request: String,
+    pub elapsed: std::time::Duration,
     pub result: crate::http::SendResult,
 }
 
@@ -651,14 +797,21 @@ pub struct ScanInteractor {
     token: String,
     session: crate::interactor::OastSession,
     probes: Vec<OobProbe>,
+    /// Something about the relay the run should say out loud (registration refused, say).
+    pub note: Option<String>,
 }
+
+/// The most insertion points one scan plants canaries in: each costs two requests and two
+/// payloads the relay has to keep.
+const MAX_OOB_POINTS: usize = 100;
 
 impl ScanInteractor {
     /// Build the OAST wiring for a scan, or `None` when no relay is configured so the caller
-    /// skips out-of-band probing cleanly. The session key is generated here, on the calling
-    /// thread, so the correlation id the canaries carry is the one the later poll registers;
-    /// a relay whose key cannot be made leaves out-of-band auditing off rather than failing.
-    pub fn configure(server: &str, token: &str) -> Option<Self> {
+    /// skips out-of-band probing cleanly. The session key is generated and the session
+    /// **registered with the relay here**, before anything is planted: a relay that keeps
+    /// interactions only for sessions it knows would otherwise drop every callback that arrives
+    /// before the first poll. A relay that offers no registration is polled the plain way.
+    pub fn configure(server: &str, token: &str, opts: &crate::http::SendOptions) -> Option<Self> {
         let server = server.trim();
         if server.is_empty() {
             return None;
@@ -667,7 +820,18 @@ impl ScanInteractor {
         if session.prepare().is_err() {
             return None;
         }
-        Some(Self { server: server.to_string(), token: token.trim().to_string(), session, probes: Vec::new() })
+        let token = token.trim().to_string();
+        let note = match crate::interactor::register(&session, &token, opts) {
+            Ok(()) => {
+                session.registered = true;
+                None
+            }
+            Err(crate::interactor::RegisterError::NotSupported(_)) => None,
+            Err(crate::interactor::RegisterError::Failed(m)) => Some(format!(
+                "The Interactor relay did not accept a session ({m}); out-of-band callbacks may not be collected."
+            )),
+        };
+        Some(Self { server: server.to_string(), token, session, probes: Vec::new(), note })
     }
 
     /// Mint a fresh canary payload and the correlation id it will be reported under.
@@ -681,67 +845,102 @@ impl ScanInteractor {
         self.probes.push(OobProbe { unique_id, fix: fix_for(def), def, host: host.into(), path: path.into(), vector: vector.into(), request });
     }
 
-    /// Plant every out-of-band canary against `start`, returning each exchange made so the
-    /// caller records it. Each probe injects a unique canary referencing the relay into one
-    /// vector and remembers what a callback on it would prove.
-    pub fn plant(&mut self, start: &str, opts: &crate::http::SendOptions) -> Vec<ProbeExchange> {
+    /// Send one probe with the scan's session cookies, timed, and hand the exchange back.
+    fn fire(req: crate::insertion::PreparedRequest, cookies: &[(String, String)], opts: &crate::http::SendOptions) -> ProbeExchange {
+        let mut req = req;
+        if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            req.headers.extend(cookies.iter().cloned());
+        }
+        let sent_at = std::time::Instant::now();
+        let result = crate::http::send(&req.method, &req.url, &req.headers, &req.body, crate::rules::AUDIT_FOLLOW_REDIRECTS, true, opts);
+        ProbeExchange { method: req.method.clone(), url: req.url.clone(), request: req.to_raw(), elapsed: sent_at.elapsed(), result }
+    }
+
+    /// Plant out-of-band canaries: in the forwarding headers and an XML body of the start URL,
+    /// and in every insertion point of the audited requests (a URL-shaped canary for a back end
+    /// that fetches it, and a command-substitution canary for one that runs it), carrying the
+    /// scan's session cookies so the authenticated part of the site is reached too. Each
+    /// exchange is returned for the caller to record.
+    pub fn plant(
+        &mut self,
+        start: &str,
+        targets: &[&crate::insertion::BaseRequest],
+        cookies: &[(String, String)],
+        opts: &crate::http::SendOptions,
+    ) -> Vec<ProbeExchange> {
         let (host, path) = crate::http::split_url(start);
         let mut out = Vec::new();
+        let get = |url: &str, headers: Vec<(String, String)>| crate::insertion::PreparedRequest {
+            method: "GET".into(),
+            url: url.to_string(),
+            headers,
+            body: String::new(),
+        };
 
         // Blind SSRF, forwarding headers: a canary URL in X-Forwarded-Host and Referer, which
         // a back-end that trusts those headers may fetch.
         let (uid, payload) = self.mint();
         let canary_url = format!("http://{payload}/");
-        let headers = [
-            ("X-Forwarded-Host".to_string(), payload.clone()),
-            ("Referer".to_string(), canary_url.clone()),
-        ];
-        let request = format!("GET {start}\nX-Forwarded-Host: {payload}\nReferer: {canary_url}\n");
-        let r = crate::http::send("GET", start, &headers, "", crate::rules::AUDIT_FOLLOW_REDIRECTS, true, opts);
-        self.remember(uid, BLIND_SSRF, &host, &path, "X-Forwarded-Host and Referer forwarding headers", request);
-        out.push(ProbeExchange { method: "GET".into(), url: start.into(), result: r });
-
-        // Blind SSRF, URL-shaped parameter: a canary URL substituted into a query parameter.
-        let (uid, payload) = self.mint();
-        let canary_url = format!("http://{payload}/");
-        let url = add_query_param(start, "url", &canary_url);
-        let r = crate::http::send("GET", &url, &[], "", crate::rules::AUDIT_FOLLOW_REDIRECTS, true, opts);
-        self.remember(uid, BLIND_SSRF, &host, &path, "url query parameter", format!("GET {url}\n"));
-        out.push(ProbeExchange { method: "GET".into(), url, result: r });
+        let ex = Self::fire(get(start, vec![("X-Forwarded-Host".into(), payload.clone()), ("Referer".into(), canary_url)]), cookies, opts);
+        self.remember(uid, BLIND_SSRF, &host, &path, "X-Forwarded-Host and Referer forwarding headers", ex.request.clone());
+        out.push(ex);
 
         // Blind XXE: an XML body declaring an external entity that points at the relay.
         let (uid, payload) = self.mint();
         let body = xxe_probe_body(&payload);
-        let headers = [("Content-Type".to_string(), "application/xml".to_string())];
-        let request = format!("POST {start}\nContent-Type: application/xml\n\n{body}");
-        let r = crate::http::send("POST", start, &headers, &body, crate::rules::AUDIT_FOLLOW_REDIRECTS, true, opts);
-        self.remember(uid, BLIND_XXE, &host, &path, "XML request body external entity", request);
-        out.push(ProbeExchange { method: "POST".into(), url: start.into(), result: r });
+        let req = crate::insertion::PreparedRequest {
+            method: "POST".into(),
+            url: start.to_string(),
+            headers: vec![("Content-Type".into(), "application/xml".into())],
+            body,
+        };
+        let ex = Self::fire(req, cookies, opts);
+        self.remember(uid, BLIND_XXE, &host, &path, "XML request body external entity", ex.request.clone());
+        out.push(ex);
 
-        // Out-of-band command injection: the canary host wrapped in a command-substitution
-        // vector that a back-end evaluating request input in a shell would look up.
-        let (uid, payload) = self.mint();
-        let vector = command_substitution_vector(&payload);
-        let url = add_query_param(start, "cmd", &vector);
-        let r = crate::http::send("GET", &url, &[], "", crate::rules::AUDIT_FOLLOW_REDIRECTS, true, opts);
-        self.remember(uid, OOB_COMMAND_INJECTION, &host, &path, "cmd query parameter", format!("GET {url}\n"));
-        out.push(ProbeExchange { method: "GET".into(), url, result: r });
+        // Every insertion point of the audited requests: the place a real parameter takes a URL
+        // or reaches a shell is one the application chose, not a name guessed for it.
+        let mut planted = 0;
+        'targets: for target in targets {
+            let (thost, tpath) = crate::http::split_url(&target.url);
+            for point in target.points() {
+                if planted >= MAX_OOB_POINTS {
+                    break 'targets;
+                }
+                planted += 1;
+                let (uid, payload) = self.mint();
+                let ex = Self::fire(target.apply(&point, &format!("http://{payload}/")), cookies, opts);
+                self.remember(uid, BLIND_SSRF, &thost, &tpath, &point.label(), ex.request.clone());
+                out.push(ex);
 
+                let (uid, payload) = self.mint();
+                let ex = Self::fire(target.apply(&point, &command_substitution_vector(&payload)), cookies, opts);
+                self.remember(uid, OOB_COMMAND_INJECTION, &thost, &tpath, &point.label(), ex.request.clone());
+                out.push(ex);
+            }
+        }
+        // nothing audited takes a parameter: try the names such parameters usually have, so a
+        // bare start page is still probed
+        if planted == 0 {
+            let (uid, payload) = self.mint();
+            let url = add_query_param(start, "url", &format!("http://{payload}/"));
+            let ex = Self::fire(get(&url, Vec::new()), cookies, opts);
+            self.remember(uid, BLIND_SSRF, &host, &path, "url query parameter (added by the scanner)", ex.request.clone());
+            out.push(ex);
+
+            let (uid, payload) = self.mint();
+            let url = add_query_param(start, "cmd", &command_substitution_vector(&payload));
+            let ex = Self::fire(get(&url, Vec::new()), cookies, opts);
+            self.remember(uid, OOB_COMMAND_INJECTION, &host, &path, "cmd query parameter (added by the scanner)", ex.request.clone());
+            out.push(ex);
+        }
         out
     }
 
-    /// Wait the settle window, poll the relay once, and turn every interaction that matches a
-    /// planted canary into a firm finding. A relay that cannot be reached adds no finding and
-    /// no noise.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[allow(dead_code)]
-    pub fn collect(self, settle: std::time::Duration, opts: &crate::http::SendOptions) -> Vec<Finding> {
-        let never_stop = std::sync::atomic::AtomicBool::new(false);
-        self.collect_with_stop(settle, opts, &never_stop)
-    }
-
-    /// Wait the settle window (waking early if `stop` is set), poll the relay once, and turn
-    /// every interaction that matches a planted canary into a firm finding.
+    /// Poll the relay three times, a settle window apart (waking early if `stop` is set), and
+    /// turn every interaction that matches a planted canary into a firm finding. A back end that
+    /// fetches or resolves later -- from a queue or a scheduled job -- is still caught by the
+    /// later polls.
     pub fn collect_with_stop(
         self,
         settle: std::time::Duration,
@@ -749,25 +948,30 @@ impl ScanInteractor {
         stop: &std::sync::atomic::AtomicBool,
     ) -> Vec<Finding> {
         use std::sync::atomic::Ordering;
+        const POLLS: usize = 3;
         if self.probes.is_empty() || stop.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let started = std::time::Instant::now();
-        while started.elapsed() < settle {
-            if stop.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            let left = settle.saturating_sub(started.elapsed());
-            std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
-        }
-        if stop.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
         let payloads: Vec<String> = self.session.payloads.iter().map(|p| p.payload.clone()).collect();
-        let hits = match crate::interactor::run_poll(Some(self.session.clone()), &self.server, &self.token, &payloads, opts) {
-            Ok(run) => run.hits,
-            Err(_) => return Vec::new(),
-        };
+        let mut session = Some(self.session.clone());
+        let mut hits: Vec<crate::interactor::InteractorInteraction> = Vec::new();
+        for _ in 0..POLLS {
+            let started = std::time::Instant::now();
+            while started.elapsed() < settle {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let left = settle.saturating_sub(started.elapsed());
+                std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok(run) = crate::interactor::run_poll(session.clone(), &self.server, &self.token, &payloads, opts) {
+                session = run.session.or(session);
+                hits.extend(run.hits);
+            }
+        }
         let mut findings = Vec::new();
         for hit in &hits {
             let Some(probe) = self.probes.iter().find(|p| {
@@ -787,6 +991,7 @@ impl ScanInteractor {
             );
             let mut f = Finding::new(probe.def, Confidence::Firm, &probe.host, &probe.path, &detail);
             f.remediation = probe.fix.into();
+            f.point = probe.vector.clone();
             f.request = probe.request.clone();
             f.response = if hit.raw_request.trim().is_empty() { hit.summary() } else { hit.raw_request.clone() };
             findings.push(f);
@@ -808,8 +1013,6 @@ fn fix_for(def: (u32, &'static str, Severity)) -> &'static str {
 /// shell or URL metacharacters still forms one valid parameter.
 fn add_query_param(url: &str, name: &str, value: &str) -> String {
     let sep = if url.contains('?') { '&' } else { '?' };
-    // key-character encoding: the metacharacters are escaped so the URL still parses, while
-    // the canary's own letters and digits stay readable in the request that carries them.
     format!("{url}{sep}{name}={}", crate::codec::url_encode(value, false))
 }
 
@@ -850,9 +1053,13 @@ fn attempt_login(
     findings: &mut Vec<Finding>,
 ) -> Option<Vec<(String, String)>> {
     let page_origin = origin_of_url(page);
+    // the form that most looks like a sign-in form, never a sign-up or change-password one
     let form = crate::crawler::parse_forms(page, &pre.body)
         .into_iter()
-        .find(|f| f.has_password() && origin_of_url(&f.action) == page_origin && in_scope(&f.action))?;
+        .filter(|f| origin_of_url(&f.action) == page_origin && in_scope(&f.action))
+        .filter_map(|f| crate::crawler::login_score(&f).map(|score| (score, f)))
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, f)| f)?;
     let pre_all = all_set_cookies(&pre.headers);
     let pre_ids = session_ids(&pre.headers);
     let mut req = crate::crawler::login_request(&form, &login.username, &login.password);
@@ -864,9 +1071,12 @@ fn attempt_login(
     // Sent without following redirects: a login almost always answers 303/302 to the landing
     // page, and the session is set by *that* response. Followed, the Set-Cookie is left behind
     // on a hop the caller never sees and the scan carries on anonymously.
+    let sent_at = std::time::Instant::now();
     let post = crate::http::send(&req.method, &req.url, &req.headers, &req.body, false, true, opts);
-    record_exchange(history, next_id, &req.method, &req.url, std::time::Duration::ZERO, &post);
-    sink(&req.method, &req.url, std::time::Duration::ZERO, &post);
+    let elapsed = sent_at.elapsed();
+    let raw = crate::insertion::PreparedRequest { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.body.clone() }.to_raw();
+    record_exchange(history, next_id, &req.method, &req.url, &raw, elapsed, &post);
+    sink(&req.method, &req.url, &raw, elapsed, &post);
     let post_ids = session_ids(&post.headers);
     let (host, path) = crate::http::split_url(page);
     for (name, before) in &pre_ids {
@@ -906,12 +1116,18 @@ fn scan_send(
     }
 }
 
+/// The request text of a crawl GET, with the cookies the scan carries.
+fn get_raw(url: &str, cookie_header: &[(String, String)]) -> String {
+    crate::insertion::PreparedRequest { method: "GET".into(), url: url.to_string(), headers: cookie_header.to_vec(), body: String::new() }.to_raw()
+}
+
 /// Append one exchange to a scan's history, with the monotonic id the history table expects.
 fn record_exchange(
     history: &mut Vec<crate::http::HttpEntry>,
     next_id: &mut usize,
     method: &str,
     url: &str,
+    request: &str,
     elapsed: std::time::Duration,
     r: &crate::http::SendResult,
 ) {
@@ -926,7 +1142,7 @@ fn record_exchange(
         status: r.status.clone(),
         length: r.length,
         mime: r.mime.clone(),
-        request: format!("{method} {url}"),
+        request: request.to_string(),
         response: r.raw_response(),
         url: url.to_string(),
         truncated: false,
@@ -1018,9 +1234,12 @@ pub fn run_scan(
     let mut cookie_header: Vec<(String, String)> = Vec::new();
     let mut logged_in = false;
     if wants_login && !stop.load(Ordering::Relaxed) {
+        let sent_at = std::time::Instant::now();
         let pre = scan_send(&agent, "GET", start, &[], "", opts);
-        record_exchange(&mut history, &mut next_id, "GET", start, std::time::Duration::ZERO, &pre);
-        sink("GET", start, std::time::Duration::ZERO, &pre);
+        let elapsed = sent_at.elapsed();
+        let raw = get_raw(start, &[]);
+        record_exchange(&mut history, &mut next_id, "GET", start, &raw, elapsed, &pre);
+        sink("GET", start, &raw, elapsed, &pre);
         let login = ctx.login.as_ref().expect("checked by wants_login");
         if let Some(c) = attempt_login(start, &pre, login, opts, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
             cookie_header = c;
@@ -1031,6 +1250,8 @@ pub fn run_scan(
     let mut queue = std::collections::VecDeque::from([(start.to_string(), 0usize)]);
     let mut seen = std::collections::HashSet::from([start.to_string()]);
     let mut graphql_urls: Vec<String> = Vec::new();
+    // other origins the scope let the crawl reach, each checked for exposed files once
+    let mut other_origins: Vec<String> = Vec::new();
     let mut requests = 0usize;
     while let Some((page, depth)) = queue.pop_front() {
         if requests >= limits.max_pages || stop.load(Ordering::Relaxed) {
@@ -1040,10 +1261,19 @@ pub fn run_scan(
         let sent_at = std::time::Instant::now();
         let r = scan_send(&agent, "GET", &page, &cookie_header, "", opts);
         let elapsed = sent_at.elapsed();
-        record_exchange(&mut history, &mut next_id, "GET", &page, elapsed, &r);
+        let raw = get_raw(&page, &cookie_header);
+        record_exchange(&mut history, &mut next_id, "GET", &page, &raw, elapsed, &r);
         let (host, path) = crate::http::split_url(&page);
         findings.extend(passive_checks(&host, &path, page.starts_with("https"), &r.headers, &r.body));
-        sink("GET", &page, elapsed, &r);
+        sink("GET", &page, &raw, elapsed, &r);
+        // a session the site refreshes, or a cookie it sets on the way, rides on what follows
+        merge_cookies(&mut cookie_header, &r.headers);
+        if let Some(o) = origin_of_url(&page).filter(|o| Some(o) != start_origin.as_ref()) {
+            let root = format!("{}://{}:{}", o.0, o.1, o.2);
+            if !other_origins.contains(&root) {
+                other_origins.push(root);
+            }
+        }
 
         // Still anonymous: this page may be the one holding the login form.
         if wants_login && !logged_in {
@@ -1070,10 +1300,18 @@ pub fn run_scan(
         // Forms on the page: a passive anti-CSRF check always, and -- at active intensities -- a
         // deduplicated submission to audit, filled with realistic values and its hidden fields kept.
         for form in crate::crawler::parse_forms(&page, &r.body) {
-            if origin_of_url(&form.action) != start_origin || !in_scope(&form.action) {
+            // a scope says where forms may go; without one, the start origin is the boundary
+            let allowed = match ctx.scope {
+                Some(_) => in_scope(&form.action),
+                None => origin_of_url(&form.action) == start_origin,
+            };
+            if !allowed {
                 continue;
             }
-            if let Some(f) = crate::crawler::csrf_finding(&form, &host, &path) {
+            // keyed on where the form submits, so one site-wide form is one finding, not one
+            // for every page it appears on
+            let (fhost, fpath) = crate::http::split_url(form.action.split('?').next().unwrap_or(&form.action));
+            if let Some(f) = crate::crawler::csrf_finding(&form, &fhost, &fpath) {
                 findings.push(f);
             }
             if active && form_sigs.insert(form.signature()) {
@@ -1092,7 +1330,20 @@ pub fn run_scan(
         }
 
         if crawl && depth < limits.depth {
-            for link in extract_links(&page, &r.body) {
+            // with a scope, the crawl goes wherever the scope allows; without one it keeps to
+            // the page's own origin
+            let links: Vec<String> = match ctx.scope {
+                Some(_) => page_links(&page, &r.body)
+                    .into_iter()
+                    .map(|l| l.split('#').next().unwrap_or(&l).to_string())
+                    .filter(|l| origin_of_url(l).is_some())
+                    .collect(),
+                None => extract_links(&page, &r.body),
+            };
+            for link in links {
+                if is_static_link(&link) || (logged_in && is_logout_link(&link)) {
+                    continue;
+                }
                 if in_scope(&link) && seen.insert(link.clone()) {
                     queue.push_back((link, depth + 1));
                 }
@@ -1135,13 +1386,21 @@ pub fn run_scan(
                 None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
             };
             let elapsed = sent_at.elapsed();
-            record_exchange(&mut history, &mut next_id, &p.method, &p.url, elapsed, &r);
-            sink(&p.method, &p.url, elapsed, &r);
+            let raw = crate::insertion::PreparedRequest { headers: hdrs, ..p.clone() }.to_raw();
+            record_exchange(&mut history, &mut next_id, &p.method, &p.url, &raw, elapsed, &r);
+            sink(&p.method, &p.url, &raw, elapsed, &r);
             r
         };
         let mut host_wide_done = std::collections::HashSet::new();
         findings.extend(crate::checks::active::audit_in_band_with_stop(&base, &host, &path, limits.intensity, stop, &mut host_wide_done, &mut send));
         findings.extend(crate::checks::active::audit_endpoint_scoped(start, &host, &path, limits.intensity, &in_scope, stop, &mut send));
+        // the other origins the scope let the crawl reach get the same exposed-file check
+        for root in &other_origins {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            findings.extend(crate::checks::active::files::exposed_files_scoped(root, &in_scope, &mut send));
+        }
         for gql in &graphql_urls {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -1163,9 +1422,15 @@ pub fn run_scan(
     // relay for callbacks. Skipped entirely when no relay is configured or the scan was stopped.
     if let Some(mut oast) = oast {
         if !stop.load(Ordering::Relaxed) {
-            for ex in oast.plant(start, opts) {
-                record_exchange(&mut history, &mut next_id, &ex.method, &ex.url, std::time::Duration::ZERO, &ex.result);
-                sink(&ex.method, &ex.url, std::time::Duration::ZERO, &ex.result);
+            if let Some(note) = oast.note.take() {
+                warnings.push(note);
+            }
+            let start_base = crate::insertion::BaseRequest::get(start);
+            let targets: Vec<&crate::insertion::BaseRequest> =
+                std::iter::once(&start_base).chain(form_targets.iter()).chain(page_targets.iter()).collect();
+            for ex in oast.plant(start, &targets, &cookie_header, opts) {
+                record_exchange(&mut history, &mut next_id, &ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
+                sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
             }
             findings.extend(oast.collect_with_stop(limits.oast_settle, opts, stop));
         }
@@ -1310,13 +1575,13 @@ mod tests {
     #[test]
     fn out_of_band_canaries_become_consolidated_findings() {
         let mocks = crate::test_utils::OastMocks::start();
-        let oast = ScanInteractor::configure(&mocks.relay, "").expect("the relay is configured");
-        let limits = ScanLimits { depth: 0, max_pages: 1, oast_settle: std::time::Duration::from_millis(150), ..ScanLimits::default() };
         let opts = crate::http::SendOptions::default();
+        let oast = ScanInteractor::configure(&mocks.relay, "", &opts).expect("the relay is configured");
+        let limits = ScanLimits { depth: 0, max_pages: 1, oast_settle: std::time::Duration::from_millis(150), ..ScanLimits::default() };
         let url = format!("{}/app", mocks.target);
 
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ScanContext::default(), &stop, &mut |_, _, _, _| {});
+        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
 
         // the target was actually sent unique correlation tokens, one per probe
         let seen = mocks.seen.lock().unwrap().clone();
@@ -1331,8 +1596,10 @@ mod tests {
         assert!(names.contains(&BLIND_XXE.1), "XXE callback reported: {names:?}");
         assert!(names.contains(&OOB_COMMAND_INJECTION.1), "command injection callback reported: {names:?}");
 
-        // the two SSRF vectors share a title, host and path, so consolidation leaves one
-        assert_eq!(outcome.findings.iter().filter(|f| f.cwe == BLIND_SSRF.0).count(), 1, "SSRF is not reported twice");
+        // the two SSRF vectors are two places the input left the application, so each is its
+        // own finding, naming its vector; the repeated polls do not duplicate them
+        let ssrf: Vec<&str> = outcome.findings.iter().filter(|f| f.cwe == BLIND_SSRF.0).map(|f| f.point.as_str()).collect();
+        assert_eq!(ssrf.len(), 2, "one per vector: {ssrf:?}");
 
         for f in outcome.findings.iter().filter(|f| [BLIND_SSRF.0, BLIND_XXE.0, OOB_COMMAND_INJECTION.0].contains(&f.cwe)) {
             assert_eq!(f.severity, Severity::High, "{} is high", f.name);
@@ -1345,7 +1612,7 @@ mod tests {
         }
 
         // the planting request is kept on the finding, headers and all
-        let ssrf = outcome.findings.iter().find(|f| f.cwe == BLIND_SSRF.0).expect("an SSRF finding");
+        let ssrf = outcome.findings.iter().find(|f| f.cwe == BLIND_SSRF.0 && f.point.contains("Forwarded")).expect("an SSRF finding");
         assert!(ssrf.request.contains("X-Forwarded-Host"), "the probe request is kept on the finding: {}", ssrf.request);
         // and every probe exchange is recorded in the scan's history alongside the crawl, the
         // XXE one as the POST it was sent as
@@ -1357,13 +1624,13 @@ mod tests {
     #[test]
     fn a_scan_with_no_relay_is_quiet_and_clean() {
         let mocks = crate::test_utils::OastMocks::start();
-        assert!(ScanInteractor::configure("", "").is_none(), "an empty relay leaves OAST off");
+        assert!(ScanInteractor::configure("", "", &crate::http::SendOptions::default()).is_none(), "an empty relay leaves OAST off");
         let opts = crate::http::SendOptions::default();
         let limits = ScanLimits { depth: 0, max_pages: 1, oast_settle: std::time::Duration::from_millis(10), ..ScanLimits::default() };
         let url = format!("{}/app", mocks.target);
 
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let outcome = run_scan(&url, false, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _| {});
+        let outcome = run_scan(&url, false, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
 
         assert!(mocks.seen.lock().unwrap().is_empty(), "no canary is sent when no relay is set");
         assert!(
@@ -1582,7 +1849,7 @@ mod tests {
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let outcome = run_scan(&target.base, true, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _| {});
+        let outcome = run_scan(&target.base, true, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
 
         let xss: Vec<&Finding> = outcome.findings.iter().filter(|f| f.cwe == REFLECTED_XSS.0).collect();
         assert!(!xss.is_empty(), "the crawled page's reflected parameter is reported: {:?}",
@@ -1609,7 +1876,7 @@ mod tests {
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
-        run_scan(&target.base, true, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _| {});
+        run_scan(&target.base, true, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
 
         let reqs = target.requests();
         let hits = |needle: &str| reqs.iter().filter(|r| r.contains(needle)).count();
@@ -1636,7 +1903,7 @@ mod tests {
             let opts = crate::http::SendOptions::default();
             let stop = std::sync::atomic::AtomicBool::new(false);
             let ctx = ScanContext { scope, login: None };
-            run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _| {});
+            run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
             // how many times /s was asked for: once per crawl, many more if it was audited
             target.requests().iter().filter(|r| r.starts_with("GET /s?")).count()
         };
@@ -1676,7 +1943,7 @@ mod tests {
             scope: None,
             login: Some(Login { username: "agent".into(), password: "secret".into() }),
         };
-        let outcome = run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _| {});
+        let outcome = run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
 
         let reqs = target.requests();
         assert!(
@@ -1720,7 +1987,7 @@ mod tests {
             scope: None,
             login: Some(Login { username: "agent".into(), password: "secret".into() }),
         };
-        let outcome = run_scan(&base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _| {});
+        let outcome = run_scan(&base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
 
         assert_eq!(outcome.warnings.len(), 1, "exactly one warning: {:?}", outcome.warnings);
         let w = &outcome.warnings[0];
@@ -1774,5 +2041,26 @@ mod tests {
         assert_table!(quiet, |(name, body)| {
             assert_eq!(sql_error_signature(body), None, "{name} is not a database error: {body}");
         });
+    }
+
+    #[test]
+    fn the_cookie_jar_follows_what_the_site_sets() {
+        let mut jar = vec![("Cookie".to_string(), "sid=old; theme=dark".to_string())];
+        merge_cookies(&mut jar, "Set-Cookie: sid=new; Path=/\nSet-Cookie: theme=; Max-Age=0");
+        assert_eq!(jar[0].1, "sid=new");
+        assert!(is_logout_link("https://a.test/account/logout?x=1"));
+        assert!(is_static_link("https://a.test/a/b.png"));
+        assert!(!is_static_link("https://a.test/a/b.php"));
+    }
+
+    #[test]
+    fn page_links_read_every_spelling_of_a_link() {
+        let body = r#"<BASE HREF="https://a.test/app/"><A HREF=one>1</A><img src='two.png'><a data-href="/no">x</a>
+                      <a href = "/three?x=1&amp;y=2">3</a><meta http-equiv="refresh" content="0; url=/four">"#;
+        let links = page_links("https://a.test/", body);
+        for want in ["https://a.test/app/one", "https://a.test/app/two.png", "https://a.test/three?x=1&y=2", "https://a.test/four"] {
+            assert!(links.contains(&want.to_string()), "{want} in {links:?}");
+        }
+        assert!(!links.iter().any(|l| l.ends_with("/no")));
     }
 }

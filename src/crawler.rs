@@ -31,6 +31,8 @@ pub struct Form {
     /// Upper-cased method, `GET` or `POST`.
     pub method: String,
     pub fields: Vec<Field>,
+    /// The form posts `multipart/form-data` (it has file inputs, or says so).
+    pub multipart: bool,
 }
 
 impl Form {
@@ -87,6 +89,7 @@ fn fill(field: &Field) -> String {
             if field.value.is_empty() { "on".to_string() } else { field.value.clone() }
         }
         "select" => field.option.clone().unwrap_or_default(),
+        "submit" => field.value.clone(),
         _ => {
             if !field.value.is_empty() {
                 field.value.clone()
@@ -135,15 +138,43 @@ pub fn login_request(form: &Form, username: &str, password: &str) -> BaseRequest
     })
 }
 
-/// Build a GET or POST request from a form, taking each named field's value from `value`.
+/// Build a GET or POST request from a form, taking each named field's value from `value`. Only
+/// the first radio button of a group is sent, as a browser sends only the checked one.
 fn assemble(form: &Form, mut value: impl FnMut(&Field) -> String) -> BaseRequest {
-    let pairs: Vec<String> = form
-        .fields
+    let mut radios_seen: Vec<&str> = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for f in form.fields.iter().filter(|f| !f.name.is_empty()) {
+        if f.kind == "radio" {
+            if radios_seen.contains(&f.name.as_str()) {
+                continue;
+            }
+            radios_seen.push(&f.name);
+        }
+        pairs.push((f.name.clone(), value(f)));
+    }
+    if form.method == "POST" && form.multipart {
+        // the boundary only has to be absent from the values, which a fresh marker always is
+        let boundary = format!("----fp{}", crate::insertion::nonce());
+        let mut body = String::new();
+        for (k, v) in &pairs {
+            body.push_str(&format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"));
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+        return BaseRequest {
+            method: "POST".into(),
+            url: form.action.clone(),
+            headers: vec![
+                ("Content-Type".into(), format!("multipart/form-data; boundary={boundary}")),
+                ("Content-Length".into(), body.len().to_string()),
+            ],
+            body,
+        };
+    }
+    let body = pairs
         .iter()
-        .filter(|f| !f.name.is_empty())
-        .map(|f| format!("{}={}", crate::codec::url_encode(&f.name, false), crate::codec::url_encode(&value(f), false)))
-        .collect();
-    let body = pairs.join("&");
+        .map(|(k, v)| format!("{}={}", crate::codec::url_encode(k, false), crate::codec::url_encode(v, false)))
+        .collect::<Vec<_>>()
+        .join("&");
     if form.method == "POST" {
         BaseRequest {
             method: "POST".into(),
@@ -155,10 +186,39 @@ fn assemble(form: &Form, mut value: impl FnMut(&Field) -> String) -> BaseRequest
             body,
         }
     } else {
-        let sep = if form.action.contains('?') { '&' } else { '?' };
-        let url = if body.is_empty() { form.action.clone() } else { format!("{}{sep}{body}", form.action) };
+        let action = form.action.split('?').next().unwrap_or(&form.action);
+        // a GET form replaces the action's query with its own fields, as a browser does
+        let url = if body.is_empty() { form.action.clone() } else { format!("{action}?{body}") };
         BaseRequest::get(&url)
     }
+}
+
+/// How likely a form is to be the sign-in form, or `None` when it is not one at all: it needs
+/// exactly one password box (a form with two is a sign-up or change-password form), and loses
+/// points for fields that belong to registration.
+pub fn login_score(form: &Form) -> Option<i32> {
+    let passwords = form.fields.iter().filter(|f| f.kind == "password").count();
+    if passwords != 1 {
+        return None;
+    }
+    let mut score = 10;
+    for f in &form.fields {
+        let n = f.name.to_ascii_lowercase();
+        if ["confirm", "repeat", "register", "signup", "sign_up", "first", "last", "phone", "terms"].iter().any(|w| n.contains(w)) {
+            score -= 4;
+        }
+        if ["user", "login", "email", "remember"].iter().any(|w| n.contains(w)) {
+            score += 2;
+        }
+    }
+    let action = form.action.to_ascii_lowercase();
+    if ["register", "signup", "sign-up", "join", "create"].iter().any(|w| action.contains(w)) {
+        score -= 8;
+    }
+    if ["login", "signin", "sign-in", "session", "auth"].iter().any(|w| action.contains(w)) {
+        score += 4;
+    }
+    (score > 0).then_some(score)
 }
 
 /// A finding for a state-changing form that carries no anti-CSRF token.
@@ -180,29 +240,92 @@ pub fn csrf_finding(form: &Form, host: &str, path: &str) -> Option<Finding> {
     }
 }
 
-/// Resolve a form action against the page URL, as [`crate::scan::extract_links`] resolves links.
-fn resolve(base: &str, action: &str) -> String {
-    let action = action.trim();
-    if action.is_empty() {
-        return base.to_string();
-    }
-    if action.starts_with("http://") || action.starts_with("https://") {
-        return action.to_string();
-    }
-    let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
-    let origin_end = base[scheme_end..].find('/').map(|i| i + scheme_end).unwrap_or(base.len());
+/// Resolve a link or form action found in a page against the page's URL, the way a browser
+/// does: HTML entities decoded (`&amp;` is `&`), absolute and protocol-relative URLs kept, an
+/// empty value, `#…` or `?…` resolved against the page itself, and `.`/`..` segments folded
+/// away. `None` for a scheme other than http(s) (`javascript:`, `mailto:`, `data:`).
+pub fn resolve_url(base: &str, href: &str) -> Option<String> {
+    let href = crate::codec::html_decode(href.trim());
+    let href = href.trim();
+    let base = base.split('#').next().unwrap_or(base);
+    let scheme_end = base.find("://").map(|i| i + 3)?;
+    let origin_end = base[scheme_end..].find(['/', '?']).map_or(base.len(), |i| i + scheme_end);
     let origin = &base[..origin_end];
-    if let Some(rest) = action.strip_prefix("//") {
-        return format!("{}{}", &base[..scheme_end], rest);
+    let base_path = base[origin_end..].split('?').next().unwrap_or("");
+    let base_path = if base_path.is_empty() { "/" } else { base_path };
+    let lower = href.to_ascii_lowercase();
+    if let Some(colon) = lower.find(':') {
+        let scheme = &lower[..colon];
+        if !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) && !lower[colon..].starts_with(":/") && !scheme.contains('/') {
+            return None;
+        }
     }
-    if action.starts_with('/') {
-        return format!("{origin}{action}");
-    }
-    let dir = match base.rfind('/') {
-        Some(i) if i >= origin_end => &base[..=i],
-        _ => "",
+    let (joined_path, query) = if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(normalize_dots(href));
+    } else if let Some(rest) = href.strip_prefix("//") {
+        return Some(normalize_dots(&format!("{}{rest}", &base[..scheme_end])));
+    } else if href.is_empty() || href.starts_with('#') {
+        return Some(base.to_string());
+    } else if let Some(q) = href.strip_prefix('?') {
+        (base_path.to_string(), Some(q.split('#').next().unwrap_or(q).to_string()))
+    } else {
+        let h = href.split('#').next().unwrap_or(href);
+        let (p, q) = match h.split_once('?') {
+            Some((p, q)) => (p, Some(q.to_string())),
+            None => (h, None),
+        };
+        let path = if p.starts_with('/') {
+            p.to_string()
+        } else {
+            let dir = &base_path[..base_path.rfind('/').map_or(0, |i| i + 1)];
+            format!("{}{p}", if dir.is_empty() { "/" } else { dir })
+        };
+        (path, q)
     };
-    if dir.is_empty() { format!("{origin}/{action}") } else { format!("{dir}{action}") }
+    let path = normalize_dots(&joined_path);
+    Some(match query {
+        Some(q) => format!("{origin}{path}?{q}"),
+        None => format!("{origin}{path}"),
+    })
+}
+
+/// Fold `.` and `..` segments out of a path, or out of the path part of an absolute URL.
+fn normalize_dots(s: &str) -> String {
+    let (prefix, rest) = match s.find("://") {
+        Some(i) => {
+            let after = i + 3;
+            let cut = s[after..].find('/').map_or(s.len(), |j| after + j);
+            (&s[..cut], &s[cut..])
+        }
+        None => ("", s),
+    };
+    let (path, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    if !path.contains("/.") {
+        return s.to_string();
+    }
+    let mut segs: Vec<&str> = Vec::new();
+    let trailing = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    for seg in path.split('/').skip(1) {
+        match seg {
+            "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    let mut out = format!("{prefix}/{}", segs.join("/"));
+    if trailing && !out.ends_with('/') {
+        out.push('/');
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out.replace("//?", "/?")
 }
 
 /// Every `<form>` on a page, with its action resolved and its fields read.
@@ -224,13 +347,15 @@ pub fn parse_forms(base_url: &str, html: &str) -> Vec<Form> {
 
         let open_end = form_html.find('>').unwrap_or(form_html.len());
         let open_tag = &form_html[..open_end];
-        let action = resolve(base_url, &tag_attr(open_tag, "action").unwrap_or_default());
+        let Some(action) = resolve_url(base_url, &tag_attr(open_tag, "action").unwrap_or_default()) else { continue };
         let method = tag_attr(open_tag, "method").unwrap_or_default().to_ascii_uppercase();
         let method = if method == "POST" { "POST".to_string() } else { "GET".to_string() };
+        let enctype = tag_attr(open_tag, "enctype").unwrap_or_default().to_ascii_lowercase();
 
         let fields = parse_fields(form_html);
         if !fields.is_empty() {
-            out.push(Form { action, method, fields });
+            let multipart = enctype.contains("multipart") || form_html.to_ascii_lowercase().contains("type=\"file\"");
+            out.push(Form { action, method, fields, multipart });
         }
     }
     out
@@ -240,7 +365,7 @@ fn parse_fields(form_html: &str) -> Vec<Field> {
     let low = form_html.to_ascii_lowercase();
     let mut fields = Vec::new();
     // <input ...> and <textarea ...>
-    for tag_name in ["<input", "<textarea", "<select"] {
+    for tag_name in ["<input", "<textarea", "<select", "<button"] {
         let mut i = 0;
         while let Some(rel) = low[i..].find(tag_name) {
             let start = i + rel;
@@ -251,12 +376,28 @@ fn parse_fields(form_html: &str) -> Vec<Field> {
             if name.is_empty() {
                 continue;
             }
+            // a disabled control is never submitted by a browser
+            let ltag = tag.to_ascii_lowercase();
+            if ltag.split(|c: char| c.is_whitespace() || c == '>' || c == '/').any(|w| w == "disabled" || w.starts_with("disabled=")) {
+                continue;
+            }
             let kind = match tag_name {
                 "<textarea" => "textarea".to_string(),
                 "<select" => "select".to_string(),
+                // a <button> submits unless it says otherwise
+                "<button" => match tag_attr(tag, "type").map(|t| t.to_ascii_lowercase()) {
+                    Some(t) if t != "submit" => continue,
+                    _ => "submit".to_string(),
+                },
                 _ => tag_attr(tag, "type").unwrap_or_else(|| "text".to_string()).to_ascii_lowercase(),
             };
-            if kind == "submit" || kind == "button" || kind == "reset" || kind == "image" || kind == "file" {
+            // a named submit button sends its name and value (the handler often branches on
+            // it); reset, plain buttons, image maps and file inputs are not text fields
+            if kind == "button" || kind == "reset" || kind == "image" || kind == "file" {
+                continue;
+            }
+            if kind == "submit" && fields.iter().any(|f: &Field| f.kind == "submit") {
+                // only the button that was pressed is sent: the first one stands for it
                 continue;
             }
             let option = if tag_name == "<select" {
@@ -269,7 +410,7 @@ fn parse_fields(form_html: &str) -> Vec<Field> {
                 name,
                 kind,
                 value: tag_attr(tag, "value").unwrap_or_default(),
-                required: low[start..end.min(low.len())].contains("required"),
+                required: tag_attr(tag, "required").is_some() || ltag.split_whitespace().any(|w| w.trim_end_matches(['>', '/']) == "required"),
                 min: tag_attr(tag, "min"),
                 max: tag_attr(tag, "max"),
                 option,
@@ -320,7 +461,7 @@ fn tag_attr(tag: &str, name: &str) -> Option<String> {
                 Some(q) => body.find(q).unwrap_or(body.len()),
                 None => body.find(|c: char| c.is_whitespace() || c == '>').unwrap_or(body.len()),
             };
-            return Some(body[..stop].to_string());
+            return Some(crate::codec::html_decode(&body[..stop]));
         }
         from = at + key.len();
     }
@@ -400,5 +541,41 @@ mod tests {
         assert_eq!(forms.len(), 1);
         assert_eq!(forms[0].action, "https://a.test/ok");
         assert_eq!(forms[0].fields[0].name, "q");
+    }
+
+    #[test]
+    fn links_resolve_the_way_a_browser_resolves_them() {
+        let page = "https://a.test/shop/list.php?page=1";
+        let cases = [
+            ("?page=2", Some("https://a.test/shop/list.php?page=2")),
+            ("#top", Some("https://a.test/shop/list.php?page=1")),
+            ("", Some("https://a.test/shop/list.php?page=1")),
+            ("item.php?a=1&amp;b=2", Some("https://a.test/shop/item.php?a=1&b=2")),
+            ("../cart/./view", Some("https://a.test/cart/view")),
+            ("/x", Some("https://a.test/x")),
+            ("//cdn.test/y", Some("https://cdn.test/y")),
+            ("javascript:void(0)", None),
+            ("mailto:a@b.test", None),
+        ];
+        for (href, want) in cases {
+            assert_eq!(resolve_url(page, href).as_deref(), want, "{href}");
+        }
+    }
+
+    #[test]
+    fn a_named_submit_button_is_sent_and_disabled_fields_are_not() {
+        let html = r#"<form method=post action="/save"><input name=a value=1><input name=b value=2 disabled><button name="op" value="save">Save</button><button name="op" value="delete">Delete</button></form>"#;
+        let form = parse_forms("https://a.test/", html).remove(0);
+        let body = to_request(&form).body;
+        assert_eq!(body, "a=1&op=save");
+    }
+
+    #[test]
+    fn the_sign_in_form_is_preferred_to_the_sign_up_form() {
+        let html = r#"<form action="/register" method=post><input name=email><input type=password name=password><input type=password name=confirm_password></form>
+                      <form action="/login" method=post><input name=username><input type=password name=password></form>"#;
+        let forms = parse_forms("https://a.test/", html);
+        assert_eq!(login_score(&forms[0]), None, "two password boxes is not a login form");
+        assert!(login_score(&forms[1]).is_some());
     }
 }

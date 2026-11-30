@@ -1109,7 +1109,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     // probing at all.
     let relay = parsed.value("--interactor").map(str::to_string).unwrap_or_else(|| settings.interactor_default_server.clone());
     let token = parsed.value("--interactor-token").unwrap_or("");
-    let oast = crate::scan::ScanInteractor::configure(&relay, token);
+    let oast = crate::scan::ScanInteractor::configure(&relay, token, &opts);
     if oast.is_some() {
         let _ = writeln!(err, "Out-of-band checks via {}...", crate::interactor::server_host(&relay));
     }
@@ -1129,7 +1129,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
     }
     let mut any_ok = false;
-    let outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, _elapsed, r| {
+    let outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, _request, _elapsed, r| {
         if r.error.is_none() {
             any_ok = true;
         }

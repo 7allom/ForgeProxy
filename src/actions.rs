@@ -254,7 +254,7 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
         let started = std::time::Instant::now();
         // Out-of-band wiring: built here on the worker so the relay key pair is made off the
         // drawing thread. `None` when no Interactor relay is set, which leaves OAST off.
-        let oast = scan::ScanInteractor::configure(&relay, &token);
+        let oast = scan::ScanInteractor::configure(&relay, &token, &opts);
         let limits = scan::ScanLimits {
             depth,
             max_pages,
@@ -270,8 +270,8 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
         let stop_clock = stop.clone();
         let mut requests = 0usize;
         let ctx = scan::ScanContext { scope: scope.as_ref(), login };
-        let outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, elapsed, r| {
-            let _ = record_bg(&rec, "Scanner", method, u, elapsed, r);
+        let outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
+            let _ = record_bg_full(&rec, "Scanner", method, u, request.to_string(), elapsed, r);
             requests += 1;
             let _ = tx.send(Job::ScanProgress { task, requests, line: format!("{method} {u} — {}", r.status) });
             if started.elapsed() > limit {
@@ -456,13 +456,7 @@ pub fn parse_headers(s: &str) -> Vec<(String, String)> {
     s.lines().filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect()
 }
 
-/// Record a request sent by a tool; returns its history id, or 0 when capture is paused and
-/// it was not recorded.
-pub fn record_bg(rec: &http::Recorder, tool: &str, method: &str, url: &str, elapsed: Duration, r: &http::SendResult) -> usize {
-    record_bg_full(rec, tool, method, url, format!("{method} {url}"), elapsed, r)
-}
-
-/// As [`record_bg`], but stores `request` verbatim: the full raw HTTP request (request line,
+/// Record a request sent by a tool, storing `request` verbatim: the full raw HTTP request (request line,
 /// headers and body) actually sent, so the history viewer shows exactly what went over the
 /// wire rather than just "METHOD url".
 ///

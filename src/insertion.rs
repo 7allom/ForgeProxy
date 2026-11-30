@@ -233,7 +233,12 @@ impl BaseRequest {
             Location::Json(ptr) => {
                 if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&self.body) {
                     if let Some(slot) = v.pointer_mut(ptr) {
-                        *slot = serde_json::Value::String(value.to_string());
+                        // a number stays a number when the value is one, so a typed API does not
+                        // turn the probe away before it reaches any logic; anything else is a string
+                        *slot = match (&*slot, value.parse::<serde_json::Number>()) {
+                            (serde_json::Value::Number(_), Ok(n)) => serde_json::Value::Number(n),
+                            _ => serde_json::Value::String(value.to_string()),
+                        };
                     }
                     req.body = v.to_string();
                     sync_len(&mut req);
@@ -296,6 +301,7 @@ fn pairs(s: &str) -> Vec<(String, String)> {
 }
 
 /// Rebuild a URL's query string with the nth pair's value set to `value` (percent-encoded).
+/// Every other pair is left exactly as it was written, `a=` and `a` alike.
 fn rebuild_query(url: &str, index: usize, value: &str) -> String {
     let (base, q) = match url.split_once('?') {
         Some((b, q)) => (b, q),
@@ -305,15 +311,7 @@ fn rebuild_query(url: &str, index: usize, value: &str) -> String {
         Some((q, f)) => (q, Some(f)),
         None => (q, None),
     };
-    let mut parts = pairs(q);
-    if let Some(slot) = parts.get_mut(index) {
-        slot.1 = crate::codec::url_encode(value, false);
-    }
-    let rebuilt = parts
-        .iter()
-        .map(|(k, v)| if v.is_empty() && !k.is_empty() { k.clone() } else { format!("{k}={v}") })
-        .collect::<Vec<_>>()
-        .join("&");
+    let rebuilt = replace_pair(q, index, value);
     match frag {
         Some(f) => format!("{base}?{rebuilt}#{f}"),
         None => format!("{base}?{rebuilt}"),
@@ -322,13 +320,20 @@ fn rebuild_query(url: &str, index: usize, value: &str) -> String {
 
 /// Rebuild a form body with the nth field's value set to `value` (percent-encoded).
 fn rebuild_form(body: &str, index: usize, value: &str) -> String {
-    let mut parts = pairs(body);
-    if let Some(slot) = parts.get_mut(index) {
-        slot.1 = crate::codec::url_encode(value, false);
-    }
-    parts
-        .iter()
-        .map(|(k, v)| if v.is_empty() && !k.is_empty() { k.clone() } else { format!("{k}={v}") })
+    replace_pair(body, index, value)
+}
+
+/// `&`-separated `name=value` pairs with the nth one's value replaced, the rest untouched.
+fn replace_pair(s: &str, index: usize, value: &str) -> String {
+    s.split('&')
+        .enumerate()
+        .map(|(i, kv)| {
+            if i != index {
+                return kv.to_string();
+            }
+            let name = kv.split_once('=').map_or(kv, |(k, _)| k);
+            format!("{name}={}", crate::codec::url_encode(value, false))
+        })
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -370,6 +375,9 @@ fn rebuild_cookie(headers: &mut [(String, String)], index: usize, value: &str) {
                     continue;
                 }
                 if seen == index {
+                    // a raw `;`, comma or space would end the cookie (or start another), so the
+                    // value is percent-encoded the way servers decode cookie values
+                    let value = crate::codec::url_encode(value, false);
                     *body = match body.split_once('=') {
                         Some((n, _)) => format!("{n}={value}"),
                         None => format!("{body}={value}"),
@@ -507,5 +515,28 @@ mod tests {
         assert_ne!(a, b, "two nonces differ");
         assert!(a.starts_with("fpz") && a.len() == 12);
         assert!(a.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn other_parameters_keep_their_exact_spelling() {
+        let base = BaseRequest::get("https://a.test/p?a=&b&c=1");
+        let c = base.points().into_iter().find(|p| p.name == "c").unwrap();
+        assert_eq!(base.apply(&c, "x y").url, "https://a.test/p?a=&b&c=x%20y");
+    }
+
+    #[test]
+    fn a_cookie_probe_cannot_split_into_more_cookies() {
+        let base = BaseRequest { method: "GET".into(), url: "https://a.test/".into(), headers: vec![("Cookie".into(), "s=1; t=2".into())], body: String::new() };
+        let s = base.points().into_iter().find(|p| p.name == "s").unwrap();
+        let cookie = base.apply(&s, "1; admin=1").headers[0].1.clone();
+        assert_eq!(cookie, "s=1%3b%20admin%3d1; t=2");
+    }
+
+    #[test]
+    fn a_numeric_json_value_stays_a_number_for_a_numeric_probe() {
+        let base = BaseRequest { method: "POST".into(), url: "https://a.test/".into(), headers: vec![("Content-Type".into(), "application/json".into())], body: r#"{"id":5}"#.into() };
+        let id = base.points().into_iter().next().unwrap();
+        assert_eq!(base.apply(&id, "7").body, r#"{"id":7}"#);
+        assert_eq!(base.apply(&id, "7'").body, r#"{"id":"7'"}"#);
     }
 }
