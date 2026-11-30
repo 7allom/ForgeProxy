@@ -583,6 +583,13 @@ fn large_note(ui: &mut Ui, p: &Palette, id: &str, full_len: usize, limit: usize)
 /// [ Raw | Pretty | Hex ] switch above it. Only the display changes: copying, sending and
 /// forwarding always use `text` itself.
 pub fn message_view(ui: &mut Ui, p: &Palette, id: &str, text: &str, min_height: f32) -> MessageView {
+    message_view_bytes(ui, p, id, text, text.as_bytes(), min_height)
+}
+
+/// [`message_view`] of a recorded message: `text` is it decoded for Raw, Pretty and GraphQL,
+/// and Hex shows `raw`, the bytes themselves, so a binary body is seen as it is rather than as
+/// the replacement characters its text has in their place.
+pub fn message_view_bytes(ui: &mut Ui, p: &Palette, id: &str, text: &str, raw: &[u8], min_height: f32) -> MessageView {
     let before = ui.cursor().top();
     let mode = mode_switch(ui, p, id, text);
     let min_height = (min_height - (ui.cursor().top() - before)).max(40.0);
@@ -622,9 +629,9 @@ pub fn message_view(ui: &mut Ui, p: &Palette, id: &str, text: &str, min_height: 
         }
         MessageViewMode::Hex => {
             let note_top = ui.cursor().top();
-            let full = large_note(ui, p, &wid, text.len(), crate::viewer::HEX_LIMIT);
+            let full = large_note(ui, p, &wid, raw.len(), crate::viewer::HEX_LIMIT);
             let min_height = (min_height - (ui.cursor().top() - note_top)).max(40.0);
-            let bytes = text.as_bytes();
+            let bytes = raw;
             let src = if full { bytes } else { &bytes[..crate::viewer::HEX_LIMIT.min(bytes.len())] };
             let dump = ui.ctx().memory_mut(|m| m.caches.cache::<HexCache>().get((src,)));
             let out = show_text(ui, p, &wid, Buffer::View(&dump), Style::Hex, min_height);
@@ -786,6 +793,30 @@ mod tests {
             });
         });
         assert_eq!(shown, "mutation Pay {\n  pay\n}", "the view shows the document");
+    }
+
+    /// A recorded binary body shows its own bytes in Hex, not the UTF-8 of the replacement
+    /// characters its text carries in their place.
+    #[test]
+    fn hex_shows_a_binary_message_as_its_bytes() {
+        let raw: &[u8] = &[b'H', b'I', b'\n', b'\n', 0x89, 0xff, 0x00];
+        let text = String::from_utf8_lossy(raw).into_owned();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut shown = String::new();
+        let _ = ctx.run(input, |ctx| {
+            super::set_view_mode(ctx, "hex_test", super::MessageViewMode::Hex);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let view = super::message_view_bytes(ui, &crate::theme::DARK_WORKSTATION, "hex_test", &text, raw, 300.0);
+                shown = view.shown_text(&text).to_string();
+            });
+        });
+        assert_eq!(shown, crate::viewer::hex_dump(raw), "the dump is of the bytes");
+        assert!(shown.contains("89 ff 00") || shown.contains("89 FF 00"), "{shown}");
+        assert!(!shown.to_ascii_lowercase().contains("ef bf bd"), "no replacement characters: {shown}");
     }
 
     /// Lay out one message in a pane far narrower than it, and count the rows the editor

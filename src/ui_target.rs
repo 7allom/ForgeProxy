@@ -305,9 +305,9 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         let view_h = (ui.available_height() - 24.0).max(60.0);
                         let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
                             cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                            let req_v = editor::message_view(&mut cols[0], p, "sm_req", &req_t, view_h);
+                            let req_v = editor::message_view_bytes(&mut cols[0], p, "sm_req", &req_t, e.request.bytes(), view_h);
                             cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                            let resp_v = editor::message_view(&mut cols[1], p, "sm_resp", &resp_t, view_h);
+                            let resp_v = editor::message_view_bytes(&mut cols[1], p, "sm_resp", &resp_t, e.response.bytes(), view_h);
                             (req_v, resp_v)
                         });
                         let e_url = actions::entry_url(&e);

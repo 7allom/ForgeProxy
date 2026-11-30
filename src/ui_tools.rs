@@ -718,9 +718,9 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             let (req_t, resp_t) = (e.request.text(), e.response.text());
                             let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
                                 cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                                let req_v = editor::message_view(&mut cols[0], p, &format!("int_req_{id}"), &req_t, h);
+                                let req_v = editor::message_view_bytes(&mut cols[0], p, &format!("int_req_{id}"), &req_t, e.request.bytes(), h);
                                 cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                                let resp_v = editor::message_view(&mut cols[1], p, &format!("int_resp_{id}"), &resp_t, h);
+                                let resp_v = editor::message_view_bytes(&mut cols[1], p, &format!("int_resp_{id}"), &resp_t, e.response.bytes(), h);
                                 (req_v, resp_v)
                             });
                             let e_url = actions::entry_url(&e);
@@ -2392,9 +2392,9 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                 let h = (ui.available_height() - 24.0).max(40.0);
                 let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
                     cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                    let req_v = editor::message_view(&mut cols[0], p, "tv_req", &req_t, h);
+                    let req_v = editor::message_view_bytes(&mut cols[0], p, "tv_req", &req_t, e.request.bytes(), h);
                     cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                    let resp_v = editor::message_view(&mut cols[1], p, "tv_resp", &resp_t, h);
+                    let resp_v = editor::message_view_bytes(&mut cols[1], p, "tv_resp", &resp_t, e.response.bytes(), h);
                     (req_v, resp_v)
                 });
                 let e_url = actions::entry_url(&e);
