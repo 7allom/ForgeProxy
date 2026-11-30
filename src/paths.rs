@@ -64,6 +64,21 @@ pub fn refuse_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Make an existing file readable and writable by its owner only (0600 on Unix; nothing to do
+/// elsewhere), refusing to follow a symbolic link: for a file that is written in place, such
+/// as a project's database, and may have been made world-readable by something else.
+pub fn make_private(path: &Path) -> std::io::Result<()> {
+    refuse_symlink(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
 /// Write a file only its owner can read and write (0600 on Unix), atomically via a private
 /// sibling temp file + rename so a crash/SIGKILL cannot leave a 0-byte or half-written file,
 /// and without ever following a symbolic link at `path`.

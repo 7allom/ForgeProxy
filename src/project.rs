@@ -1,6 +1,13 @@
-//! Project files: everything worth keeping between sessions, saved as JSON.
-//! "Load from configuration file" reads the same format but only applies the settings
-//! (scope and match-and-replace rules).
+//! Project files: everything worth keeping between sessions.
+//!
+//! A project file (format 2) is a SQLite database (see [`crate::store`]): the traffic is in
+//! it entry by entry, read only when it is opened, and the rest of the project -- this
+//! module's [`ProjectFile`] -- is one JSON document beside it. Format 1 was that JSON document
+//! alone, traffic included; such a file is turned into format 2 in place when it is opened
+//! ([`migrate`]).
+//!
+//! "Load from configuration file" reads a project but only applies the settings (scope and
+//! match-and-replace rules).
 
 use crate::http::HttpEntry;
 use crate::rewrite::Rule;
@@ -22,9 +29,15 @@ pub struct ProjectFile {
     #[serde(default, skip_serializing)]
     pub scope_advanced: bool,
     pub match_replace: Vec<Rule>,
-    /// Shared with the open project's history: saving a project points at the entries it
-    /// already holds rather than copying every request and response.
+    /// Traffic carried in the JSON itself: what a format-1 file held, and what an unattended
+    /// run adds to a project. Never written into the JSON: a project's traffic is kept in the
+    /// database beside it.
+    #[serde(default, skip_serializing)]
     pub history: Vec<std::sync::Arc<HttpEntry>>,
+    /// The id the last recorded entry was given, so numbering carries on after it when the
+    /// project is opened again (entries dropped from a full store take their ids with them).
+    #[serde(default)]
+    pub next_entry_id: usize,
     pub tasks: Vec<Task>,
     pub organizer: Vec<OrgItem>,
     /// The Organizer's collections. Absent from files saved before collections existed,
@@ -86,21 +99,26 @@ pub struct ProjectFile {
     #[serde(default)]
     pub imported_findings: Vec<crate::scan::Finding>,
     /// WebSocket messages captured by the proxy. Absent from projects saved before they were
-    /// captured, which open with none.
-    #[serde(default)]
+    /// captured, which open with none. Kept in a table of their own in a format-2 file.
+    #[serde(default, skip_serializing)]
     pub websocket_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>>,
 }
 
+/// The format a project is written in: a SQLite database with the project's JSON in it.
+pub const FORMAT: u32 = 2;
+
 pub fn snapshot(app: &App) -> ProjectFile {
     ProjectFile {
-        version: 1,
+        version: FORMAT,
         name: app.project_name.clone(),
         target_scope: app.target_scope.clone(),
         scope_include: Vec::new(),
         scope_exclude: Vec::new(),
         scope_advanced: false,
         match_replace: app.mr_rules.clone(),
-        history: app.history.entries().into_iter().map(std::sync::Arc::new).collect(),
+        // the traffic is in the store's database already
+        history: Vec::new(),
+        next_entry_id: *app.next_id.lock().unwrap_or_else(|e| e.into_inner()),
         websocket_messages: app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         tasks: app.tasks.iter().cloned().map(|mut t| { t.running = false; t }).collect(),
         organizer: app.organizer.clone(),
@@ -130,40 +148,268 @@ pub fn snapshot(app: &App) -> ProjectFile {
     }
 }
 
+/// Save the open project to `path`: its state beside the traffic already on disk, or, when
+/// `path` is not the file the project is in (a temporary project, or "Save project as"), the
+/// whole project copied there first, which the app then carries on in.
 pub fn save(app: &App, path: &str) -> Result<(), String> {
-    write(&snapshot(app), path)
-}
-
-/// Write a project file straight out, without an app behind it: what [`save`] does once the
-/// snapshot is taken, and what an unattended run does to the project it was given.
-pub fn write(file: &ProjectFile, path: &str) -> Result<(), String> {
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+    let p = std::path::Path::new(path);
+    make_parent(p)?;
+    if app.history.path().as_deref() != Some(p) {
+        app.history.save_as(p)?;
     }
-    // projects hold captured traffic (cookies, tokens): owner-only. Written straight to the file
-    // rather than built as one string first, so a large project is not held twice in memory.
-    crate::paths::write_private_with(std::path::Path::new(path), |w| {
-        let mut out = std::io::BufWriter::new(w);
-        serde_json::to_writer_pretty(&mut out, file).map_err(std::io::Error::other)?;
-        std::io::Write::flush(&mut out)
-    })
-    .map_err(|e| e.to_string())
+    save_into(&snapshot(app), &app.history, path)
 }
 
-/// The largest `.forge` file read (4 GiB): a sanity bound on what is surely not a project, far
-/// above anything a save produces, so a project that could be saved can always be opened.
+/// How often the open project's state is saved on its own. Its traffic needs no saving: each
+/// entry is written to the project file as it is recorded.
+pub const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Autosave's bookkeeping: when it last looked, and a fingerprint of what it last wrote.
+pub struct Autosave {
+    pub last: std::time::Instant,
+    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for Autosave {
+    fn default() -> Self {
+        Autosave { last: std::time::Instant::now(), written: Default::default() }
+    }
+}
+
+/// Save the open project's state, off the window's thread, when [`AUTOSAVE_EVERY`] has passed
+/// and it has changed since it was last written. A temporary project is not autosaved: it has
+/// no file to save into until the user gives it one.
+pub fn autosave(app: &mut App) {
+    let Some(path) = app.project_path.clone() else { return };
+    if app.autosave.last.elapsed() < AUTOSAVE_EVERY {
+        return;
+    }
+    app.autosave.last = std::time::Instant::now();
+    let file = snapshot(app);
+    let (store, written, events) = (app.history.clone(), app.autosave.written.clone(), app.proxy.events.clone());
+    std::thread::spawn(move || {
+        if let Err(e) = autosave_now(&file, &store, &path, &written) {
+            crate::proxy::log_error(&events, format!("Autosave: {e}"));
+        }
+    });
+}
+
+/// Write `file` into the project at `path` unless it is what was written last; `written` keeps
+/// the fingerprint of the last write. Returns whether anything was written.
+fn autosave_now(file: &ProjectFile, store: &crate::store::Store, path: &str, written: &std::sync::atomic::AtomicU64) -> Result<bool, String> {
+    use std::hash::{Hash, Hasher};
+    let (meta, ws) = meta_parts(file)?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (path, &meta, &ws).hash(&mut h);
+    let fingerprint = h.finish();
+    if written.load(std::sync::atomic::Ordering::Relaxed) == fingerprint {
+        return Ok(false);
+    }
+    store.write_project(std::path::Path::new(path), &meta, &ws)?;
+    written.store(fingerprint, std::sync::atomic::Ordering::Relaxed);
+    Ok(true)
+}
+
+/// Save `file` into the project file `store` has open at `path`, beside the traffic in it.
+pub fn save_into(file: &ProjectFile, store: &crate::store::Store, path: &str) -> Result<(), String> {
+    let (meta, ws) = meta_parts(file)?;
+    store.write_project(std::path::Path::new(path), &meta, &ws)
+}
+
+/// The project's JSON (without its traffic or WebSocket messages, which have tables of their
+/// own) and its WebSocket messages, as a format-2 file keeps them.
+fn meta_parts(file: &ProjectFile) -> Result<(String, Vec<(usize, String)>), String> {
+    let mut meta = serde_json::to_value(file).map_err(|e| e.to_string())?;
+    meta["version"] = serde_json::json!(FORMAT);
+    let ws = file
+        .websocket_messages
+        .iter()
+        .map(|m| serde_json::to_string(&**m).map(|j| (m.id, j)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok((meta.to_string(), ws))
+}
+
+fn make_parent(p: &std::path::Path) -> Result<(), String> {
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent).map_err(|e| e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Write a project file straight out, without an app behind it: what an unattended run does to
+/// the project it was given. The entries in `file.history` are added to the traffic of a
+/// format-2 project already at `path`; anything else there (a format-1 file, whose traffic
+/// `read` gave back in `file.history`) is replaced by a new file holding `file`.
+pub fn write(file: &ProjectFile, path: &str) -> Result<(), String> {
+    write_with(file, path, false)
+}
+
+/// A new project file at `path` holding `file` alone, whatever was there before.
+pub fn create(file: &ProjectFile, path: &str) -> Result<(), String> {
+    write_with(file, path, true)
+}
+
+fn write_with(file: &ProjectFile, path: &str, fresh: bool) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    make_parent(p)?;
+    let (meta, ws) = meta_parts(file)?;
+    let mut w = crate::store::ProjectWriter::create(p, fresh)?;
+    for e in &file.history {
+        w.add(e)?;
+    }
+    w.finish(&meta, &ws)
+}
+
+/// The largest format-1 (JSON) file read (4 GiB): a sanity bound on what is surely not a
+/// project, far above anything a save produced, so a project that could be saved can always
+/// be opened.
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// Read a project file: everything but its traffic from a format-2 file (`next_entry_id` says
+/// where its numbering stands), and everything, traffic included, from a format-1 one.
 pub fn read(path: &str) -> Result<ProjectFile, String> {
+    let p = std::path::Path::new(path);
+    if crate::store::is_database(p) {
+        return read_database(p);
+    }
     let meta = std::fs::metadata(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
     if meta.len() > MAX_PROJECT_BYTES {
         return Err(format!("Refusing to read {path}: file exceeds {} MiB limit", MAX_PROJECT_BYTES >> 20));
     }
     // parsed as it is read, so the file's text is never held in memory beside what it becomes
     let file = std::fs::File::open(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
-    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| format!("Not a project file: {e}"))
+    let mut f: ProjectFile = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| format!("Not a project file: {e}"))?;
+    f.next_entry_id = f.next_entry_id.max(f.history.iter().map(|e| e.id).max().unwrap_or(0));
+    Ok(f)
+}
+
+/// [`read`], with a format-2 file's traffic loaded into `history` too: for tests that check
+/// what a run wrote.
+#[cfg(test)]
+pub fn read_all(path: &str) -> Result<ProjectFile, String> {
+    let mut f = read(path)?;
+    if crate::store::is_database(std::path::Path::new(path)) {
+        f.history = crate::store::Store::at(std::path::Path::new(path))?.entries().into_iter().map(std::sync::Arc::new).collect();
+    }
+    Ok(f)
+}
+
+fn read_database(p: &std::path::Path) -> Result<ProjectFile, String> {
+    let stored = crate::store::read_project(p)?;
+    let mut f: ProjectFile = match &stored.meta {
+        Some(json) => serde_json::from_str(json).map_err(|e| format!("Not a project file: {e}"))?,
+        None => ProjectFile::fresh(&p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()),
+    };
+    f.websocket_messages = stored
+        .websocket_messages
+        .iter()
+        .map(|j| serde_json::from_str(j).map(std::sync::Arc::new))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("Not a project file: {e}"))?;
+    f.next_entry_id = f.next_entry_id.max(stored.max_entry_id);
+    Ok(f)
+}
+
+/// Turn a format-1 project (one JSON document) into a format-2 one, in place. The JSON is read
+/// as a stream and each entry goes into the new database as soon as it is parsed, so a large
+/// project is never all in memory; the new file replaces the old one only once it is whole,
+/// and if anything fails the old one is left as it was.
+pub fn migrate(path: &str) -> Result<(), String> {
+    use serde::de::DeserializeSeed;
+    let p = std::path::Path::new(path);
+    let meta = std::fs::metadata(p).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    if meta.len() > MAX_PROJECT_BYTES {
+        return Err(format!("Refusing to read {path}: file exceeds {} MiB limit", MAX_PROJECT_BYTES >> 20));
+    }
+    let input = std::fs::File::open(p).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    let mut writer = crate::store::ProjectWriter::create(p, true)?;
+    let mut max_id = 0;
+    let mut sink = |mut e: HttpEntry| -> Result<(), String> {
+        // projects saved before operations were kept hold the requests but not the operations
+        if e.graphql.is_empty() {
+            e.graphql = crate::graphql::operation_label(&e.request.text());
+        }
+        max_id = max_id.max(e.id);
+        writer.add(&e)
+    };
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(input));
+    let rest = V1Project { sink: &mut sink }.deserialize(&mut de).and_then(|v| de.end().map(|()| v)).map_err(|e| format!("Not a project file: {e}"))?;
+    let mut file: ProjectFile = serde_json::from_value(serde_json::Value::Object(rest)).map_err(|e| format!("Not a project file: {e}"))?;
+    file.next_entry_id = file.next_entry_id.max(max_id);
+    let (meta, ws) = meta_parts(&file)?;
+    writer.finish(&meta, &ws)
+}
+
+/// A format-1 project as it is parsed: the `history` array is handed to `sink` entry by entry,
+/// and everything else comes back as JSON to make the rest of the [`ProjectFile`] from.
+struct V1Project<'a> {
+    sink: &'a mut dyn FnMut(HttpEntry) -> Result<(), String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for V1Project<'_> {
+    type Value = serde_json::Map<String, serde_json::Value>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for V1Project<'_> {
+    type Value = serde_json::Map<String, serde_json::Value>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a project")
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut rest = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "history" {
+                map.next_value_seed(V1History { sink: &mut *self.sink })?;
+            } else {
+                rest.insert(key, map.next_value()?);
+            }
+        }
+        Ok(rest)
+    }
+}
+
+struct V1History<'a> {
+    sink: &'a mut dyn FnMut(HttpEntry) -> Result<(), String>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for V1History<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for V1History<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list of history entries")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(e) = seq.next_element::<HttpEntry>()? {
+            (self.sink)(e).map_err(serde::de::Error::custom)?;
+        }
+        Ok(())
+    }
+}
+
+/// Open the project file at `path` in the app: a format-1 file is migrated first; the traffic
+/// is opened where it is (rows read, bodies left on disk), and the rest applied.
+pub fn open(app: &mut App, path: &str) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    if !crate::store::is_database(p) {
+        migrate(path)?;
+    }
+    let f = read(path)?;
+    // nothing still running for the last project may record into this one
+    stop_running_work(app);
+    app.history.open(p)?;
+    apply_all(app, f);
+    app.project_path = Some(path.to_string());
+    Ok(())
 }
 
 impl ProjectFile {
@@ -174,7 +420,7 @@ impl ProjectFile {
     /// reports has somewhere to be kept.
     pub fn fresh(name: &str) -> Self {
         ProjectFile {
-            version: 1,
+            version: FORMAT,
             name: name.to_string(),
             org_collections: crate::organizer::default_collections(),
             skip_extensions: crate::rules::default_skip_extensions(),
@@ -313,10 +559,9 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
         app.mr_rules = crate::rewrite::defaults();
     }
     app.project_name = f.name;
-    // a project saved before operations were kept holds the requests but not the operations;
-    // reading them back off the requests here is what stops the column opening blank
-    app.history.reset_temporary();
-    let mut max_id = 0;
+    // the project's traffic is the store already (see `open`); entries the file carries in
+    // itself are added to it. Numbering carries on after the last id the project handed out.
+    let mut max_id = f.next_entry_id.max(app.history.rows().iter().map(|r| r.id).max().unwrap_or(0));
     for e in f.history {
         let mut e = std::sync::Arc::unwrap_or_clone(e);
         if e.graphql.is_empty() {
@@ -791,10 +1036,14 @@ mod tests {
         }
         *app.next_id.lock().unwrap() = 3;
 
-        let saved = serde_json::to_string(&snapshot(&app)).unwrap();
-        let back: ProjectFile = serde_json::from_str(&saved).unwrap();
+        let dir = std::env::temp_dir().join(format!("forge-logger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("p.forge").display().to_string();
+        save(&app, &path).expect("it saves");
+        assert_eq!(app.history.path().as_deref(), Some(std::path::Path::new(&path)), "the app carries on in the file it saved to");
+        // the temporary project's database went when the project moved into the file
         let mut loaded = fresh();
-        apply_all(&mut loaded, back);
+        open(&mut loaded, &path).expect("and opens again");
 
         let kept: Vec<(usize, String, String, String)> = loaded
             .history
@@ -815,6 +1064,8 @@ mod tests {
         assert_eq!((first.status.as_str(), first.length, first.mime.as_str()), ("200 OK", 2, "text/html"));
         assert_eq!((first.time, first.elapsed_ms), (1_700_000_000, 12));
         assert_eq!(*loaded.next_id.lock().unwrap(), 3, "and the next id carries on past the highest restored");
+        drop((app, loaded));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An entry saved by a version before entries carried an address, a duration or a
@@ -830,42 +1081,176 @@ mod tests {
         assert_eq!((e.truncated, e.time, e.elapsed_ms), (false, 0, 0));
     }
 
-    /// Messages are bytes. One that is not UTF-8 is saved as `{"b64": ...}` and reads back
-    /// byte for byte; one that is text is still saved as a plain string, which is also how
-    /// every project from before messages were bytes holds it, so those keep opening.
+    /// The open project's state is saved on its own, off the window's thread, once it has
+    /// changed; an unchanged project is not written again, and a save meant for a project that
+    /// has since been closed does not land in the one opened after it.
     #[test]
-    fn binary_and_text_messages_survive_a_save_and_old_string_projects_still_read() {
+    fn autosave_writes_what_changed_and_only_into_its_own_project() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+        let dir = std::env::temp_dir().join(format!("forge-autosave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a, b) = (dir.join("a.forge").display().to_string(), dir.join("b.forge").display().to_string());
+        app.project_name = "first".into();
+        save(&app, &a).expect("saved");
+        app.project_path = Some(a.clone());
+        let written = std::sync::atomic::AtomicU64::new(0);
+
+        app.int_payloads = "one\ntwo".into();
+        assert_eq!(autosave_now(&snapshot(&app), &app.history, &a, &written), Ok(true), "a change is written");
+        assert_eq!(read(&a).unwrap().intruder_payloads, "one\ntwo");
+        assert_eq!(autosave_now(&snapshot(&app), &app.history, &a, &written), Ok(false), "and not again while nothing changes");
+
+        // traffic needs no autosave: it is in the file as soon as it is recorded
+        app.history.push(crate::test_utils::HttpFixture::get("h.test", "/live").into_history_entry(1, "Proxy"));
+        assert_eq!(crate::store::Store::at(std::path::Path::new(&a)).unwrap().rows().len(), 1);
+
+        // a save taken for `a` arrives after the app has moved on to `b`
+        app.int_payloads = "a's last".into();
+        let stale = snapshot(&app);
+        app.int_payloads = "b's own".into();
+        save(&app, &b).expect("saved as b");
+        autosave_now(&stale, &app.history, &a, &written).expect("dropped quietly");
+        assert_eq!(read(&b).unwrap().intruder_payloads, "b's own", "b is not overwritten with a's state");
+
+        // the timer: nothing is attempted before the interval has passed
+        app.autosave.last = std::time::Instant::now();
+        app.project_path = Some(b.clone());
+        app.int_payloads = "not yet".into();
+        autosave(&mut app);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(read(&b).unwrap().intruder_payloads, "b's own", "too soon");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Save project as" moves a temporary project, traffic and all, into the file chosen, and
+    /// the temporary database goes; saving that project as another file copies it there.
+    #[test]
+    fn save_as_carries_the_traffic_into_the_new_file() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let app = App::new(&cc, Some("/dev/null".into()), None, false);
+        let temporary = app.history.path().expect("a temporary database");
+        let mut e = crate::test_utils::HttpFixture::get("h.test", "/kept").into_history_entry(1, "Proxy");
+        e.response = vec![0u8, 0xff, 0x10].into();
+        app.history.push(e);
+        let dir = std::env::temp_dir().join(format!("forge-saveas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = dir.join("first.forge").display().to_string();
+        save(&app, &first).expect("saved");
+        assert!(!temporary.exists(), "the temporary project's database is gone");
+        let second = dir.join("second.forge").display().to_string();
+        save(&app, &second).expect("saved as another file");
+        for path in [&first, &second] {
+            let store = crate::store::Store::at(std::path::Path::new(path)).unwrap();
+            let kept = store.entries();
+            assert_eq!(kept.len(), 1, "{path}");
+            assert_eq!(kept[0].response.bytes(), &[0u8, 0xff, 0x10], "{path}: byte for byte");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A format-1 project (one JSON document) is turned into a format-2 one in place when it
+    /// is opened: every entry byte for byte (a binary body saved as `{"b64": ...}`, a text one
+    /// as a plain string, as every older build wrote them), the operations an older build
+    /// never worked out filled in, the WebSocket messages and the settings kept, and nothing
+    /// left beside the file. No backup copy is kept.
+    #[test]
+    fn a_format_1_project_is_migrated_in_place_when_opened() {
         // a body that is not UTF-8, worked out here rather than written into the fixture
         let body: Vec<u8> = (0..=255u8).rev().collect();
         let response: Vec<u8> = [b"HTTP/1.1 200 OK\nContent-Type: image/png\n\n".as_slice(), &body].concat();
         assert!(std::str::from_utf8(&response).is_err(), "the fixture really is binary");
-        let entry = crate::http::HttpEntry {
+        let binary = crate::http::HttpEntry {
             row: crate::http::EntryRow {
                 id: 3, tool: "Proxy".into(), method: "GET".into(), host: "h.test".into(), path: "/logo.png".into(),
                 status: "200 OK".into(), length: body.len(), mime: "image/png".into(),
-                url: "http://h.test/logo.png".into(), truncated: false, time: 1, elapsed_ms: 2, graphql: String::new(),
+                url: "http://h.test/logo.png".into(), time: 1, elapsed_ms: 2, ..Default::default()
             },
-            request: "GET /logo.png HTTP/1.1\nHost: h.test\n\n".into(), response: response.clone().into(),
+            request: "GET /logo.png HTTP/1.1\nHost: h.test\n\n".into(),
+            response: response.clone().into(),
         };
-        let mut f = ProjectFile::fresh("bytes");
-        f.history.push(std::sync::Arc::new(entry));
-        let dir = std::env::temp_dir().join(format!("forge-bytes-{}", std::process::id()));
-        let path = dir.join("p.forge").display().to_string();
-        write(&f, &path).expect("it saves");
-        let text = std::fs::read_to_string(&path).expect("the file is JSON text");
-        assert!(text.contains("\"b64\""), "the binary response is saved as base64");
-        assert!(text.contains("\"request\": \"GET /logo.png"), "the text request is still a plain string");
-        let back = read(&path).expect("and reads back");
+        let binary_json = serde_json::to_value(&binary).unwrap();
+        assert!(binary_json["response"]["b64"].is_string(), "a binary message is written as base64");
+        let gql_body = r#"{"query":"mutation SignIn { signIn { token } }"}"#;
+        let v1 = serde_json::json!({
+            "version": 1, "name": "older", "match_replace": [], "tasks": [], "organizer": [],
+            "repeater_url": "", "repeater_request": "", "intruder_target": "", "intruder_template": "",
+            "intruder_payloads": "", "intruder_payloads_b": "", "interactor_server": "",
+            "skip_extensions": ["png"],
+            "history": [
+                binary_json,
+                // exactly as an older build wrote it: strings for both messages, no address,
+                // duration or operation
+                {"id": 9, "tool": "Proxy", "method": "POST", "host": "h.test", "path": "/graphql", "status": "200 OK",
+                 "length": 2, "mime": "", "request": format!("POST /graphql HTTP/1.1\nContent-Type: application/json\n\n{gql_body}"),
+                 "response": "HTTP/1.1 200 OK\n\nok"}
+            ],
+            "websocket_messages": [{"id": 4, "entry_id": 9, "host": "h.test", "path": "/socket", "direction": "ServerToClient",
+                "opcode": "Text", "frames": 1, "compressed": false, "truncated": false, "length": 2, "payload": "hi", "time": 5}],
+        });
+        let dir = std::env::temp_dir().join(format!("forge-migrate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(back.history[0].response.bytes(), response.as_slice(), "byte for byte");
-        assert_eq!(back.history[0].request.text(), "GET /logo.png HTTP/1.1\nHost: h.test\n\n");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.forge");
+        let path_s = path.display().to_string();
+        std::fs::write(&path, serde_json::to_vec_pretty(&v1).unwrap()).unwrap();
 
-        // and an entry exactly as an older build wrote it, with strings for both messages
-        let old = r#"{"id":9,"tool":"Proxy","method":"GET","host":"h.test","path":"/","status":"200 OK",
-            "length":2,"mime":"","request":"GET / HTTP/1.1\n\n","response":"HTTP/1.1 200 OK\n\nok"}"#;
-        let e: crate::http::HttpEntry = serde_json::from_str(old).expect("an older entry still reads");
-        assert_eq!(e.request.bytes(), b"GET / HTTP/1.1\n\n");
-        assert_eq!(e.response.text(), "HTTP/1.1 200 OK\n\nok");
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+        open(&mut app, &path_s).expect("an older project opens");
+
+        assert!(crate::store::is_database(&path), "the file itself is now a database");
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm")).collect();
+        assert_eq!(left, vec!["old.forge".to_string()], "with no backup or half-written file beside it");
+        let entries = app.history.entries();
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3, 9]);
+        assert_eq!(entries[0].response.bytes(), response.as_slice(), "the binary body byte for byte");
+        assert_eq!(entries[1].request.text(), format!("POST /graphql HTTP/1.1\nContent-Type: application/json\n\n{gql_body}"));
+        assert_eq!(entries[1].graphql, "mutation SignIn", "the operation an older build never worked out");
+        assert_eq!(app.project_name, "older");
+        assert_eq!(app.skip_extensions, vec!["png".to_string()], "and the settings");
+        assert_eq!(app.proxy.ws_messages.lock().unwrap().iter().map(|m| m.payload.clone()).collect::<Vec<_>>(), vec!["hi".to_string()]);
+        assert_eq!(*app.next_id.lock().unwrap(), 9, "numbering carries on past the highest id");
+        assert_eq!(app.project_path.as_deref(), Some(path_s.as_str()));
+
+        // and it opens again as it is now, migrated once
+        let ctx2 = egui::Context::default();
+        let cc2 = eframe::CreationContext::_new_kittest(ctx2);
+        let mut again = App::new(&cc2, Some("/dev/null".into()), None, false);
+        open(&mut again, &path_s).expect("the migrated file opens");
+        assert_eq!(again.history.len(), 2);
+        drop((app, again));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A format-1 file that cannot be read whole is left exactly as it was, and the app keeps
+    /// the project it had open.
+    #[test]
+    fn a_failed_migration_leaves_the_old_file_alone() {
+        let dir = std::env::temp_dir().join(format!("forge-migrate-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cut.forge");
+        // cut off part-way through its traffic, as a full disk or an interrupted copy leaves one
+        let cut = r#"{"version":1,"name":"cut","history":[{"id":1,"tool":"Proxy","method":"GET","host":"h","path":"/","status":"","length":0,"mime":"","request":"GET / HTTP/1.1\n\n","response":""},{"id":2,"#;
+        std::fs::write(&path, cut).unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+        app.history.push(crate::test_utils::HttpFixture::get("keep.test", "/").into_history_entry(1, "Proxy"));
+        let err = open(&mut app, &path.display().to_string()).expect_err("it does not open");
+        assert!(err.contains("Not a project file"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cut, "the file is untouched");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(left.len(), 1, "nothing half-written is left beside it");
+        assert_eq!(app.history.rows()[0].host, "keep.test", "and the open project is still open");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Captured WebSocket messages belong in the project beside the traffic, and a project
@@ -889,9 +1274,14 @@ mod tests {
             payload: "hello".into(),
             time: 1234,
         }));
-        let saved = serde_json::to_string(&snapshot(&app)).expect("it saves");
-        let read_back: ProjectFile = serde_json::from_str(&saved).expect("and reads back");
+        let dir = std::env::temp_dir().join(format!("forge-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("p.forge").display().to_string();
+        save(&app, &path).expect("it saves");
+        let read_back = read(&path).expect("and reads back");
         assert_eq!(read_back.websocket_messages.len(), 1);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
 
         let ctx2 = eframe::egui::Context::default();
         let cc2 = eframe::CreationContext::_new_kittest(ctx2);

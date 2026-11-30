@@ -113,13 +113,20 @@ fn an_interrupted_headless_proxy_saves_its_capture_and_exits_zero() {
     assert_eq!(exit.code(), Some(0), "stderr: {banner}{rest}");
     assert!(rest.contains("Captured 1 request;"), "the summary: {rest}");
 
-    let text = std::fs::read_to_string(&project).expect("the project was written");
-    let saved: serde_json::Value = serde_json::from_str(&text).expect("the project is valid JSON");
-    let paths: Vec<&str> = saved["history"]
-        .as_array()
-        .expect("a history list")
-        .iter()
-        .filter_map(|e| e["path"].as_str())
+    // a project file is a SQLite database holding each entry's row beside its messages
+    let head = std::fs::read(&project).expect("the project was written");
+    assert!(head.starts_with(b"SQLite format 3\0"), "the project is a database");
+    let db = rusqlite::Connection::open_with_flags(&project, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("it opens");
+    let mut st = db.prepare("SELECT row FROM entries ORDER BY id").expect("an entries table");
+    let paths: Vec<String> = st
+        .query_map([], |r| r.get::<_, String>(0))
+        .expect("rows")
+        .map(|row| {
+            let row: serde_json::Value = serde_json::from_str(&row.expect("a row")).expect("each row is JSON");
+            row["path"].as_str().unwrap_or_default().to_string()
+        })
         .collect();
     assert_eq!(paths, ["/interrupted"]);
+    let meta: String = db.query_row("SELECT value FROM meta WHERE key = 'project'", [], |r| r.get(0)).expect("the project's own state");
+    assert!(serde_json::from_str::<serde_json::Value>(&meta).is_ok(), "kept as JSON");
 }

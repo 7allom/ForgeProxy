@@ -537,6 +537,8 @@ pub struct App {
     pub show_new_project_dialog: bool,
     /// Close without asking (chosen "Discard & Exit", saved, or screenshot mode).
     pub force_exit: bool,
+    /// When the open project's state was last offered to autosave, and what it was then.
+    pub autosave: crate::project::Autosave,
     /// "Save Project" was chosen in the exit dialog: close once the save has worked.
     pub exit_after_save: bool,
     pub project_msg: String,
@@ -888,6 +890,7 @@ impl App {
             show_new_project_dialog: false,
             // screenshot runs close themselves when done
             force_exit: shot_path.is_some(),
+            autosave: Default::default(),
             exit_after_save: false,
             project_msg: String::new(),
             proxy: crate::proxy::Shared {
@@ -1109,12 +1112,8 @@ impl App {
             self.automation_target = url.to_string();
         }
         if let Some(path) = &s.project {
-            match crate::project::read(path) {
-                Ok(f) => {
-                    crate::project::apply_all(self, f);
-                    self.project_path = Some(path.clone());
-                }
-                Err(e) => crate::proxy::log_error(&self.proxy.events, e),
+            if let Err(e) = crate::project::open(self, path) {
+                crate::proxy::log_error(&self.proxy.events, e);
             }
         }
     }
@@ -1616,6 +1615,7 @@ impl eframe::App for App {
         if let Some(e) = self.history.take_error() {
             crate::proxy::log_error(&self.proxy.events, e);
         }
+        crate::project::autosave(self);
         crate::ui_core::frame(self, ctx);
         self.flush_user_settings(ctx);
 

@@ -864,9 +864,12 @@ fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
             // (bad path, permission error, disk full) never wipes the user's current work.
             let name = app.project_name.clone();
             let fresh = crate::project::ProjectFile::fresh(&name);
-            crate::project::write(&fresh, &path)
-                .map(|()| {
+            crate::project::create(&fresh, &path)
+                .and_then(|()| {
                     crate::project::reset(app);
+                    crate::project::open(app, &path)
+                })
+                .map(|()| {
                     app.project_name = name;
                     format!("Saved to {path}")
                 })
@@ -875,10 +878,7 @@ fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
         ProjectDialog::SaveAs => {
             crate::project::save(app, &path).map(|()| format!("Saved to {path}")).map_err(|e| format!("Couldn't save: {e}"))
         }
-        ProjectDialog::Open => crate::project::read(&path).map(|f| {
-            crate::project::apply_all(app, f);
-            format!("Opened {path}")
-        }),
+        ProjectDialog::Open => crate::project::open(app, &path).map(|()| format!("Opened {path}")),
         ProjectDialog::LoadConfig => crate::project::read(&path).map(|f| {
             crate::project::apply_settings(app, &f);
             format!("Loaded configuration from {path}")

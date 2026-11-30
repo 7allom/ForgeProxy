@@ -155,7 +155,11 @@ Register your own programs and chain them into pipelines. Arguments are template
 
 ### Projects
 
-A project is a `.forge` file: one JSON document holding the history (which the site map is built from), captured WebSocket messages, scope, Match and replace rules, Dashboard tasks and their findings, Repeater tabs, the Intruder setup, Interactor payloads and interactions, Organizer items, and the project's proxy settings. A project saved by an older version opens here unchanged, with nothing where this version would have kept more.
+A project is a `.forge` file: a SQLite database holding the history (which the site map is built from), captured WebSocket messages, scope, Match and replace rules, Dashboard tasks and their findings, Repeater tabs, the Intruder setup, Interactor payloads and interactions, Organizer items, and the project's proxy settings.
+
+- **Traffic lives on disk.** Each request and response is written to the project file as it is recorded, byte for byte (uploads, images and protobuf bodies included). Memory holds only the table's columns; a message is read from disk when you open it, so a long engagement doesn't grow the app's memory with it.
+- **Autosave.** The rest of the project is saved every 30 seconds when it has changed, when you switch projects and when you quit. A temporary project keeps its traffic in a database in the data folder below, deleted when the project is closed; **Save project as** moves it into the file you choose.
+- **Older projects** (one JSON document, as earlier versions wrote them) are converted to the new format in place the first time you open them. Nothing is lost, but no copy of the old file is kept: keep one yourself if an older version still needs to open it.
 
 ---
 
@@ -215,7 +219,7 @@ forgeproxy --run-plan nightly --target https://staging.example.com --report out.
 | | Linux | Windows |
 | --- | --- | --- |
 | Settings and root CA (`settings.json`, `ca.crt`, `ca.key`) | `~/.config/forgeproxy` | `%APPDATA%\ForgeProxy` |
-| Launched-browser profiles | `~/.local/share/forgeproxy` | `%LOCALAPPDATA%\ForgeProxy` |
+| Launched-browser profiles, temporary projects' traffic (`tmp`) | `~/.local/share/forgeproxy` | `%LOCALAPPDATA%\ForgeProxy` |
 | Projects and reports (default) | `~/Documents` | `%USERPROFILE%\Documents` |
 
 Set `FORGEPROXY_CONFIG_DIR` (or pass `--config`) to keep settings and the root CA somewhere else. On Linux the private key file is created with owner-only permissions.

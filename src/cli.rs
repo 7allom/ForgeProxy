@@ -993,14 +993,16 @@ fn open_or_new_project(path: &str, name: &str) -> Result<crate::project::Project
     }
 }
 
-/// Add captured exchanges to a project, numbering them after the ones already in it.
+/// Add captured exchanges to a project, numbering them after the ones already in it (those in
+/// the file, which `read` does not load, and any carried in `file` itself).
 fn append_history(file: &mut crate::project::ProjectFile, entries: Vec<crate::http::HttpEntry>) {
-    let mut next = file.history.iter().map(|e| e.id).max().unwrap_or(0);
+    let mut next = file.history.iter().map(|e| e.id).max().unwrap_or(0).max(file.next_entry_id);
     for mut e in entries {
         next += 1;
         e.id = next;
         file.history.push(std::sync::Arc::new(e));
     }
+    file.next_entry_id = next;
 }
 
 /// One exchange as a history entry, for keeping in a project.
@@ -1732,14 +1734,22 @@ fn sub_proxy_until(
         Ok(f) => f,
         Err(e) => return refuse(err, &e),
     };
-    let existing_history_len = file.history.len();
-    let existing_ws_len = file.websocket_messages.len();
-    let next_hist_id = file.history.iter().map(|e| e.id).max().unwrap_or(0);
-    let next_ws_id = file.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
-    let history = crate::store::Store::temporary();
-    for e in std::mem::take(&mut file.history) {
-        history.push(std::sync::Arc::unwrap_or_clone(e));
+    // the capture is recorded straight into the project file, so it is on disk as it arrives:
+    // a project that is not there yet, or is still in the old JSON format, is written out as a
+    // database first (with any traffic it held)
+    if !crate::store::is_database(Path::new(&project_path)) {
+        if let Err(e) = crate::project::write(&file, &project_path) {
+            return refuse(err, &e);
+        }
     }
+    file.history.clear();
+    let history = match crate::store::Store::at(Path::new(&project_path)) {
+        Ok(s) => s,
+        Err(e) => return refuse(err, &e),
+    };
+    let existing_history_len = history.len();
+    let next_hist_id = file.next_entry_id.max(history.rows().iter().map(|e| e.id).max().unwrap_or(0));
+    let next_ws_id = file.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
     let next_id = std::sync::Arc::new(std::sync::Mutex::new(next_hist_id));
     let rules = if file.match_replace.is_empty() { crate::rewrite::defaults() } else { file.match_replace.clone() };
     // External command rules run only programs registered in this machine's settings
@@ -1780,14 +1790,12 @@ fn sub_proxy_until(
         }
     }
 
-    // flush what has been captured into the project, keeping existing entries intact
+    // the requests are in the file already; this saves the WebSocket messages and the rest
     let flush = |file: &mut crate::project::ProjectFile| -> Result<usize, String> {
-        let captured: Vec<std::sync::Arc<crate::http::HttpEntry>> = history.entries().into_iter().map(std::sync::Arc::new).collect();
-        let added = captured.len().saturating_sub(existing_history_len);
-        file.history = captured;
+        let added = history.len().saturating_sub(existing_history_len);
         file.websocket_messages = ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let _ = existing_ws_len;
-        crate::project::write(file, &project_path).map(|()| added)
+        file.next_entry_id = *next_id.lock().unwrap_or_else(|e| e.into_inner());
+        crate::project::save_into(file, &history, &project_path).map(|()| added)
     };
 
     let started = std::time::Instant::now();
@@ -2437,10 +2445,10 @@ mod tests {
         assert!(out.contains("2 reported, 2 new."), "{out}");
 
         // the project was created and holds the findings, highest severity first
-        let saved = crate::project::read(&project.display().to_string()).expect("the project was written");
+        let saved = crate::project::read_all(&project.display().to_string()).expect("the project was written");
         let names: Vec<&str> = saved.imported_findings.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["Transport protection not enforced", "Folder contents listed"], "{names:?}");
-        assert_eq!(saved.version, 1, "written as the app writes a new project");
+        assert_eq!(saved.version, crate::project::FORMAT, "written as the app writes a new project");
         assert!(!saved.skip_extensions.is_empty(), "with the lists that have defaults of their own");
 
         // and so does the report, in the format the path asked for
@@ -2457,7 +2465,7 @@ mod tests {
         ));
         assert_eq!(code, Some(EXIT_OK));
         assert!(out.contains("2 reported, 0 new."), "the repeat was merged: {out}");
-        let again = crate::project::read(&project.display().to_string()).expect("still a project");
+        let again = crate::project::read_all(&project.display().to_string()).expect("still a project");
         assert_eq!(again.imported_findings.len(), 2, "and the project still holds two");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2732,7 +2740,7 @@ mod tests {
         assert!(out.contains("2 programs carried, 0 registered"), "{out}");
         assert!(out.contains("step one saw http://shop.test/account"), "the carried program ran: {out}");
         assert!(out.contains("2 reported, 2 new."), "{out}");
-        let saved = crate::project::read(&project.display().to_string()).expect("the project");
+        let saved = crate::project::read_all(&project.display().to_string()).expect("the project");
         assert_eq!(saved.imported_findings.len(), 2);
         // nothing was registered by running it
         let after = crate::state::UserSettings::load(&mine).expect("still readable");
@@ -3287,7 +3295,7 @@ mod subcommand_tests {
         let v: serde_json::Value = serde_json::from_str(&out).expect("json");
         assert_eq!(v["status_code"], 200);
         assert!(v["response"].as_str().unwrap().contains("you asked for /hello"));
-        let saved = crate::project::read(&project.display().to_string()).expect("the project");
+        let saved = crate::project::read_all(&project.display().to_string()).expect("the project");
         assert_eq!(saved.history.len(), 1);
         assert_eq!(saved.history[0].tool, "Repeater");
         assert_eq!(saved.history[0].path, "/hello");
@@ -3382,7 +3390,7 @@ mod subcommand_tests {
             &["--req", req.to_str().unwrap(), "--wordlist", words.to_str().unwrap(), "--target", &origin, "--project", project.to_str().unwrap()],
         );
         assert_eq!(code, EXIT_OK);
-        let saved = crate::project::read(&project.display().to_string()).expect("the project");
+        let saved = crate::project::read_all(&project.display().to_string()).expect("the project");
         assert_eq!(saved.history.len(), 3);
         assert!(saved.history.iter().all(|e| e.tool == "Intruder"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3414,7 +3422,7 @@ mod subcommand_tests {
 
         let xml = std::fs::read_to_string(&report).expect("the report");
         assert!(xml.starts_with("<?xml") && xml.contains("Directory listing"), "{xml}");
-        let saved = crate::project::read(&project.display().to_string()).expect("the project");
+        let saved = crate::project::read_all(&project.display().to_string()).expect("the project");
         assert!(!saved.imported_findings.is_empty(), "findings kept");
         assert!(!saved.history.is_empty(), "traffic kept");
 
@@ -3504,7 +3512,7 @@ mod subcommand_tests {
 
         let code = handle.join().expect("the proxy thread");
         assert_eq!(code, EXIT_OK);
-        let saved = crate::project::read(&project.display().to_string()).expect("the project was written");
+        let saved = crate::project::read_all(&project.display().to_string()).expect("the project was written");
         assert!(saved.history.iter().any(|e| e.path == "/proxied"), "the proxied request was captured: {:?}",
             saved.history.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3582,7 +3590,7 @@ mod subcommand_tests {
             assert!(!String::from_utf8_lossy(&answer).contains("served /third"), "the proxy still forwards after shutdown");
         }
 
-        let saved = crate::project::read(&project.display().to_string()).expect("the project was written");
+        let saved = crate::project::read_all(&project.display().to_string()).expect("the project was written");
         let mut paths: Vec<String> = saved.history.iter().map(|e| e.path.clone()).collect();
         paths.sort();
         assert_eq!(paths, ["/first", "/second"]);

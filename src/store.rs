@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// kept whatever its size).
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 
+/// A project file (format 2) is this database: `meta` holds the project itself as JSON under
+/// [`PROJECT_KEY`], `entries` the traffic (each row as JSON beside its request and response),
+/// and `websocket_messages` the captured WebSocket messages as JSON.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS entries (
@@ -27,7 +30,25 @@ const SCHEMA: &str = "
         request BLOB NOT NULL,
         response BLOB NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS websocket_messages (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
 ";
+
+/// The `meta` key the project's own state is kept under.
+const PROJECT_KEY: &str = "project";
+
+/// The first bytes of every SQLite database: how a format-2 project file is told from the
+/// JSON of format 1.
+pub const MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// What a project file holds besides its traffic, as [`read_project`] gives it back.
+pub struct StoredProject {
+    /// The project as JSON, or `None` in a database that has none yet.
+    pub meta: Option<String>,
+    /// The WebSocket messages, each as JSON, oldest first.
+    pub websocket_messages: Vec<String>,
+    /// The highest entry id in the file (0 when it holds none).
+    pub max_entry_id: usize,
+}
 
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
@@ -160,8 +181,13 @@ fn insert_entry(conn: &Connection, e: &HttpEntry) -> rusqlite::Result<()> {
 }
 
 /// Open (or create) a database for the store: the tables, and a write-ahead journal so the
-/// window and the searches can read while the recorders write.
+/// window and the searches can read while the recorders write. A new file is made owner-only
+/// first, since it will hold captured traffic (cookies, tokens); SQLite's journal files take
+/// the same permissions.
 fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+    if !path.exists() {
+        crate::paths::write_private(path, b"").map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    }
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -196,6 +222,13 @@ impl Store {
         let store = Store(Arc::new(Inner { rows: Mutex::new(Vec::new()), db: Mutex::new(Db::none()), cache: Mutex::new(Cache::default()) }));
         store.reset_temporary();
         store
+    }
+
+    /// A store on the project file at `path` (see [`Store::open`]).
+    pub fn at(path: &Path) -> Result<Store, String> {
+        let store = Store(Arc::new(Inner { rows: Mutex::new(Vec::new()), db: Mutex::new(Db::none()), cache: Mutex::new(Cache::default()) }));
+        store.open(path)?;
+        Ok(store)
     }
 
     /// Start over on a new, empty temporary database (a new temporary project).
@@ -356,6 +389,7 @@ impl Store {
 
     /// Every entry, whole. For the small stores of tests and one-off tools: an app session
     /// goes through [`Store::for_each`] or [`Store::load`] instead.
+    #[cfg(test)]
     pub fn entries(&self) -> Vec<HttpEntry> {
         let mut out = Vec::new();
         self.for_each(|e| out.push(e));
@@ -389,15 +423,239 @@ impl Store {
         hits
     }
 
+    /// Point the store at the project file `path` (format 2): its rows are read into memory,
+    /// its bodies stay on disk. What the store held before is let go of (deleted, when it was
+    /// a temporary project's). Nothing changes when the file cannot be opened.
+    pub fn open(&self, path: &Path) -> Result<(), String> {
+        let conn = open_db(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+        let rows = load_rows(&conn).map_err(|e| format!("Couldn't read the traffic in {}: {e}", path.display()))?;
+        let mut kept = self.rows();
+        let mut db = self.db();
+        db.close();
+        db.conn = Some(conn);
+        db.path = Some(path.to_path_buf());
+        *kept = rows;
+        drop(db);
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
+        Ok(())
+    }
+
+    /// Copy everything to a new project file at `path` and carry on there: "Save project as".
+    /// The copy is made beside `path` and moved over it once whole, so a failed save leaves
+    /// whatever was there.
+    pub fn save_as(&self, path: &Path) -> Result<(), String> {
+        let saving = with_suffix(path, ".saving");
+        remove_database(&saving);
+        let copied = (|| -> Result<(), String> {
+            crate::paths::write_private(&saving, b"").map_err(|e| e.to_string())?;
+            let db = self.db();
+            match &db.conn {
+                Some(conn) => {
+                    conn.execute("VACUUM INTO ?1", params![saving.to_string_lossy()]).map_err(|e| e.to_string())?;
+                }
+                // no database (bodies in memory): write one out from what is held
+                None => {
+                    drop(db);
+                    let conn = open_db(&saving).map_err(|e| e.to_string())?;
+                    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                    let mut failed = None;
+                    self.for_each(|e| {
+                        if failed.is_none() {
+                            failed = insert_entry(&tx, &e).err();
+                        }
+                    });
+                    if let Some(e) = failed {
+                        return Err(e.to_string());
+                    }
+                    tx.commit().map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = copied {
+            remove_database(&saving);
+            return Err(format!("Couldn't save to {}: {e}", path.display()));
+        }
+        replace_database(&saving, path)?;
+        self.open(path)
+    }
+
+    /// Save the project's own state beside its traffic: `meta` is the project as JSON, and
+    /// `websocket_messages` the captured messages (id, JSON). Only into the file at `expected`:
+    /// a save that was on its way while another project was opened is dropped.
+    pub fn write_project(&self, expected: &Path, meta: &str, websocket_messages: &[(usize, String)]) -> Result<(), String> {
+        let db = self.db();
+        if db.path.as_deref() != Some(expected) {
+            return Ok(());
+        }
+        let Some(conn) = &db.conn else {
+            return Err(format!("{} is not open", expected.display()));
+        };
+        write_project_into(conn, meta, websocket_messages).map_err(|e| format!("Couldn't save {}: {e}", expected.display()))?;
+        // projects hold captured traffic (cookies, tokens): a file someone opened up is
+        // tightened again whenever it is saved
+        for p in side_files(expected) {
+            crate::paths::make_private(&p).map_err(|e| format!("Couldn't restrict {}: {e}", p.display()))?;
+        }
+        Ok(())
+    }
+
     /// The last thing that went wrong writing to the database, once.
     pub fn take_error(&self) -> Option<String> {
         self.db().error.take()
     }
 
     /// Where the database is, if there is one.
-    #[cfg(test)]
     pub fn path(&self) -> Option<PathBuf> {
         self.db().path.clone()
+    }
+}
+
+fn load_rows(conn: &Connection) -> rusqlite::Result<Vec<Arc<EntryRow>>> {
+    let mut st = conn.prepare("SELECT row FROM entries ORDER BY id")?;
+    let mut rows = st.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let text = r.get_ref(0)?.as_str()?;
+        let row: EntryRow = serde_json::from_str(text).map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
+        out.push(Arc::new(row));
+    }
+    Ok(out)
+}
+
+fn write_project_into(conn: &Connection, meta: &str, websocket_messages: &[(usize, String)]) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", params![PROJECT_KEY, meta])?;
+    tx.execute("DELETE FROM websocket_messages", [])?;
+    {
+        let mut st = tx.prepare_cached("INSERT OR REPLACE INTO websocket_messages (id, message) VALUES (?1, ?2)")?;
+        for (id, json) in websocket_messages {
+            st.execute(params![*id as i64, json])?;
+        }
+    }
+    tx.commit()
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Delete a database and its journal files.
+fn remove_database(path: &Path) {
+    for p in side_files(path) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Move a finished database over `to`. The journal files of whatever was at `to` go first: a
+/// stale write-ahead log beside the new file would be read as part of it.
+fn replace_database(from: &Path, to: &Path) -> Result<(), String> {
+    crate::paths::refuse_symlink(to).map_err(|e| e.to_string())?;
+    for p in &side_files(to)[1..] {
+        let _ = std::fs::remove_file(p);
+    }
+    std::fs::rename(from, to).map_err(|e| {
+        remove_database(from);
+        format!("Couldn't write {}: {e}", to.display())
+    })
+}
+
+/// Is the file at `path` a database (a format-2 project), by its first bytes?
+pub fn is_database(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == MAGIC
+}
+
+/// What a project file holds besides its traffic: the project's JSON and its WebSocket
+/// messages, read without loading a single request or response.
+pub fn read_project(path: &Path) -> Result<StoredProject, String> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+    let read = || -> rusqlite::Result<StoredProject> {
+        let meta = conn.query_row("SELECT value FROM meta WHERE key = ?1", params![PROJECT_KEY], |r| r.get::<_, String>(0)).optional()?;
+        let mut st = conn.prepare("SELECT message FROM websocket_messages ORDER BY id")?;
+        let websocket_messages = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let max_entry_id = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM entries", [], |r| r.get::<_, i64>(0))? as usize;
+        Ok(StoredProject { meta, websocket_messages, max_entry_id })
+    };
+    read().map_err(|e| format!("{} is not a ForgeProxy project: {e}", path.display()))
+}
+
+/// A project file being written without a store behind it, as an unattended run or a
+/// migration does: entries are added one at a time inside one transaction, then the project's
+/// own state, and only then does the file take its place. Dropped unfinished, it leaves
+/// whatever was at its path as it was.
+pub struct ProjectWriter {
+    conn: Option<Connection>,
+    /// Where the file is being written: beside `path` when it is made anew.
+    target: PathBuf,
+    path: PathBuf,
+}
+
+impl ProjectWriter {
+    /// Start writing the project file at `path`. With `fresh`, or when what is there is not a
+    /// format-2 project, the file is made anew; otherwise entries are added to the project
+    /// already there.
+    pub fn create(path: &Path, fresh: bool) -> Result<ProjectWriter, String> {
+        let target = if fresh || !is_database(path) { with_suffix(path, ".writing") } else { path.to_path_buf() };
+        if target != path {
+            remove_database(&target);
+        }
+        let mut w = ProjectWriter { conn: None, target, path: path.to_path_buf() };
+        let conn = open_db(&w.target).map_err(|e| w.fail(e))?;
+        conn.execute_batch("BEGIN").map_err(|e| w.fail(e))?;
+        w.conn = Some(conn);
+        Ok(w)
+    }
+
+    fn fail(&self, e: impl std::fmt::Display) -> String {
+        format!("Couldn't write {}: {e}", self.path.display())
+    }
+
+    pub fn add(&mut self, e: &HttpEntry) -> Result<(), String> {
+        let conn = self.conn.as_ref().expect("open until finished");
+        insert_entry(conn, e).map_err(|err| self.fail(err))
+    }
+
+    /// Save the project's JSON and WebSocket messages, and put the file in place.
+    pub fn finish(mut self, meta: &str, websocket_messages: &[(usize, String)]) -> Result<(), String> {
+        let conn = self.conn.take().expect("open until finished");
+        let written = (|| -> rusqlite::Result<()> {
+            conn.execute_batch("COMMIT")?;
+            write_project_into(&conn, meta, websocket_messages)?;
+            // fold the write-ahead log back in, so the file is whole on its own when it moves
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            Ok(())
+        })();
+        drop(conn);
+        if let Err(e) = written {
+            let msg = self.fail(e);
+            self.discard();
+            return Err(msg);
+        }
+        if self.target != self.path {
+            replace_database(&self.target, &self.path)?;
+        }
+        // nothing left for `drop` to clean up
+        self.target = self.path.clone();
+        Ok(())
+    }
+
+    fn discard(&mut self) {
+        self.conn = None;
+        if self.target != self.path {
+            remove_database(&self.target);
+        }
+    }
+}
+
+impl Drop for ProjectWriter {
+    fn drop(&mut self) {
+        // unfinished: the transaction goes with the connection, and a new file with it
+        self.discard();
     }
 }
 
