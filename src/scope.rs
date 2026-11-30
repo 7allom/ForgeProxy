@@ -175,6 +175,31 @@ fn normalize_path(path: &str) -> String {
     out
 }
 
+/// `path` with percent-escapes of unreserved characters (letters, digits, `-._~`) and of `/`
+/// decoded, so `/%61dmin` and `/admin%2fdelete` are compared as the paths a server sees.
+/// Escapes of other characters are left alone, where decoding could change the meaning.
+fn decode_unreserved(path: &str) -> String {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = path.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                let v = h * 16 + l;
+                if v.is_ascii_alphanumeric() || b"-._~/".contains(&v) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Parse "scheme://host:port/path", "host:port/path" or "host".
 fn parse(s: &str) -> Target {
     let s = s.trim();
@@ -214,7 +239,7 @@ fn parse(s: &str) -> Target {
     };
     let port = explicit_port.or_else(|| scheme.as_deref().and_then(default_port));
     let raw_path = path.split('#').next().unwrap_or("");
-    let path = normalize_path(&raw_path.replace('\\', "/"));
+    let path = normalize_path(&decode_unreserved(&raw_path.replace('\\', "/")));
     Target { scheme, host: host.trim_end_matches('.').to_ascii_lowercase(), port, explicit_port, path }
 }
 
@@ -785,5 +810,15 @@ mod tests {
             let rule: ScopeRule = serde_json::from_str(raw_json).unwrap();
             assert_eq!(rule.subdomains, expected_subdomains, "{raw_json}");
         });
+    }
+
+    #[test]
+    fn an_encoded_path_does_not_slip_past_an_exclusion() {
+        let mut scope = TargetScope::default();
+        scope.include.push(ScopeRule::new("https://a.test/"));
+        scope.exclude.push(ScopeRule::new("https://a.test/admin"));
+        assert!(!scope.is_in_scope("https://a.test/%61dmin/delete"));
+        assert!(!scope.is_in_scope("https://a.test/x%2f..%2fadmin"));
+        assert!(scope.is_in_scope("https://a.test/caf\u{e9}/%e2%82%ac"), "other escapes and non-ASCII paths are left alone");
     }
 }

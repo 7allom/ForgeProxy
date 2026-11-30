@@ -48,6 +48,9 @@ pub struct Shared {
     pub capture_paused: Arc<AtomicBool>,
     /// Settings > Proxy > Storage and limits (kept current by the UI each frame).
     pub entry_limit: Arc<std::sync::atomic::AtomicUsize>,
+    /// How much of one body is kept in history, in bytes (Settings > Proxy > Storage and
+    /// limits, kept current by the UI each frame). The client always gets all of it.
+    pub body_limit: Arc<std::sync::atomic::AtomicUsize>,
     pub pause_when_full: Arc<AtomicBool>,
     pub intercept: Arc<AtomicBool>,
     pub held: Arc<Mutex<Vec<Held>>>,
@@ -291,6 +294,7 @@ impl Shared {
             ws_live: Arc::new(Mutex::new(Vec::new())),
             capture_paused: Arc::new(AtomicBool::new(false)),
             entry_limit: Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_entries.max(1))),
+            body_limit: Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_body_kib.saturating_mul(1024))),
             pause_when_full: Arc::new(AtomicBool::new(settings.pause_when_full)),
             intercept: Arc::new(AtomicBool::new(false)),
             held: Arc::new(Mutex::new(Vec::new())),
@@ -380,31 +384,42 @@ fn reject(sh: &Shared, client: &mut impl Write, code: u16, reason: &str, msg: &s
     let _ = client.flush();
 }
 
+/// How a request's body is framed.
+#[derive(Debug, PartialEq)]
+enum BodyLen {
+    /// `Content-Length` bytes (0 when the request has no body).
+    Fixed(u64),
+    /// `Transfer-Encoding: chunked`: read chunk by chunk, then forwarded with a length.
+    Chunked,
+}
+
 /// How long a request's body is, by strict rules (desync prevention): at most one
-/// Content-Length, made of digits only; no Transfer-Encoding (chunked request bodies aren't
-/// supported, and with a Content-Length too the two could be read differently upstream);
-/// no more than `MAX_REQUEST_BODY`. Err: (status, reason, message) for the client.
-fn request_body_length(head: &str) -> Result<u64, (u16, &'static str, String)> {
+/// Content-Length, made of digits only; a Transfer-Encoding only when it is exactly `chunked`
+/// and comes without a Content-Length (with both, the two could be read differently
+/// upstream); no more than `MAX_REQUEST_BODY`. Err: (status, reason, message) for the client.
+fn request_body_length(head: &str) -> Result<BodyLen, (u16, &'static str, String)> {
     let mut lengths = Vec::new();
-    let mut transfer_encoding = false;
+    let mut codings: Vec<String> = Vec::new();
     for line in head.lines().skip(1) {
         let Some((k, v)) = line.split_once(':') else { continue };
         let k = k.trim();
         if k.eq_ignore_ascii_case("content-length") {
             lengths.push(v.trim().to_string());
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
-            transfer_encoding = true;
+            codings.extend(v.split(',').map(|c| c.trim().to_ascii_lowercase()).filter(|c| !c.is_empty()));
         }
     }
-    if transfer_encoding {
-        return Err(if lengths.is_empty() {
-            (411, "Length Required", "Requests with a Transfer-Encoding (chunked bodies) aren't supported: send a Content-Length.".into())
+    if !codings.is_empty() {
+        return if !lengths.is_empty() {
+            Err((400, "Bad Request", "The request has both Content-Length and Transfer-Encoding.".into()))
+        } else if codings == ["chunked"] {
+            Ok(BodyLen::Chunked)
         } else {
-            (400, "Bad Request", "The request has both Content-Length and Transfer-Encoding.".into())
-        });
+            Err((501, "Not Implemented", format!("Request Transfer-Encoding {:?} isn't supported; only chunked is.", codings.join(", "))))
+        };
     }
     match lengths.as_slice() {
-        [] => Ok(0),
+        [] => Ok(BodyLen::Fixed(0)),
         [one] => {
             if one.is_empty() || one.len() > 19 || !one.bytes().all(|b| b.is_ascii_digit()) {
                 return Err((400, "Bad Request", format!("Invalid Content-Length {one:?}: it must be digits only.")));
@@ -413,9 +428,40 @@ fn request_body_length(head: &str) -> Result<u64, (u16, &'static str, String)> {
             if n > MAX_REQUEST_BODY {
                 return Err((413, "Payload Too Large", format!("The request body is {n} bytes; the proxy accepts up to {} MiB.", MAX_REQUEST_BODY >> 20)));
             }
-            Ok(n)
+            Ok(BodyLen::Fixed(n))
         }
         _ => Err((400, "Bad Request", "The request has more than one Content-Length.".into())),
+    }
+}
+
+/// Read a chunked request body from the client, joined up, refusing more than
+/// `MAX_REQUEST_BODY`. Trailer fields are read and dropped. `None` when the client stops early
+/// or sends something that is not chunked framing.
+fn read_chunked_body(r: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        r.by_ref().take(MAX_HEADER_LINE as u64).read_until(b'\n', &mut line).ok()?;
+        let text = String::from_utf8_lossy(&line);
+        let size = usize::from_str_radix(text.split(';').next()?.trim(), 16).ok()?;
+        if size == 0 {
+            // trailers, up to the blank line that ends the body
+            loop {
+                let mut t = Vec::new();
+                let n = r.by_ref().take(MAX_HEADER_LINE as u64).read_until(b'\n', &mut t).ok()?;
+                if n == 0 || t == b"\r\n" || t == b"\n" {
+                    return Some(out);
+                }
+            }
+        }
+        if (out.len() + size) as u64 > MAX_REQUEST_BODY {
+            return None;
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        r.read_exact(&mut out[start..]).ok()?;
+        let mut crlf = [0u8; 2];
+        r.read_exact(&mut crlf).ok()?;
     }
 }
 
@@ -565,6 +611,16 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
     if client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
         return;
     }
+    // A tunnel is not always TLS: a client may CONNECT and then speak plain HTTP (or a plain
+    // WebSocket) through it. Every TLS connection opens with a handshake record (0x16), so the
+    // first byte says which; plain traffic is handled as the plain HTTP it is.
+    let mut reader = reader;
+    if reader.fill_buf().is_ok_and(|b| !b.is_empty() && b[0] != 0x16) {
+        drop(client);
+        let at = Target { https: false, host, port };
+        serve_requests(&sh, &mut reader, &at);
+        return;
+    }
     let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
     // the browser may have sent its ClientHello along with the CONNECT
     let early = reader.buffer().to_vec();
@@ -581,11 +637,20 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
     }
     let at = Target { https: true, host, port };
     let mut io = BufReader::new(rustls::StreamOwned::new(conn, sock));
+    serve_requests(&sh, &mut io, &at);
+    let _ = io.get_mut().flush();
+    io.get_mut().conn.send_close_notify();
+    let _ = io.get_mut().flush();
+}
+
+/// Each request arriving on a connection the proxy has taken over (a decrypted TLS session, or
+/// a tunnel that turned out to carry plain HTTP), in turn, until either side closes.
+fn serve_requests<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufReader<S>, at: &Target) {
     loop {
-        let head_bytes = match read_head_bytes(&mut io) {
+        let head_bytes = match read_head_bytes(io) {
             Ok(b) => b,
             Err(HeadError::TooLarge) => {
-                reject(&sh, io.get_mut(), 431, "Request Header Fields Too Large", &format!("A header line is over {} KiB, or the head is over {} KiB.", MAX_HEADER_LINE >> 10, MAX_HEAD >> 10));
+                reject(sh, io.get_mut(), 431, "Request Header Fields Too Large", &format!("A header line is over {} KiB, or the head is over {} KiB.", MAX_HEADER_LINE >> 10, MAX_HEAD >> 10));
                 break;
             }
             Err(HeadError::Closed) => break,
@@ -603,16 +668,14 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
         };
         // an upgrade takes the connection over for good: there is no request after it
         if wants_websocket(&head) {
-            websocket_exchange(&sh, &mut io, &head, &path, &at);
+            websocket_exchange(sh, io, &head, &path, at);
             break;
         }
         let wants_close = version == "HTTP/1.0" || header_has_token(&head, "connection", "close");
-        if !exchange(&sh, &mut io, &head, latin1, method, path, &at, !wants_close) || wants_close {
+        if !exchange(sh, io, &head, latin1, method, path, at, !wants_close) || wants_close {
             break;
         }
     }
-    let _ = io.get_mut().flush();
-    io.get_mut().conn.send_close_notify();
     let _ = io.get_mut().flush();
 }
 
@@ -643,45 +706,165 @@ enum Upstream {
     Large(Vec<u8>, Box<dyn Read + Send>),
 }
 
-/// Read up to `MAX_BUFFERED + 1` bytes; a read error after some data (many servers end TLS
-/// without close_notify) just ends the response.
-fn read_response(mut r: impl Read + Send + 'static, at: &Target) -> Result<Upstream, String> {
+/// How long a response's body may keep arriving after its head before it is passed on as a
+/// stream: server-sent events, long polling and streamed answers never end on their own, and
+/// holding them back until they do freezes the page that asked for them.
+const STREAM_AFTER: Duration = Duration::from_millis(1500);
+
+/// How long one read waits while a response is being buffered, so the clock above is looked at.
+const POLL_WAIT: Duration = Duration::from_millis(200);
+
+/// Whether `buf` holds a whole response: its head, and then as much body as the head says
+/// there is -- `Content-Length` bytes, a chunked body through its last chunk, or none for a
+/// HEAD request and the statuses that never carry one. A response framed only by the
+/// connection closing is never whole until it does.
+fn response_complete(buf: &[u8], head_request: bool) -> bool {
+    let buf = crate::codec::skip_interim(buf);
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    let (head, _) = crate::codec::decode_header_bytes(&buf[..end]);
+    let body = &buf[end + 4..];
+    let code: u16 = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).unwrap_or(0);
+    if head_request || code == 204 || code == 304 || (100..200).contains(&code) {
+        return true;
+    }
+    if header_has_token(&head, "transfer-encoding", "chunked") {
+        return body.ends_with(b"0\r\n\r\n");
+    }
+    match header(&head, "content-length").and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => body.len() >= n,
+        None => false,
+    }
+}
+
+/// Read an upstream response. It comes back whole (`Complete`) when it ends -- by its own
+/// framing or by the connection closing -- or as a prefix plus the connection the rest is still
+/// coming on (`Large`) when it outgrows `MAX_BUFFERED`, or when its body is still arriving
+/// `STREAM_AFTER` after its head, which is a stream to be passed on as it comes. `ctl` is the
+/// TCP socket underneath `r`, through which the read timeout is set. A read error after some
+/// data (many servers end TLS without close_notify) just ends the response.
+fn read_response(mut r: impl Read + Send + 'static, ctl: TcpStream, at: &Target, idle: Duration, head_request: bool) -> Result<Upstream, String> {
+    let _ = ctl.set_read_timeout(Some(POLL_WAIT));
     let mut buf = Vec::new();
-    if let Err(e) = Read::take(&mut r, MAX_BUFFERED + 1).read_to_end(&mut buf) {
-        if buf.is_empty() {
-            return Err(format!("No response from {}:{}: {e}", at.host, at.port));
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut head_seen: Option<std::time::Instant> = None;
+    let mut last_data = std::time::Instant::now();
+    let into_stream = |buf: Vec<u8>, r| {
+        // a stream may be quiet between events for as long as the read timeout allows
+        let _ = ctl.set_read_timeout(Some(idle));
+        Ok(Upstream::Large(buf, Box::new(r)))
+    };
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                last_data = std::time::Instant::now();
+                if head_seen.is_none() && crate::codec::skip_interim(&buf).windows(4).any(|w| w == b"\r\n\r\n") {
+                    head_seen = Some(std::time::Instant::now());
+                }
+                if response_complete(&buf, head_request) {
+                    break;
+                }
+                if buf.len() as u64 > MAX_BUFFERED {
+                    return into_stream(buf, r);
+                }
+            }
+            Err(e) if is_timeout(&e) => {
+                if head_seen.is_some_and(|h| h.elapsed() >= STREAM_AFTER) {
+                    return into_stream(buf, r);
+                }
+                if last_data.elapsed() >= idle {
+                    if buf.is_empty() {
+                        return Err(format!("No response from {}:{}: timed out", at.host, at.port));
+                    }
+                    break;
+                }
+            }
+            Err(e) => {
+                if buf.is_empty() {
+                    return Err(format!("No response from {}:{}: {e}", at.host, at.port));
+                }
+                break;
+            }
         }
     }
-    Ok(if buf.len() as u64 > MAX_BUFFERED { Upstream::Large(buf, Box::new(r)) } else { Upstream::Complete(buf) })
+    Ok(Upstream::Complete(buf))
 }
 
 /// Send `wire` to the target and read its response (the request says Connection: close).
-fn send_upstream(sh: &Shared, at: &Target, wire: &[u8]) -> Result<Upstream, String> {
+fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request: bool) -> Result<Upstream, String> {
+    let idle = sh.read_timeout();
     // plain HTTP through an HTTP upstream proxy is forwarded to it with an absolute URL, the
     // way browsers do (many proxies refuse CONNECT to ports other than 443); everything
     // else goes through a tunnel (CONNECT or SOCKS5) or directly
     let route = sh.route().map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
     if let Some(r) = route.as_ref().filter(|r| !at.https && r.kind == crate::upstream::UpstreamProxyType::HttpConnect) {
         let proxy = crate::upstream::authority(&r.host, r.port);
-        let mut tcp = crate::upstream::connect_tcp_timeout(&r.host, r.port, sh.read_timeout())
+        let mut tcp = crate::upstream::connect_tcp_timeout(&r.host, r.port, idle)
             .map_err(|e| format!("Could not connect to the upstream proxy {proxy}: {e}"))?;
-        let _ = tcp.set_read_timeout(Some(sh.read_timeout()));
         tcp.write_all(&absolute_form(wire, at)).map_err(|e| format!("Could not send to the upstream proxy {proxy}: {e}"))?;
-        return read_response(tcp, at);
+        let ctl = tcp.try_clone().map_err(|e| e.to_string())?;
+        return read_response(tcp, ctl, at, idle, head_request);
     }
     let tcp = sh.connect_target(&at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
-    let _ = tcp.set_read_timeout(Some(sh.read_timeout()));
+    let ctl = tcp.try_clone().map_err(|e| e.to_string())?;
     if at.https {
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
         let conn = rustls::ClientConnection::new(sh.target_tls(), name).map_err(|e| e.to_string())?;
         let mut tls = rustls::StreamOwned::new(conn, tcp);
         tls.write_all(wire).map_err(|e| format!("TLS connection to {}:{} failed: {e}", at.host, at.port))?;
-        read_response(tls, at)
+        read_response(tls, ctl, at, idle, head_request)
     } else {
         let mut tcp = tcp;
         tcp.write_all(wire).map_err(|e| format!("Could not send to {}:{}: {e}", at.host, at.port))?;
-        read_response(tcp, at)
+        read_response(tcp, ctl, at, idle, head_request)
     }
+}
+
+/// The response as history keeps it: the head as sent to the client (with LF line endings) and
+/// the body, de-chunked and decompressed when it was compressed -- with the head made to agree,
+/// as the tools record their own responses -- and cut at `limit` bytes. A streamed response
+/// keeps what arrived before it was handed on, and says so.
+fn recorded_response(final_head: &str, body: &[u8], streamed: bool, streamed_len: usize, limit: usize) -> (String, String) {
+    let head = final_head.replace("\r\n", "\n").trim_end().to_string();
+    let chunked = header_has_token(&head, "transfer-encoding", "chunked");
+    let joined;
+    let mut body = body;
+    if streamed && chunked {
+        joined = crate::http::dechunk(body);
+        body = &joined;
+    }
+    let decoded = header(&head, "content-encoding").and_then(|ce| crate::http::unpack_body(ce, body));
+    let (head, body): (String, &[u8]) = match &decoded {
+        Some(plain) => {
+            let lines: Vec<&str> = head
+                .lines()
+                .filter(|l| {
+                    let k = l.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+                    k != "content-encoding" && k != "content-length"
+                })
+                .collect();
+            (format!("{}\nContent-Length: {}", lines.join("\n"), plain.len()), plain)
+        }
+        None => (head, body),
+    };
+    let kept = &body[..body.len().min(limit)];
+    let mut text = String::from_utf8_lossy(kept).into_owned();
+    // binary bytes widen as replacement characters: the text kept is held to the limit too
+    if text.len() > limit {
+        let mut cut = limit;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+    if body.len() > limit {
+        text.push_str(&format!("\n\n[{} more bytes not kept: over the body limit in Settings > Proxy > Storage and limits]", body.len() - limit));
+    }
+    if streamed {
+        text.push_str(&format!("\n\n[Streamed to the client: {streamed_len} bytes in all; only what arrived before streaming began is kept here]"));
+    }
+    (head, text)
 }
 
 /// Copy the rest of a large response to the client in 64 KiB pieces, without keeping it.
@@ -1362,17 +1545,39 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     // a port an edited Host header carries, for the recorded URL
     let mut edited_port: Option<u16> = None;
     // body: strict Content-Length framing; read as it arrives (no allocation up front)
-    let len = match request_body_length(head) {
-        Ok(n) => n,
+    let framing = match request_body_length(head) {
+        Ok(f) => f,
         Err((code, reason, msg)) => {
             reject(sh, io.get_mut(), code, reason, &msg);
             return false;
         }
     };
-    let mut body = Vec::new();
-    if io.by_ref().take(len).read_to_end(&mut body).is_err() || (body.len() as u64) < len {
-        return false;
+    // a client that asked to be told before it sends its body is told: the proxy wants it
+    if header_has_token(head, "expect", "100-continue") && framing != BodyLen::Fixed(0) {
+        if io.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || io.get_mut().flush().is_err() {
+            return false;
+        }
     }
+    let mut body = Vec::new();
+    let dechunked = framing == BodyLen::Chunked;
+    let len = match framing {
+        BodyLen::Fixed(len) => {
+            if io.by_ref().take(len).read_to_end(&mut body).is_err() || (body.len() as u64) < len {
+                return false;
+            }
+            len
+        }
+        BodyLen::Chunked => match read_chunked_body(io) {
+            Some(b) => {
+                body = b;
+                body.len() as u64
+            }
+            None => {
+                reject(sh, io.get_mut(), 400, "Bad Request", "The chunked request body could not be read, or is larger than the proxy accepts.");
+                return false;
+            }
+        },
+    };
     // a body that isn't UTF-8 (an upload, protobuf...) is forwarded byte for byte: the rules
     // don't touch it, and Intercept shows a placeholder in its place
     let text_body = std::str::from_utf8(&body).ok().map(String::from);
@@ -1396,6 +1601,8 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
             || k == "keep-alive"
             || k == "te"
             || k == "upgrade"
+            || k == "expect"
+            || (dechunked && k == "transfer-encoding")
             || nominated.iter().any(|n| n == &k)
         {
             continue;
@@ -1499,7 +1706,9 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
             None => log_warning(&sh.events, format!("Dropped a malformed header line from {method} {}: {:?}", at.url(&path), l.chars().take(80).collect::<String>())),
         }
     }
-    if fix_length && (!body_bytes.is_empty() || len > 0) {
+    // a body that arrived chunked goes on with a length whatever the setting: its own framing
+    // header was taken off above
+    if (fix_length || dechunked) && (!body_bytes.is_empty() || len > 0) {
         out_head.push(format!("Content-Length: {}", body_bytes.len()));
     }
     let mut wire = crate::codec::encode_header_text(&out_head.join("\r\n"), latin1);
@@ -1521,16 +1730,28 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     #[allow(clippy::type_complexity)]
     let sent_at = std::time::Instant::now();
     let (status, resp_head, resp_body, mime, remainder, resp_latin1): (String, String, Vec<u8>, String, Option<Box<dyn Read + Send>>, bool) =
-        match send_upstream(sh, at, &wire) {
+        match send_upstream(sh, at, &wire, method.eq_ignore_ascii_case("HEAD")) {
             Ok(Upstream::Complete(text)) => {
                 // de-chunk first: history, the rules and the client all get the plain body,
                 // framed by Content-Length
-                let res = crate::codec::normalize_response(crate::codec::HttpResponse::parse(&text));
+                let mut res = crate::codec::normalize_response(crate::codec::HttpResponse::parse(&text));
+                // a compressed body that a response body rule is to rewrite has to be text for it
+                // to: the client then gets the rewritten body decoded, which it can always read
+                let body_rules = rules_now.iter().any(|r| r.enabled && !r.kind.is_request() && !r.kind.is_header() && !r.kind.is_first_line());
+                if body_rules {
+                    if let Some(plain) = res.header("content-encoding").and_then(|ce| crate::http::unpack_body(ce, &res.body)) {
+                        res.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length"));
+                        res.headers.push(("Content-Length".into(), plain.len().to_string()));
+                        res.body = plain;
+                    }
+                }
                 let head_s = res.head_text();
                 let (status, mime) = describe(&head_s);
                 (status, head_s, res.body, mime, None, res.latin1)
             }
-            Ok(Upstream::Large(prefix, unread)) => match prefix.windows(4).position(|w| w == b"\r\n\r\n") {
+            Ok(Upstream::Large(prefix, unread)) => {
+                let prefix = crate::codec::skip_interim(&prefix).to_vec();
+                match prefix.windows(4).position(|w| w == b"\r\n\r\n") {
                 // forwarded as it comes (chunked or not): it can't be de-chunked or framed whole
                 Some(i) => {
                     let (head_s, latin1) = crate::codec::decode_header_bytes(&prefix[..i + 4]);
@@ -1538,7 +1759,8 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
                     (status, head_s, prefix[i + 4..].to_vec(), mime, Some(unread), latin1)
                 }
                 None => fail(format!("The response head from {}:{} is larger than {} MiB", at.host, at.port, MAX_BUFFERED >> 20)),
-            },
+                }
+            }
             Err(msg) => fail(msg),
         };
     let truncated = remainder.is_some();
@@ -1598,13 +1820,10 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     };
     let length = resp_body.len() + streamed as usize;
 
-    let shown_body = if truncated {
-        format!("[Response truncated: {length} bytes, more than {} MiB, were streamed to the client but not kept]", MAX_BUFFERED >> 20)
-    } else if resp_body.len() > 1024 * 1024 {
-        format!("[{} bytes]", resp_body.len())
-    } else {
-        String::from_utf8_lossy(&resp_body).into_owned()
-    };
+    // what history keeps: the body decoded the way the tools' own responses are, so it can be
+    // read, searched and audited; at most the Settings body limit of it
+    let limit = sh.body_limit.load(Ordering::Relaxed).max(1);
+    let (shown_head, shown_body) = recorded_response(&final_head, &resp_body, truncated, length, limit);
     // `at.url` spells the authority the socket went to; an edited Host header replaces it
     let url = if host == at.host && edited_port.is_none() {
         at.url(&path)
@@ -1628,7 +1847,7 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
         request: raw,
         // head and body separated by a blank line, as every other tool records them: the
         // Pretty view, the Inspector and the Sequencer all find a response's body by it
-        response: format!("{}\n\n{}", final_head.replace("\r\n", "\n").trim_end(), shown_body),
+        response: format!("{}\n\n{}", shown_head, shown_body),
         url,
         truncated,
         time: crate::http::now_ms(),
@@ -1650,6 +1869,7 @@ mod tests {
             next_id: Arc::new(Mutex::new(0)),
             capture_paused: Arc::new(AtomicBool::new(false)),
             entry_limit: Arc::new(std::sync::atomic::AtomicUsize::new(crate::rules::MAX_RECORDED_REQUESTS)),
+            body_limit: Arc::new(std::sync::atomic::AtomicUsize::new(crate::rules::DEFAULT_BODY_LIMIT_KIB * 1024)),
             pause_when_full: Arc::new(AtomicBool::new(false)),
             intercept: Arc::new(AtomicBool::new(false)),
             held: Arc::new(Mutex::new(Vec::new())),
@@ -2625,7 +2845,8 @@ mod tests {
         let h = sh.history.lock().unwrap();
         assert!(h[0].truncated);
         assert_eq!(h[0].length, size);
-        assert!(h[0].response.contains("[Response truncated:") && h[0].response.len() < 4096, "history keeps the head and a note, not the body");
+        let limit = sh.body_limit.load(Ordering::Relaxed);
+        assert!(h[0].response.contains("[Streamed to the client:") && h[0].response.len() < limit + 4096, "history keeps at most the body limit, and says it was streamed");
         drop(h);
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -3603,10 +3824,10 @@ mod tests {
     #[test]
     fn proxy_framing_and_sanitization_matrix() {
         // 1. Request Body Framing & Smuggling Guard Matrix
-        let framing_cases: Vec<(&str, String, Result<u64, u16>)> = vec![
-            ("no Content-Length defaults to 0", "Host: x\r\n".into(), Ok(0)),
-            ("valid Content-Length parsed", "Content-Length: 12\r\n".into(), Ok(12)),
-            ("case-insensitive trimmed Content-Length: 0", "content-length:  0 \r\n".into(), Ok(0)),
+        let framing_cases: Vec<(&str, String, Result<BodyLen, u16>)> = vec![
+            ("no Content-Length defaults to 0", "Host: x\r\n".into(), Ok(BodyLen::Fixed(0))),
+            ("valid Content-Length parsed", "Content-Length: 12\r\n".into(), Ok(BodyLen::Fixed(12))),
+            ("case-insensitive trimmed Content-Length: 0", "content-length:  0 \r\n".into(), Ok(BodyLen::Fixed(0))),
             ("leading plus sign rejected with 400", "Content-Length: +5\r\n".into(), Err(400)),
             ("negative Content-Length rejected with 400", "Content-Length: -1\r\n".into(), Err(400)),
             ("comma-separated Content-Length rejected with 400", "Content-Length: 5, 5\r\n".into(), Err(400)),
@@ -3617,8 +3838,9 @@ mod tests {
             ("u64 overflow Content-Length rejected with 400", "Content-Length: 99999999999999999999\r\n".into(), Err(400)),
             ("duplicate Content-Length headers rejected with 400", "Content-Length: 3\r\nContent-Length: 3\r\n".into(), Err(400)),
             ("CL + Transfer-Encoding smuggling attempt rejected with 400", "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n".into(), Err(400)),
-            ("chunked request body without CL rejected with 411", "Transfer-Encoding: chunked\r\n".into(), Err(411)),
-            ("exact MAX_REQUEST_BODY boundary accepted", format!("Content-Length: {}\r\n", MAX_REQUEST_BODY), Ok(MAX_REQUEST_BODY)),
+            ("chunked request body without CL is read chunk by chunk", "Transfer-Encoding: chunked\r\n".into(), Ok(BodyLen::Chunked)),
+            ("an unsupported transfer coding is refused with 501", "Transfer-Encoding: gzip, chunked\r\n".into(), Err(501)),
+            ("exact MAX_REQUEST_BODY boundary accepted", format!("Content-Length: {}\r\n", MAX_REQUEST_BODY), Ok(BodyLen::Fixed(MAX_REQUEST_BODY))),
             ("MAX_REQUEST_BODY + 1 rejected with 413", format!("Content-Length: {}\r\n", MAX_REQUEST_BODY + 1), Err(413)),
         ];
 
@@ -3742,7 +3964,7 @@ mod tests {
             ("Content-Length: 4\r\nTransfer-Encoding: chunked\r\n", "400 Bad Request"),
             ("Content-Length: 4\r\nContent-Length: 5\r\n", "400 Bad Request"),
             ("Content-Length: +4\r\n", "400 Bad Request"),
-            ("Transfer-Encoding: chunked\r\n", "411 Length Required"),
+            ("Transfer-Encoding: gzip, chunked\r\n", "501 Not Implemented"),
             ("Content-Length: 999999999999\r\n", "413 Payload Too Large"),
         ];
         for (headers, status) in cases {
@@ -3889,6 +4111,76 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
         assert!(resp.contains("no host"), "{resp}");
         assert!(got.recv_timeout(Duration::from_millis(300)).is_err(), "the target was never contacted");
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_chunked_request_body_is_joined_and_sent_with_a_length() {
+        let (up, got) = capture_upstream(ok_response());
+        let sh = shared();
+        let pp = running_proxy(&sh);
+        let req = format!("POST http://127.0.0.1:{up}/ HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n4\r\nbody\r\n3\r\n123\r\n0\r\n\r\n");
+        let resp = String::from_utf8_lossy(&bytes_through(pp, req.as_bytes())).into_owned();
+        assert!(resp.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"), "{resp}");
+        let sent = String::from_utf8_lossy(&got.recv_timeout(Duration::from_secs(5)).expect("forwarded")).into_owned();
+        assert!(sent.contains("Content-Length: 7\r\n") && sent.ends_with("body123"), "{sent}");
+        assert!(!sent.to_ascii_lowercase().contains("transfer-encoding") && !sent.to_ascii_lowercase().contains("expect:"), "{sent}");
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_compressed_response_is_kept_readable_in_history() {
+        use std::io::Write as _;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"<p>hello secret page</p>").unwrap();
+        let body = gz.finish().unwrap();
+        let (head, text) = recorded_response(
+            &format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len()),
+            &body,
+            false,
+            body.len(),
+            1024,
+        );
+        assert_eq!(text, "<p>hello secret page</p>");
+        assert!(!head.to_ascii_lowercase().contains("content-encoding") && head.contains("Content-Length: 24"), "{head}");
+    }
+
+    #[test]
+    fn a_response_is_whole_by_its_own_framing() {
+        assert!(response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false));
+        assert!(!response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nok", false));
+        assert!(response_complete(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", false));
+        assert!(response_complete(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n", true), "a HEAD answer has no body");
+        assert!(!response_complete(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n", false), "an interim head is not the response");
+        assert!(!response_complete(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n", false));
+    }
+
+    #[test]
+    fn an_event_stream_reaches_the_client_before_it_ends() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = l.incoming().next() {
+                let _ = read_head(&mut BufReader::new(s.try_clone().unwrap()));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: first\n\n");
+                // the stream stays open well past the point the client must already have data
+                std::thread::sleep(Duration::from_secs(6));
+            }
+        });
+        let sh = shared();
+        let pp = running_proxy(&sh);
+        let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(format!("GET http://127.0.0.1:{up}/events HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
+        let started = std::time::Instant::now();
+        let mut buf = vec![0u8; 4096];
+        let mut got = Vec::new();
+        while !String::from_utf8_lossy(&got).contains("data: first") {
+            let n = c.read(&mut buf).expect("the event arrives while the stream is still open");
+            assert!(n > 0, "the stream closed before the event came through");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(started.elapsed() < Duration::from_secs(4), "streamed, not held until the server closed");
         sh.stop.store(true, Ordering::SeqCst);
     }
 }

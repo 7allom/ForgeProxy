@@ -837,6 +837,7 @@ impl App {
         let next_id = Arc::new(Mutex::new(0usize));
         let capture_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let entry_limit = Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_entries));
+        let body_limit = Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_body_kib.saturating_mul(1024)));
         let pause_when_full = Arc::new(std::sync::atomic::AtomicBool::new(settings.pause_when_full));
         let events: crate::proxy::Events = Arc::new(Mutex::new(Default::default()));
         let ws_messages: crate::websocket::MessageLog = Arc::new(Mutex::new(Vec::new()));
@@ -873,6 +874,7 @@ impl App {
                 ws_live: Arc::new(Mutex::new(Vec::new())),
                 capture_paused: capture_paused.clone(),
                 entry_limit: entry_limit.clone(),
+                body_limit,
                 pause_when_full: pause_when_full.clone(),
                 intercept: Arc::new(std::sync::atomic::AtomicBool::new(rules::INTERCEPT_AT_STARTUP)),
                 held: Arc::new(Mutex::new(Vec::new())),
@@ -1559,6 +1561,7 @@ impl eframe::App for App {
         self.proxy.read_timeout_secs.store(eff.proxy_read_timeout_secs, std::sync::atomic::Ordering::SeqCst);
         // the storage budget reaches the senders already running through the same shared values
         self.entry_limit.store(self.settings.max_entries.max(1), std::sync::atomic::Ordering::Relaxed);
+        self.proxy.body_limit.store(self.settings.max_body_kib.saturating_mul(1024), std::sync::atomic::Ordering::Relaxed);
         self.pause_when_full.store(self.settings.pause_when_full, std::sync::atomic::Ordering::Relaxed);
         self.proxy.verify_upstream_tls.store(eff.protocol.verify_upstream_tls, std::sync::atomic::Ordering::SeqCst);
         {

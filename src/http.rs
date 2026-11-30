@@ -233,6 +233,9 @@ impl Recorder {
             *next += 1;
             *next
         };
+        // built before the store is locked: formatting a large response must not hold up the
+        // window's snapshot of the history, nor every other tool recording at the same time
+        let built = Arc::new(entry(id));
         let limit = self.limit.load(std::sync::atomic::Ordering::Relaxed).max(1);
         let mut kept = self.history.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() >= limit {
@@ -247,7 +250,7 @@ impl Recorder {
             let over = kept.len() + 1 - limit;
             kept.drain(..over);
         }
-        kept.push(Arc::new(entry(id)));
+        kept.push(built);
         Some(id)
     }
 }
@@ -314,10 +317,19 @@ pub fn read_capped(reader: impl std::io::Read, cap: u64) -> Option<Vec<u8>> {
     (out.len() as u64 <= cap).then_some(out)
 }
 
-/// Decompress a gzip or deflate body; None for other encodings, a body that won't decode,
-/// or one that would decompress to more than `MAX_DECODED` (the caller keeps it compressed).
+/// Decompress a gzip, deflate, Brotli or Zstandard body; None for other encodings, a body
+/// that won't decode, or one that would decompress to more than `MAX_DECODED` (the caller keeps
+/// it compressed). A list of codings (`gzip, br`) is undone last-applied first.
 pub fn unpack_body(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
-    unpack_body_capped(encoding, data, MAX_DECODED)
+    let codings: Vec<String> = encoding.split(',').map(|c| c.trim().to_ascii_lowercase()).filter(|c| !c.is_empty() && c != "identity").collect();
+    if codings.is_empty() {
+        return None;
+    }
+    let mut cur = data.to_vec();
+    for coding in codings.iter().rev() {
+        cur = unpack_body_capped(coding, &cur, MAX_DECODED)?;
+    }
+    Some(cur)
 }
 
 fn unpack_body_capped(encoding: &str, data: &[u8], cap: u64) -> Option<Vec<u8>> {
@@ -326,6 +338,8 @@ fn unpack_body_capped(encoding: &str, data: &[u8], cap: u64) -> Option<Vec<u8>> 
         // "deflate" is meant to be zlib-wrapped, but some servers send raw deflate
         "deflate" => read_capped(flate2::read::ZlibDecoder::new(data), cap)
             .or_else(|| read_capped(flate2::read::DeflateDecoder::new(data), cap)),
+        "br" => read_capped(brotli_decompressor::Decompressor::new(data, 16 * 1024), cap),
+        "zstd" => read_capped(ruzstd::decoding::StreamingDecoder::new(data).ok()?, cap),
         _ => None,
     }
 }
@@ -400,8 +414,9 @@ pub fn send_with(
     headers: &[(String, String)],
     body: &str,
     unpack: bool,
+    opts: &SendOptions,
 ) -> SendResult {
-    send_with_limit(agent, method, url, headers, body, unpack, MAX_BODY)
+    send_with_limit(agent, method, url, headers, body, unpack, opts.max_body)
 }
 
 pub fn send_with_limit(
@@ -643,9 +658,16 @@ fn exchange(s: &mut (impl std::io::Read + std::io::Write), wire: &[u8], unpack: 
         return SendResult::transport_error(&format!("Could not send the request: {e}"));
     }
     let mut reader = std::io::BufReader::new(s);
-    let head = match read_head_bytes(&mut reader) {
-        Ok(h) => h,
-        Err(e) => return SendResult::transport_error(&e),
+    // interim heads (100 Continue, 103 Early Hints) come before the real response: skip them
+    let head = loop {
+        let head = match read_head_bytes(&mut reader) {
+            Ok(h) => h,
+            Err(e) => return SendResult::transport_error(&e),
+        };
+        let code = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+        if !(code.len() == 3 && code.starts_with('1') && code != "101") {
+            break head;
+        }
     };
     let mut raw = Vec::new();
     let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, opts.max_body), &mut raw);
@@ -744,7 +766,7 @@ fn parse_raw_response(head: &str, raw: Vec<u8>, unpack: bool) -> SendResult {
 
 /// Join a chunked body. A malformed chunk ends the body where it stops, which is what a
 /// reader gets to see anyway.
-fn dechunk(raw: &[u8]) -> Vec<u8> {
+pub(crate) fn dechunk(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < raw.len() {

@@ -33,6 +33,10 @@ ctr = "0.10.1"
 rand = "0.10.3"
 # headless `proxy`: catch Ctrl+C and termination requests to flush the project and exit 0
 ctrlc = { version = "3.4", features = ["termination"] }
+# pure-Rust decoders for the Brotli and Zstandard bodies browsers ask for, so captured
+# responses are readable in history and by the passive checks
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }

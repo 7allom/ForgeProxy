@@ -1111,7 +1111,7 @@ fn scan_send(
     opts: &crate::http::SendOptions,
 ) -> crate::http::SendResult {
     match agent {
-        Some(a) => crate::http::send_with(a, method, url, headers, body, true),
+        Some(a) => crate::http::send_with(a, method, url, headers, body, true, opts),
         None => crate::http::send(method, url, headers, body, crate::rules::AUDIT_FOLLOW_REDIRECTS, true, opts),
     }
 }

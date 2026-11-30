@@ -73,13 +73,13 @@ impl RuleType {
             RuleType::ResponseBody => "Response body",
         }
     }
-    fn is_header(&self) -> bool {
+    pub fn is_header(&self) -> bool {
         matches!(self, RuleType::RequestHeader | RuleType::ResponseHeader)
     }
     pub fn is_first_line(&self) -> bool {
         matches!(self, RuleType::RequestFirstLine)
     }
-    fn is_request(&self) -> bool {
+    pub fn is_request(&self) -> bool {
         matches!(self, RuleType::RequestFirstLine | RuleType::RequestHeader | RuleType::RequestBody)
     }
     /// Whether a new rule of this kind starts out case sensitive. A header is matched loosely:

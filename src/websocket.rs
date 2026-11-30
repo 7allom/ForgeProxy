@@ -354,7 +354,11 @@ impl Reassembler {
             }),
         };
         building.frames += 1;
-        let room = MAX_MESSAGE.saturating_sub(building.payload.len());
+        // A compressed message is kept whole up to the frame ceiling, so all of it goes through
+        // the shared window: cutting its input short would leave the window out of step with the
+        // sender's and spoil every message after it. Only the decompressed text is capped.
+        let cap = if building.compressed { MAX_FRAME as usize } else { MAX_MESSAGE };
+        let room = cap.saturating_sub(building.payload.len());
         if frame.payload.len() > room {
             building.truncated = true;
         }
@@ -890,5 +894,37 @@ mod tests {
         assert_table!(cases, |(name, opcode, bytes, expected)| {
             assert_eq!(payload_for(opcode, &bytes), expected, "{name}");
         });
+    }
+
+    #[test]
+    fn a_large_compressed_message_does_not_spoil_the_ones_after_it() {
+        // one deflate stream shared by two messages (context takeover), sync-flushed after each
+        let mut z = flate2::Compress::new(flate2::Compression::fast(), false);
+        let mut deflate = |data: &[u8]| {
+            let mut out = Vec::with_capacity(data.len() * 2 + 1024);
+            z.compress_vec(data, &mut out, flate2::FlushCompress::Sync).unwrap();
+            // the sender drops the four bytes that end a sync flush
+            out.truncate(out.len() - 4);
+            out
+        };
+        // incompressible enough that the compressed form is well over MAX_MESSAGE
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let big: Vec<u8> = (0..(MAX_MESSAGE * 3))
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 56) as u8
+            })
+            .collect();
+        let first = deflate(&big);
+        assert!(first.len() > MAX_MESSAGE, "the test message is large once compressed");
+        // the second message repeats the end of the first, so its compressed form is a
+        // back-reference into the window the two share: it only decodes if that window is right
+        let tail = big[big.len() - 200..].to_vec();
+        let second = deflate(&tail);
+        let mut r = Reassembler::new(true, false);
+        let m1 = r.push(Frame { fin: true, rsv1: true, opcode: Opcode::Binary, payload: first }).unwrap();
+        assert!(m1.truncated && m1.payload.len() == MAX_MESSAGE, "the big one is kept short");
+        let m2 = r.push(Frame { fin: true, rsv1: true, opcode: Opcode::Binary, payload: second }).unwrap();
+        assert_eq!(m2.payload, tail, "the window stayed in step");
     }
 }

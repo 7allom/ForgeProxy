@@ -17,6 +17,32 @@ fn find(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|d| d.join(&file)).find(|p| p.is_file())
 }
 
+/// Where macOS keeps the browsers: application bundles under `/Applications` (or the user's
+/// own `~/Applications`), never on PATH. (name, executable), Chromium-family first.
+pub fn macos_candidates(home: &std::path::Path) -> Vec<(&'static str, PathBuf)> {
+    let bundles = [
+        ("chrome", "Google Chrome.app", "Google Chrome"),
+        ("chromium", "Chromium.app", "Chromium"),
+        ("brave", "Brave Browser.app", "Brave Browser"),
+        ("msedge", "Microsoft Edge.app", "Microsoft Edge"),
+        ("vivaldi", "Vivaldi.app", "Vivaldi"),
+        ("firefox", "Firefox.app", "firefox"),
+    ];
+    let mut out = Vec::new();
+    for root in [PathBuf::from("/Applications"), home.join("Applications")] {
+        for (name, bundle, exe) in bundles {
+            out.push((name, root.join(bundle).join("Contents").join("MacOS").join(exe)));
+        }
+    }
+    out
+}
+
+/// Whether an executable is Firefox (which takes a profile file) rather than a browser of the
+/// Chromium family (which takes command-line flags), by its file name.
+pub fn is_firefox(path: &std::path::Path) -> bool {
+    path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().contains("firefox"))
+}
+
 /// Where Windows installs the browsers (they're usually not on PATH): per-machine under
 /// `%ProgramFiles%` and `%ProgramFiles(x86)%`, per-user under `%LOCALAPPDATA%`. Missing
 /// variables fall back to the usual `C:\` locations. (name, executable), in preference order:
@@ -45,6 +71,13 @@ fn installed() -> Vec<(String, PathBuf, bool)> {
     let mut out: Vec<(String, PathBuf, bool)> = CHROMIUM_FAMILY.iter().filter_map(|n| find(n).map(|p| (n.to_string(), p, true))).collect();
     if cfg!(target_os = "windows") {
         for (name, path) in windows_candidates(&crate::paths::env) {
+            if path.is_file() && !out.iter().any(|(_, p, _)| *p == path) {
+                out.push((name.to_string(), path, name != "firefox"));
+            }
+        }
+    }
+    if cfg!(target_os = "macos") {
+        for (name, path) in macos_candidates(&crate::paths::home_dir()) {
             if path.is_file() && !out.iter().any(|(_, p, _)| *p == path) {
                 out.push((name.to_string(), path, name != "firefox"));
             }
@@ -121,7 +154,20 @@ fn firefox_user_js(host: &str, port: u16) -> Result<String, String> {
          user_pref(\"network.proxy.ssl\", \"{escaped}\");\nuser_pref(\"network.proxy.ssl_port\", {port});\n\
          user_pref(\"network.proxy.no_proxies_on\", \"\");\n\
          user_pref(\"network.proxy.allow_hijacking_localhost\", true);\n\
-         user_pref(\"browser.shell.checkDefaultBrowser\", false);\n"
+         user_pref(\"browser.shell.checkDefaultBrowser\", false);\n\
+         user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n\
+         user_pref(\"datareporting.healthreport.uploadEnabled\", false);\n\
+         user_pref(\"toolkit.telemetry.enabled\", false);\n\
+         user_pref(\"app.update.auto\", false);\n\
+         user_pref(\"app.normandy.enabled\", false);\n\
+         user_pref(\"browser.safebrowsing.malware.enabled\", false);\n\
+         user_pref(\"browser.safebrowsing.phishing.enabled\", false);\n\
+         user_pref(\"browser.safebrowsing.downloads.enabled\", false);\n\
+         user_pref(\"network.captive-portal-service.enabled\", false);\n\
+         user_pref(\"network.connectivity-service.enabled\", false);\n\
+         user_pref(\"extensions.update.enabled\", false);\n\
+         user_pref(\"browser.newtabpage.activity-stream.feeds.topsites\", false);\n\
+         user_pref(\"browser.aboutConfig.showWarning\", false);\n"
     ))
 }
 
@@ -194,11 +240,15 @@ pub fn chromium_args_with(
 /// its own profile file instead.
 pub fn open_with(host: &str, port: u16, url: &str, spki_pin: Option<&str>, settings: &BrowserProfile) -> Result<String, String> {
     let browsers = installed();
+    // a browser named in Settings is used whatever its family; Firefox is told apart by its
+    // name, since it is set up through a profile file rather than flags
     let chosen = match settings.binary.trim() {
         "" => None,
         path => Some(("the browser set in Settings".to_string(), PathBuf::from(path))),
     };
-    let found = browsers.iter().find(|(_, _, chromium)| *chromium).map(|(n, b, _)| (n.clone(), b.clone()));
+    let chosen_firefox = chosen.as_ref().filter(|(_, b)| is_firefox(b)).map(|(_, b)| b.clone());
+    let chosen = chosen.filter(|(_, b)| !is_firefox(b));
+    let found = if chosen_firefox.is_some() { None } else { browsers.iter().find(|(_, _, chromium)| *chromium).map(|(n, b, _)| (n.clone(), b.clone())) };
     if let Some((name, bin)) = chosen.or(found) {
         // a profile named in Settings is kept as it is; otherwise the managed one is used
         let profile = match settings.chosen_profile() {
@@ -220,7 +270,8 @@ pub fn open_with(host: &str, port: u16, url: &str, spki_pin: Option<&str>, setti
             None => format!("Opened {name} with an isolated profile, using the proxy at {host}:{port}"),
         });
     }
-    if let Some((_, bin, _)) = browsers.iter().find(|(_, _, chromium)| !*chromium) {
+    let firefox = chosen_firefox.or_else(|| browsers.iter().find(|(_, _, chromium)| !*chromium).map(|(_, b, _)| b.clone()));
+    if let Some(bin) = firefox {
         let profile = match settings.chosen_profile() {
             Some(dir) => dir,
             None => profile_dir("firefox"),
@@ -396,5 +447,14 @@ mod tests {
             assert_eq!(p.url(), want_url, "case #{idx} ({what}): the page");
             assert_eq!(p.chosen_profile().is_some(), folder, "case #{idx} ({what}): the folder");
         });
+    }
+
+    #[test]
+    fn firefox_is_told_from_chromium_by_its_name() {
+        assert!(is_firefox(std::path::Path::new("/usr/bin/firefox-esr")));
+        assert!(is_firefox(std::path::Path::new(r"C:\Program Files\Mozilla Firefox\firefox.exe")));
+        assert!(!is_firefox(std::path::Path::new("/usr/bin/chromium")));
+        let mac = macos_candidates(std::path::Path::new("/Users/u"));
+        assert!(mac.iter().any(|(n, p)| *n == "chrome" && p.ends_with("Google Chrome.app/Contents/MacOS/Google Chrome")));
     }
 }

@@ -445,6 +445,7 @@ pub struct HttpResponse {
 impl HttpResponse {
     /// Split a raw response at the first blank line (CRLF or LF line endings).
     pub fn parse(raw: &[u8]) -> Self {
+        let raw = skip_interim(raw);
         let (split, gap) = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
             Some(i) => (i, 4),
             None => match raw.windows(2).position(|w| w == b"\n\n") { Some(i) => (i, 2), None => (raw.len(), 0) },
@@ -474,6 +475,32 @@ impl HttpResponse {
         }
         s.push_str("\r\n");
         s
+    }
+}
+
+/// `raw` past any interim (1xx) response heads in front of the final one: `100 Continue` and
+/// `103 Early Hints` precede the real response on the same connection and are not it.
+/// `101 Switching Protocols` is final, so it is never skipped.
+pub fn skip_interim(raw: &[u8]) -> &[u8] {
+    let mut cur = raw;
+    loop {
+        let interim = cur.starts_with(b"HTTP/") && {
+            let line_end = cur.iter().position(|&b| b == b'\n').unwrap_or(cur.len());
+            let line = String::from_utf8_lossy(&cur[..line_end]);
+            let code = line.split_whitespace().nth(1).unwrap_or("");
+            code.len() == 3 && code.starts_with('1') && code != "101"
+        };
+        if !interim {
+            return cur;
+        }
+        let end = match cur.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(i) => i + 4,
+            None => match cur.windows(2).position(|w| w == b"\n\n") {
+                Some(i) => i + 2,
+                None => return cur,
+            },
+        };
+        cur = &cur[end..];
     }
 }
 
