@@ -37,6 +37,7 @@ ctrlc = { version = "3.4", features = ["termination"] }
 # responses are readable in history and by the passive checks
 brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+dirs = "6"  # the platform's known folders (Documents may be redirected or localised)
 
 [dev-dependencies]
 egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }

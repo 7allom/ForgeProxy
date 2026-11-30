@@ -1183,6 +1183,9 @@ impl Login {
 pub struct ScanContext<'a> {
     pub scope: Option<&'a crate::scope::TargetScope>,
     pub login: Option<Login>,
+    /// Headers sent with every request the scan makes -- an API token, say. A `Cookie` among
+    /// them starts the scan's cookie jar rather than being sent beside it.
+    pub headers: Vec<(String, String)>,
 }
 
 // The scan engine's inputs are distinct runtime concerns -- where to start, how far to go, the
@@ -1231,13 +1234,17 @@ pub fn run_scan(
     // at the start page meant the credentials were usually never sent and the authenticated half
     // of the site went unvisited, without a word about it.
     let wants_login = ctx.login.as_ref().is_some_and(|l| l.is_set());
-    let mut cookie_header: Vec<(String, String)> = Vec::new();
+    let mut cookie_header: Vec<(String, String)> =
+        ctx.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")).cloned().take(1).map(|(_, v)| ("Cookie".to_string(), v)).collect();
+    let extra: Vec<(String, String)> = ctx.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie")).cloned().collect();
+    // what every request carries: the user's headers, then the session's cookies
+    let carried = |cookies: &[(String, String)]| -> Vec<(String, String)> { extra.iter().chain(cookies.iter()).cloned().collect() };
     let mut logged_in = false;
     if wants_login && !stop.load(Ordering::Relaxed) {
         let sent_at = std::time::Instant::now();
-        let pre = scan_send(&agent, "GET", start, &[], "", opts);
+        let pre = scan_send(&agent, "GET", start, &carried(&cookie_header), "", opts);
         let elapsed = sent_at.elapsed();
-        let raw = get_raw(start, &[]);
+        let raw = get_raw(start, &carried(&cookie_header));
         record_exchange(&mut history, &mut next_id, "GET", start, &raw, elapsed, &pre);
         sink("GET", start, &raw, elapsed, &pre);
         let login = ctx.login.as_ref().expect("checked by wants_login");
@@ -1259,9 +1266,9 @@ pub fn run_scan(
         }
         requests += 1;
         let sent_at = std::time::Instant::now();
-        let r = scan_send(&agent, "GET", &page, &cookie_header, "", opts);
+        let r = scan_send(&agent, "GET", &page, &carried(&cookie_header), "", opts);
         let elapsed = sent_at.elapsed();
-        let raw = get_raw(&page, &cookie_header);
+        let raw = get_raw(&page, &carried(&cookie_header));
         record_exchange(&mut history, &mut next_id, "GET", &page, &raw, elapsed, &r);
         let (host, path) = crate::http::split_url(&page);
         findings.extend(passive_checks(&host, &path, page.starts_with("https"), &r.headers, &r.body));
@@ -1379,6 +1386,12 @@ pub fn run_scan(
             if !cookie_header.is_empty() && !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
                 hdrs.extend(cookie_header.iter().cloned());
             }
+            // the user's own headers ride along unless the probe is testing that very header
+            for (k, v) in &extra {
+                if !hdrs.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
+                    hdrs.push((k.clone(), v.clone()));
+                }
+            }
             let client = if follow { &agent } else { &agent_nf };
             let sent_at = std::time::Instant::now();
             let r = match client {
@@ -1428,7 +1441,7 @@ pub fn run_scan(
             let start_base = crate::insertion::BaseRequest::get(start);
             let targets: Vec<&crate::insertion::BaseRequest> =
                 std::iter::once(&start_base).chain(form_targets.iter()).chain(page_targets.iter()).collect();
-            for ex in oast.plant(start, &targets, &cookie_header, opts) {
+            for ex in oast.plant(start, &targets, &carried(&cookie_header), opts) {
                 record_exchange(&mut history, &mut next_id, &ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
                 sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
             }
@@ -1902,7 +1915,7 @@ mod tests {
             };
             let opts = crate::http::SendOptions::default();
             let stop = std::sync::atomic::AtomicBool::new(false);
-            let ctx = ScanContext { scope, login: None };
+            let ctx = ScanContext { scope, login: None, ..Default::default() };
             run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
             // how many times /s was asked for: once per crawl, many more if it was audited
             target.requests().iter().filter(|r| r.starts_with("GET /s?")).count()
@@ -1942,6 +1955,7 @@ mod tests {
         let ctx = ScanContext {
             scope: None,
             login: Some(Login { username: "agent".into(), password: "secret".into() }),
+            ..Default::default()
         };
         let outcome = run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
 
@@ -1986,6 +2000,7 @@ mod tests {
         let ctx = ScanContext {
             scope: None,
             login: Some(Login { username: "agent".into(), password: "secret".into() }),
+            ..Default::default()
         };
         let outcome = run_scan(&base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
 
@@ -2062,5 +2077,43 @@ mod tests {
             assert!(links.contains(&want.to_string()), "{want} in {links:?}");
         }
         assert!(!links.iter().any(|l| l.ends_with("/no")));
+    }
+
+    #[test]
+    fn the_scans_own_headers_and_cookies_go_on_every_request() {
+        use std::io::{BufRead, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", l.local_addr().unwrap());
+        let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = heads.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                seen.lock().unwrap().push(head);
+                let mut s = s;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        let ctx = ScanContext {
+            headers: vec![("Authorization".into(), "Bearer t0k".into()), ("Cookie".into(), "sid=abc".into())],
+            ..Default::default()
+        };
+        let limits = ScanLimits { depth: 0, max_pages: 1, intensity: crate::checks::Intensity::PassiveOnly, ..ScanLimits::default() };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        run_scan(&base, false, limits, None, &crate::http::SendOptions::default(), &ctx, &stop, &mut |_, _, _, _, _| {});
+        let heads = heads.lock().unwrap();
+        assert!(!heads.is_empty());
+        for h in heads.iter() {
+            let low = h.to_ascii_lowercase();
+            assert!(low.contains("authorization: bearer t0k") && low.contains("cookie: sid=abc"), "{h}");
+        }
     }
 }

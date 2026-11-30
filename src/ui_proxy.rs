@@ -189,9 +189,11 @@ pub fn toggle_intercept(app: &mut App) {
     let on = !app.proxy.intercept.load(Ordering::SeqCst);
     app.proxy.intercept.store(on, Ordering::SeqCst);
     if !on {
-        // release everything that was waiting, unchanged
+        // release everything that was waiting: the request open in the editor as edited, the
+        // rest unchanged
         for h in app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            let _ = h.reply.send(Decision::Forward(h.raw));
+            let text = if app.held_loaded == Some(h.id) { app.held_edit.clone() } else { h.raw };
+            let _ = h.reply.send(Decision::Forward(text));
         }
         app.held_loaded = None;
         app.held_edit.clear();
@@ -939,6 +941,16 @@ mod tests {
         let rx2 = hold(&app, "/second");
         forward(&mut app);
         assert!(matches!(rx2.try_recv(), Ok(Decision::Forward(raw)) if raw.contains("/second") && !raw.contains("/edited")));
+    }
+
+    #[test]
+    fn switching_intercept_off_keeps_the_edit_in_progress() {
+        let (ctx, mut app) = intercept_app();
+        let rx = hold(&app, "/first");
+        frame(&ctx, &mut app, vec![]);
+        app.held_edit = app.held_edit.replace("/first", "/edited");
+        toggle_intercept(&mut app);
+        assert!(matches!(rx.try_recv(), Ok(Decision::Forward(raw)) if raw.contains("/edited")));
     }
 
     /// Every label a frame's accessibility tree carries, menus included.

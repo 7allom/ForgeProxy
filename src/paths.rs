@@ -19,9 +19,11 @@ pub fn home_with(env: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
     env("HOME").or_else(|| env("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Where project files and reports go by default: `~/Documents` (`%USERPROFILE%\Documents`).
+/// Where project files and reports go by default: the platform's Documents folder.
 pub fn documents_dir() -> PathBuf {
-    home_dir().join("Documents")
+    // the platform's own answer: Windows may have moved Documents (OneDrive, a redirected
+    // folder) and Linux names it in the user's language (XDG_DOCUMENTS_DIR)
+    dirs::document_dir().unwrap_or_else(|| home_dir().join("Documents"))
 }
 
 /// Per-user application data that isn't settings (browser profiles):

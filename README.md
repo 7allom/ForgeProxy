@@ -185,6 +185,10 @@ forgeproxy scan https://staging.example.com --crawl --report issues.html --fail-
 forgeproxy scan https://staging.example.com --crawl --intensity thorough \
   --login-user tester --login-password 's3cret!' --report issues.json
 
+# an API scan carrying a token, failing CI only on medium or worse
+forgeproxy scan https://api.staging.example.com --crawl --header "Authorization: Bearer $TOKEN" \
+  --fail-on medium --report issues.json
+
 # out-of-band (blind) checks through an Interactor relay
 forgeproxy scan https://staging.example.com --crawl --interactor relay.example.com
 
@@ -202,7 +206,7 @@ forgeproxy decode url-decode,base64-decode,jwt-decode --input "..."
 forgeproxy --run-plan nightly --target https://staging.example.com --report out.html
 ```
 
-`--json` works on most subcommands, `--project` keeps the results in a `.forge` file, and `--config <dir>` points at a different settings folder, which is handy in containers.
+`--json` works on most subcommands, `scan` takes `--header` (repeatable) and `--cookie` for every request and reads `FORGEPROXY_LOGIN_PASSWORD` when `--login-password` is not given, `--project` keeps the results in a `.forge` file, and `--config <dir>` points at a different settings folder, which is handy in containers.
 
 ---
 
