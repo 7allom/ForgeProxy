@@ -214,8 +214,24 @@ fn default_relay(app: &App) -> String {
     if configured.is_empty() { crate::interactor::DEFAULT_SERVER.to_string() } else { configured.to_string() }
 }
 
+/// Stop everything still running on behalf of the open project -- scans, the Intruder attack,
+/// the Sequencer capture -- before its state is replaced, so none of it goes on sending and
+/// records into the project opened next.
+pub fn stop_running_work(app: &mut App) {
+    for t in &app.tasks {
+        t.request_stop();
+    }
+    app.int_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.int_attack_id += 1;
+    app.int_running = false;
+    app.seq_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.seq_run_id = app.seq_run_id.wrapping_add(1);
+    app.seq_running = false;
+}
+
 pub fn reset(app: &mut App) {
     use crate::state::*;
+    stop_running_work(app);
     app.history.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     // without this a new project opens holding the last one's captured messages
@@ -281,6 +297,7 @@ pub fn reset(app: &mut App) {
 
 /// Apply the whole project (data and settings).
 pub fn apply_all(app: &mut App, f: ProjectFile) {
+    stop_running_work(app);
     apply_settings(app, &f);
     if f.match_replace.is_empty() {
         app.mr_rules = crate::rewrite::defaults();
@@ -1003,5 +1020,29 @@ mod tests {
             events.iter().any(|e| e.message.contains("\"helper\"") && e.message.contains("not registered")),
             "the missing program is named in the Event log"
         );
+    }
+
+    #[test]
+    fn opening_another_project_stops_what_the_last_one_had_running() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        let scan_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.tasks.push(crate::state::Task {
+            id: crate::state::next_task_id(),
+            stop: Some(scan_stop.clone()),
+            kind: crate::state::TaskKind::Scan { crawl: true },
+            url: "https://a.test/".into(),
+            capturing: false,
+            running: true,
+            requests: 0,
+            findings: Vec::new(),
+            log: Vec::new(),
+        });
+        let attack = app.int_stop.clone();
+        let capture = app.seq_stop.clone();
+        let old_ids: Vec<u64> = app.tasks.iter().map(|t| t.id).collect();
+        apply_all(&mut app, ProjectFile::fresh("next"));
+        assert!(scan_stop.load(std::sync::atomic::Ordering::SeqCst), "the scan was told to stop");
+        assert!(attack.load(std::sync::atomic::Ordering::SeqCst) && capture.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(app.tasks.iter().all(|t| !old_ids.contains(&t.id)), "the new project's tasks answer to new ids");
     }
 }

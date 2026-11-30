@@ -107,7 +107,8 @@ impl RuleCondition {
             }
             RuleCondition::HeaderPresent { name, value, in_response } => {
                 let raw = if *in_response { &entry.response } else { &entry.request };
-                let head = raw.split("\r\n\r\n").next().unwrap_or(raw).split("\n\n").next().unwrap_or(raw);
+                // the earliest blank line ends the head, whichever line ending it is written in
+                let (head, _) = crate::actions::split_head_body(raw);
                 head.lines().skip(1).any(|line| {
                     let Some((k, v)) = line.split_once(':') else { return false };
                     if !k.trim().eq_ignore_ascii_case(name.trim()) {

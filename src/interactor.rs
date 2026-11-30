@@ -340,14 +340,16 @@ enum PollWireFormat {
     Single(InteractorInteraction),
 }
 
-/// Build the generic OAST polling URL `http://{server}/poll?id={id}` (or `https://` / custom path when specified).
+/// Build the generic OAST polling URL `https://{server}/poll?id={id}` (or a custom path when
+/// specified). A relay given without a scheme is polled over HTTPS, like the encrypted sessions,
+/// unless it is on this machine.
 pub fn poll_url(server: &str, id: &str) -> String {
     let srv = server.trim().trim_end_matches('/');
     let low = srv.to_ascii_lowercase();
     let base = if low.starts_with("http://") || low.starts_with("https://") {
         srv.to_string()
     } else {
-        format!("http://{srv}")
+        format!("{}://{srv}", server_scheme(srv))
     };
     let enc_id = crate::codec::url_encode(id, false);
     let after_scheme = base.split_once("://").map(|(_, rest)| rest).unwrap_or(&base);
@@ -1016,10 +1018,16 @@ mod tests {
     fn poll_url_matrix() {
         let cases = [
             (
-                "bare domain defaults to http:// and /poll?id=",
+                "bare domain defaults to https:// and /poll?id=",
                 "example.com",
                 "abc123token",
-                "http://example.com/poll?id=abc123token",
+                "https://example.com/poll?id=abc123token",
+            ),
+            (
+                "a bare loopback relay is polled over plain http",
+                "127.0.0.1:9000",
+                "t1",
+                "http://127.0.0.1:9000/poll?id=t1",
             ),
             (
                 "explicit https:// scheme preserved",

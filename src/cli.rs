@@ -1415,7 +1415,7 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     let encoding = if parsed.has("--raw-payloads") {
         crate::intruder::PayloadEncoding::Raw
     } else {
-        crate::intruder::PayloadEncoding::UrlUnsafe
+        crate::intruder::PayloadEncoding::Auto
     };
     let plan =
         std::sync::Arc::new(crate::intruder::AttackPlan::new(kind, &template, &[words]).with_encoding(encoding));
@@ -3541,8 +3541,17 @@ mod subcommand_tests {
         assert!(took < std::time::Duration::from_secs(2), "stopped in {took:?}, not at the 600 s deadline");
         assert!(err.contains("Captured 2 requests") && err.contains(&project.display().to_string()), "{err}");
 
-        // the listener is closed: nothing answers on its port any more
-        assert!(std::net::TcpStream::connect(("127.0.0.1", proxy_port)).is_err(), "the port was released");
+        // the listener is closed: the proxy no longer forwards on its port. (The port itself may
+        // already belong to a listener of another test running alongside, so what is checked is
+        // that nothing there forwards a request through to the origin.)
+        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", proxy_port)) {
+            use std::io::{Read, Write};
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let _ = s.write_all(format!("GET http://{host_port}/third HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n").as_bytes());
+            let mut answer = Vec::new();
+            let _ = s.read_to_end(&mut answer);
+            assert!(!String::from_utf8_lossy(&answer).contains("served /third"), "the proxy still forwards after shutdown");
+        }
 
         let saved = crate::project::read(&project.display().to_string()).expect("the project was written");
         let mut paths: Vec<String> = saved.history.iter().map(|e| e.path.clone()).collect();

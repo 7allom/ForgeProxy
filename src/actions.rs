@@ -34,9 +34,14 @@ pub fn send_repeater(app: &mut App) {
     let rec = app.recorder();
     std::thread::spawn(move || {
         let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
-        let (method, _, headers, body) = parse_raw_request(&req_sent);
+        let (method, _, mut headers, body) = parse_raw_request(&req_sent);
         // and the send follows the rewritten line, so a rewritten path is the path asked for
         let url = repeater_target(&req_sent, &tab_url);
+        // the Host header goes out as written: the connection follows the address bar, and the
+        // header is the user's to set to something else
+        if let Some(host) = host_header(&req_sent) {
+            headers.insert(0, ("Host".to_string(), host));
+        }
         let orig_htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
         let (htext, body2) = rewrite::apply(&rules, true, &orig_htext, &body);
         let hv = parse_headers(&htext);
@@ -157,8 +162,11 @@ pub fn start_attack(app: &mut App) {
     let delay = app.int_delay_ms;
     let opts = app.send_options();
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // the delay paces the attack as a whole: each request takes the next free slot, a delay
+    // after the one before it, whichever worker sends it
+    let pace = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
     for _ in 0..workers {
-        let (plan, next, done, origin, stop) = (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone());
+        let (plan, next, done, origin, stop, pace) = (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pace.clone());
         let (tx, rec) = (app.tx.clone(), app.recorder());
         let opts = opts.clone();
         std::thread::spawn(move || {
@@ -167,6 +175,19 @@ pub fn start_attack(app: &mut App) {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= total {
                     break;
+                }
+                if delay > 0 {
+                    let wait = {
+                        let mut slot = pace.lock().unwrap_or_else(|e| e.into_inner());
+                        let now = std::time::Instant::now();
+                        let at = (*slot).max(now);
+                        *slot = at + std::time::Duration::from_millis(delay);
+                        at - now
+                    };
+                    std::thread::sleep(wait);
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
                 }
                 let (label, raw) = plan.request(i);
                 // the target supplies scheme and host to connect to; the filled-in request supplies
@@ -192,7 +213,6 @@ pub fn start_attack(app: &mut App) {
                     history_id,
                 };
                 let _ = tx.send(Job::Intruder { attack, result });
-                if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
             }
             if done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == workers {
                 let _ = tx.send(Job::IntruderDone { attack });
@@ -205,31 +225,41 @@ pub fn start_attack(app: &mut App) {
 /// new requests, and show the findings as a finished task. A quick way to surface the passive
 /// issues in whatever has been browsed without starting a crawl.
 pub fn audit_traffic_passively(app: &mut App) {
-    let entries: Vec<http::HttpEntry> = {
-        let hist = app.history.lock().unwrap_or_else(|e| e.into_inner());
-        hist.iter().map(|e| (**e).clone()).collect()
-    };
-    let findings = scan::passive_audit_history(&entries);
-    let task = app.tasks.len();
+    // the entries are shared, not copied, and the checks run on a worker: a full store is tens
+    // of thousands of responses, and the window has to keep drawing meanwhile
+    let entries: Vec<Arc<http::HttpEntry>> = app.history.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let id = crate::state::next_task_id();
+    let n = entries.len();
     app.tasks.push(Task {
+        id,
+        stop: None,
         kind: TaskKind::Scan { crawl: false },
-        url: format!("Passive audit of {} captured responses", entries.len()),
+        url: format!("Passive audit of {n} captured responses"),
         capturing: false,
-        running: false,
-        requests: entries.len(),
-        findings,
-        log: vec![format!("Audited {} captured responses with the passive checks; no new requests were made.", entries.len())],
+        running: true,
+        requests: n,
+        findings: Vec::new(),
+        log: vec![format!("Auditing {n} captured responses with the passive checks; no new requests are made.")],
     });
-    app.task_sel = task;
+    app.task_sel = app.tasks.len() - 1;
     app.task_sub = 0;
     app.tab = crate::state::Tab::Dashboard;
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let findings = scan::passive_audit_history(entries.iter().map(|e| &**e));
+        let _ = tx.send(Job::ScanDone { task: id, findings });
+    });
 }
 
 /// Start a scan task: optional crawl of same-site links within the crawl limits,
 /// passive checks on every page, then a benign marker check on the start page.
 pub fn start_scan(app: &mut App, url: String, crawl: bool) {
-    let task = app.tasks.len();
+    let task = crate::state::next_task_id();
+    // the Stop button and closing the project raise this; so does the crawl time limit
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     app.tasks.push(Task {
+        id: task,
+        stop: Some(stop.clone()),
         kind: TaskKind::Scan { crawl },
         url: url.clone(),
         capturing: false,
@@ -238,7 +268,7 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
         findings: Vec::new(),
         log: vec![format!("Started {}", if crawl { "crawl and audit" } else { "audit" })],
     });
-    app.task_sel = task;
+    app.task_sel = app.tasks.len() - 1;
     app.task_sub = 0;
     let (tx, rec) = (app.tx.clone(), app.recorder());
     let opts = app.send_options();
@@ -266,7 +296,6 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
         // requests. Each exchange is recorded to history and reported as progress from the one
         // callback, so there is a single scan engine behind both the app and the command line.
         let limit = std::time::Duration::from_secs(rules::CRAWL_MAX_TIME_MIN * 60);
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_clock = stop.clone();
         let mut requests = 0usize;
         let ctx = scan::ScanContext { scope: scope.as_ref(), login };
@@ -399,10 +428,12 @@ pub fn set_request_target(raw: &str, target: &str) -> String {
     }
 }
 
-/// Where a Repeater request goes: the authority from its Host header and the path from its
-/// request line (an absolute-form request line wins outright). The scheme comes from the
-/// Host port when it is 80 or 443, otherwise from `url` (the address bar), else http.
-/// Without a Host header the address bar's authority is used.
+/// Where a Repeater request goes: the address bar's scheme and authority, and the path from
+/// the request line (an absolute-form request line wins outright). The address bar decides
+/// where the connection is made, so the Host header can say something else -- which is how a
+/// virtual host, a cache key or a back end that trusts the Host header is tested. Only when the
+/// bar names no host (empty, or still the untouched example) does the Host header stand in;
+/// its port then picks the scheme when it is 80 or 443.
 pub fn repeater_target(raw: &str, url: &str) -> String {
     let (bar_scheme, bar_authority, bar_path) = url_parts(url);
     let target = request_target(raw).unwrap_or_default();
@@ -412,6 +443,10 @@ pub fn repeater_target(raw: &str, url: &str) -> String {
     }
     // origin-form path; authority-form (CONNECT host:port) and "*" fall back to the address bar
     let path = if target.starts_with('/') { target } else { bar_path };
+    let bar_names_a_host = !bar_authority.is_empty() && url.trim() != crate::state::DEFAULT_REP_URL;
+    if bar_names_a_host && !bar_scheme.is_empty() {
+        return format!("{bar_scheme}://{bar_authority}{path}");
+    }
     let authority = host_header(raw).unwrap_or(bar_authority);
     let scheme = match authority.rsplit_once(':').map(|(_, port)| port) {
         Some("443") => "https".to_string(),
@@ -1122,6 +1157,10 @@ pub fn start_sequencer(app: &mut App) {
         let opts = opts.clone();
         std::thread::spawn(move || {
             let agent = http::agent(false, &opts);
+            // a few responses in a row without a token (a rate limit, a blip) are waited out;
+            // only a run of them means the request no longer yields one
+            const MAX_MISSES: u32 = 5;
+            let mut misses = 0u32;
             while !stop.load(std::sync::atomic::Ordering::SeqCst) && count.load(std::sync::atomic::Ordering::SeqCst) < target {
                 let sent_at = std::time::Instant::now();
                 let r = match &agent {
@@ -1134,12 +1173,17 @@ pub fn start_sequencer(app: &mut App) {
                 let full = r.raw_response();
                 match crate::sequencer::extract_token(&location, &full) {
                     Some(t) => {
+                        misses = 0;
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let _ = tx.send(Job::SeqToken(run, t));
                     }
                     None => {
-                        let _ = tx.send(Job::SeqMiss(run, r.status.clone()));
-                        break;
+                        misses += 1;
+                        if misses >= MAX_MISSES {
+                            let _ = tx.send(Job::SeqMiss(run, r.status.clone()));
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200 * u64::from(misses)));
                     }
                 }
             }
@@ -1361,18 +1405,22 @@ mod tests {
 
     #[test]
     fn repeater_target_follows_the_request() {
-        // Host header wins over a stale address bar
+        // the untouched example address gives way to the Host header
         assert_eq!(repeater_target(REQ, "https://example.com/"), "https://shop.test:8080/a?b=1");
+        // a real address bar decides where the connection goes, whatever the Host header says
+        assert_eq!(repeater_target(REQ, "https://real.test/"), "https://real.test/a?b=1");
+        // an empty bar takes the Host header
+        assert_eq!(repeater_target(REQ, ""), "http://shop.test:8080/a?b=1");
         // request line "/" means "/", not the address bar's path
         assert_eq!(repeater_target("GET / HTTP/1.1\nHost: h.test\n\n", "http://h.test/old/path"), "http://h.test/");
-        // well-known ports pick the scheme
-        assert_eq!(repeater_target("GET /x HTTP/1.1\nHost: h.test:443\n\n", "http://h.test/"), "https://h.test:443/x");
+        // well-known ports pick the scheme when the Host header is what names the target
+        assert_eq!(repeater_target("GET /x HTTP/1.1\nHost: h.test:443\n\n", ""), "https://h.test:443/x");
         // no Host header: the address bar's host
         assert_eq!(repeater_target("GET /x HTTP/1.1\n\n", "https://bar.test/"), "https://bar.test/x");
         // absolute-form request line
         assert_eq!(repeater_target("GET http://abs.test/p HTTP/1.1\nHost: x\n\n", "https://bar.test/"), "http://abs.test/p");
         // CONNECT entries from the proxy keep the address bar's path
-        assert_eq!(repeater_target("CONNECT t.test:443 HTTP/1.1\nHost: t.test:443", "https://t.test/"), "https://t.test:443/");
+        assert_eq!(repeater_target("CONNECT t.test:443 HTTP/1.1\nHost: t.test:443", "https://t.test/"), "https://t.test/");
     }
 
     // ---- Intruder runner (thread pool over the lazy plan) ----
@@ -1494,6 +1542,24 @@ mod tests {
         assert_eq!(payloads_hit(&seen), ["1", "2", "3"]);
         // a per-request delay means the whole run took at least a couple of delays
         assert!(start.elapsed() >= std::time::Duration::from_millis(20), "the delay paced the requests");
+    }
+
+    #[test]
+    fn the_delay_paces_the_attack_not_each_worker() {
+        let (port, _seen) = test_http_server();
+        let (ctx, mut app) = test_app();
+        app.int_target = format!("http://127.0.0.1:{port}");
+        app.int_template = "GET /p?x=§v§ HTTP/1.1\nHost: 127.0.0.1\n\n".into();
+        app.int_attack = intruder::AttackType::Sniper;
+        app.int_payloads = "1\n2\n3\n4".into();
+        app.int_concurrency = 4; // four workers, but one pace between them
+        app.int_delay_ms = 60;
+        let start = std::time::Instant::now();
+        start_attack(&mut app);
+        drain_attack(&ctx, &mut app, 4);
+        assert_eq!(app.int_results.len(), 4);
+        // four requests a delay apart span three delays, however many workers send them
+        assert!(start.elapsed() >= std::time::Duration::from_millis(180), "took {:?}", start.elapsed());
     }
 
     #[test]

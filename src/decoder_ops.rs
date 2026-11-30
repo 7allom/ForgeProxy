@@ -205,9 +205,19 @@ pub fn detect(data: &[u8]) -> Option<Codec> {
     if s.len() >= 4 && s.len() % 2 == 0 && s.chars().all(|c| c.is_ascii_hexdigit()) && s.chars().any(|c| c.is_ascii_digit()) {
         return Some(Codec::AsciiHex);
     }
+    // the URL-safe alphabet (`-`, `_`, usually unpadded) is its own codec: decoding it with the
+    // standard alphabet gives the wrong bytes
+    let url_safe = s.contains(['-', '_']) && !s.contains(['+', '/']);
+    if url_safe && s.len() >= 4 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=')) {
+        if let Some(out) = codec::base64url_decode(s.trim_end_matches('=')) {
+            if !out.is_empty() && out.iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace() || *b >= 0x80) {
+                return Some(Codec::Base64Url);
+            }
+        }
+    }
     let b64 = s.len() >= 4
         && s.len() % 4 == 0
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'));
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));
     if b64 {
         let out = codec::base64_decode(s);
         let printable = !out.is_empty() && out.iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace() || *b >= 0x80 || *b == 0x1f || *b == 0x8b);
@@ -424,5 +434,13 @@ mod tests {
                 "case #{idx} ({name}) final plaintext mismatch"
             );
         });
+    }
+
+    #[test]
+    fn url_safe_base64_is_decoded_with_its_own_alphabet() {
+        let encoded = codec::base64url_encode(b"subject?id=1&role=admin>");
+        assert_eq!(detect(encoded.as_bytes()), Some(Codec::Base64Url));
+        let layers = smart_decode(encoded.as_bytes());
+        assert_eq!(layers[0].1, b"subject?id=1&role=admin>");
     }
 }

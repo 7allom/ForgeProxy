@@ -134,6 +134,14 @@ pub enum TaskKind { LiveCrawl, Scan { crawl: bool } }
 /// A Dashboard task: the live passive crawl, or a scan started with "New scan".
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Task {
+    /// Who the worker's messages are for. Handed out fresh for every task made in this session
+    /// and not saved, so a scan from one project can never report into a task of another.
+    #[serde(skip)]
+    pub id: u64,
+    /// Raised to stop the task's worker (the Stop button, closing the project). Absent for a
+    /// task with nothing running behind it.
+    #[serde(skip)]
+    pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub kind: TaskKind,
     pub url: String,
     pub capturing: bool,
@@ -143,7 +151,20 @@ pub struct Task {
     pub log: Vec<String>,
 }
 
+/// A fresh `Task::id`.
+pub fn next_task_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Task {
+    /// Stop whatever is running behind this task. It reports its last findings and ends.
+    pub fn request_stop(&self) {
+        if let Some(stop) = &self.stop {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     pub fn title(&self) -> String {
         match self.kind {
             TaskKind::LiveCrawl => "Live passive crawl from Proxy (all traffic)".into(),
@@ -173,8 +194,9 @@ pub enum Job {
     /// One finished Intruder request; `attack` is the attack it belongs to.
     Intruder { attack: u64, result: IntResult },
     IntruderDone { attack: u64 },
-    ScanProgress { task: usize, requests: usize, line: String },
-    ScanDone { task: usize, findings: Vec<Finding> },
+    /// Progress of the task with this `Task::id` (which may belong to a project closed since).
+    ScanProgress { task: u64, requests: usize, line: String },
+    ScanDone { task: u64, findings: Vec<Finding> },
     SeqToken(u64, String),
     SeqMiss(u64, String),
     SeqDone(u64),
@@ -474,7 +496,7 @@ pub const DEFAULT_INT_TEMPLATE: &str = "POST /example?p1=§p1val§&p2=§p2val§ 
 
 /// A new project's Dashboard tasks: the live passive crawl.
 pub fn default_tasks() -> Vec<Task> {
-    vec![Task { kind: TaskKind::LiveCrawl, url: String::new(), capturing: true, running: true, requests: 0, findings: Vec::new(), log: Vec::new() }]
+    vec![Task { id: next_task_id(), stop: None, kind: TaskKind::LiveCrawl, url: String::new(), capturing: true, running: true, requests: 0, findings: Vec::new(), log: Vec::new() }]
 }
 
 pub struct App {
@@ -1488,7 +1510,7 @@ impl eframe::App for App {
                     }
                 }
                 Job::ScanProgress { task, requests, line } => {
-                    if let Some(t) = self.tasks.get_mut(task) {
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task) {
                         t.requests = requests;
                         const MAX_TASK_LOG: usize = 5_000;
                         if t.log.len() >= MAX_TASK_LOG {
@@ -1515,10 +1537,12 @@ impl eframe::App for App {
                     }
                 }
                 Job::ScanDone { task, findings } => {
-                    if let Some(t) = self.tasks.get_mut(task) {
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task) {
                         t.findings = findings;
                         t.running = false;
-                        t.log.push(format!("Finished: {} issues found", t.findings.len()));
+                        let stopped = t.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
+                        t.stop = None;
+                        t.log.push(format!("{}: {} issues found", if stopped { "Stopped" } else { "Finished" }, t.findings.len()));
                     }
                 }
                 Job::InteractorPoll(res) => {
@@ -1970,8 +1994,8 @@ mod settings_tests {
         std::fs::write(dir.join(SETTINGS_FILE), r#"{"http_timeout_secs": 30}"#).unwrap();
         assert_eq!(
             UserSettings::load(&dir).unwrap().int_payload_encoding,
-            crate::intruder::PayloadEncoding::UrlUnsafe,
-            "an older settings file opens with payloads encoded"
+            crate::intruder::PayloadEncoding::Auto,
+            "an older settings file opens with payloads encoded for their positions"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

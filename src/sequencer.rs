@@ -472,8 +472,13 @@ pub fn analyse_with_format(raw: &[String], format: TokenFormat) -> String {
     let possible: u32 = positions.iter().map(|p| p.bits).sum();
     let duplicates = kept.len() - kept.iter().collect::<std::collections::HashSet<_>>().len();
 
+    // per-position tests judge each character on its own; a counter's low digits pass them
+    // while the token is wholly predictable, so the order the tokens came in is looked at too
+    let sequence = sequence_warning(&kept);
     let quality = if duplicates > 0 {
         "poor (tokens repeat)"
+    } else if sequence.is_some() {
+        "extremely poor (tokens follow a sequence)"
     } else if effective >= 64 {
         "excellent"
     } else if effective >= 48 {
@@ -514,11 +519,56 @@ pub fn analyse_with_format(raw: &[String], format: TokenFormat) -> String {
 
     format!(
         "Tokens analysed: {} ({} ignored for abnormal length)\nToken length: {width} characters (short tokens padded at the start with 0)\nRepeated tokens: {duplicates}\n\n\
-         Overall quality of randomness: {quality}\nEffective entropy at a significance level of 1%: {effective} bits (of {possible} possible)\n\n\
+         Overall quality of randomness: {quality}\nEffective entropy at a significance level of 1%: {effective} bits (of {possible} possible){}\n\n\
          {fips_section}",
         kept.len(),
         tokens.len() - kept.len(),
+        sequence.map(|w| format!("\n{w}")).unwrap_or_default(),
     )
+}
+
+/// A warning when the tokens, read as numbers in the order they were captured, count upwards
+/// (or downwards) in small steps -- an incrementing counter or a clock. Such tokens pass the
+/// per-position character tests, since every low-order digit is used evenly, and still give an
+/// attacker every token issued to someone else.
+pub fn sequence_warning(tokens: &[String]) -> Option<String> {
+    let numbers: Vec<u128> = tokens
+        .iter()
+        .filter_map(|t| {
+            let t = t.trim();
+            // small enough that every difference between two of them fits an i128
+            if t.len() <= 36 && t.bytes().all(|b| b.is_ascii_digit()) {
+                t.parse().ok()
+            } else if t.len() <= 30 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                u128::from_str_radix(t, 16).ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    if numbers.len() < MIN_TOKENS || numbers.len() * 10 < tokens.len() * 9 {
+        return None;
+    }
+    let deltas: Vec<i128> = numbers.windows(2).map(|w| w[1] as i128 - w[0] as i128).collect();
+    let up = deltas.iter().filter(|d| **d > 0).count();
+    let down = deltas.iter().filter(|d| **d < 0).count();
+    let monotone = up.max(down) * 10 >= deltas.len() * 9;
+    let mut sizes: Vec<u128> = deltas.iter().map(|d| d.unsigned_abs()).collect();
+    sizes.sort_unstable();
+    let median = sizes[sizes.len() / 2];
+    // a random value of this size changes by about half its range between samples; a sequence
+    // changes by a sliver of it
+    let range = numbers.iter().max().copied().unwrap_or(0).max(1);
+    let small_steps = median.saturating_mul(1 << 20) < range || median < 1 << 16;
+    (monotone && small_steps).then(|| {
+        format!(
+            "Warning: read as numbers, {}% of the tokens {} the one captured before, by a median step of {median}. \
+             They follow a sequence (a counter or a clock), so each token issued can be predicted from the ones before \
+             it, whatever the character-level results say.",
+            up.max(down) * 100 / deltas.len(),
+            if up >= down { "are larger than" } else { "are smaller than" }
+        )
+    })
 }
 
 #[cfg(test)]
@@ -970,5 +1020,20 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn a_counter_is_reported_as_a_sequence_whatever_its_digits_look_like() {
+        let counter: Vec<String> = (0..200u64).map(|i| (1_700_000_000_000u64 + i * 37).to_string()).collect();
+        assert!(sequence_warning(&counter).is_some());
+        assert!(analyse(&counter).contains("follow a sequence"), "{}", analyse(&counter));
+        let mut seed: u64 = 7;
+        let random: Vec<String> = (0..200)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                format!("{seed:016x}")
+            })
+            .collect();
+        assert!(sequence_warning(&random).is_none());
     }
 }

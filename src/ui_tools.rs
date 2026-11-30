@@ -522,18 +522,11 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Encoding").size(theme::FONT_CAPTION).color(p.disabled));
-                    let mut enc_idx = u8::from(app.int_payload_encoding == intruder::PayloadEncoding::Raw);
-                    theme::segmented(
-                        ui,
-                        p,
-                        &[intruder::PayloadEncoding::UrlUnsafe.label(), intruder::PayloadEncoding::Raw.label()],
-                        &mut enc_idx,
-                    );
-                    app.int_payload_encoding = if enc_idx == 1 {
-                        intruder::PayloadEncoding::Raw
-                    } else {
-                        intruder::PayloadEncoding::UrlUnsafe
-                    };
+                    let all = intruder::PayloadEncoding::ALL;
+                    let mut enc_idx = all.iter().position(|e| *e == app.int_payload_encoding).unwrap_or(0) as u8;
+                    let labels: Vec<&str> = all.iter().map(|e| e.label()).collect();
+                    theme::segmented(ui, p, &labels, &mut enc_idx);
+                    app.int_payload_encoding = all[(enc_idx as usize).min(all.len() - 1)];
                 });
                 ui.add_space(6.0);
                 let payload_box = |ui: &mut Ui, text: &mut String, rows: usize, salt: &str| {
@@ -1059,8 +1052,11 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 /// Keep the address bar and the raw request pointing at the same place. Editing the URL
-/// rewrites the Host header and request-line path; editing the request (Host header or
-/// request line) rewrites the URL. Only one side changes per frame, so they can't fight.
+/// rewrites the Host header and request-line path; editing the request line rewrites the URL's
+/// path. Editing the Host header moves the URL only while the bar names no real host (empty,
+/// or the untouched example): once it does, the bar is where the connection goes and the
+/// Host header is free to say something else. Only one side changes per frame, so they can't
+/// fight.
 fn sync_repeater_target(tab: &mut crate::repeater::RepeaterTab, url_before: &str, request_before: &str) {
     if tab.url != url_before {
         let (scheme, authority, path) = actions::url_parts(&tab.url);
@@ -1070,16 +1066,9 @@ fn sync_repeater_target(tab: &mut crate::repeater::RepeaterTab, url_before: &str
             tab.request = actions::set_request_target(&request, &path);
         }
     } else if tab.request != request_before {
-        let (_, bar_auth, _) = actions::url_parts(&tab.url);
-        let same_host = actions::host_header(&tab.request).is_none_or(|rh| {
-            let (rh_name, _) = actions::split_host_port(&rh);
-            let (bar_name, _) = actions::split_host_port(&bar_auth);
-            !bar_name.is_empty()
-                && rh_name.eq_ignore_ascii_case(bar_name)
-                && tab.url.trim() != crate::state::DEFAULT_REP_URL
-        });
-        let ref_url = if same_host { tab.url.as_str() } else { "" };
-        tab.url = actions::repeater_target(&tab.request, ref_url);
+        // the bar keeps its host when it names one; `repeater_target` falls back to the Host
+        // header when it does not
+        tab.url = actions::repeater_target(&tab.request, &tab.url);
     }
 }
 
@@ -2947,6 +2936,26 @@ mod intruder_sync_tests {
             assert_eq!(crate::actions::host_header(req).as_deref(), Some(want_host), "case #{idx} ({name}) Host header");
             assert_eq!(crate::actions::request_target(req).as_deref(), Some(want_path), "case #{idx} ({name}) request line");
         });
+    }
+}
+
+#[cfg(test)]
+mod repeater_host_tests {
+    use crate::test_utils::MockAppBuilder;
+
+    /// Editing the Host header changes what is sent, not where it goes: the address bar keeps
+    /// its host, so a spoofed Host reaches the real server.
+    #[test]
+    fn editing_the_host_header_leaves_the_target_alone() {
+        let (_ctx, mut app) = MockAppBuilder::default()
+            .with_repeater_tab("GET", "https://real.test/a", "GET /a HTTP/1.1\r\nHost: real.test\r\n\r\n")
+            .build_with_ctx();
+        // the builder's tab comes after the example tab every app opens with
+        let i = app.repeater_tabs.len() - 1;
+        let before = app.repeater_tabs[i].clone();
+        app.repeater_tabs[i].request = "GET /b HTTP/1.1\r\nHost: other.test\r\n\r\n".into();
+        super::sync_repeater_target(&mut app.repeater_tabs[i], &before.url, &before.request);
+        assert_eq!(app.repeater_tabs[i].url, "https://real.test/b", "the path follows, the host does not");
     }
 }
 

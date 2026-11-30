@@ -365,6 +365,7 @@ fn fill_values(
     defaults: &[String],
     values: &[Option<String>],
     encoding: PayloadEncoding,
+    contexts: &[PositionContext],
     sync_cl: bool,
 ) -> String {
     let mut out = String::new();
@@ -373,7 +374,7 @@ fn fill_values(
         match values.get(k).and_then(|v| v.as_ref()) {
             // only a substituted payload is encoded; a position left at the value the operator
             // wrote in the template is theirs, and goes out as written
-            Some(v) => out.push_str(&encoding.apply(v)),
+            Some(v) => out.push_str(&encoding.apply_in(v, contexts.get(k).copied().unwrap_or(PositionContext::Url))),
             None => out.push_str(&defaults[k]),
         }
     }
@@ -515,8 +516,12 @@ fn label_of(values: &[Option<String>]) -> String {
 /// encoding is the default and raw is the deliberate choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PayloadEncoding {
-    /// Percent-encode everything outside the unreserved set (`A-Z a-z 0-9 - _ . ~`).
+    /// Encode each payload for the place its position sits: percent-encoded in the request line,
+    /// a cookie or a form body; escaped inside a JSON string; as written in a JSON number or a
+    /// header value (less any line break, which would end the header).
     #[default]
+    Auto,
+    /// Percent-encode everything outside the unreserved set (`A-Z a-z 0-9 - _ . ~`).
     UrlUnsafe,
     /// Substitute the payload byte for byte, for when the exact bytes on the wire are the test.
     Raw,
@@ -525,18 +530,104 @@ pub enum PayloadEncoding {
 impl PayloadEncoding {
     pub fn label(self) -> &'static str {
         match self {
+            PayloadEncoding::Auto => "Encode for its position",
             PayloadEncoding::UrlUnsafe => "URL-encode unsafe characters",
             PayloadEncoding::Raw => "Send raw",
         }
     }
 
-    /// Apply the encoding to one payload.
-    pub fn apply(self, payload: &str) -> String {
+    /// Every encoding, in the order the Intruder offers them.
+    pub const ALL: [PayloadEncoding; 3] = [PayloadEncoding::Auto, PayloadEncoding::UrlUnsafe, PayloadEncoding::Raw];
+
+    /// Apply the encoding to one payload placed in a position of the given context.
+    pub fn apply_in(self, payload: &str, context: PositionContext) -> String {
         match self {
             PayloadEncoding::UrlUnsafe => crate::codec::url_encode(payload, false),
             PayloadEncoding::Raw => payload.to_string(),
+            PayloadEncoding::Auto => match context {
+                PositionContext::Url => crate::codec::url_encode(payload, false),
+                PositionContext::JsonString => {
+                    let quoted = serde_json::Value::String(payload.to_string()).to_string();
+                    quoted[1..quoted.len() - 1].to_string()
+                }
+                PositionContext::Header => payload.replace(['\r', '\n'], ""),
+                PositionContext::Raw => payload.to_string(),
+            },
         }
     }
+}
+
+/// Where in the request a position sits, which decides how `Auto` encodes its payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionContext {
+    /// The request line, a cookie, or a URL-encoded body: percent-encoded.
+    Url,
+    /// Inside a quoted string of a JSON body: JSON-escaped.
+    JsonString,
+    /// A header value other than Cookie: as written, without line breaks.
+    Header,
+    /// A JSON number or literal, or a body of another kind: as written.
+    Raw,
+}
+
+/// The context of each position in a template, worked out from the text in front of it.
+pub fn position_contexts(parts: &[String], defaults: &[String]) -> Vec<PositionContext> {
+    let template: String = parts.iter().zip(defaults.iter().chain(std::iter::once(&String::new()))).map(|(p, d)| format!("{p}{d}")).collect();
+    let body_kind = match template.split_once("\n\n").or_else(|| template.split_once("\r\n\r\n")) {
+        Some((head, body)) => {
+            let t = body.trim_start();
+            let ct = head.to_ascii_lowercase();
+            if t.starts_with('{') || t.starts_with('[') || ct.contains("json") {
+                Some(PositionContext::JsonString)
+            } else if ct.contains("multipart/") {
+                Some(PositionContext::Raw)
+            } else if body.contains('=') {
+                Some(PositionContext::Url)
+            } else {
+                Some(PositionContext::Raw)
+            }
+        }
+        None => None,
+    };
+    let mut before = String::new();
+    let mut out = Vec::with_capacity(defaults.len());
+    for k in 0..defaults.len() {
+        before.push_str(&parts[k]);
+        let ctx = match before.find("\n\n").or_else(|| before.find("\r\n\r\n")) {
+            // still in the head
+            None => match before.rfind('\n') {
+                None => PositionContext::Url,
+                Some(nl) => {
+                    let name = before[nl + 1..].split(':').next().unwrap_or("").trim();
+                    if name.eq_ignore_ascii_case("cookie") { PositionContext::Url } else { PositionContext::Header }
+                }
+            },
+            Some(blank) => match body_kind {
+                Some(PositionContext::JsonString) => {
+                    // inside a string when an odd number of unescaped quotes come before it
+                    let body = &before[blank..];
+                    let mut quotes = 0;
+                    let mut escaped = false;
+                    for c in body.chars() {
+                        match c {
+                            '\\' if !escaped => escaped = true,
+                            '"' if !escaped => quotes += 1,
+                            _ => escaped = false,
+                        }
+                        if c != '\\' {
+                            escaped = false;
+                        }
+                    }
+                    if quotes % 2 == 1 { PositionContext::JsonString } else { PositionContext::Raw }
+                }
+                Some(k) => k,
+                None => PositionContext::Raw,
+            },
+        };
+        out.push(ctx);
+        before.push_str(&defaults[k]);
+    }
+    out
 }
 
 /// An attack prepared for execution: it computes request `i` from its index on demand, so
@@ -554,6 +645,7 @@ pub struct AttackPlan {
     sets: Vec<Vec<String>>,
     len: usize,
     encoding: PayloadEncoding,
+    contexts: Vec<PositionContext>,
     sync_cl: bool,
 }
 
@@ -582,7 +674,8 @@ impl AttackPlan {
             }
         };
         let len = if driving.is_empty() && !matches!(kind, AttackType::Sniper | AttackType::BatteringRam) { 0 } else { len };
-        AttackPlan { kind, parts, defaults, sets, len, encoding: PayloadEncoding::default(), sync_cl }
+        let contexts = position_contexts(&parts, &defaults);
+        AttackPlan { kind, parts, defaults, sets, len, encoding: PayloadEncoding::default(), contexts, sync_cl }
     }
 
     /// Two payload lists, the shape the current UI produces: Sniper and Battering ram take
@@ -652,7 +745,7 @@ impl AttackPlan {
                 }
             }
         }
-        (label_of(&values), fill_values(&self.parts, &self.defaults, &values, self.encoding, self.sync_cl))
+        (label_of(&values), fill_values(&self.parts, &self.defaults, &values, self.encoding, &self.contexts, self.sync_cl))
     }
 }
 
@@ -1251,5 +1344,27 @@ mod tests {
         assert_table!(cases, |(n, expected)| {
             assert_eq!(positions_label(n), expected);
         });
+    }
+
+    #[test]
+    fn each_position_is_encoded_for_where_it_sits() {
+        let template = "POST /s?q=§a§ HTTP/1.1\nHost: x\nX-Note: §b§\nCookie: c=§c§\nContent-Type: application/json\n\n{\"name\":\"§d§\",\"n\":§e§}";
+        let (parts, defaults) = split_template(template);
+        assert_eq!(
+            position_contexts(&parts, &defaults),
+            vec![PositionContext::Url, PositionContext::Header, PositionContext::Url, PositionContext::JsonString, PositionContext::Raw]
+        );
+        let plan = AttackPlan::new(AttackType::BatteringRam, template, &[vec!["x \"y\"\r\n".to_string()]]);
+        let (_, req) = plan.request(0);
+        assert!(req.contains("?q=x%20%22y%22%0d%0a HTTP/1.1"), "{req}");
+        assert!(req.contains("X-Note: x \"y\"\n"), "no line break reaches a header: {req}");
+        assert!(req.contains(r#""name":"x \"y\"\r\n""#), "JSON-escaped inside the string: {req}");
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_end_a_json_string() {
+        let template = "POST / HTTP/1.1\n\n{\"a\":\"x\\\"y §p§\"}";
+        let (parts, defaults) = split_template(template);
+        assert_eq!(position_contexts(&parts, &defaults), vec![PositionContext::JsonString]);
     }
 }

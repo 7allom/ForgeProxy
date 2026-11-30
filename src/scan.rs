@@ -414,7 +414,7 @@ fn split_recorded_response(raw: &str) -> (&str, &str) {
 /// Audit traffic already captured in the proxy history with the passive checks, making no new
 /// requests. Every recorded response is inspected and the findings consolidated, so a scan is
 /// not needed to surface the passive issues in what has already been browsed.
-pub fn passive_audit_history(entries: &[crate::http::HttpEntry]) -> Vec<Finding> {
+pub fn passive_audit_history<'a>(entries: impl IntoIterator<Item = &'a crate::http::HttpEntry>) -> Vec<Finding> {
     let mut out = Vec::new();
     for e in entries {
         // A cookie-authenticated WebSocket handshake: the browser attaches the cookie across

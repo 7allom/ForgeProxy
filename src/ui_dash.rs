@@ -47,8 +47,21 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 4 })).show_inside(ui, |ui| {
         let i = app.task_sel.min(app.tasks.len().saturating_sub(1));
-        let Some(task) = app.tasks.get(i).cloned() else { return };
-        ui.label(bold(format!("{}. {}", i + 1, task.title()), theme::FONT_TITLE).color(p.strong));
+        // the task without its log, which can run to thousands of lines and is drawn straight
+        // from the task below rather than copied every frame
+        let Some(task) = app.tasks.get(i).map(|t| Task { log: Vec::new(), ..t.clone() }) else { return };
+        ui.horizontal(|ui| {
+            ui.label(bold(format!("{}. {}", i + 1, task.title()), theme::FONT_TITLE).color(p.strong));
+            if task.running && task.stop.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let stopping = task.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
+                    let label = if stopping { "Stopping…" } else { "Stop" };
+                    if theme::plain_button(ui, p, label, !stopping).on_hover_text("Stop this scan; what it has found so far is kept").clicked() {
+                        app.tasks[i].request_stop();
+                    }
+                });
+            }
+        });
         ui.add_space(6.0);
         match task.kind {
             TaskKind::LiveCrawl => {
@@ -63,8 +76,11 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                 match app.task_sub {
                     1 => issues_view(app, ui, p, Some(i)),
                     2 => {
-                        egui::ScrollArea::vertical().id_salt("dash_task_log").auto_shrink([false, false]).show(ui, |ui| {
-                            for line in &task.log {
+                        // only the rows in view are laid out, however long the log grows
+                        let log = &app.tasks[i].log;
+                        let row_h = ui.text_style_height(&egui::TextStyle::Body);
+                        egui::ScrollArea::vertical().id_salt("dash_task_log").auto_shrink([false, false]).show_rows(ui, row_h, log.len(), |ui, rows| {
+                            for line in &log[rows] {
                                 ui.label(RichText::new(line).size(theme::FONT_UI).color(p.text));
                             }
                         });
@@ -101,7 +117,12 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) {
                     });
                 }
                 TaskKind::Scan { .. } => {
-                    let status = if t.running { format!("Running · {} req", t.requests) } else { format!("Finished · {} req", t.requests) };
+                    let stopping = t.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
+                    let status = match (t.running, stopping) {
+                        (true, true) => format!("Stopping · {} req", t.requests),
+                        (true, false) => format!("Running · {} req", t.requests),
+                        _ => format!("Finished · {} req", t.requests),
+                    };
                     ui.label(RichText::new(status).size(theme::FONT_CAPTION).color(sub_col));
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -560,6 +581,8 @@ mod tests {
     fn clicking_task_card_selects_task() {
         let (ctx, mut app) = dash_app();
         app.tasks.push(Task {
+            id: crate::state::next_task_id(),
+            stop: None,
             kind: TaskKind::Scan { crawl: false },
             url: "http://example.com/".into(),
             capturing: false,
@@ -604,6 +627,8 @@ mod tests {
     fn issues_app() -> (egui::Context, App) {
         let (ctx, mut app) = dash_app();
         app.tasks.push(Task {
+            id: crate::state::next_task_id(),
+            stop: None,
             kind: TaskKind::Scan { crawl: false },
             url: "http://127.0.0.1:8731/".into(),
             capturing: false,
