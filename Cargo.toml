@@ -13,7 +13,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 md-5 = "0.10"
 flate2 = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }  # rc: a project is saved from the shared history entries, not copies of them
 serde_json = { version = "1", features = ["preserve_order"] }  # JWT Inspector shows claims in token order
 # x509-parser: sign leaf certificates with the saved CA certificate (Issuer::from_ca_cert_der)
 rcgen = { version = "0.14.10", features = ["x509-parser"] }

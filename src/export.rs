@@ -39,7 +39,9 @@ pub fn to_curl(raw_request: &str, target_origin: &str) -> String {
         shell_quote(&method)
     };
     let url_sep = if url.starts_with('-') { "-- " } else { "" };
-    let mut out = format!("curl -X {method_arg} {url_sep}{}", shell_quote(&url));
+    // --path-as-is: curl otherwise folds `.` and `..` segments out of the path, and the command
+    // would no longer send the request it was copied from
+    let mut out = format!("curl --path-as-is -X {method_arg} {url_sep}{}", shell_quote(&url));
     for (k, v) in &headers {
         if SKIP_HEADERS.iter().any(|h| k.eq_ignore_ascii_case(h)) {
             continue;
@@ -280,6 +282,22 @@ fn markup_escape(s: &str) -> String {
 }
 
 /// `findings` as one report document.
+/// The most of one request or response a report carries as evidence: enough to show the
+/// probe and the part of the answer that proved it, without a report the size of a site.
+const EVIDENCE_LIMIT: usize = 16 * 1024;
+
+/// `s` cut to `EVIDENCE_LIMIT` bytes (on a character boundary), saying so when it was cut.
+fn evidence(s: &str) -> String {
+    if s.len() <= EVIDENCE_LIMIT {
+        return s.to_string();
+    }
+    let mut cut = EVIDENCE_LIMIT;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n[... {} more bytes not included]", &s[..cut], s.len() - cut)
+}
+
 pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
     let esc = markup_escape;
     match fmt {
@@ -293,9 +311,10 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                     f.remediation.clone()
                 };
                 s.push_str(&format!(
-                    "  <issue>\n    <cwe>{}</cwe>\n    <name>{}</name>\n    <severity>{}</severity>\n    <confidence>{}</confidence>\n    <host>{}</host>\n    <path>{}</path>\n    <detail>{}</detail>\n    <background>{}</background>\n    <remediation>{}</remediation>\n  </issue>\n",
+                    "  <issue>\n    <cwe>{}</cwe>\n    <name>{}</name>\n    <severity>{}</severity>\n    <confidence>{}</confidence>\n    <host>{}</host>\n    <path>{}</path>\n    <point>{}</point>\n    <payload>{}</payload>\n    <detail>{}</detail>\n    <background>{}</background>\n    <remediation>{}</remediation>\n    <request>{}</request>\n    <response>{}</response>\n  </issue>\n",
                     f.cwe, esc(&f.name), f.severity.label(), f.confidence.label(), esc(&f.host), esc(&f.path),
-                    esc(&f.detail), esc(&background), esc(&remediation)));
+                    esc(&f.point), esc(&f.payload), esc(&f.detail), esc(&background), esc(&remediation),
+                    esc(&evidence(&f.request)), esc(&evidence(&f.response))));
             }
             s.push_str("</issues>\n");
             s
@@ -318,9 +337,12 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                         "host": f.host,
                         "path": f.path,
                         "point": f.point,
+                        "payload": f.payload,
                         "detail": f.detail,
                         "background": background,
                         "remediation": remediation,
+                        "request": evidence(&f.request),
+                        "response": evidence(&f.response),
                     })
                 })
                 .collect();
@@ -328,13 +350,44 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                 + "\n"
         }
         ReportFormat::Html => {
-            let mut s = String::from("<!doctype html><html><head><meta charset=\"utf-8\"><title>Scan report</title></head><body><h1>Scan report</h1>\n");
-            for f in findings {
+            let mut sorted: Vec<&Finding> = findings.iter().collect();
+            sorted.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.name.cmp(&b.name)).then_with(|| a.host.cmp(&b.host)));
+            let mut s = String::from(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Scan report</title>\
+                 <style>body{font-family:sans-serif;max-width:60em;margin:2em auto;padding:0 1em}\
+                 pre{white-space:pre-wrap;word-break:break-all;background:#f4f4f4;padding:.6em;max-height:24em;overflow:auto}\
+                 table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.2em .6em;text-align:left}</style>\
+                 </head><body><h1>Scan report</h1>\n",
+            );
+            // the summary: how many of each severity, then an index of every issue
+            s.push_str("<table><tr><th>Severity</th><th>Issues</th></tr>");
+            for sev in [crate::scan::Severity::High, crate::scan::Severity::Medium, crate::scan::Severity::Low, crate::scan::Severity::Info] {
+                let n = findings.iter().filter(|f| f.severity == sev).count();
+                s.push_str(&format!("<tr><td>{}</td><td>{n}</td></tr>", sev.label()));
+            }
+            s.push_str("</table>\n<h2>Contents</h2><ol>");
+            for (i, f) in sorted.iter().enumerate() {
+                s.push_str(&format!("<li><a href=\"#issue-{i}\">{} — {}{}</a> ({})</li>", esc(&f.name), esc(&f.host), esc(&f.path), f.severity.label()));
+            }
+            s.push_str("</ol>\n");
+            for (i, f) in sorted.iter().enumerate() {
                 let (r, g, b) = f.severity.rgb();
                 s.push_str(&format!(
-                    "<h2 style=\"color:#{r:02x}{g:02x}{b:02x}\">{} — {}</h2><p><b>Host:</b> {}{}<br><b>Confidence:</b> {}<br><b>Weakness:</b> {}</p><p>{}</p>\n",
+                    "<h2 id=\"issue-{i}\" style=\"color:#{r:02x}{g:02x}{b:02x}\">{} — {}</h2><p><b>Host:</b> {}{}<br><b>Confidence:</b> {}<br><b>Weakness:</b> {}</p><p>{}</p>\n",
                     esc(&f.name), f.severity.label(), esc(&f.host), esc(&f.path), f.confidence.label(),
                     esc(&crate::cwe_catalog::title(f.cwe)), esc(&f.detail)));
+                if !f.point.is_empty() {
+                    s.push_str(&format!("<p><b>Where:</b> {}</p>\n", esc(&f.point)));
+                }
+                if !f.payload.is_empty() {
+                    s.push_str(&format!("<p><b>Value sent:</b> <code>{}</code></p>\n", esc(&f.payload)));
+                }
+                if !f.request.is_empty() {
+                    s.push_str(&format!("<h3>Request</h3><pre>{}</pre>\n", esc(&evidence(&f.request))));
+                }
+                if !f.response.is_empty() {
+                    s.push_str(&format!("<h3>Response</h3><pre>{}</pre>\n", esc(&evidence(&f.response))));
+                }
                 if let Some(w) = crate::cwe_catalog::lookup(f.cwe) {
                     s.push_str(&format!("<h3>Issue background</h3><p>{}</p>\n", esc(&w.description)));
                 }
@@ -505,7 +558,7 @@ mod tests {
                 raw_request: "GET /search?q=1 HTTP/1.1\nHost: example.com\nAccept: */*\n\n".into(),
                 target_origin: "https://example.com",
                 must_contain: vec![
-                    "curl -X GET 'https://example.com/search?q=1'",
+                    "curl --path-as-is -X GET 'https://example.com/search?q=1'",
                     "-H 'Accept: */*'",
                 ],
                 must_not_contain: vec!["--data-raw", "Host:", "--compressed"],
@@ -547,14 +600,14 @@ mod tests {
                 name: "crafted non-token HTTP method is shell-quoted",
                 raw_request: "GET;id;# / HTTP/1.1\nHost: a.test\n\n".into(),
                 target_origin: "http://a.test",
-                must_contain: vec!["curl -X 'GET;id;#' 'http://a.test/'"],
-                must_not_contain: vec!["curl -X GET;id;#"],
+                must_contain: vec!["curl --path-as-is -X 'GET;id;#' 'http://a.test/'"],
+                must_not_contain: vec!["curl --path-as-is -X GET;id;#"],
             },
             CurlCase {
                 name: "dash-prefixed URL gets -- option terminator",
                 raw_request: "GET -o/tmp/pwn HTTP/1.1\n\n".into(),
                 target_origin: "",
-                must_contain: vec!["curl -X GET -- '-o/tmp/pwn'"],
+                must_contain: vec!["curl --path-as-is -X GET -- '-o/tmp/pwn'"],
                 must_not_contain: vec![],
             },
         ];
@@ -698,5 +751,20 @@ mod tests {
         // 5. XML/HTML markup_escape strips illegal XML 1.0 control chars and escapes quotes
         let escaped = markup_escape("a\x00b\x08c\td\ne\"f'g");
         assert_eq!(escaped, "abc\td\ne&quot;f&#39;g");
+    }
+
+    #[test]
+    fn every_report_format_carries_the_evidence() {
+        let mut f = Finding::new(crate::scan::REFLECTED_XSS, crate::scan::Confidence::Firm, "a.test", "/s", "reflected");
+        f.point = "query parameter \"q\"".into();
+        f.payload = "\"<fpzmark>".into();
+        f.request = "GET /s?q=x HTTP/1.1\nHost: a.test\n\n".into();
+        f.response = format!("HTTP/1.1 200 OK\n\n{}", "y".repeat(EVIDENCE_LIMIT + 10));
+        for fmt in [ReportFormat::Html, ReportFormat::Xml, ReportFormat::Json] {
+            let r = report(std::slice::from_ref(&f), fmt);
+            assert!(r.contains("GET /s?q=x"), "{fmt:?} has the request");
+            assert!(r.contains("fpzmark"), "{fmt:?} has the value sent");
+            assert!(r.contains("more bytes not included"), "{fmt:?} caps a long response");
+        }
     }
 }

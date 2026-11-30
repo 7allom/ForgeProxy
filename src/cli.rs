@@ -999,7 +999,7 @@ fn append_history(file: &mut crate::project::ProjectFile, entries: Vec<crate::ht
     for mut e in entries {
         next += 1;
         e.id = next;
-        file.history.push(e);
+        file.history.push(std::sync::Arc::new(e));
     }
 }
 
@@ -1043,6 +1043,7 @@ Options:
   --project <path>       Keep the findings and the traffic in this .forge file.
   --report <path>        Write the issues to this file (.xml for XML, .json for JSON, else HTML).
   --fail-on-findings     Exit 2 when the scan reports one issue or more.
+  --fail-on <severity>   Exit 2 only for issues of this severity or worse: low, medium or high.
   --json                 Print the findings as JSON instead of a table.
   --interactor <server>  Interactor relay for out-of-band (blind) checks. Defaults to the one
                          set in settings.json.
@@ -1055,7 +1056,7 @@ Options:
 fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--depth", "--max-pages", "--project", "--report", "--config", "--interactor", "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user", "--login-password"],
+        &["--depth", "--max-pages", "--project", "--report", "--config", "--interactor", "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user", "--login-password", "--fail-on"],
         &["--crawl", "--fail-on-findings", "--json"],
         &[],
     ) {
@@ -1171,6 +1172,15 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         EXIT_FAILED
     } else if parsed.has("--fail-on-findings") && !outcome.findings.is_empty() {
         EXIT_FINDINGS
+    } else if let Some(level) = parsed.value("--fail-on") {
+        // informational header findings turn up on nearly every site: a CI gate names the
+        // severity that should fail the build
+        let threshold = crate::scan::Severity::from_name(level);
+        if outcome.findings.iter().any(|f| f.severity >= threshold && f.severity != crate::scan::Severity::FalsePositive) {
+            EXIT_FINDINGS
+        } else {
+            EXIT_OK
+        }
     } else {
         EXIT_OK
     }
@@ -1707,7 +1717,7 @@ fn sub_proxy_until(
     let next_hist_id = file.history.iter().map(|e| e.id).max().unwrap_or(0);
     let next_ws_id = file.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
     let history: crate::http::History = std::sync::Arc::new(std::sync::Mutex::new(
-        file.history.iter().cloned().map(std::sync::Arc::new).collect(),
+        file.history.clone(),
     ));
     let next_id = std::sync::Arc::new(std::sync::Mutex::new(next_hist_id));
     let rules = if file.match_replace.is_empty() { crate::rewrite::defaults() } else { file.match_replace.clone() };
@@ -1716,7 +1726,7 @@ fn sub_proxy_until(
     let tls = load_ca_cache(&config_dir_of(&parsed));
     // the captured WebSocket messages go into the project beside the requests
     let ws_messages: crate::websocket::MessageLog = std::sync::Arc::new(std::sync::Mutex::new(
-        file.websocket_messages.iter().cloned().map(std::sync::Arc::new).collect(),
+        file.websocket_messages.clone(),
     ));
     let mut effective = settings.clone();
     if let Some(v) = file.overrides.http_timeout_secs { effective.http_timeout_secs = v.clamp(1, 120); }
@@ -1751,12 +1761,10 @@ fn sub_proxy_until(
 
     // flush what has been captured into the project, keeping existing entries intact
     let flush = |file: &mut crate::project::ProjectFile| -> Result<usize, String> {
-        let captured: Vec<crate::http::HttpEntry> =
-            history.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| (**e).clone()).collect();
+        let captured: Vec<std::sync::Arc<crate::http::HttpEntry>> = history.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let added = captured.len().saturating_sub(existing_history_len);
         file.history = captured;
-        file.websocket_messages =
-            ws_messages.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| (**m).clone()).collect();
+        file.websocket_messages = ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let _ = existing_ws_len;
         crate::project::write(file, &project_path).map(|()| added)
     };

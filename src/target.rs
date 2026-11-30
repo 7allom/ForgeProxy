@@ -34,7 +34,15 @@ impl SiteMapNode {
     /// File a request on this exact node: remember the history id (once), the method (once)
     /// and the latest status.
     fn record(&mut self, history_id: usize, method: &str, status: Option<&str>) {
-        if !self.history_ids.contains(&history_id) {
+        // ids arrive in increasing order, so a repeat can only be the last one recorded; looking
+        // through the whole list would make a busy endpoint quadratic. An id older than the last
+        // (a rebuild out of order) is checked against the whole list as before.
+        let fresh = match self.history_ids.last() {
+            Some(&last) if history_id > last => true,
+            Some(_) => !self.history_ids.contains(&history_id),
+            None => true,
+        };
+        if fresh {
             self.history_ids.push(history_id);
         }
         if !method.is_empty() && !self.methods.iter().any(|m| m == method) {

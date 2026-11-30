@@ -22,7 +22,9 @@ pub struct ProjectFile {
     #[serde(default, skip_serializing)]
     pub scope_advanced: bool,
     pub match_replace: Vec<Rule>,
-    pub history: Vec<HttpEntry>,
+    /// Shared with the open project's history: saving a project points at the entries it
+    /// already holds rather than copying every request and response.
+    pub history: Vec<std::sync::Arc<HttpEntry>>,
     pub tasks: Vec<Task>,
     pub organizer: Vec<OrgItem>,
     /// The Organizer's collections. Absent from files saved before collections existed,
@@ -86,7 +88,7 @@ pub struct ProjectFile {
     /// WebSocket messages captured by the proxy. Absent from projects saved before they were
     /// captured, which open with none.
     #[serde(default)]
-    pub websocket_messages: Vec<crate::websocket::WsMessage>,
+    pub websocket_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>>,
 }
 
 pub fn snapshot(app: &App) -> ProjectFile {
@@ -98,8 +100,8 @@ pub fn snapshot(app: &App) -> ProjectFile {
         scope_exclude: Vec::new(),
         scope_advanced: false,
         match_replace: app.mr_rules.clone(),
-        history: app.history.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| (**e).clone()).collect(),
-        websocket_messages: app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| (**m).clone()).collect(),
+        history: app.history.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        websocket_messages: app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         tasks: app.tasks.iter().cloned().map(|mut t| { t.running = false; t }).collect(),
         organizer: app.organizer.clone(),
         org_collections: app.org_collections.clone(),
@@ -140,21 +142,28 @@ pub fn write(file: &ProjectFile, path: &str) -> Result<(), String> {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    let json = serde_json::to_string_pretty(file).map_err(|e| e.to_string())?;
-    // projects hold captured traffic (cookies, tokens): owner-only
-    crate::paths::write_private(std::path::Path::new(path), json.as_bytes()).map_err(|e| e.to_string())
+    // projects hold captured traffic (cookies, tokens): owner-only. Written straight to the file
+    // rather than built as one string first, so a large project is not held twice in memory.
+    crate::paths::write_private_with(std::path::Path::new(path), |w| {
+        let mut out = std::io::BufWriter::new(w);
+        serde_json::to_writer_pretty(&mut out, file).map_err(std::io::Error::other)?;
+        std::io::Write::flush(&mut out)
+    })
+    .map_err(|e| e.to_string())
 }
 
-/// Maximum `.forge` project file size we will read into memory (256 MiB).
-const MAX_PROJECT_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest `.forge` file read (4 GiB): a sanity bound on what is surely not a project, far
+/// above anything a save produces, so a project that could be saved can always be opened.
+const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub fn read(path: &str) -> Result<ProjectFile, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
     if meta.len() > MAX_PROJECT_BYTES {
         return Err(format!("Refusing to read {path}: file exceeds {} MiB limit", MAX_PROJECT_BYTES >> 20));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("Not a project file: {e}"))
+    // parsed as it is read, so the file's text is never held in memory beside what it becomes
+    let file = std::fs::File::open(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
+    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| format!("Not a project file: {e}"))
 }
 
 impl ProjectFile {
@@ -308,10 +317,12 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     let history_vec: Vec<std::sync::Arc<crate::http::HttpEntry>> = f
         .history
         .into_iter()
-        .map(|mut e| {
-            if e.graphql.is_empty() {
-                e.graphql = crate::graphql::operation_label(&e.request);
+        .map(|e| {
+            if !e.graphql.is_empty() {
+                return e;
             }
+            let mut e = std::sync::Arc::unwrap_or_clone(e);
+            e.graphql = crate::graphql::operation_label(&e.request);
             std::sync::Arc::new(e)
         })
         .collect();
@@ -326,8 +337,7 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.sitemap_path = None;
     // the messages, and the watermark their numbering carries on from
     let ws_max = f.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
-    *app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()) =
-        f.websocket_messages.into_iter().map(std::sync::Arc::new).collect();
+    *app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()) = f.websocket_messages;
     *app.proxy.ws_next_id.lock().unwrap_or_else(|e| e.into_inner()) = ws_max;
     // a selection carried over would point at whatever message the new project gave that id to
     app.ws_sel = None;

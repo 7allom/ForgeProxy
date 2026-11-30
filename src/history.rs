@@ -26,6 +26,9 @@ pub struct HistoryFilter {
     pub search_term: String,
     /// `search_term` is a regular expression (case-insensitive) rather than plain text.
     pub is_regex: bool,
+    /// Search the full request and response text too, not only the table's columns: a token,
+    /// a parameter, a header or something in a body.
+    pub search_messages: bool,
     pub only_in_scope: bool,
     /// Hide requests for files whose extension is in Settings > Proxy > Skipped file
     /// extensions (images, scripts, style sheets, fonts...).
@@ -45,6 +48,7 @@ impl Default for HistoryFilter {
         HistoryFilter {
             search_term: String::new(),
             is_regex: false,
+            search_messages: false,
             only_in_scope: false,
             hide_static_assets: false,
             hide_no_response: false,
@@ -118,7 +122,11 @@ impl HistoryFilter {
         if q.is_empty() {
             return true;
         }
-        let fields = [e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status.as_str(), e.mime.as_str(), e.graphql.as_str()];
+        let mut fields = vec![e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status.as_str(), e.mime.as_str(), e.graphql.as_str()];
+        if self.search_messages {
+            fields.push(e.request.as_str());
+            fields.push(e.response.as_str());
+        }
         if self.is_regex {
             return match self.search_regex() {
                 Some(re) => fields.iter().any(|f| re.is_match(f)),
@@ -126,7 +134,8 @@ impl HistoryFilter {
             };
         }
         let q = q.to_lowercase();
-        fields.iter().any(|f| f.to_lowercase().contains(&q))
+        // ASCII-insensitive containment without lower-casing a whole message for every row
+        fields.iter().any(|f| contains_ignore_case(f, &q))
     }
 
     /// Click on a column header: the same column flips the order, another one sorts by it
@@ -149,8 +158,41 @@ impl HistoryFilter {
 
 /// Sort by `col`, then by id (so equal values keep a fixed order). Rows without a status
 /// sort after every status code, whichever way the column is sorted.
+/// Whether `hay` contains `needle_lower` (already lower-cased), ignoring the case of `hay`.
+fn contains_ignore_case(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_ascii() {
+        let n = needle_lower.as_bytes();
+        return n.is_empty() || hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(needle_lower)
+}
+
 pub fn sort_rows(rows: &mut [Arc<HttpEntry>], col: HistorySortColumn, ascending: bool) {
     use std::cmp::Ordering;
+    // text columns are compared by a key worked out once per row, not on every comparison
+    let text_key = |e: &HttpEntry| -> String {
+        match col {
+            HistorySortColumn::Tool => e.tool.to_lowercase(),
+            HistorySortColumn::Method => e.method.to_lowercase(),
+            HistorySortColumn::Host => e.host.to_lowercase(),
+            HistorySortColumn::Path => e.path.to_lowercase(),
+            HistorySortColumn::Mime => e.mime.to_lowercase(),
+            _ => e.graphql.to_lowercase(),
+        }
+    };
+    let text_column = matches!(
+        col,
+        HistorySortColumn::Tool | HistorySortColumn::Method | HistorySortColumn::Host | HistorySortColumn::Path | HistorySortColumn::Mime | HistorySortColumn::Operation
+    );
+    if text_column {
+        // ties stay in id order whichever way the column points
+        if ascending {
+            rows.sort_by_cached_key(|e| (text_key(e), e.id));
+        } else {
+            rows.sort_by_cached_key(|e| (std::cmp::Reverse(text_key(e)), e.id));
+        }
+        return;
+    }
     let text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
     rows.sort_by(|a, b| {
         let primary = match col {
@@ -729,5 +771,24 @@ mod tests {
         assert!(!HistoryFilter { hide_static_assets: true, ..Default::default() }.is_default_filter());
         assert!(HistoryFilter { search_term: "(unclosed".into(), is_regex: true, ..Default::default() }.regex_error());
         assert!(!HistoryFilter { search_term: "(unclosed".into(), is_regex: false, ..Default::default() }.regex_error());
+    }
+
+    #[test]
+    fn a_search_can_reach_inside_the_messages() {
+        let e = HttpEntry {
+            method: "POST".into(),
+            host: "a.test".into(),
+            path: "/login".into(),
+            request: "POST /login HTTP/1.1\nAuthorization: Bearer tok_ABC123\n\n".into(),
+            response: "HTTP/1.1 200 OK\n\n{\"session\":\"xyz\"}".into(),
+            ..crate::test_utils::HttpFixture::get("a.test", "/").into_history_entry(1, "Proxy")
+        };
+        let scope = crate::scope::TargetScope::default();
+        let mut f = HistoryFilter { search_term: "tok_abc".into(), ..HistoryFilter::default() };
+        assert!(!f.matches(&e, &scope, &[]), "the columns alone do not hold it");
+        f.search_messages = true;
+        assert!(f.matches(&e, &scope, &[]), "the request does");
+        f.search_term = "SESSION".into();
+        assert!(f.matches(&e, &scope, &[]), "and so does the response, whatever the case");
     }
 }

@@ -684,6 +684,9 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
                 if pill(ui, p, ".* Regex", f.is_regex).on_hover_text("Regular expression search (case-insensitive)").clicked() {
                     f.is_regex = !f.is_regex;
                 }
+                if pill(ui, p, "In messages", f.search_messages).on_hover_text("Search the full requests and responses too: headers, parameters and bodies").clicked() {
+                    f.search_messages = !f.search_messages;
+                }
                 theme::chrome_divider(ui, p);
                 if pill(ui, p, "Scope only", f.only_in_scope).on_hover_text("Only requests inside Target > Scope").clicked() {
                     f.only_in_scope = !f.only_in_scope;

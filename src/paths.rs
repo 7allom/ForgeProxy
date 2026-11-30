@@ -66,7 +66,12 @@ pub fn refuse_symlink(path: &Path) -> std::io::Result<()> {
 /// sibling temp file + rename so a crash/SIGKILL cannot leave a 0-byte or half-written file,
 /// and without ever following a symbolic link at `path`.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+    write_private_with(path, |f| std::io::Write::write_all(f, data))
+}
+
+/// As [`write_private`], with the contents written by `fill` straight into the temporary file,
+/// so a large document is never assembled in memory first.
+pub fn write_private_with(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     refuse_symlink(path)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -104,7 +109,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
             return Err(e);
         }
     }
-    if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+    if let Err(e) = fill(&mut f).and_then(|()| f.sync_all()) {
         drop(f);
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
