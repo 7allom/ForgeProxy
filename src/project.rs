@@ -104,6 +104,9 @@ pub struct ProjectFile {
     /// they are kept here rather than inside one. Absent in older files.
     #[serde(default)]
     pub imported_findings: Vec<crate::scan::Finding>,
+    /// Named scan profiles saved in this project (intensity, crawl limits, per-check toggles).
+    #[serde(default = "crate::scan::ScanProfile::builtins")]
+    pub scan_profiles: Vec<crate::scan::ScanProfile>,
     /// WebSocket messages captured by the proxy. Absent from projects saved before they were
     /// captured, which open with none. Kept in a table of their own in a format-2 file.
     #[serde(default, skip_serializing)]
@@ -153,6 +156,7 @@ pub fn snapshot(app: &App) -> ProjectFile {
         skip_extensions: app.skip_extensions.clone(),
         overrides: app.overrides.clone(),
         imported_findings: app.findings.clone(),
+        scan_profiles: app.scan_profiles.clone(),
     }
 }
 
@@ -521,6 +525,8 @@ pub fn reset(app: &mut App) {
     app.task_sel = 0;
     app.findings.clear();
     app.finding_sel = 0;
+    app.scan_profiles = crate::scan::ScanProfile::builtins();
+    app.active_scan_profile = 0;
     app.show_new_scan = false;
     app.new_scan_urls.clear();
     app.new_scan_crawl = true;
@@ -597,6 +603,12 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.task_sel = 0;
     app.findings = f.imported_findings;
     app.finding_sel = 0;
+    app.scan_profiles = if f.scan_profiles.is_empty() {
+        crate::scan::ScanProfile::builtins()
+    } else {
+        f.scan_profiles
+    };
+    app.active_scan_profile = 0;
     // the collections first, then the items, then the mending of anything the file was
     // saved too early to hold: ids of their own for the items, and a collection that is
     // really there for each of them
@@ -1506,6 +1518,7 @@ mod tests {
         app.tasks.push(crate::state::Task {
             id: crate::state::next_task_id(),
             stop: Some(scan_stop.clone()),
+            pause: None,
             kind: crate::state::TaskKind::Scan { crawl: true },
             url: "https://a.test/".into(),
             capturing: false,

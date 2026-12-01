@@ -18,14 +18,33 @@ use crate::scan::Finding;
 /// this and reads the result; it never builds a client of its own.
 pub type Sender<'a> = dyn FnMut(&PreparedRequest, bool) -> crate::http::SendResult + 'a;
 
-/// The unmodified request's response, so a check can tell a signal its probe caused from one the
-/// page always shows.
+/// Two unmodified samples of the base request, so a check can distinguish stable content from
+/// rotating tokens (timestamps, nonces, ads) and measure response similarity reliably.
 pub struct Baseline {
     pub result: crate::http::SendResult,
+    pub second: Option<crate::http::SendResult>,
+}
+
+/// Normalized line-similarity ratio in `[0.0, 1.0]` between two response bodies using `similar`.
+pub fn body_similarity(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let diff = similar::TextDiff::from_lines(a, b);
+    diff.ratio() as f64
 }
 
 impl Baseline {
-    /// Fetch the base request once, unmodified, following redirects as a browser would.
+    /// Build a single-sample baseline (handy for unit tests).
+    #[cfg(test)]
+    pub fn single(result: crate::http::SendResult) -> Self {
+        Baseline { result, second: None }
+    }
+
+    /// Fetch the base request twice, unmodified, following redirects as a browser would.
     pub fn capture(base: &BaseRequest, send: &mut Sender) -> Self {
         let req = PreparedRequest {
             method: base.method.clone(),
@@ -33,7 +52,29 @@ impl Baseline {
             headers: base.headers.clone(),
             body: base.body.clone(),
         };
-        Baseline { result: send(&req, true) }
+        let first = send(&req, true);
+        let second = send(&req, true);
+        Baseline { result: first, second: Some(second) }
+    }
+
+    /// The baseline's own internal stability (`1.0` for completely static pages, lower when
+    /// rotating tokens or timestamps shift between identical requests).
+    pub fn stability(&self) -> f64 {
+        match &self.second {
+            Some(s) => body_similarity(&self.result.body, &s.body),
+            None => 1.0,
+        }
+    }
+
+    /// Whether `candidate` differs meaningfully from the baseline beyond normal dynamic jitter.
+    pub fn differs_from(&self, candidate: &crate::http::SendResult) -> bool {
+        if crate::http::status_code(&self.result.status) != crate::http::status_code(&candidate.status) {
+            return true;
+        }
+        let stab = self.stability();
+        let sim = body_similarity(&self.result.body, &candidate.body);
+        // Require similarity to drop clearly below the page's own natural baseline variance
+        sim + 0.08 < stab
     }
 }
 
@@ -94,7 +135,7 @@ pub fn audit_in_band_with_stop(
     let added = base.points().is_empty();
     let target = if added {
         let url = if base.url.contains('?') { format!("{}&q=1", base.url) } else { format!("{}?q=1", base.url) };
-        owned = BaseRequest { method: base.method.clone(), url, headers: base.headers.clone(), body: base.body.clone() };
+        owned = BaseRequest { method: base.method.clone(), url, headers: base.headers.clone(), body: base.body.clone(), custom_points: Vec::new() };
         &owned
     } else {
         base
@@ -127,16 +168,41 @@ pub fn audit_in_band_with_stop(
             out.extend(with_evidence(injection::timing(target, &point, intensity, send), &last));
         }
     }
-    // Host-wide checks: the Host header a back end may trust, and (at Thorough) a
-    // prototype-polluting parameter whose effect shows on a later request.
+    // Extended structural insertion points (URL path segments & filename, parameter names, whole
+    // body) and header-borne injection points run at Standard+ so Light stays fast.
+    if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
+        for point in base.extended_points() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            out.extend(with_evidence(injection::reflected(base, &point, send), &last));
+            out.extend(with_evidence(injection::sql_error(base, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::ssti(base, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::path_traversal(base, &point, &baseline, send), &last));
+        }
+        for point in base.injectable_header_points() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            out.extend(with_evidence(injection::reflected(base, &point, send), &last));
+            out.extend(with_evidence(injection::sql_error(base, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::ssti(base, &point, &baseline, send), &last));
+        }
+    }
+    // Host-wide checks: the Host header a back end may trust, active CORS origin reflection,
+    // and (at Thorough) a prototype-polluting parameter whose effect shows on a later request.
     let origin = crate::scan::origin_of_url(&target.url).map(|(s, h, p)| format!("{s}://{h}:{p}")).unwrap_or_default();
     if !stop.load(Ordering::Relaxed) && host_wide_done.insert(origin) {
         out.extend(with_evidence(routing::host_header(target, send), &last));
+        out.extend(with_evidence(routing::cors_reflection(target, send), &last));
         // a successful pollution probe changes the running server for everyone, so it waits for
         // the intensity whose description says the scan may change the target's state
         if intensity >= crate::checks::Intensity::Thorough && !stop.load(Ordering::Relaxed) {
             out.extend(with_evidence(routing::prototype_pollution(target, send), &last));
         }
+    }
+    if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
+        out.extend(with_evidence(routing::verb_tampering(base, &baseline, send), &last));
     }
 
     for f in out.iter_mut() {
@@ -187,6 +253,9 @@ pub fn audit_endpoint_scoped(
     let mut out = Vec::new();
     // each exposed file carries the exchange that found it already
     out.extend(files::exposed_files_scoped(start, in_scope, &mut send));
+    if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
+        out.extend(files::backup_copies(start, in_scope, &mut send));
+    }
     if !stop.load(Ordering::Relaxed) {
         out.extend(with_evidence(apis::graphql(start, &mut send), &last));
     }
@@ -267,7 +336,7 @@ mod tests {
     #[test]
     fn ssti_fires_when_the_expression_is_evaluated() {
         let (base, point) = one_query_point("https://a.test/s?q=x");
-        let baseline = Baseline { result: resp("200 OK", "", "hello") };
+        let baseline = Baseline::single(resp("200 OK", "", "hello"));
         let product = (7919u64 * 7907).to_string();
         // a server that evaluates a template expression returns the product, not the expression
         let mut evalr = |p: &PreparedRequest, _f: bool| {
@@ -290,7 +359,7 @@ mod tests {
     #[test]
     fn path_traversal_fires_on_a_passwd_signature_absent_from_baseline() {
         let (base, point) = one_query_point("https://a.test/file?q=home");
-        let baseline = Baseline { result: resp("200 OK", "", "a normal page") };
+        let baseline = Baseline::single(resp("200 OK", "", "a normal page"));
         let mut server = |p: &PreparedRequest, _f: bool| {
             if query_value(p, "q").contains("etc/passwd") {
                 resp("200 OK", "", "root:x:0:0:root:/root:/bin/bash\n")
@@ -428,5 +497,62 @@ mod tests {
             audit_in_band_with_stop(&BaseRequest::get(page), "a.test", "/", crate::checks::Intensity::Light, &never, &mut done, &mut srv);
         }
         assert_eq!(host_probes, 1);
+    }
+
+    #[test]
+    fn double_baseline_tolerates_dynamic_jitter_and_detects_real_diffs() {
+        let mut n = 0usize;
+        let mut srv = |_: &PreparedRequest, _f: bool| {
+            n += 1;
+            resp("200 OK", "", &format!("header\nbody line 1\nbody line 2\nbody line 3\nbody line 4\ntoken={n}\nfooter\n"))
+        };
+        let b = Baseline::capture(&BaseRequest::get("https://a.test/"), &mut srv);
+        assert!(b.stability() > 0.7 && b.stability() < 1.0);
+        let same_shape = resp("200 OK", "", "header\nbody line 1\nbody line 2\nbody line 3\nbody line 4\ntoken=99\nfooter\n");
+        assert!(!b.differs_from(&same_shape), "single dynamic token line stays within baseline variance");
+        let very_different = resp("200 OK", "", "access denied\n");
+        assert!(b.differs_from(&very_different), "completely different body is detected");
+    }
+
+    #[test]
+    fn active_cors_reflection_reports_reflected_origin() {
+        let base = BaseRequest::get("https://api.test/me");
+        let mut reflecting = |p: &PreparedRequest, _f: bool| {
+            let orig = p.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("origin")).map(|(_, v)| v.clone()).unwrap_or_default();
+            resp("200 OK", &format!("access-control-allow-origin: {orig}\naccess-control-allow-credentials: true\n"), "{}")
+        };
+        let f = routing::cors_reflection(&base, &mut reflecting);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cwe, crate::scan::CORS_ORIGIN_REFLECTED.0);
+        assert_eq!(f[0].severity, crate::scan::Severity::High);
+
+        let mut strict = |_: &PreparedRequest, _f: bool| resp("200 OK", "access-control-allow-origin: https://trusted.test\n", "{}");
+        assert!(routing::cors_reflection(&base, &mut strict).is_empty());
+    }
+
+    #[test]
+    fn verb_tampering_detects_alternate_method_and_override() {
+        let base = BaseRequest::get("https://a.test/admin");
+        let baseline = Baseline::single(resp("403 Forbidden", "", "denied"));
+        let mut bypass = |p: &PreparedRequest, _f: bool| {
+            if p.method == "POST" { resp("200 OK", "", "secret dashboard") } else { resp("403 Forbidden", "", "denied") }
+        };
+        let f = routing::verb_tampering(&base, &baseline, &mut bypass);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cwe, crate::scan::HTTP_VERB_TAMPERING.0);
+    }
+
+    #[test]
+    fn backup_copies_reports_real_bak_and_skips_soft_404() {
+        let mut srv = |p: &PreparedRequest, _f: bool| {
+            if p.url.ends_with("/config.php.bak") {
+                resp("200 OK", "", "<?php $db = 'x';")
+            } else {
+                resp("404 Not Found", "", "missing")
+            }
+        };
+        let f = files::backup_copies("https://a.test/config.php", &|_| true, &mut srv);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cwe, crate::scan::EXPOSED_FILE.0);
     }
 }

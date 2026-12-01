@@ -59,6 +59,13 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                     if theme::plain_button(ui, p, label, !stopping).on_hover_text("Stop this scan; what it has found so far is kept").clicked() {
                         app.tasks[i].request_stop();
                     }
+                    if task.pause.is_some() && !stopping {
+                        let paused = task.is_paused();
+                        let plabel = if paused { "Resume" } else { "Pause" };
+                        if theme::plain_button(ui, p, plabel, true).on_hover_text("Pause or resume this scan between requests").clicked() {
+                            app.tasks[i].toggle_pause();
+                        }
+                    }
                 });
             }
         });
@@ -118,9 +125,11 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) {
                 }
                 TaskKind::Scan { .. } => {
                     let stopping = t.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
-                    let status = match (t.running, stopping) {
-                        (true, true) => format!("Stopping · {} req", t.requests),
-                        (true, false) => format!("Running · {} req", t.requests),
+                    let paused = t.is_paused();
+                    let status = match (t.running, stopping, paused) {
+                        (true, true, _) => format!("Stopping · {} req", t.requests),
+                        (true, false, true) => format!("Paused · {} req", t.requests),
+                        (true, false, false) => format!("Running · {} req", t.requests),
                         _ => format!("Finished · {} req", t.requests),
                     };
                     ui.label(RichText::new(status).size(theme::FONT_CAPTION).color(sub_col));
@@ -384,17 +393,89 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                     Some(url) => { ui.hyperlink_to(RichText::new(crate::cwe_catalog::title(f.cwe)).size(theme::FONT_CAPTION), url); }
                     None => { ui.label(RichText::new(crate::scan::cwe_label(f.cwe)).size(theme::FONT_CAPTION).color(p.disabled)); }
                 }
+                let st = crate::issue_defs::standards(f.cwe, f.severity);
+                ui.label(
+                    RichText::new(format!("CVSS 3.1: {:.1} · {} · ASVS {} · {}", st.cvss_score, st.owasp_top10, st.asvs, st.root_cause))
+                        .size(theme::FONT_CAPTION)
+                        .color(p.disabled),
+                )
+                .on_hover_text(st.cvss_vector);
                 ui.add_space(8.0);
                 let fp = f.severity == Severity::FalsePositive;
-                if theme::plain_button(ui, p, if fp { "Undo false positive" } else { "Mark as false positive" }, true).clicked() {
-                    let restored = crate::issue_defs::typical_severity(f.cwe, &f.name);
-                    let next = if fp { restored } else { Severity::FalsePositive };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if theme::plain_button(ui, p, if fp { "Undo false positive" } else { "Mark as false positive" }, true).clicked() {
+                        let restored = f.severity_override.unwrap_or_else(|| crate::issue_defs::typical_severity(f.cwe, &f.name));
+                        let next = if fp { restored } else { Severity::FalsePositive };
+                        let slot = match home {
+                            IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
+                            IssueHome::Imported => app.findings.get_mut(fi),
+                        };
+                        if let Some(found) = slot {
+                            found.severity = next;
+                            found.status = if fp { crate::scan::FindingStatus::New } else { crate::scan::FindingStatus::FalsePositive };
+                        }
+                    }
+                    let mut st = f.status;
+                    egui::ComboBox::from_id_salt(("issue_status", task, fi))
+                        .selected_text(format!("Status: {}", st.label()))
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for opt in crate::scan::FindingStatus::ALL {
+                                ui.selectable_value(&mut st, opt, opt.label());
+                            }
+                        });
+                    if st != f.status {
+                        let restored = f.severity_override.unwrap_or_else(|| crate::issue_defs::typical_severity(f.cwe, &f.name));
+                        let slot = match home {
+                            IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
+                            IssueHome::Imported => app.findings.get_mut(fi),
+                        };
+                        if let Some(found) = slot {
+                            found.status = st;
+                            if st == crate::scan::FindingStatus::FalsePositive {
+                                found.severity = Severity::FalsePositive;
+                            } else if found.severity == Severity::FalsePositive {
+                                found.severity = restored;
+                            }
+                        }
+                    }
+                    let mut sev_ov = f.severity_override;
+                    let sev_label = match sev_ov {
+                        Some(s) => format!("Override: {}", s.label()),
+                        None => "Override: Default".into(),
+                    };
+                    egui::ComboBox::from_id_salt(("issue_sev_ov", task, fi))
+                        .selected_text(sev_label)
+                        .width(136.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut sev_ov, None, "Default");
+                            for s in [Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
+                                ui.selectable_value(&mut sev_ov, Some(s), s.label());
+                            }
+                        });
+                    if sev_ov != f.severity_override {
+                        let slot = match home {
+                            IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
+                            IssueHome::Imported => app.findings.get_mut(fi),
+                        };
+                        if let Some(found) = slot {
+                            found.severity_override = sev_ov;
+                            if found.status != crate::scan::FindingStatus::FalsePositive {
+                                found.severity = sev_ov.unwrap_or_else(|| crate::issue_defs::typical_severity(found.cwe, &found.name));
+                            }
+                        }
+                    }
+                });
+                let mut notes = f.notes.clone();
+                ui.add_space(4.0);
+                if ui.add(egui::TextEdit::singleline(&mut notes).desired_width(f32::INFINITY).hint_text("Analyst notes…")).changed() {
                     let slot = match home {
                         IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
                         IssueHome::Imported => app.findings.get_mut(fi),
                     };
                     if let Some(found) = slot {
-                        found.severity = next;
+                        found.notes = notes;
                     }
                 }
                 ui.add_space(4.0);
@@ -416,9 +497,72 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                     ui.label(bold("Remediation", theme::FONT_UI).color(p.strong));
                     ui.add(egui::Label::new(RichText::new(remediation).color(p.text)).wrap());
                 }
+                if !f.request.is_empty() || !f.response.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(bold("Evidence", theme::FONT_UI).color(p.strong));
+                    for (heading, text, spans) in [
+                        ("Request", f.request.as_str(), f.req_highlights.as_slice()),
+                        ("Response", f.response.as_str(), f.resp_highlights.as_slice()),
+                    ] {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        ui.label(RichText::new(heading).size(theme::FONT_CAPTION).color(p.disabled));
+                        let preview_end = text.floor_char_boundary(text.len().min(2048));
+                        let snippet = &text[..preview_end];
+                        let job = highlighted_evidence_job(snippet, spans, p);
+                        egui::Frame::new()
+                            .fill(p.deep)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .corner_radius(egui::CornerRadius::same(p.corner))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(job).wrap());
+                            });
+                        ui.add_space(4.0);
+                    }
+                }
             });
         });
     });
+}
+
+/// Build an egui `LayoutJob` for an evidence snippet, highlighting matched byte spans with the
+/// palette's `find_current` background token.
+fn highlighted_evidence_job(text: &str, spans: &[(usize, usize)], p: &Palette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let base = egui::TextFormat {
+        font_id: egui::FontId::monospace(theme::FONT_CAPTION),
+        color: p.text,
+        ..Default::default()
+    };
+    let hi = egui::TextFormat {
+        font_id: egui::FontId::monospace(theme::FONT_CAPTION),
+        color: p.strong,
+        background: p.find_current,
+        ..Default::default()
+    };
+    let mut valid: Vec<(usize, usize)> = spans
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s < e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e))
+        .collect();
+    valid.sort_unstable();
+    let mut cur = 0usize;
+    for (s, e) in valid {
+        if s < cur {
+            continue;
+        }
+        if s > cur {
+            job.append(&text[cur..s], 0.0, base.clone());
+        }
+        job.append(&text[s..e], 0.0, hi.clone());
+        cur = e;
+    }
+    if cur < text.len() {
+        job.append(&text[cur..], 0.0, base);
+    }
+    job
 }
 
 /// Floating windows: "New scan".
@@ -437,6 +581,22 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 ui.label(bold("Scan type", theme::FONT_UI).color(p.strong));
                 ui.radio_value(&mut app.new_scan_crawl, true, "Crawl and audit");
                 ui.radio_value(&mut app.new_scan_crawl, false, "Audit only (no crawl)");
+                if !app.scan_profiles.is_empty() {
+                    ui.add_space(6.0);
+                    app.active_scan_profile = app.active_scan_profile.min(app.scan_profiles.len() - 1);
+                    let cur_name = app.scan_profiles[app.active_scan_profile].name.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(bold("Profile:", theme::FONT_UI).color(p.strong));
+                        egui::ComboBox::from_id_salt("new_scan_profile")
+                            .selected_text(&cur_name)
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, prof) in app.scan_profiles.iter().enumerate() {
+                                    ui.selectable_value(&mut app.active_scan_profile, idx, &prof.name);
+                                }
+                            });
+                    });
+                }
                 ui.add_space(8.0);
                 ui.label(bold("URLs to scan", theme::FONT_UI).color(p.strong));
                 if ui.add(egui::TextEdit::multiline(&mut app.new_scan_urls).desired_rows(4).desired_width(f32::INFINITY).hint_text("https://example.com/ — one per line")).changed() {
@@ -583,6 +743,7 @@ mod tests {
         app.tasks.push(Task {
             id: crate::state::next_task_id(),
             stop: None,
+            pause: None,
             kind: TaskKind::Scan { crawl: false },
             url: "http://example.com/".into(),
             capturing: false,
@@ -629,6 +790,7 @@ mod tests {
         app.tasks.push(Task {
             id: crate::state::next_task_id(),
             stop: None,
+            pause: None,
             kind: TaskKind::Scan { crawl: false },
             url: "http://127.0.0.1:8731/".into(),
             capturing: false,

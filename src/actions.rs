@@ -240,6 +240,7 @@ pub fn audit_traffic_passively(app: &mut App) {
     app.tasks.push(Task {
         id,
         stop: None,
+        pause: None,
         kind: TaskKind::Scan { crawl: false },
         url: format!("Passive audit of {n} captured responses"),
         capturing: false,
@@ -278,9 +279,13 @@ fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::in
     let task = crate::state::next_task_id();
     // the Stop button and closing the project raise this; so does the crawl time limit
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let profile = app.scan_profiles.get(app.active_scan_profile).cloned();
+    let profile_note = profile.as_ref().map(|p| format!(" (profile: {})", p.name)).unwrap_or_default();
     app.tasks.push(Task {
         id: task,
         stop: Some(stop.clone()),
+        pause: Some(pause.clone()),
         kind: TaskKind::Scan { crawl },
         url: match &base {
             Some(b) => format!("{} {url}", b.method),
@@ -290,16 +295,30 @@ fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::in
         running: true,
         requests: 0,
         findings: Vec::new(),
-        log: vec![format!("Started {}", if crawl { "crawl and audit" } else if base.is_some() { "audit of the selected request" } else { "audit" })],
+        log: vec![format!("Started {}{profile_note}", if crawl { "crawl and audit" } else if base.is_some() { "audit of the selected request" } else { "audit" })],
     });
     app.task_sel = app.tasks.len() - 1;
     app.task_sub = 0;
     let (tx, rec) = (app.tx.clone(), app.recorder());
     let opts = app.send_options();
     let (relay, token) = (app.interactor_server.clone(), app.interactor_token.clone());
-    let (intensity, depth, max_pages) =
-        (app.settings.scan_intensity, app.settings.scan_depth, app.settings.scan_max_pages);
-    let pool = app.settings.pool(1, app.settings.scan_delay_ms);
+    let (intensity, depth, max_pages, delay_ms, disabled_checks) = match profile {
+        Some(p) => (
+            p.intensity,
+            p.depth,
+            p.max_pages,
+            p.delay_ms,
+            p.disabled_checks.into_iter().collect::<std::collections::HashSet<_>>(),
+        ),
+        None => (
+            app.settings.scan_intensity,
+            app.settings.scan_depth,
+            app.settings.scan_max_pages,
+            app.settings.scan_delay_ms,
+            std::collections::HashSet::new(),
+        ),
+    };
+    let pool = app.settings.pool(1, delay_ms);
     // A scope the user has set bounds the crawl and the probes; a default (empty) scope leaves
     // the same-origin rule to do the bounding, exactly as before.
     let scope = (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone());
@@ -316,6 +335,8 @@ fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::in
             oast_settle: scan::DEFAULT_OAST_SETTLE,
             intensity,
             pool,
+            disabled_checks,
+            pause: Some(pause),
         };
         // The drawn scan is held to the crawl time limit exactly as before: the sink raises the
         // shared stop flag once the wall clock is passed, and the engine checks it between
@@ -1121,9 +1142,7 @@ pub fn rerun_automation(app: &mut App, id: u64) {
 /// the audit engine uses: a repeat of one already there is merged rather than listed twice.
 pub fn take_in_findings(app: &mut App, incoming: Vec<crate::scan::Finding>) -> usize {
     let before = app.findings.len();
-    let mut all = std::mem::take(&mut app.findings);
-    all.extend(incoming);
-    app.findings = crate::scan::consolidate(all);
+    app.findings = crate::scan::merge_findings(&app.findings, incoming);
     app.findings.len().saturating_sub(before)
 }
 

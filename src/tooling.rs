@@ -2004,6 +2004,7 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
                 .to_string(),
             point: text_of("point").unwrap_or_default().to_string(),
             payload: text_of("payload").unwrap_or_default().to_string(),
+            ..Default::default()
         });
     }
     Ok(out)

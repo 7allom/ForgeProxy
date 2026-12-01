@@ -39,4 +39,8 @@ pub const REGISTRY: &[(&str, PassiveCheck)] = &[
     ("untrusted_inclusion", content::untrusted_inclusion),
     ("dom_xss_sink", dom::dom_xss_sink),
     ("postmessage_origin", dom::postmessage_origin),
+    ("permissions_policy", headers::permissions_policy),
+    ("cross_origin_isolation", headers::cross_origin_isolation),
+    ("cookie_prefixes_and_scope", cookies::cookie_prefixes_and_scope),
+    ("outdated_libraries", content::outdated_libraries),
 ];
