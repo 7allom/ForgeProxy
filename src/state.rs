@@ -274,6 +274,11 @@ pub struct UserSettings {
     pub proxy_host: String,
     pub proxy_port: String,
     pub intercept_rules: bool,
+    pub intercept_requests: bool,
+    pub intercept_responses: bool,
+    pub intercept_response_skip_media: bool,
+    pub intercept_ws_c2s: bool,
+    pub intercept_ws_s2c: bool,
     pub fix_length: bool,
     pub int_concurrency: usize,
     pub int_delay_ms: u64,
@@ -359,6 +364,11 @@ impl Default for UserSettings {
             proxy_host: crate::rules::PROXY_HOST.into(),
             proxy_port: crate::rules::PROXY_PORT.to_string(),
             intercept_rules: true,
+            intercept_requests: true,
+            intercept_responses: false,
+            intercept_response_skip_media: true,
+            intercept_ws_c2s: false,
+            intercept_ws_s2c: false,
             fix_length: true,
             int_concurrency: crate::rules::POOL_CONCURRENT_LIMIT,
             int_delay_ms: 0,
@@ -941,6 +951,11 @@ impl App {
                 body_limit,
                 pause_when_full: pause_when_full.clone(),
                 intercept: Arc::new(std::sync::atomic::AtomicBool::new(rules::INTERCEPT_AT_STARTUP)),
+                intercept_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                intercept_responses: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                intercept_response_skip_media: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                intercept_ws_c2s: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                intercept_ws_s2c: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 held: Arc::new(Mutex::new(Vec::new())),
                 rules: Arc::new(Mutex::new(rewrite::defaults())),
                 events: events.clone(),
@@ -1200,6 +1215,11 @@ impl App {
         self.rep_unpack = s.rep_unpack;
         self.sequencer_threads = s.sequencer_threads;
         self.proxy.use_rules.store(s.intercept_rules, std::sync::atomic::Ordering::SeqCst);
+        self.proxy.intercept_requests.store(s.intercept_requests, std::sync::atomic::Ordering::SeqCst);
+        self.proxy.intercept_responses.store(s.intercept_responses, std::sync::atomic::Ordering::SeqCst);
+        self.proxy.intercept_response_skip_media.store(s.intercept_response_skip_media, std::sync::atomic::Ordering::SeqCst);
+        self.proxy.intercept_ws_c2s.store(s.intercept_ws_c2s, std::sync::atomic::Ordering::SeqCst);
+        self.proxy.intercept_ws_s2c.store(s.intercept_ws_s2c, std::sync::atomic::Ordering::SeqCst);
         self.proxy.fix_length.store(s.fix_length, std::sync::atomic::Ordering::SeqCst);
         // an empty setting means nobody has chosen a folder yet, so the usual one stands
         if !s.ca_export_dir.trim().is_empty() {
@@ -1226,6 +1246,11 @@ impl App {
         self.settings.rep_unpack = self.rep_unpack;
         self.settings.sequencer_threads = self.sequencer_threads;
         self.settings.intercept_rules = self.proxy.use_rules.load(std::sync::atomic::Ordering::SeqCst);
+        self.settings.intercept_requests = self.proxy.intercept_requests.load(std::sync::atomic::Ordering::SeqCst);
+        self.settings.intercept_responses = self.proxy.intercept_responses.load(std::sync::atomic::Ordering::SeqCst);
+        self.settings.intercept_response_skip_media = self.proxy.intercept_response_skip_media.load(std::sync::atomic::Ordering::SeqCst);
+        self.settings.intercept_ws_c2s = self.proxy.intercept_ws_c2s.load(std::sync::atomic::Ordering::SeqCst);
+        self.settings.intercept_ws_s2c = self.proxy.intercept_ws_s2c.load(std::sync::atomic::Ordering::SeqCst);
         self.settings.fix_length = self.proxy.fix_length.load(std::sync::atomic::Ordering::SeqCst);
         self.settings.ca_export_dir = self.ca_export_dir.clone();
     }

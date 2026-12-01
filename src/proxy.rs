@@ -19,17 +19,42 @@ use std::time::Duration;
 
 pub enum Decision {
     Forward(String),
+    /// Forward the request and hold its response when it comes back, even when automatic
+    /// response interception is off.
+    ForwardAndInterceptResponse(String),
     Drop,
 }
 
-/// A request held by Intercept until the user forwards or drops it.
+/// What kind of message is waiting in the Intercept queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldKind {
+    Request,
+    Response,
+    WebSocket(crate::websocket::Direction),
+}
+
+impl HeldKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            HeldKind::Request => "Request",
+            HeldKind::Response => "Response",
+            HeldKind::WebSocket(crate::websocket::Direction::ClientToServer) => "WS → Server",
+            HeldKind::WebSocket(crate::websocket::Direction::ServerToClient) => "WS ← Client",
+        }
+    }
+}
+
+/// A message held by Intercept until the user forwards or drops it.
 pub struct Held {
-    /// Unique per held request, so the UI knows which one its editor holds.
+    /// Unique per held item, so the UI knows which one its editor holds.
     pub id: u64,
+    pub kind: HeldKind,
     pub raw: String,
-    /// Where the request is going: "https://host/path" when it came through decrypted TLS,
-    /// "http://host:8080/path" for plain HTTP (default ports left out).
+    /// Where the message is going or came from: "https://host/path" when it came through
+    /// decrypted TLS, "http://host:8080/path" for plain HTTP (default ports left out).
     pub url: String,
+    /// Extra context: for a Response, the originating request line; for WebSocket, opcode and direction.
+    pub note: String,
     pub reply: Sender<Decision>,
 }
 
@@ -53,6 +78,16 @@ pub struct Shared {
     pub body_limit: Arc<std::sync::atomic::AtomicUsize>,
     pub pause_when_full: Arc<AtomicBool>,
     pub intercept: Arc<AtomicBool>,
+    /// Hold outgoing HTTP requests while master `intercept` is on (default true).
+    pub intercept_requests: Arc<AtomicBool>,
+    /// Hold incoming HTTP responses while master `intercept` is on (default false).
+    pub intercept_responses: Arc<AtomicBool>,
+    /// Response rule: skip media/binary MIME types (images, fonts, audio, video, octet-stream).
+    pub intercept_response_skip_media: Arc<AtomicBool>,
+    /// Hold WebSocket client→server messages while master `intercept` is on (default false).
+    pub intercept_ws_c2s: Arc<AtomicBool>,
+    /// Hold WebSocket server→client messages while master `intercept` is on (default false).
+    pub intercept_ws_s2c: Arc<AtomicBool>,
     pub held: Arc<Mutex<Vec<Held>>>,
     pub rules: Arc<Mutex<Vec<Rule>>>,
     pub events: Events,
@@ -297,6 +332,11 @@ impl Shared {
             body_limit: Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_body_kib.saturating_mul(1024))),
             pause_when_full: Arc::new(AtomicBool::new(settings.pause_when_full)),
             intercept: Arc::new(AtomicBool::new(false)),
+            intercept_requests: Arc::new(AtomicBool::new(settings.intercept_requests)),
+            intercept_responses: Arc::new(AtomicBool::new(settings.intercept_responses)),
+            intercept_response_skip_media: Arc::new(AtomicBool::new(settings.intercept_response_skip_media)),
+            intercept_ws_c2s: Arc::new(AtomicBool::new(settings.intercept_ws_c2s)),
+            intercept_ws_s2c: Arc::new(AtomicBool::new(settings.intercept_ws_s2c)),
             held: Arc::new(Mutex::new(Vec::new())),
             rules: Arc::new(Mutex::new(rules)),
             events: Arc::new(Mutex::new(Default::default())),
@@ -1035,13 +1075,65 @@ fn split_target(target: &str) -> Option<(String, u16, String)> {
     Some((host, port, path))
 }
 
-/// Does Intercept hold this request? Intercept is on, the request rule allows it (unless
-/// rules are off) and, with "Only in scope", the URL is in scope. Anything else is forwarded
-/// straight away (and still recorded).
+/// Does Intercept hold this request? Intercept is on, request interception is on, the request
+/// rule allows it (unless rules are off) and, with "Only in scope", the URL is in scope.
+/// Anything else is forwarded straight away (and still recorded).
 fn should_hold(sh: &Shared, path: &str, url: &str) -> bool {
     sh.intercept.load(Ordering::SeqCst)
+        && sh.intercept_requests.load(Ordering::SeqCst)
         && (!sh.use_rules.load(Ordering::SeqCst) || rules::would_intercept(path, &sh.skip_extensions.lock().unwrap_or_else(|e| e.into_inner())))
         && (!sh.intercept_only_in_scope.load(Ordering::SeqCst) || sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(url))
+}
+
+/// Media and binary MIME types skipped by response interception when its rule is active.
+fn is_media_mime(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    m.starts_with("image/")
+        || m.starts_with("font/")
+        || m.starts_with("audio/")
+        || m.starts_with("video/")
+        || matches!(m.as_str(), "application/octet-stream" | "application/font-woff" | "application/font-woff2" | "application/wasm")
+}
+
+/// Does Intercept hold this HTTP response automatically?
+fn should_hold_response(sh: &Shared, mime: &str, url: &str) -> bool {
+    sh.intercept.load(Ordering::SeqCst)
+        && sh.intercept_responses.load(Ordering::SeqCst)
+        && (!sh.intercept_response_skip_media.load(Ordering::SeqCst) || !is_media_mime(mime))
+        && (!sh.intercept_only_in_scope.load(Ordering::SeqCst) || sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(url))
+}
+
+/// Does Intercept hold WebSocket messages moving in `dir` on `url`?
+fn should_hold_ws(sh: &Shared, dir: crate::websocket::Direction, url: &str) -> bool {
+    let dir_on = match dir {
+        crate::websocket::Direction::ClientToServer => sh.intercept_ws_c2s.load(Ordering::SeqCst),
+        crate::websocket::Direction::ServerToClient => sh.intercept_ws_s2c.load(Ordering::SeqCst),
+    };
+    sh.intercept.load(Ordering::SeqCst)
+        && dir_on
+        && (!sh.intercept_only_in_scope.load(Ordering::SeqCst) || sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(url))
+}
+
+/// Queue an item for Intercept and block until the user decides (or the proxy stops).
+fn hold_item(sh: &Shared, kind: HeldKind, raw: String, url: String, note: String) -> Option<Decision> {
+    let held_id = next_held_id();
+    let (tx, rx) = channel();
+    sh.held
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Held { id: held_id, kind, raw, url, note, reply: tx });
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(d) => return Some(d),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if sh.stop.load(Ordering::SeqCst) {
+                    sh.held.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.id != held_id);
+                    return None;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
 }
 
 
@@ -1132,11 +1224,15 @@ fn is_timeout(e: &std::io::Error) -> bool {
 fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufReader<S>, head: &str, path: &str, at: &Target) {
     let url = at.url(path);
     let started = crate::http::now_ms();
-    if sh.intercept.load(Ordering::SeqCst) {
-        log(&sh.events, format!("Upgrade to {url} was forwarded without being held: Intercept holds requests, not connections."));
+    let ws_intercept_any = sh.intercept.load(Ordering::SeqCst)
+        && (sh.intercept_ws_c2s.load(Ordering::SeqCst) || sh.intercept_ws_s2c.load(Ordering::SeqCst));
+    if sh.intercept.load(Ordering::SeqCst) && !ws_intercept_any {
+        log(&sh.events, format!("Upgrade to {url} was forwarded without being held: enable WebSocket interception to hold messages."));
     }
     // the handshake goes up as it came down, less the headers that are between browser and
     // proxy alone. Match and replace is not applied: an edited key fails the answer check.
+    // When WebSocket message interception is on, drop `sec-websocket-extensions` so dropping or
+    // editing a frame never desynchronises a permessage-deflate window.
     let mut wire = Vec::new();
     let clean_path = strip_controls(path);
     for (i, line) in head.lines().enumerate() {
@@ -1145,7 +1241,7 @@ fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufRe
             continue;
         }
         let k = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
-        if k.starts_with("proxy-") {
+        if k.starts_with("proxy-") || (ws_intercept_any && k == "sec-websocket-extensions") {
             continue;
         }
         if let Some(clean) = sanitize_header_line(line.trim()) {
@@ -1330,35 +1426,42 @@ where
 {
     io.get_mut().set_poll_timeout(WS_POLL);
     up.get_mut().set_poll_timeout(WS_POLL);
+    let url = at.url(path);
+
+    // each direction compresses against a window of its own, kept for the connection unless
+    // the handshake said to start afresh each message
+    let mut client_side = Decoding {
+        bytes: Vec::new(),
+        pending_wire: Vec::new(),
+        frag_wire: Vec::new(),
+        joiner: crate::websocket::Reassembler::new(negotiated.deflate, negotiated.client_no_context_takeover),
+        lost: false,
+    };
+    let mut server_side = Decoding {
+        bytes: Vec::new(),
+        pending_wire: Vec::new(),
+        frag_wire: Vec::new(),
+        joiner: crate::websocket::Reassembler::new(negotiated.deflate, negotiated.server_no_context_takeover),
+        lost: false,
+    };
 
     // Whatever the buffered readers took along with the handshake heads is already off the
     // sockets and is really the first frames. It has to be forwarded here: no later read will
     // return it, and dropping it is the bug an opaque tunnel has.
     let from_client = io.buffer().to_vec();
     io.consume(from_client.len());
-    if !from_client.is_empty() && up.get_mut().write_all(&from_client).is_err() {
+    if !from_client.is_empty()
+        && !relay_chunk(sh, &from_client, up.get_mut(), &mut client_side, crate::websocket::Direction::ClientToServer, entry_id, at, path, &url)
+    {
         return;
     }
     let from_server = up.buffer().to_vec();
     up.consume(from_server.len());
-    if !from_server.is_empty() && io.get_mut().write_all(&from_server).is_err() {
+    if !from_server.is_empty()
+        && !relay_chunk(sh, &from_server, io.get_mut(), &mut server_side, crate::websocket::Direction::ServerToClient, entry_id, at, path, &url)
+    {
         return;
     }
-
-    // each direction compresses against a window of its own, kept for the connection unless
-    // the handshake said to start afresh each message
-    let mut client_side = Decoding {
-        bytes: from_client,
-        joiner: crate::websocket::Reassembler::new(negotiated.deflate, negotiated.client_no_context_takeover),
-        lost: false,
-    };
-    let mut server_side = Decoding {
-        bytes: from_server,
-        joiner: crate::websocket::Reassembler::new(negotiated.deflate, negotiated.server_no_context_takeover),
-        lost: false,
-    };
-    drain(sh, &mut client_side, crate::websocket::Direction::ClientToServer, entry_id, at, path);
-    drain(sh, &mut server_side, crate::websocket::Direction::ServerToClient, entry_id, at, path);
     let mut buf = vec![0u8; 16 * 1024];
     let mut busy = false;
 
@@ -1368,6 +1471,17 @@ where
         }
         let moved_before = busy;
         busy = false;
+        // If WebSocket interception was just switched off while a partial frame waited, flush it.
+        if !should_hold_ws(sh, crate::websocket::Direction::ClientToServer, &url) && (!client_side.frag_wire.is_empty() || !client_side.pending_wire.is_empty()) {
+            if !flush_ws_pending(&mut client_side, up.get_mut()) {
+                return;
+            }
+        }
+        if !should_hold_ws(sh, crate::websocket::Direction::ServerToClient, &url) && (!server_side.frag_wire.is_empty() || !server_side.pending_wire.is_empty()) {
+            if !flush_ws_pending(&mut server_side, io.get_mut()) {
+                return;
+            }
+        }
         // Each side is emptied while it still has something ready, rather than a buffer per
         // turn: one thread watches both, so a side read only once per poll would hold a
         // stream to a few hundred KB a second. The cap is what stops a busy direction
@@ -1378,11 +1492,9 @@ where
                 // connection going down with this thread
                 Ok(0) => return,
                 Ok(n) => {
-                    if up.get_mut().write_all(&buf[..n]).is_err() {
+                    if !relay_chunk(sh, &buf[..n], up.get_mut(), &mut client_side, crate::websocket::Direction::ClientToServer, entry_id, at, path, &url) {
                         return;
                     }
-                    client_side.bytes.extend_from_slice(&buf[..n]);
-                    drain(sh, &mut client_side, crate::websocket::Direction::ClientToServer, entry_id, at, path);
                     busy = true;
                     // a read that did not fill the buffer has emptied the socket; asking
                     // again would only wait out the poll
@@ -1398,11 +1510,9 @@ where
             match up.get_mut().read(&mut buf) {
                 Ok(0) => return,
                 Ok(n) => {
-                    if io.get_mut().write_all(&buf[..n]).is_err() {
+                    if !relay_chunk(sh, &buf[..n], io.get_mut(), &mut server_side, crate::websocket::Direction::ServerToClient, entry_id, at, path, &url) {
                         return;
                     }
-                    server_side.bytes.extend_from_slice(&buf[..n]);
-                    drain(sh, &mut server_side, crate::websocket::Direction::ServerToClient, entry_id, at, path);
                     busy = true;
                     if n < buf.len() {
                         break;
@@ -1418,7 +1528,7 @@ where
         // still part-way through: putting another frame out now would splice it into that
         // payload and desync the connection for good. The channel holds it until the turn
         // after the frame finishes.
-        while !client_side.lost && client_side.bytes.is_empty() && !client_side.joiner.in_fragment() {
+        while !client_side.lost && client_side.bytes.is_empty() && client_side.pending_wire.is_empty() && !client_side.joiner.in_fragment() {
             let Ok(composed) = outbox.try_recv() else { break };
             if up.get_mut().write_all(&composed).is_err() {
                 return;
@@ -1436,11 +1546,137 @@ where
     }
 }
 
+/// Flush any bytes held back for WebSocket interception straight onto the peer socket.
+fn flush_ws_pending<W: Write>(d: &mut Decoding, peer: &mut W) -> bool {
+    for f in d.frag_wire.drain(..) {
+        if peer.write_all(&f).is_err() {
+            return false;
+        }
+    }
+    if !d.pending_wire.is_empty() {
+        let rest = std::mem::take(&mut d.pending_wire);
+        if peer.write_all(&rest).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Forward or intercept a newly read slice of WebSocket bytes in `direction`. Returns `false`
+/// when writing to `peer` fails and the connection should close.
+#[allow(clippy::too_many_arguments)]
+fn relay_chunk<W: Write>(
+    sh: &Shared,
+    chunk: &[u8],
+    peer: &mut W,
+    d: &mut Decoding,
+    direction: crate::websocket::Direction,
+    entry_id: usize,
+    at: &Target,
+    path: &str,
+    url: &str,
+) -> bool {
+    if d.lost || !should_hold_ws(sh, direction, url) {
+        if !flush_ws_pending(d, peer) {
+            return false;
+        }
+        if peer.write_all(chunk).is_err() {
+            return false;
+        }
+        d.bytes.extend_from_slice(chunk);
+        drain(sh, d, direction, entry_id, at, path);
+        return true;
+    }
+    d.pending_wire.extend_from_slice(chunk);
+    loop {
+        match crate::websocket::next_frame(&d.pending_wire) {
+            Ok(Some((frame, used))) => {
+                let raw_frame: Vec<u8> = d.pending_wire.drain(..used).collect();
+                if frame.opcode.is_control() {
+                    // Ping, Pong and Close frames always pass through immediately.
+                    if peer.write_all(&raw_frame).is_err() {
+                        return false;
+                    }
+                    if let Some(message) = d.joiner.push(frame) {
+                        record_message(sh, message, direction, entry_id, at, path);
+                    }
+                    continue;
+                }
+                d.frag_wire.push(raw_frame);
+                if let Some(message) = d.joiner.push(frame) {
+                    let frag_wire = std::mem::take(&mut d.frag_wire);
+                    let orig_text = crate::websocket::payload_for(message.opcode, &message.payload);
+                    let note = format!("{} ({})", message.opcode.label(), direction.label());
+                    match hold_item(sh, HeldKind::WebSocket(direction), orig_text.clone(), url.to_string(), note) {
+                        Some(Decision::Forward(edited)) | Some(Decision::ForwardAndInterceptResponse(edited)) => {
+                            if edited == orig_text {
+                                for f in frag_wire {
+                                    if peer.write_all(&f).is_err() {
+                                        return false;
+                                    }
+                                }
+                                record_message(sh, message, direction, entry_id, at, path);
+                            } else {
+                                let new_payload = if message.opcode == crate::websocket::Opcode::Binary {
+                                    let digits: Vec<char> = edited.chars().filter(|c| !c.is_whitespace()).collect();
+                                    if !digits.is_empty() && digits.len() % 2 == 0 && digits.iter().all(char::is_ascii_hexdigit) {
+                                        crate::codec::hex_decode(&edited)
+                                    } else {
+                                        edited.as_bytes().to_vec()
+                                    }
+                                } else {
+                                    edited.as_bytes().to_vec()
+                                };
+                                let mask = (direction == crate::websocket::Direction::ClientToServer).then(crate::websocket::masking_key);
+                                let wire = crate::websocket::encode(message.opcode, &new_payload, mask);
+                                if peer.write_all(&wire).is_err() {
+                                    return false;
+                                }
+                                let edited_msg = crate::websocket::Message {
+                                    opcode: message.opcode,
+                                    payload: new_payload,
+                                    frames: 1,
+                                    compressed: false,
+                                    truncated: false,
+                                };
+                                record_message(sh, edited_msg, direction, entry_id, at, path);
+                            }
+                        }
+                        _ => {
+                            log(&sh.events, format!("Dropped WebSocket {} message on {url}", direction.label().to_ascii_lowercase()));
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                if d.pending_wire.len() > MAX_PENDING {
+                    if !flush_ws_pending(d, peer) {
+                        return false;
+                    }
+                    d.lost = true;
+                }
+                return true;
+            }
+            Err(_) => {
+                if !flush_ws_pending(d, peer) {
+                    return false;
+                }
+                d.lost = true;
+                return true;
+            }
+        }
+    }
+}
+
 /// One direction of a connection, as it is being read.
 struct Decoding {
     /// Bytes seen but not yet made into a whole frame. Everything here has already been
     /// forwarded; this is only the copy being taken apart.
     bytes: Vec<u8>,
+    /// Bytes held back while WebSocket interception is active for this direction.
+    pending_wire: Vec<u8>,
+    /// Wire frames of an in-progress fragmented message being held for WebSocket interception.
+    frag_wire: Vec<Vec<u8>>,
     joiner: crate::websocket::Reassembler,
     /// Set once the thread of this direction has been lost. The relay carries on either way;
     /// what stops is reading a copy of it.
@@ -1645,24 +1881,19 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
         (method, path) = (f.method, f.path);
     }
 
+    let mut intercept_this_response = false;
     if should_hold(sh, &path, &at.url(&path)) {
-        let held_id = next_held_id();
-        let (tx, rx) = channel();
-        sh.held.lock().unwrap_or_else(|e| e.into_inner()).push(Held { id: held_id, raw: raw.clone(), url: at.url(&path), reply: tx });
-        let decision = loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(d) => break Some(d),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if sh.stop.load(Ordering::SeqCst) {
-                        sh.held.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.id != held_id);
-                        break None;
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+        let decision = hold_item(sh, HeldKind::Request, raw.clone(), at.url(&path), String::new());
+        let forwarded = match decision {
+            Some(Decision::Forward(edited)) => Some(edited),
+            Some(Decision::ForwardAndInterceptResponse(edited)) => {
+                intercept_this_response = true;
+                Some(edited)
             }
+            _ => None,
         };
-        match decision {
-            Some(Decision::Forward(edited)) => {
+        match forwarded {
+            Some(edited) => {
                 raw = edited;
                 // a hand-edited request line or Host header is what goes on the wire, so the
                 // history row, the site map and the entry's URL follow it rather than the
@@ -1744,16 +1975,19 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     // `resp_latin1`: the response head wasn't UTF-8 and is held as Latin-1 (sent back as the same bytes)
     #[allow(clippy::type_complexity)]
     let sent_at = std::time::Instant::now();
-    let (status, resp_head, resp_body, mime, remainder, resp_latin1): (String, String, Vec<u8>, String, Option<Box<dyn Read + Send>>, bool) =
+    let (mut status, resp_head, resp_body, mut mime, remainder, resp_latin1): (String, String, Vec<u8>, String, Option<Box<dyn Read + Send>>, bool) =
         match send_upstream(sh, at, &wire, method.eq_ignore_ascii_case("HEAD")) {
             Ok(Upstream::Complete(text)) => {
                 // de-chunk first: history, the rules and the client all get the plain body,
                 // framed by Content-Length
                 let mut res = crate::codec::normalize_response(crate::codec::HttpResponse::parse(&text));
-                // a compressed body that a response body rule is to rewrite has to be text for it
-                // to: the client then gets the rewritten body decoded, which it can always read
+                let head_s0 = res.head_text();
+                let (_, mime0) = describe(&head_s0);
+                // a compressed body that a response body rule or response interception is to
+                // display/rewrite has to be unpacked first so the user sees readable text
                 let body_rules = rules_now.iter().any(|r| r.enabled && !r.kind.is_request() && !r.kind.is_header() && !r.kind.is_first_line());
-                if body_rules {
+                let will_intercept_resp = intercept_this_response || should_hold_response(sh, &mime0, &at.url(&path));
+                if body_rules || will_intercept_resp {
                     if let Some(plain) = res.header("content-encoding").and_then(|ce| crate::http::unpack_body(ce, &res.body)) {
                         res.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length"));
                         res.headers.push(("Content-Length".into(), plain.len().to_string()));
@@ -1821,10 +2055,61 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
         }
         kept_resp.push("Connection: keep-alive".into());
     }
+    let mut first = first.to_string();
+    let mut resp_body = resp_body;
+    if !truncated && (intercept_this_response || should_hold_response(sh, &mime, &at.url(&path))) {
+        let resp_text = std::str::from_utf8(&resp_body).ok().map(String::from);
+        let resp_placeholder = format!("[binary response body: {} bytes, forwarded unchanged; edits here are ignored]", resp_body.len());
+        let body_shown = resp_text.as_deref().unwrap_or(&resp_placeholder);
+        let resp_raw = if kept_resp.is_empty() {
+            format!("{}\n\n{body_shown}", strip_controls(&first))
+        } else {
+            format!("{}\n{}\n\n{body_shown}", strip_controls(&first), kept_resp.join("\n"))
+        };
+        let note = format!("{method} {path}");
+        match hold_item(sh, HeldKind::Response, resp_raw, at.url(&path), note) {
+            Some(Decision::Forward(edited)) | Some(Decision::ForwardAndInterceptResponse(edited)) => {
+                let (ehead, ebody) = match (edited.find("\r\n\r\n"), edited.find("\n\n")) {
+                    (Some(a), Some(b)) if a <= b => (&edited[..a], &edited[a + 4..]),
+                    (Some(_), Some(b)) => (&edited[..b], &edited[b + 2..]),
+                    (Some(a), None) => (&edited[..a], &edited[a + 4..]),
+                    (None, Some(b)) => (&edited[..b], &edited[b + 2..]),
+                    (None, None) => (edited.as_str(), ""),
+                };
+                let mut elines = ehead.lines().map(|l| l.trim_end_matches('\r'));
+                if let Some(new_first) = elines.next() {
+                    if !new_first.trim().is_empty() {
+                        first = strip_controls(new_first);
+                    }
+                }
+                if resp_text.is_some() {
+                    resp_body = ebody.as_bytes().to_vec();
+                }
+                let fix_len = sh.fix_length.load(Ordering::SeqCst);
+                kept_resp = elines
+                    .filter(|l| !(fix_len && resp_text.is_some() && l.to_ascii_lowercase().starts_with("content-length:")))
+                    .filter_map(sanitize_header_line)
+                    .collect();
+                if fix_len && resp_text.is_some() {
+                    kept_resp.push(format!("Content-Length: {}", resp_body.len()));
+                }
+                let rebuilt = format!("{first}\n{}", kept_resp.join("\n"));
+                let (new_status, new_mime) = describe(&rebuilt);
+                status = new_status;
+                mime = new_mime;
+            }
+            _ => {
+                log(&sh.events, format!("Dropped response to {method} {}", at.url(&path)));
+                return false;
+            }
+        }
+    } else if truncated && intercept_this_response {
+        log_warning(&sh.events, format!("Response to {method} {} was streamed (too large to buffer for Intercept).", at.url(&path)));
+    }
     let final_head = if kept_resp.is_empty() {
-        format!("{}\r\n\r\n", strip_controls(first))
+        format!("{}\r\n\r\n", strip_controls(&first))
     } else {
-        format!("{}\r\n{}\r\n\r\n", strip_controls(first), kept_resp.join("\r\n"))
+        format!("{}\r\n{}\r\n\r\n", strip_controls(&first), kept_resp.join("\r\n"))
     };
     let client = io.get_mut();
     let written = client.write_all(&crate::codec::encode_header_text(&final_head, resp_latin1)).is_ok()
@@ -1899,6 +2184,11 @@ mod tests {
             body_limit: Arc::new(std::sync::atomic::AtomicUsize::new(crate::rules::DEFAULT_BODY_LIMIT_KIB * 1024)),
             pause_when_full: Arc::new(AtomicBool::new(false)),
             intercept: Arc::new(AtomicBool::new(false)),
+            intercept_requests: Arc::new(AtomicBool::new(true)),
+            intercept_responses: Arc::new(AtomicBool::new(false)),
+            intercept_response_skip_media: Arc::new(AtomicBool::new(true)),
+            intercept_ws_c2s: Arc::new(AtomicBool::new(false)),
+            intercept_ws_s2c: Arc::new(AtomicBool::new(false)),
             held: Arc::new(Mutex::new(Vec::new())),
             rules: Arc::new(Mutex::new(Vec::new())),
             events: Arc::new(Mutex::new(Default::default())),
@@ -4229,6 +4519,240 @@ mod tests {
             got.extend_from_slice(&buf[..n]);
         }
         assert!(started.elapsed() < Duration::from_secs(4), "streamed, not held until the server closed");
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn response_interception_holds_edits_and_recalculates_length() {
+        let up = upstream();
+        let sh = shared();
+        sh.intercept.store(true, Ordering::SeqCst);
+        sh.intercept_requests.store(false, Ordering::SeqCst);
+        sh.intercept_responses.store(true, Ordering::SeqCst);
+        let pp = running_proxy(&sh);
+        let t = std::thread::spawn(move || through_proxy(pp, &format!("http://127.0.0.1:{up}/profile")));
+        let mut waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 200 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        let h = sh.held.lock().unwrap().remove(0);
+        assert_eq!(h.kind, HeldKind::Response);
+        assert!(h.note.contains("GET /profile"), "response note names request: {}", h.note);
+        assert!(h.raw.contains("got GET /profile"), "{}", h.raw);
+        let edited = h.raw.replace("got GET /profile HTTP/1.1", "edited-response-body-12345");
+        h.reply.send(Decision::Forward(edited)).unwrap();
+        let resp = t.join().unwrap();
+        assert!(resp.contains("edited-response-body-12345"), "{resp}");
+        assert!(resp.contains("Content-Length: 26"), "length updated from edit: {resp}");
+        // History records the edited response too
+        let entries = sh.history.entries();
+        assert!(entries.last().unwrap().response.text().contains("edited-response-body-12345"));
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn response_interception_skips_media_unless_rule_is_off() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(2).flatten() {
+                let mut s = s;
+                let _ = read_head(&mut BufReader::new(s.try_clone().unwrap()));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4\r\n\r\nPNG!");
+            }
+        });
+        let sh = shared();
+        sh.intercept.store(true, Ordering::SeqCst);
+        sh.intercept_requests.store(false, Ordering::SeqCst);
+        sh.intercept_responses.store(true, Ordering::SeqCst);
+        sh.intercept_response_skip_media.store(true, Ordering::SeqCst);
+        let pp = running_proxy(&sh);
+        // With skip_media on, image/png passes straight through without holding
+        let resp = through_proxy(pp, &format!("http://127.0.0.1:{up}/img.png"));
+        assert!(resp.contains("PNG!"), "{resp}");
+        assert!(sh.held.lock().unwrap().is_empty());
+
+        // With skip_media off, image/png IS held
+        sh.intercept_response_skip_media.store(false, Ordering::SeqCst);
+        let t = std::thread::spawn(move || through_proxy(pp, &format!("http://127.0.0.1:{up}/img.png")));
+        let mut waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 200 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        let h = sh.held.lock().unwrap().remove(0);
+        assert_eq!(h.kind, HeldKind::Response);
+        h.reply.send(Decision::Forward(h.raw.clone())).unwrap();
+        assert!(t.join().unwrap().contains("PNG!"));
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn forward_and_intercept_response_holds_even_when_auto_response_is_off() {
+        let up = upstream();
+        let sh = shared();
+        sh.intercept.store(true, Ordering::SeqCst);
+        sh.intercept_requests.store(true, Ordering::SeqCst);
+        sh.intercept_responses.store(false, Ordering::SeqCst);
+        let pp = running_proxy(&sh);
+        let t = std::thread::spawn(move || through_proxy(pp, &format!("http://127.0.0.1:{up}/once")));
+        let mut waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 200 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        let req = sh.held.lock().unwrap().remove(0);
+        assert_eq!(req.kind, HeldKind::Request);
+        req.reply.send(Decision::ForwardAndInterceptResponse(req.raw.clone())).unwrap();
+
+        waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 200 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        let resp_held = sh.held.lock().unwrap().remove(0);
+        assert_eq!(resp_held.kind, HeldKind::Response);
+        let edited = resp_held.raw.replace("got GET /once", "intercepted-once");
+        resp_held.reply.send(Decision::Forward(edited)).unwrap();
+        assert!(t.join().unwrap().contains("intercepted-once"));
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn dropping_an_intercepted_response_withholds_it_from_client() {
+        let up = upstream();
+        let sh = shared();
+        sh.intercept.store(true, Ordering::SeqCst);
+        sh.intercept_requests.store(false, Ordering::SeqCst);
+        sh.intercept_responses.store(true, Ordering::SeqCst);
+        let pp = running_proxy(&sh);
+        let t = std::thread::spawn(move || through_proxy(pp, &format!("http://127.0.0.1:{up}/secret")));
+        let mut waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 200 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        let h = sh.held.lock().unwrap().remove(0);
+        assert_eq!(h.kind, HeldKind::Response);
+        h.reply.send(Decision::Drop).unwrap();
+        let got = t.join().unwrap();
+        assert!(!got.contains("got GET /secret"), "dropped response body must not reach client: {got:?}");
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn websocket_interception_holds_edits_and_drops_messages() {
+        // Minimal WebSocket echo server: upgrades and echoes back each text message prefixed with "echo:".
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = l.local_addr().unwrap().port();
+        let server_saw: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let saw_c = server_saw.clone();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut br = BufReader::new(s.try_clone().unwrap());
+            let Some(head) = read_head(&mut br) else { return };
+            let key = header(&head, "sec-websocket-key").unwrap_or("").to_string();
+            let accept = crate::websocket::accept_key(&key);
+            let _ = s.write_all(
+                format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n")
+                    .as_bytes(),
+            );
+            let mut pending = br.buffer().to_vec();
+            let mut buf = [0u8; 4096];
+            loop {
+                while let Ok(Some((f, used))) = crate::websocket::next_frame(&pending) {
+                    pending.drain(..used);
+                    if f.opcode == crate::websocket::Opcode::Text {
+                        let txt = String::from_utf8_lossy(&f.payload).into_owned();
+                        saw_c.lock().unwrap().push(txt.clone());
+                        let reply = crate::websocket::encode(
+                            crate::websocket::Opcode::Text,
+                            format!("echo:{txt}").as_bytes(),
+                            None,
+                        );
+                        if s.write_all(&reply).is_err() {
+                            return;
+                        }
+                    } else if f.opcode == crate::websocket::Opcode::Close {
+                        return;
+                    }
+                }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => pending.extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+
+        let sh = shared();
+        sh.intercept.store(true, Ordering::SeqCst);
+        sh.intercept_ws_c2s.store(true, Ordering::SeqCst);
+        sh.intercept_ws_s2c.store(true, Ordering::SeqCst);
+        let pp = running_proxy(&sh);
+
+        let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{up}/ws HTTP/1.1\r\nHost: 127.0.0.1:{up}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).unwrap();
+        let mut cr = BufReader::new(c.try_clone().unwrap());
+        let ans = read_head(&mut cr).unwrap();
+        assert!(ans.starts_with("HTTP/1.1 101"), "{ans}");
+
+        // 1. Send a client message -> hold C2S, edit "hello" -> "edited", hold S2C echo, edit -> "final"
+        let frame1 = crate::websocket::encode(crate::websocket::Opcode::Text, b"hello", Some([1, 2, 3, 4]));
+        c.write_all(&frame1).unwrap();
+        let mut waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 300 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        let h_c2s = sh.held.lock().unwrap().remove(0);
+        assert_eq!(h_c2s.kind, HeldKind::WebSocket(crate::websocket::Direction::ClientToServer));
+        assert_eq!(h_c2s.raw, "hello");
+        h_c2s.reply.send(Decision::Forward("edited".into())).unwrap();
+
+        // Wait for server echo to be held S2C
+        waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 300 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        let h_s2c = sh.held.lock().unwrap().remove(0);
+        assert_eq!(h_s2c.kind, HeldKind::WebSocket(crate::websocket::Direction::ServerToClient));
+        assert_eq!(h_s2c.raw, "echo:edited");
+        h_s2c.reply.send(Decision::Forward("final-to-client".into())).unwrap();
+
+        // Client reads the edited server frame
+        let mut cbuf = cr.buffer().to_vec();
+        let mut tmp = [0u8; 4096];
+        let got_frame = loop {
+            if let Ok(Some((f, _))) = crate::websocket::next_frame(&cbuf) {
+                break f;
+            }
+            let n = c.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            cbuf.extend_from_slice(&tmp[..n]);
+        };
+        assert_eq!(String::from_utf8_lossy(&got_frame.payload), "final-to-client");
+
+        // 2. Send a second client message and DROP it -> server never sees it
+        let frame2 = crate::websocket::encode(crate::websocket::Opcode::Text, b"drop-me", Some([5, 6, 7, 8]));
+        c.write_all(&frame2).unwrap();
+        waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 300 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        let h_drop = sh.held.lock().unwrap().remove(0);
+        assert_eq!(h_drop.raw, "drop-me");
+        h_drop.reply.send(Decision::Drop).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(*server_saw.lock().unwrap(), vec!["edited".to_string()], "dropped message never reached server");
+
         sh.stop.store(true, Ordering::SeqCst);
     }
 }

@@ -1,7 +1,7 @@
 //! Proxy screens (picture-12..15, 27, 58): Intercept, HTTP history, Match and replace, Proxy settings.
 
 use crate::editor;
-use crate::proxy::{self, Decision};
+use crate::proxy::{self, Decision, HeldKind};
 use crate::rewrite::{self, RuleAction, RuleType};
 use crate::rules;
 use crate::state::{App, Tab};
@@ -91,10 +91,17 @@ pub fn start_listener(app: &mut App) -> bool {
     }
 }
 
+/// Summary of the front item in the Intercept queue.
+struct HeldSummary {
+    kind: HeldKind,
+    url: String,
+    note: String,
+}
+
 /// Load the front of the Intercept queue into the editor when it isn't there yet (a new
-/// request reached the front); clear the editor when the queue is empty. Returns the
-/// front request's URL, or None when nothing is held.
-fn sync_held(app: &mut App) -> Option<String> {
+/// item reached the front); clear the editor when the queue is empty. Returns the front
+/// item's summary, or None when nothing is held.
+fn sync_held(app: &mut App) -> Option<HeldSummary> {
     let held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
     match held.first() {
         Some(h) => {
@@ -102,7 +109,7 @@ fn sync_held(app: &mut App) -> Option<String> {
                 app.held_edit = h.raw.clone();
                 app.held_loaded = Some(h.id);
             }
-            Some(h.url.clone())
+            Some(HeldSummary { kind: h.kind, url: h.url.clone(), note: h.note.clone() })
         }
         None => {
             if app.held_loaded.take().is_some() {
@@ -113,8 +120,22 @@ fn sync_held(app: &mut App) -> Option<String> {
     }
 }
 
+fn held_kind_color(p: &Palette, kind: HeldKind) -> egui::Color32 {
+    match kind {
+        HeldKind::Request => p.accent,
+        HeldKind::Response => p.badge_info,
+        HeldKind::WebSocket(crate::websocket::Direction::ClientToServer) => p.post,
+        HeldKind::WebSocket(crate::websocket::Direction::ServerToClient) => p.get,
+    }
+}
+
 fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let held_count = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let (held_count, front_kind, queue_preview): (usize, Option<HeldKind>, Vec<(HeldKind, String)>) = {
+        let held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+        let front = held.first().map(|h| h.kind);
+        let preview = held.iter().take(6).map(|h| (h.kind, h.url.clone())).collect();
+        (held.len(), front, preview)
+    };
     sync_held(app);
     ui.add_space(6.0);
     ui.horizontal(|ui| {
@@ -131,10 +152,21 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
             toggle_intercept(app);
         }
         if theme::plain_button(ui, p, "Forward", held_count > 0).clicked() { forward(app); }
+        if front_kind == Some(HeldKind::Request)
+            && theme::plain_button(ui, p, "Forward & intercept response", true)
+                .on_hover_text("Forward this request and hold its response when it arrives")
+                .clicked()
+        {
+            forward_and_intercept_response(app);
+        }
         if theme::plain_button(ui, p, "Drop", held_count > 0).clicked() { drop_held(app); }
+        if held_count > 1 {
+            if theme::plain_button(ui, p, "Forward all", true).clicked() { forward_all(app); }
+            if theme::plain_button(ui, p, "Drop all", true).clicked() { drop_all(app); }
+        }
         ui.add_space(6.0);
         ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
-            .on_hover_text("Hold only requests inside Target > Scope; others forward immediately");
+            .on_hover_text("Hold only items inside Target > Scope; others forward immediately");
         let has_include = app.target_scope.include.iter().any(|r| {
             r.enabled && (!r.prefix.trim().is_empty() || (app.target_scope.advanced && r.has_parts()))
         });
@@ -142,11 +174,8 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::status_badge(ui, p, "Scope empty", p.warning)
                 .on_hover_text("No include rules in Target > Scope; all traffic counts as in scope");
         }
-        if held_count > 1 {
-            ui.label(RichText::new(format!("{held_count} waiting")).size(theme::FONT_CAPTION).color(p.disabled));
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if held_count > 0 {
+            if held_count > 0 && !matches!(front_kind, Some(HeldKind::WebSocket(_))) {
                 crate::ui_inspector::toggle_button(ui, &mut app.inspector);
             }
             if theme::plain_button(ui, p, "Open browser", true).clicked() { open_browser(app); }
@@ -161,27 +190,85 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
     });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("Hold:").size(theme::FONT_CAPTION).color(p.disabled));
+        let mut toggle_flag = |label: &str, flag: &std::sync::atomic::AtomicBool, tip: &str| {
+            let cur = flag.load(Ordering::SeqCst);
+            if theme::pill(ui, p, label, cur).on_hover_text(tip).clicked() {
+                flag.store(!cur, Ordering::SeqCst);
+            }
+        };
+        toggle_flag("Requests", &app.proxy.intercept_requests, "Hold outgoing HTTP requests while Intercept is on");
+        toggle_flag("Responses", &app.proxy.intercept_responses, "Hold incoming HTTP responses while Intercept is on");
+        toggle_flag("WS → Server", &app.proxy.intercept_ws_c2s, "Hold client-to-server WebSocket messages while Intercept is on");
+        toggle_flag("WS ← Client", &app.proxy.intercept_ws_s2c, "Hold server-to-client WebSocket messages while Intercept is on");
+        if held_count > 1 {
+            theme::chrome_divider(ui, p);
+            let summary = queue_preview
+                .iter()
+                .enumerate()
+                .map(|(i, (k, u))| format!("{}. [{}] {u}", i + 1, k.label()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            ui.label(RichText::new(format!("{held_count} waiting")).size(theme::FONT_CAPTION).color(p.accent))
+                .on_hover_text(summary);
+        }
+    });
     ui.add_space(6.0);
-    // the toolbar may just have forwarded, dropped or released requests (Intercept off), so
+    // the toolbar may just have forwarded, dropped or released items (Intercept off), so
     // look at the queue again rather than trusting `held_count`
-    if let Some(url) = sync_held(app) {
-        ui.add(egui::Label::new(RichText::new(format!("Request to {url}")).size(theme::FONT_UI).color(p.text)).truncate())
-            .on_hover_text(&url);
+    if let Some(front) = sync_held(app) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            theme::status_badge(ui, p, front.kind.label(), held_kind_color(p, front.kind));
+            let headline = if front.note.is_empty() {
+                front.url.clone()
+            } else {
+                format!("{}  ({})", front.url, front.note)
+            };
+            ui.add(egui::Label::new(RichText::new(&headline).size(theme::FONT_UI).color(p.text)).truncate())
+                .on_hover_text(&headline);
+        });
         ui.add_space(4.0);
         let held = app.held_loaded.map_or(String::new(), |id| id.to_string());
-        crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "intercept", &held, &app.held_edit, None);
-        let out = editor::message_editor(ui, p, "held", &mut app.held_edit, true, false, (ui.available_height() - 4.0).max(80.0));
-        let cur_req = app.held_edit.clone();
-        if let Some(c) = crate::ui_tools::attach_editable_context_menu(&out, &cur_req, app, crate::state::Tab::Proxy, &url, None, "Intercepted request") {
-            c.apply_to(&mut app.held_edit);
+        match front.kind {
+            HeldKind::WebSocket(_) => {
+                let h = (ui.available_height() - 4.0).max(80.0);
+                theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt(("held_ws", &held)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut app.held_edit)
+                                .id_salt("held_ws_edit")
+                                .font(FontId::monospace(theme::FONT_CODE))
+                                .desired_width(f32::INFINITY)
+                                .frame(false),
+                        );
+                    });
+                });
+            }
+            HeldKind::Request | HeldKind::Response => {
+                if front.kind == HeldKind::Request {
+                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "intercept", &held, &app.held_edit, None);
+                } else {
+                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "intercept", &held, "", Some(&app.held_edit));
+                }
+                let out = editor::message_editor(ui, p, "held", &mut app.held_edit, true, false, (ui.available_height() - 4.0).max(80.0));
+                let cur = app.held_edit.clone();
+                let label = if front.kind == HeldKind::Request { "Intercepted request" } else { "Intercepted response" };
+                if let Some(c) = crate::ui_tools::attach_editable_context_menu(&out, &cur, app, crate::state::Tab::Proxy, &front.url, None, label) {
+                    c.apply_to(&mut app.held_edit);
+                }
+            }
         }
         return;
     }
     let on = app.proxy.intercept.load(Ordering::SeqCst);
     let (title, text) = if on {
-        ("Intercept is on", "Requests from the proxy browser stop here so you can edit, forward, or drop them.")
+        ("Intercept is on", "Requests, responses, and WebSocket messages matching the active rules stop here so you can edit, forward, or drop them.")
     } else {
-        ("Intercept is off", "Turn Intercept on to hold requests between the browser and target servers before forwarding.")
+        ("Intercept is off", "Turn Intercept on to hold requests, responses, or WebSocket messages between the browser and target servers before forwarding.")
     };
     let (_, open) = theme::empty_state(ui, p, EmptyIcon::Intercept, title, text, Some("Open browser"));
     if open { open_browser(app); }
@@ -191,18 +278,11 @@ pub fn toggle_intercept(app: &mut App) {
     let on = !app.proxy.intercept.load(Ordering::SeqCst);
     app.proxy.intercept.store(on, Ordering::SeqCst);
     if !on {
-        // release everything that was waiting: the request open in the editor as edited, the
-        // rest unchanged
-        for h in app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            let text = if app.held_loaded == Some(h.id) { app.held_edit.clone() } else { h.raw };
-            let _ = h.reply.send(Decision::Forward(text));
-        }
-        app.held_loaded = None;
-        app.held_edit.clear();
+        forward_all(app);
     }
 }
 
-/// Forward the front request: as edited when the editor holds it, otherwise unchanged (say,
+/// Forward the front item: as edited when the editor holds it, otherwise unchanged (say,
 /// Ctrl+F from another tab before it was ever shown).
 pub fn forward(app: &mut App) {
     let mut held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -210,6 +290,37 @@ pub fn forward(app: &mut App) {
         let h = held.remove(0);
         let text = if app.held_loaded == Some(h.id) { app.held_edit.clone() } else { h.raw };
         let _ = h.reply.send(Decision::Forward(text));
+    }
+    app.held_loaded = None;
+    app.held_edit.clear();
+}
+
+/// Forward the front request and hold its response when the server answers.
+pub fn forward_and_intercept_response(app: &mut App) {
+    let mut held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.is_empty() {
+        let h = held.remove(0);
+        let text = if app.held_loaded == Some(h.id) { app.held_edit.clone() } else { h.raw };
+        let _ = h.reply.send(Decision::ForwardAndInterceptResponse(text));
+    }
+    app.held_loaded = None;
+    app.held_edit.clear();
+}
+
+/// Forward every waiting item (the open editor's item as edited, the rest unchanged).
+pub fn forward_all(app: &mut App) {
+    for h in app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        let text = if app.held_loaded == Some(h.id) { app.held_edit.clone() } else { h.raw };
+        let _ = h.reply.send(Decision::Forward(text));
+    }
+    app.held_loaded = None;
+    app.held_edit.clear();
+}
+
+/// Drop every waiting item.
+pub fn drop_all(app: &mut App) {
+    for h in app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        let _ = h.reply.send(Decision::Drop);
     }
     app.held_loaded = None;
     app.held_edit.clear();
@@ -1036,7 +1147,14 @@ mod tests {
     fn hold(app: &App, path: &str) -> Receiver<Decision> {
         let (tx, rx) = channel();
         let raw = format!("GET {path} HTTP/1.1\nHost: shop.test\n\n");
-        app.proxy.held.lock().unwrap().push(Held { id: crate::proxy::next_held_id(), raw, url: format!("http://shop.test{path}"), reply: tx });
+        app.proxy.held.lock().unwrap().push(Held {
+            id: crate::proxy::next_held_id(),
+            kind: HeldKind::Request,
+            raw,
+            url: format!("http://shop.test{path}"),
+            note: String::new(),
+            reply: tx,
+        });
         rx
     }
 
