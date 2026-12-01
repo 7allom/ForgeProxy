@@ -75,9 +75,11 @@ const PAGES: &[PageInfo] = &[
     ]},
     PageInfo { page: SettingsPage::NetworkConnections, group: Some("Network"), name: "Connections", cards: &[
         card("Upstream proxy", "Send outgoing traffic through another proxy: the Proxy's connections to targets (including HTTPS and pass-through tunnels) and requests from Repeater, Intruder, Scanner and Sequencer.", Home::Override),
+        card("Platform authentication", "Per-host HTTP authentication (Basic, Bearer, Digest, or NTLM) applied automatically by the Proxy and tools.", Home::Override),
     ]},
     PageInfo { page: SettingsPage::NetworkTls, group: Some("Network"), name: "TLS / Protocols", cards: &[
         card("Upstream TLS", "How ForgeProxy treats the certificates of the servers it connects to.", Home::Override),
+        card("Client TLS certificates", "Per-host PEM client certificates and private keys presented during mutual TLS (mTLS) handshakes.", Home::Override),
     ]},
     PageInfo { page: SettingsPage::Display, group: Some("User interface"), name: "Display", cards: &[
         card("Display scaling", "Zoom the whole interface.", Home::User),
@@ -228,6 +230,8 @@ fn card_overridden(app: &App, title: &str) -> bool {
         "Connection timeouts" => o.proxy_read_timeout_secs.is_some(),
         "Connections" => o.http_timeout_secs.is_some(),
         "Upstream proxy" => o.upstream_proxy.is_some(),
+        "Platform authentication" => o.platform_auth.is_some(),
+        "Client TLS certificates" => o.client_certs.is_some(),
         "Upstream TLS" => o.verify_upstream_tls.is_some(),
         _ => false,
     }
@@ -241,6 +245,8 @@ fn set_override(app: &mut App, title: &str, project: bool) {
         "Connection timeouts" => app.overrides.proxy_read_timeout_secs = project.then_some(app.settings.proxy_read_timeout_secs),
         "Connections" => app.overrides.http_timeout_secs = project.then_some(app.settings.http_timeout_secs),
         "Upstream proxy" => app.overrides.upstream_proxy = project.then(|| app.settings.upstream_proxy.clone()),
+        "Platform authentication" => app.overrides.platform_auth = project.then(|| app.settings.platform_auth.clone()),
+        "Client TLS certificates" => app.overrides.client_certs = project.then(|| app.settings.client_certs.clone()),
         "Upstream TLS" => app.overrides.verify_upstream_tls = project.then_some(app.settings.protocol.verify_upstream_tls),
         _ => {}
     }
@@ -555,6 +561,8 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             });
         }
         (SettingsPage::NetworkConnections, "Upstream proxy") => upstream_proxy(app, ui, p),
+        (SettingsPage::NetworkConnections, "Platform authentication") => platform_auth(app, ui, p),
+        (SettingsPage::NetworkTls, "Client TLS certificates") => client_certs(app, ui, p),
         (SettingsPage::NetworkTls, "Upstream TLS") => {
             let verify = match &mut app.overrides.verify_upstream_tls {
                 Some(v) => v,
@@ -854,6 +862,186 @@ fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.end_row();
             }
         });
+    }
+    ui.data_mut(|d| d.insert_temp(sel_id, sel));
+}
+
+/// Settings > Network > Connections > Platform authentication: per-host Basic/Bearer/Digest/NTLM.
+fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
+    use crate::auth::{AuthScheme, PlatformAuthRule};
+    let rules = match &mut app.overrides.platform_auth {
+        Some(v) => v,
+        None => &mut app.settings.platform_auth,
+    };
+    let sel_id = egui::Id::new("platform_auth_sel");
+    let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id));
+    sel = sel.filter(|&i| i < rules.len());
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            if theme::side_button(ui, p, "Add", true).clicked() {
+                rules.push(PlatformAuthRule::default());
+                sel = Some(rules.len() - 1);
+            }
+            if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
+                if let Some(i) = sel {
+                    rules.remove(i);
+                    sel = None;
+                }
+            }
+            if theme::side_button(ui, p, "Up", sel.is_some_and(|i| i > 0)).clicked() {
+                if let Some(i) = sel {
+                    rules.swap(i, i - 1);
+                    sel = Some(i - 1);
+                }
+            }
+            if theme::side_button(ui, p, "Down", sel.is_some_and(|i| i + 1 < rules.len())).clicked() {
+                if let Some(i) = sel {
+                    rules.swap(i, i + 1);
+                    sel = Some(i + 1);
+                }
+            }
+        });
+        const COLS: [(f32, f32); 4] = [(56.0, 0.0), (160.0, 0.5), (90.0, 0.0), (140.0, 0.5)];
+        theme::fitted_table(ui, p, "platform_auth_table", 140.0, &COLS, |ui, w| {
+            theme::table_header(ui, p, &[("On", w[0]), ("Host", w[1]), ("Scheme", w[2]), ("Identity", w[3])]);
+            egui::ScrollArea::vertical().id_salt("platform_auth_rows").auto_shrink([false, true]).show(ui, |ui| {
+                for (i, r) in rules.iter().enumerate() {
+                    let ident = match r.scheme {
+                        AuthScheme::Bearer => if r.token.trim().is_empty() { "(unset)".into() } else { "Bearer token".into() },
+                        AuthScheme::Ntlm if !r.domain.trim().is_empty() => format!("{}\\{}", r.domain.trim(), r.username),
+                        _ => r.username.clone(),
+                    };
+                    let cells = [
+                        (if r.enabled { "Yes" } else { "" }.to_string(), w[0], None),
+                        (r.host.clone(), w[1], None),
+                        (r.scheme.label().to_string(), w[2], None),
+                        (ident, w[3], None),
+                    ];
+                    if theme::table_row(ui, p, &cells, sel == Some(i), i % 2 == 1).clicked() {
+                        sel = Some(i);
+                    }
+                }
+            });
+        });
+    });
+    if let Some(i) = sel.filter(|&i| i < rules.len()) {
+        let r = &mut rules[i];
+        ui.add_space(6.0);
+        egui::Grid::new("platform_auth_edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            theme::grid_label(ui, p, "Enabled:");
+            ui.checkbox(&mut r.enabled, "");
+            ui.end_row();
+            theme::grid_label(ui, p, "Destination host:");
+            ui.add(egui::TextEdit::singleline(&mut r.host).desired_width(220.0).hint_text("api.internal, *.corp.local, or *"));
+            ui.end_row();
+            theme::grid_label(ui, p, "Scheme:");
+            egui::ComboBox::from_id_salt("platform_auth_scheme")
+                .selected_text(r.scheme.label())
+                .show_ui(ui, |ui| {
+                    for s in AuthScheme::ALL {
+                        ui.selectable_value(&mut r.scheme, s, s.label());
+                    }
+                });
+            ui.end_row();
+            if r.scheme == AuthScheme::Bearer {
+                theme::grid_label(ui, p, "Token:");
+                ui.add(egui::TextEdit::singleline(&mut r.token).password(true).desired_width(240.0).hint_text("eyJ..."));
+                ui.end_row();
+            } else {
+                if r.scheme == AuthScheme::Ntlm {
+                    theme::grid_label(ui, p, "Domain:");
+                    ui.add(egui::TextEdit::singleline(&mut r.domain).desired_width(180.0).hint_text("optional (e.g. CORP)"));
+                    ui.end_row();
+                }
+                theme::grid_label(ui, p, "Username:");
+                ui.add(egui::TextEdit::singleline(&mut r.username).desired_width(180.0));
+                ui.end_row();
+                theme::grid_label(ui, p, "Password:");
+                ui.add(egui::TextEdit::singleline(&mut r.password).password(true).desired_width(180.0));
+                ui.end_row();
+            }
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(sel_id, sel));
+}
+
+/// Settings > Network > TLS / Protocols > Client TLS certificates: per-host PEM mTLS credentials.
+fn client_certs(app: &mut App, ui: &mut Ui, p: &Palette) {
+    use crate::auth::ClientCertRule;
+    let certs = match &mut app.overrides.client_certs {
+        Some(v) => v,
+        None => &mut app.settings.client_certs,
+    };
+    let sel_id = egui::Id::new("client_cert_sel");
+    let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id));
+    sel = sel.filter(|&i| i < certs.len());
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            if theme::side_button(ui, p, "Add", true).clicked() {
+                certs.push(ClientCertRule::default());
+                sel = Some(certs.len() - 1);
+            }
+            if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
+                if let Some(i) = sel {
+                    certs.remove(i);
+                    sel = None;
+                }
+            }
+        });
+        const COLS: [(f32, f32); 3] = [(56.0, 0.0), (160.0, 0.4), (220.0, 0.6)];
+        theme::fitted_table(ui, p, "client_certs_table", 130.0, &COLS, |ui, w| {
+            theme::table_header(ui, p, &[("On", w[0]), ("Host", w[1]), ("Certificate PEM", w[2])]);
+            egui::ScrollArea::vertical().id_salt("client_certs_rows").auto_shrink([false, true]).show(ui, |ui| {
+                for (i, c) in certs.iter().enumerate() {
+                    let cells = [
+                        (if c.enabled { "Yes" } else { "" }.to_string(), w[0], None),
+                        (c.host.clone(), w[1], None),
+                        (c.cert_path.clone(), w[2], None),
+                    ];
+                    if theme::table_row(ui, p, &cells, sel == Some(i), i % 2 == 1).clicked() {
+                        sel = Some(i);
+                    }
+                }
+            });
+        });
+    });
+    if let Some(i) = sel.filter(|&i| i < certs.len()) {
+        let c = &mut certs[i];
+        ui.add_space(6.0);
+        egui::Grid::new("client_cert_edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            theme::grid_label(ui, p, "Enabled:");
+            ui.checkbox(&mut c.enabled, "");
+            ui.end_row();
+            theme::grid_label(ui, p, "Destination host:");
+            ui.add(egui::TextEdit::singleline(&mut c.host).desired_width(220.0).hint_text("mtls.internal, *.corp.local, or *"));
+            ui.end_row();
+            theme::grid_label(ui, p, "Certificate (PEM):");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut c.cert_path).desired_width(220.0).hint_text("client.pem or cert.crt"));
+                if theme::plain_button(ui, p, "Browse…", true).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("PEM", &["pem", "crt", "cer"]).pick_file() {
+                        c.cert_path = path.to_string_lossy().into_owned();
+                    }
+                }
+            });
+            ui.end_row();
+            theme::grid_label(ui, p, "Private key (PEM):");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut c.key_path).desired_width(220.0).hint_text("leave empty if inside cert file"));
+                if theme::plain_button(ui, p, "Browse…", true).clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("PEM key", &["pem", "key"]).pick_file() {
+                        c.key_path = path.to_string_lossy().into_owned();
+                    }
+                }
+            });
+            ui.end_row();
+        });
+        if !c.cert_path.trim().is_empty() {
+            match crate::auth::validate_client_cert(c) {
+                Ok(msg) => { ui.label(RichText::new(msg).size(theme::FONT_CAPTION).color(p.success)); }
+                Err(e) => { ui.label(RichText::new(e).size(theme::FONT_CAPTION).color(p.error)); }
+            }
+        }
     }
     ui.data_mut(|d| d.insert_temp(sel_id, sel));
 }

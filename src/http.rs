@@ -586,8 +586,8 @@ pub fn agent_for_host(follow_redirects: bool, opts: &SendOptions, host: &str) ->
     let mut b = ureq::AgentBuilder::new()
         .timeout(opts.timeout)
         .redirects(if follow_redirects { 5 } else { 0 });
-    if !opts.net.verify_tls {
-        b = b.tls_config(crate::upstream::insecure_client_config());
+    if !opts.net.verify_tls || (!host.is_empty() && crate::auth::matching_cert(&opts.net.client_certs, host).is_some()) {
+        b = b.tls_config(crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, host)?);
     }
     let route = if host.is_empty() {
         opts.net.upstream.route()?
@@ -612,7 +612,7 @@ pub fn send(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
-    let (authority, _) = split_url(url.trim());
+    let (authority, path) = split_url(url.trim());
     let (host, _) = split_authority(&authority);
     let agent = match agent_for_host(follow_redirects, opts, &host) {
         Ok(a) => a,
@@ -628,7 +628,43 @@ pub fn send(
             error: Some(e),
         },
     };
-    send_with_limit(&agent, method, url, headers, body, unpack, opts.max_body)
+    let auth_rule = crate::auth::matching_auth(&opts.net.platform_auth, &host);
+    let has_auth = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+    let mut hdrs;
+    let use_headers = if !has_auth {
+        if let Some(val) = auth_rule.and_then(crate::auth::preemptive_header) {
+            hdrs = headers.to_vec();
+            hdrs.push(("Authorization".into(), val));
+            hdrs.as_slice()
+        } else {
+            headers
+        }
+    } else {
+        headers
+    };
+    let res = send_with_limit(&agent, method, url, use_headers, body, unpack, opts.max_body);
+    if status_code(&res.status) == Some(401) {
+        if let Some(rule) = auth_rule.filter(|r| r.scheme == crate::auth::AuthScheme::Digest) {
+            let www_auth = res.headers.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                (k.trim().eq_ignore_ascii_case("www-authenticate") && v.to_ascii_lowercase().contains("digest "))
+                    .then(|| v.trim())
+            });
+            if let Some(ch) = www_auth {
+                let cnonce = crate::auth::random_cnonce();
+                if let Some(val) = crate::auth::digest_authorization(ch, method, &path, &rule.username, &rule.password, &cnonce, 1) {
+                    let mut retry_hdrs: Vec<(String, String)> = headers
+                        .iter()
+                        .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
+                        .cloned()
+                        .collect();
+                    retry_hdrs.push(("Authorization".into(), val));
+                    return send_with_limit(&agent, method, url, &retry_hdrs, body, unpack, opts.max_body);
+                }
+            }
+        }
+    }
+    res
 }
 
 /// Perform a request on an already-built [`agent`], so a caller making many requests (a scan
@@ -884,38 +920,139 @@ fn send_raw_once(
         Ok(r) => r,
         Err(e) => return SendResult::transport_error(&e.to_string()),
     };
-    let wire = match request_bytes(method, &path, &authority, headers, body) {
+    let auth_rule = crate::auth::matching_auth(&opts.net.platform_auth, &host);
+    let has_auth = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+    let mut hdrs_owned;
+    let use_headers = if !has_auth {
+        if let Some(val) = auth_rule.and_then(crate::auth::preemptive_header) {
+            hdrs_owned = headers.to_vec();
+            hdrs_owned.push(("Authorization".into(), val));
+            hdrs_owned.as_slice()
+        } else {
+            headers
+        }
+    } else {
+        headers
+    };
+    let wire = match request_bytes(method, &path, &authority, use_headers, body) {
         Ok(w) => w,
         Err(e) => return SendResult::transport_error(&e),
     };
 
-    let tcp = match crate::upstream::connect(route.as_ref(), &host, port, opts.timeout) {
-        Ok(t) => t,
-        Err(e) => return SendResult::transport_error(&format!("Could not connect to {host}:{port}: {e}")),
-    };
-    let _ = tcp.set_read_timeout(Some(opts.timeout));
-    let _ = tcp.set_write_timeout(Some(opts.timeout));
-
-    if https {
-        let config = if opts.net.verify_tls {
-            crate::proxy::upstream_client_config()
+    let run_wire = |wire_bytes: &[u8]| -> SendResult {
+        let tcp = match crate::upstream::connect(route.as_ref(), &host, port, opts.timeout) {
+            Ok(t) => t,
+            Err(e) => return SendResult::transport_error(&format!("Could not connect to {host}:{port}: {e}")),
+        };
+        let _ = tcp.set_read_timeout(Some(opts.timeout));
+        let _ = tcp.set_write_timeout(Some(opts.timeout));
+        if https {
+            let config = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &host) {
+                Ok(c) => c,
+                Err(e) => return SendResult::transport_error(&e),
+            };
+            let name = match rustls::pki_types::ServerName::try_from(host.clone()) {
+                Ok(n) => n,
+                Err(_) => return SendResult::transport_error(&format!("{host} is not a valid server name")),
+            };
+            let conn = match rustls::ClientConnection::new(config, name) {
+                Ok(c) => c,
+                Err(e) => return SendResult::transport_error(&format!("TLS to {host}:{port} failed: {e}")),
+            };
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            exchange(&mut tls, wire_bytes, unpack, opts)
         } else {
-            crate::upstream::insecure_client_config()
-        };
-        let name = match rustls::pki_types::ServerName::try_from(host.clone()) {
-            Ok(n) => n,
-            Err(_) => return SendResult::transport_error(&format!("{host} is not a valid server name")),
-        };
-        let conn = match rustls::ClientConnection::new(config, name) {
-            Ok(c) => c,
-            Err(e) => return SendResult::transport_error(&format!("TLS to {host}:{port} failed: {e}")),
-        };
-        let mut tls = rustls::StreamOwned::new(conn, tcp);
-        exchange(&mut tls, &wire, unpack, opts)
-    } else {
-        let mut plain = tcp;
-        exchange(&mut plain, &wire, unpack, opts)
+            let mut plain = tcp;
+            exchange(&mut plain, wire_bytes, unpack, opts)
+        }
+    };
+
+    let first_res = run_wire(&wire);
+    if status_code(&first_res.status) != Some(401) {
+        return first_res;
     }
+    let Some(rule) = auth_rule else { return first_res };
+    match rule.scheme {
+        crate::auth::AuthScheme::Digest => {
+            let www_auth = first_res.headers.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                (k.trim().eq_ignore_ascii_case("www-authenticate") && v.to_ascii_lowercase().contains("digest "))
+                    .then(|| v.trim())
+            });
+            if let Some(ch) = www_auth {
+                let cnonce = crate::auth::random_cnonce();
+                if let Some(val) = crate::auth::digest_authorization(ch, method, &path, &rule.username, &rule.password, &cnonce, 1) {
+                    if let Some(retry_wire) = crate::auth::set_wire_header(&wire, "Authorization", &val, false) {
+                        return run_wire(&retry_wire);
+                    }
+                }
+            }
+            first_res
+        }
+        crate::auth::AuthScheme::Ntlm => {
+            let wants_ntlm = first_res.headers.lines().any(|l| {
+                l.split_once(':')
+                    .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("www-authenticate") && v.trim().to_ascii_lowercase().starts_with("ntlm"))
+            });
+            if !wants_ntlm {
+                return first_res;
+            }
+            let tcp = match crate::upstream::connect(route.as_ref(), &host, port, opts.timeout) {
+                Ok(t) => t,
+                Err(_) => return first_res,
+            };
+            let _ = tcp.set_read_timeout(Some(opts.timeout));
+            let _ = tcp.set_write_timeout(Some(opts.timeout));
+            if https {
+                let Ok(config) = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &host) else { return first_res };
+                let Ok(name) = rustls::pki_types::ServerName::try_from(host.clone()) else { return first_res };
+                let Ok(conn) = rustls::ClientConnection::new(config, name) else { return first_res };
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                exchange_ntlm(&mut tls, &wire, rule, unpack, opts).unwrap_or(first_res)
+            } else {
+                let mut plain = tcp;
+                exchange_ntlm(&mut plain, &wire, rule, unpack, opts).unwrap_or(first_res)
+            }
+        }
+        _ => first_res,
+    }
+}
+
+/// Complete an NTLMv2 Type 1 -> 401 Type 2 -> Type 3 handshake on one persistent stream.
+fn exchange_ntlm(
+    s: &mut (impl std::io::Read + std::io::Write),
+    wire: &[u8],
+    rule: &crate::auth::PlatformAuthRule,
+    unpack: bool,
+    opts: &SendOptions,
+) -> Option<SendResult> {
+    let t1 = crate::auth::set_wire_header(wire, "Connection", "keep-alive", false)?;
+    let t1 = crate::auth::set_wire_header(&t1, "Authorization", &crate::auth::ntlm_type1(), false)?;
+    std::io::Write::write_all(s, &t1).and_then(|()| std::io::Write::flush(s)).ok()?;
+    let mut reader = std::io::BufReader::new(&mut *s);
+    let head = read_head_bytes(&mut reader).ok()?;
+    let cl = head
+        .lines()
+        .skip(1)
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
+        })
+        .unwrap_or(0);
+    if cl > 0 {
+        let mut discard = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, cl.min(opts.max_body)), &mut discard);
+    }
+    drop(reader);
+    let ch = head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k.trim().eq_ignore_ascii_case("www-authenticate") && v.trim().to_ascii_lowercase().starts_with("ntlm"))
+            .then(|| v.trim())
+    })?;
+    let (cc, ft) = crate::auth::ntlm_now();
+    let t3_hdr = crate::auth::ntlm_type3(ch, &rule.username, &rule.password, &rule.domain, "FORGEPROXY", cc, ft)?;
+    let t3 = crate::auth::set_wire_header(wire, "Authorization", &t3_hdr, false)?;
+    Some(exchange(s, &t3, unpack, opts))
 }
 
 /// Write the request and read the answer off one stream.
@@ -1523,7 +1660,7 @@ mod client_tests {
     }
 
     fn opts(verify_tls: bool, upstream: UpstreamProxyConfig) -> SendOptions {
-        SendOptions { timeout: Duration::from_secs(5), net: NetConfig { upstream, verify_tls }, ..Default::default() }
+        SendOptions { timeout: Duration::from_secs(5), net: NetConfig { upstream, verify_tls, ..Default::default() }, ..Default::default() }
     }
 
     fn proxy(kind: UpstreamProxyType, port: u16) -> UpstreamProxyConfig {
@@ -1824,5 +1961,168 @@ mod client_tests {
         let r = send_raw("GET", &format!("{origin}/go"), &[], "", false, true, &opts);
         assert_eq!(r.status, "302 Found", "left alone, the redirect is the response");
         assert!(r.headers.contains("Location: /next"), "and its Location is readable: {:?}", r.headers);
+    }
+
+    #[test]
+    fn platform_auth_digest_and_ntlm_handshake() {
+        use std::io::{BufRead, Write};
+        // 1. Digest server: 401 with challenge, then 200 if Authorization: Digest carries username="u"
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(2).flatten() {
+                let mut s = s;
+                let mut br = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut req = String::new();
+                loop {
+                    let mut line = String::new();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    req.push_str(&line);
+                }
+                if req.contains("Authorization: Digest ") && req.contains("username=\"alice\"") {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ndigest-ok!");
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"corp\", qop=\"auth\", nonce=\"abc123\"\r\nContent-Length: 0\r\n\r\n",
+                    );
+                }
+            }
+        });
+        let mut opts = SendOptions::default();
+        opts.net.platform_auth.push(crate::auth::PlatformAuthRule {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            scheme: crate::auth::AuthScheme::Digest,
+            username: "alice".into(),
+            password: "pw".into(),
+            ..Default::default()
+        });
+        let r = send_raw("GET", &format!("http://127.0.0.1:{port}/api"), &[], "", false, true, &opts);
+        assert_eq!(r.status, "200 OK", "{:?}", r.error);
+        assert_eq!(r.body, "digest-ok!");
+
+        // 2. NTLM server: initial 401 NTLM, then on persistent connection Type 1 -> Type 2 -> Type 3 -> 200 OK
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l2.incoming().take(2).flatten() {
+                let mut s = s;
+                let mut br = std::io::BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut req = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    if req.is_empty() {
+                        break;
+                    }
+                    let auth_tok = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                    });
+                    match auth_tok.as_deref().and_then(|v| v.strip_prefix("NTLM ")) {
+                        None => {
+                            let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            break;
+                        }
+                        Some(b64) => {
+                            let raw = crate::codec::base64_decode(b64);
+                            let kind = if raw.len() >= 12 { u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) } else { 0 };
+                            if kind == 1 {
+                                let mut t2 = vec![0u8; 48];
+                                t2[0..8].copy_from_slice(b"NTLMSSP\0");
+                                t2[8..12].copy_from_slice(&2u32.to_le_bytes());
+                                t2[24..32].copy_from_slice(&[7; 8]);
+                                let ch = crate::codec::base64_encode(&t2, false, true);
+                                let _ = s.write_all(format!("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM {ch}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+                            } else if kind == 3 {
+                                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nntlm-ok!");
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut opts2 = SendOptions::default();
+        opts2.net.platform_auth.push(crate::auth::PlatformAuthRule {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            scheme: crate::auth::AuthScheme::Ntlm,
+            username: "bob".into(),
+            password: "pw".into(),
+            domain: "CORP".into(),
+            ..Default::default()
+        });
+        let r2 = send_raw("GET", &format!("http://127.0.0.1:{port2}/sec"), &[], "", false, true, &opts2);
+        assert_eq!(r2.status, "200 OK", "{:?}", r2.error);
+        assert_eq!(r2.body, "ntlm-ok!");
+    }
+
+    #[test]
+    fn mtls_client_certificate_handshake() {
+        use std::io::{Read, Write};
+        let ca = crate::ca::CertificateAuthority::generate().unwrap();
+        let (srv_cert, srv_key) = ca.mint_leaf_cert("127.0.0.1").unwrap();
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots.add(rustls_pki_types::CertificateDer::from(ca.ca_cert_der.clone())).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+            .build()
+            .unwrap();
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![srv_cert], srv_key)
+                .unwrap(),
+        );
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(1).flatten() {
+                let conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, s);
+                let mut buf = [0u8; 1024];
+                if tls.read(&mut buf).is_ok() {
+                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmtls-ok");
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("forgeproxy-mtls-http-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_file = dir.join("client.pem");
+        // Issue a proper client leaf certificate signed by `ca` with ClientAuth EKU.
+        let ca_key = rcgen::KeyPair::from_pem(&ca.ca_key_pem).unwrap();
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca.ca_cert_pem, ca_key).unwrap();
+        let client_key = rcgen::KeyPair::generate().unwrap();
+        let mut client_params = rcgen::CertificateParams::new(vec!["client.test".into()]).unwrap();
+        client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+        std::fs::write(&cert_file, format!("{}\n{}", client_cert.pem(), client_key.serialize_pem())).unwrap();
+
+        let mut opts = SendOptions::default();
+        opts.net.verify_tls = false;
+        opts.net.client_certs.push(crate::auth::ClientCertRule {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            cert_path: cert_file.to_string_lossy().into_owned(),
+            key_path: String::new(),
+        });
+        let r = send_raw("GET", &format!("https://127.0.0.1:{port}/mtls"), &[], "", false, true, &opts);
+        assert_eq!(r.status, "200 OK", "mTLS succeeded: {:?}", r.error);
+        assert_eq!(r.body, "mtls-ok");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

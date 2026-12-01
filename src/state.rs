@@ -267,6 +267,12 @@ pub struct UserSettings {
     pub proxy_read_timeout_secs: u64,
     /// Settings > Network > Connections: send outgoing traffic through another proxy.
     pub upstream_proxy: UpstreamProxyConfig,
+    /// Settings > Network > Connections: per-host Basic/Bearer/Digest/NTLM credentials.
+    #[serde(default)]
+    pub platform_auth: Vec<crate::auth::PlatformAuthRule>,
+    /// Settings > Network > TLS / Protocols: per-host client TLS certificates (mTLS).
+    #[serde(default)]
+    pub client_certs: Vec<crate::auth::ClientCertRule>,
     /// Settings > Network > TLS / Protocols.
     pub protocol: ProtocolSettings,
     // Former "session" settings: now saved globally so they persist across restarts. These
@@ -360,6 +366,8 @@ impl Default for UserSettings {
             http_timeout_secs: DEFAULT_HTTP_TIMEOUT,
             proxy_read_timeout_secs: DEFAULT_PROXY_READ_TIMEOUT,
             upstream_proxy: UpstreamProxyConfig::default(),
+            platform_auth: Vec::new(),
+            client_certs: Vec::new(),
             protocol: ProtocolSettings::default(),
             proxy_host: crate::rules::PROXY_HOST.into(),
             proxy_port: crate::rules::PROXY_PORT.to_string(),
@@ -504,6 +512,8 @@ impl UserSettings {
             net: crate::upstream::NetConfig {
                 upstream: self.upstream_proxy.clone(),
                 verify_tls: self.protocol.verify_upstream_tls,
+                platform_auth: self.platform_auth.clone(),
+                client_certs: self.client_certs.clone(),
             },
             max_body: (self.max_body_kib as u64).saturating_mul(1024),
         }
@@ -521,6 +531,10 @@ pub struct Overrides {
     pub http_timeout_secs: Option<u64>,
     pub proxy_read_timeout_secs: Option<u64>,
     pub upstream_proxy: Option<UpstreamProxyConfig>,
+    #[serde(default)]
+    pub platform_auth: Option<Vec<crate::auth::PlatformAuthRule>>,
+    #[serde(default)]
+    pub client_certs: Option<Vec<crate::auth::ClientCertRule>>,
     pub verify_upstream_tls: Option<bool>,
 }
 
@@ -971,6 +985,8 @@ impl App {
                 skip_extensions: Arc::new(Mutex::new(rules::default_skip_extensions())),
                 read_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(DEFAULT_PROXY_READ_TIMEOUT)),
                 upstream_proxy: Arc::new(Mutex::new(UpstreamProxyConfig::default())),
+                platform_auth: Arc::new(Mutex::new(Vec::new())),
+                client_certs: Arc::new(Mutex::new(Vec::new())),
                 verify_upstream_tls: Arc::new(std::sync::atomic::AtomicBool::new(ProtocolSettings::default().verify_upstream_tls)),
                 tls: Arc::new(Mutex::new(None)),
                 upstream_tls: crate::proxy::upstream_client_config(),
@@ -1188,6 +1204,8 @@ impl App {
         if let Some(v) = o.http_timeout_secs { s.http_timeout_secs = v.clamp(1, 120); }
         if let Some(v) = o.proxy_read_timeout_secs { s.proxy_read_timeout_secs = v.clamp(5, 3600); }
         if let Some(v) = &o.upstream_proxy { s.upstream_proxy = v.clone(); }
+        if let Some(v) = &o.platform_auth { s.platform_auth = v.clone(); }
+        if let Some(v) = &o.client_certs { s.client_certs = v.clone(); }
         if let Some(v) = o.verify_upstream_tls { s.protocol.verify_upstream_tls = v; }
         s
     }
@@ -1318,6 +1336,8 @@ impl App {
             net: crate::upstream::NetConfig {
                 upstream: s.upstream_proxy.clone(),
                 verify_tls: s.protocol.verify_upstream_tls,
+                platform_auth: s.platform_auth.clone(),
+                client_certs: s.client_certs.clone(),
             },
             max_body: (self.settings.max_body_kib as u64).saturating_mul(1024),
         }
@@ -1663,6 +1683,14 @@ impl eframe::App for App {
         {
             let mut up = self.proxy.upstream_proxy.lock().unwrap_or_else(|e| e.into_inner());
             if *up != eff.upstream_proxy { *up = eff.upstream_proxy.clone(); }
+        }
+        {
+            let mut auth = self.proxy.platform_auth.lock().unwrap_or_else(|e| e.into_inner());
+            if *auth != eff.platform_auth { *auth = eff.platform_auth.clone(); }
+        }
+        {
+            let mut certs = self.proxy.client_certs.lock().unwrap_or_else(|e| e.into_inner());
+            if *certs != eff.client_certs { *certs = eff.client_certs.clone(); }
         }
         // findings a background run parsed reach the issue store here, on the one thread
         // that may touch it

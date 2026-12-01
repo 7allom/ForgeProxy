@@ -191,6 +191,8 @@ impl UpstreamProxyConfig {
 pub struct NetConfig {
     pub upstream: UpstreamProxyConfig,
     pub verify_tls: bool,
+    pub platform_auth: Vec<crate::auth::PlatformAuthRule>,
+    pub client_certs: Vec<crate::auth::ClientCertRule>,
 }
 
 /// "host:port", with IPv6 addresses in brackets.
@@ -406,6 +408,44 @@ pub fn insecure_client_config() -> Arc<rustls::ClientConfig> {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(cfg)
     }).clone()
+}
+
+/// TLS client configuration for `host`: honours server certificate verification (`verify`) and
+/// attaches a per-host client certificate when a matching enabled [`crate::auth::ClientCertRule`]
+/// is configured. Fast-paths to the shared cached configs when no client certificate matches.
+pub fn client_tls_config(
+    verify: bool,
+    certs: &[crate::auth::ClientCertRule],
+    host: &str,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let Some(rule) = crate::auth::matching_cert(certs, host) else {
+        return Ok(if verify {
+            crate::proxy::upstream_client_config()
+        } else {
+            insecure_client_config()
+        });
+    };
+    let (chain, key) = crate::auth::load_client_cert(rule)?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = if verify {
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key)
+            .map_err(|e| format!("Client certificate for {host} failed: {e}"))?
+    } else {
+        rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+            .with_client_auth_cert(chain, key)
+            .map_err(|e| format!("Client certificate for {host} failed: {e}"))?
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
 }
 
 #[cfg(test)]

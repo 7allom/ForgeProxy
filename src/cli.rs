@@ -1875,6 +1875,8 @@ fn sub_proxy_until(
     if let Some(v) = file.overrides.http_timeout_secs { effective.http_timeout_secs = v.clamp(1, 120); }
     if let Some(v) = file.overrides.proxy_read_timeout_secs { effective.proxy_read_timeout_secs = v.clamp(5, 3600); }
     if let Some(v) = &file.overrides.upstream_proxy { effective.upstream_proxy = v.clone(); }
+    if let Some(v) = &file.overrides.platform_auth { effective.platform_auth = v.clone(); }
+    if let Some(v) = &file.overrides.client_certs { effective.client_certs = v.clone(); }
     if let Some(v) = file.overrides.verify_upstream_tls { effective.protocol.verify_upstream_tls = v; }
     let shared = crate::proxy::Shared::headless(history.clone(), next_id.clone(), rules, &effective, tls, ws_messages.clone());
     *shared.ws_next_id.lock().unwrap_or_else(|e| e.into_inner()) = next_ws_id;

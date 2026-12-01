@@ -113,6 +113,10 @@ pub struct Shared {
     /// Settings > Network > Connections: every connection to a target goes through this
     /// proxy when it's on (kept current by the UI).
     pub upstream_proxy: Arc<Mutex<crate::upstream::UpstreamProxyConfig>>,
+    /// Settings > Network > Connections: per-host Basic/Bearer/Digest/NTLM credentials.
+    pub platform_auth: Arc<Mutex<Vec<crate::auth::PlatformAuthRule>>>,
+    /// Settings > Network > TLS / Protocols: per-host client TLS certificates (mTLS).
+    pub client_certs: Arc<Mutex<Vec<crate::auth::ClientCertRule>>>,
     /// Settings > Network > TLS / Protocols: check real servers' certificates (`upstream_tls`)
     /// or accept any (kept current by the UI).
     pub verify_upstream_tls: Arc<AtomicBool>,
@@ -351,6 +355,8 @@ impl Shared {
             skip_extensions: Arc::new(Mutex::new(crate::rules::default_skip_extensions())),
             read_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(settings.proxy_read_timeout_secs)),
             upstream_proxy: Arc::new(Mutex::new(settings.upstream_proxy.clone())),
+            platform_auth: Arc::new(Mutex::new(settings.platform_auth.clone())),
+            client_certs: Arc::new(Mutex::new(settings.client_certs.clone())),
             verify_upstream_tls: Arc::new(AtomicBool::new(settings.protocol.verify_upstream_tls)),
             tls: Arc::new(Mutex::new(tls)),
             upstream_tls: upstream_client_config(),
@@ -559,6 +565,16 @@ impl Shared {
     /// TLS settings for connections to real servers: verifying, or accepting any certificate.
     fn target_tls(&self) -> Arc<rustls::ClientConfig> {
         if self.verify_upstream_tls.load(Ordering::SeqCst) { self.upstream_tls.clone() } else { crate::upstream::insecure_client_config() }
+    }
+
+    /// TLS settings for `host`, attaching any matching per-host client certificate (mTLS).
+    fn target_tls_for(&self, host: &str) -> Result<Arc<rustls::ClientConfig>, String> {
+        let certs = self.client_certs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if crate::auth::matching_cert(&certs, host).is_some() {
+            crate::upstream::client_tls_config(self.verify_upstream_tls.load(Ordering::SeqCst), &certs, host)
+        } else {
+            Ok(self.target_tls())
+        }
     }
 }
 
@@ -829,6 +845,110 @@ fn read_response(mut r: impl Read + Send + 'static, at: &Target, idle: Duration,
     Ok(Upstream::Complete(buf))
 }
 
+/// Send `wire` upstream, applying any matching per-host platform authentication (Basic,
+/// Bearer, Digest, or NTLMv2).
+fn send_upstream_authed(sh: &Shared, at: &Target, wire: &[u8], method: &str, path: &str, head_request: bool) -> Result<Upstream, String> {
+    let auth_rule = {
+        let rules = sh.platform_auth.lock().unwrap_or_else(|e| e.into_inner());
+        crate::auth::matching_auth(&rules, &at.host).cloned()
+    };
+    let wire_owned;
+    let first_wire: &[u8] = if let Some(hdr) = auth_rule.as_ref().and_then(crate::auth::preemptive_header) {
+        if let Some(updated) = crate::auth::set_wire_header(wire, "Authorization", &hdr, true) {
+            wire_owned = updated;
+            &wire_owned
+        } else {
+            wire
+        }
+    } else {
+        wire
+    };
+    let res = send_upstream(sh, at, first_wire, head_request)?;
+    let Some(rule) = auth_rule else { return Ok(res) };
+    let Upstream::Complete(ref raw_resp) = res else { return Ok(res) };
+    let parsed = crate::codec::HttpResponse::parse(raw_resp);
+    let status_code = parsed.status_line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    if status_code != 401 {
+        return Ok(res);
+    }
+    let challenges: Vec<&str> = parsed
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("www-authenticate"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    match rule.scheme {
+        crate::auth::AuthScheme::Digest => {
+            if let Some(ch) = challenges.iter().find(|c| c.to_ascii_lowercase().contains("digest ")) {
+                let cnonce = crate::auth::random_cnonce();
+                if let Some(hdr) = crate::auth::digest_authorization(ch, method, path, &rule.username, &rule.password, &cnonce, 1) {
+                    if let Some(retry_wire) = crate::auth::set_wire_header(wire, "Authorization", &hdr, false) {
+                        return send_upstream(sh, at, &retry_wire, head_request);
+                    }
+                }
+            }
+            Ok(res)
+        }
+        crate::auth::AuthScheme::Ntlm => {
+            if challenges.iter().any(|c| c.to_ascii_lowercase().starts_with("ntlm")) {
+                if let Ok(ntlm_resp) = send_upstream_ntlm(sh, at, wire, &rule, head_request) {
+                    return Ok(ntlm_resp);
+                }
+            }
+            Ok(res)
+        }
+        _ => Ok(res),
+    }
+}
+
+/// Perform NTLMv2 Type 1 -> Type 2 -> Type 3 over a single persistent upstream connection.
+fn send_upstream_ntlm(sh: &Shared, at: &Target, wire: &[u8], rule: &crate::auth::PlatformAuthRule, head_request: bool) -> Result<Upstream, String> {
+    let idle = sh.read_timeout();
+    let tcp = sh.connect_target(&at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
+    let _ = tcp.set_read_timeout(Some(idle));
+    let _ = tcp.set_write_timeout(Some(idle));
+    if at.https {
+        let tls_cfg = sh.target_tls_for(&at.host)?;
+        let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
+        let conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
+        let tls = rustls::StreamOwned::new(conn, tcp);
+        ntlm_on_stream(tls, at, wire, rule, idle, head_request)
+    } else {
+        ntlm_on_stream(tcp, at, wire, rule, idle, head_request)
+    }
+}
+
+fn ntlm_on_stream<S: Read + Write + Send + 'static>(
+    mut stream: S,
+    at: &Target,
+    wire: &[u8],
+    rule: &crate::auth::PlatformAuthRule,
+    idle: Duration,
+    head_request: bool,
+) -> Result<Upstream, String> {
+    let t1_wire = crate::auth::set_wire_header(wire, "Connection", "keep-alive", false).unwrap_or_else(|| wire.to_vec());
+    let t1_wire = crate::auth::set_wire_header(&t1_wire, "Authorization", &crate::auth::ntlm_type1(), false).unwrap_or(t1_wire);
+    stream.write_all(&t1_wire).and_then(|()| stream.flush()).map_err(|e| e.to_string())?;
+    // Read Type 2 challenge head + framed body so the connection stays synchronized for Type 3.
+    let mut br = BufReader::new(stream);
+    let head_bytes = read_head_bytes(&mut br).map_err(|_| "Upstream closed during NTLM Type 2".to_string())?;
+    let (head_s, _) = crate::codec::decode_header_bytes(&head_bytes);
+    if let Some(cl) = header(&head_s, "content-length").and_then(|v| v.trim().parse::<u64>().ok()) {
+        let mut discard = Vec::new();
+        let _ = br.by_ref().take(cl.min(MAX_BUFFERED)).read_to_end(&mut discard);
+    } else if header_has_token(&head_s, "transfer-encoding", "chunked") {
+        let _ = read_chunked_body(&mut br);
+    }
+    let ch = header(&head_s, "www-authenticate").ok_or_else(|| "Missing NTLM Type 2 challenge".to_string())?;
+    let (cc, ft) = crate::auth::ntlm_now();
+    let t3_hdr = crate::auth::ntlm_type3(ch, &rule.username, &rule.password, &rule.domain, "FORGEPROXY", cc, ft)
+        .ok_or_else(|| "Invalid NTLM Type 2 challenge".to_string())?;
+    let t3_wire = crate::auth::set_wire_header(wire, "Authorization", &t3_hdr, false).unwrap_or_else(|| wire.to_vec());
+    let mut stream = br.into_inner();
+    stream.write_all(&t3_wire).and_then(|()| stream.flush()).map_err(|e| e.to_string())?;
+    read_response(stream, at, idle, head_request)
+}
+
 /// Send `wire` to the target and read its response (the request says Connection: close).
 fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request: bool) -> Result<Upstream, String> {
     let idle = sh.read_timeout();
@@ -847,8 +967,9 @@ fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request: bool) -> R
     }
     let tcp = sh.connect_target(&at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
     if at.https {
+        let tls_cfg = sh.target_tls_for(&at.host)?;
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
-        let conn = rustls::ClientConnection::new(sh.target_tls(), name).map_err(|e| e.to_string())?;
+        let conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
         let mut tls = rustls::StreamOwned::new(conn, tcp);
         // the handshake happens here, under the connection's own timeout
         tls.write_all(wire).map_err(|e| format!("TLS connection to {}:{} failed: {e}", at.host, at.port))?;
@@ -1268,8 +1389,9 @@ fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufRe
     };
     let _ = upstream.set_read_timeout(Some(sh.read_timeout()));
     if at.https {
+        let Ok(tls_cfg) = sh.target_tls_for(&at.host) else { return };
         let Ok(name) = rustls_pki_types::ServerName::try_from(at.host.clone()) else { return };
-        let Ok(conn) = rustls::ClientConnection::new(sh.target_tls(), name) else { return };
+        let Ok(conn) = rustls::ClientConnection::new(tls_cfg, name) else { return };
         relay_handshake(sh, io, &mut BufReader::new(rustls::StreamOwned::new(conn, upstream)), &wire, head, path, at, &url, started);
     } else {
         relay_handshake(sh, io, &mut BufReader::new(upstream), &wire, head, path, at, &url, started);
@@ -1980,7 +2102,7 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     #[allow(clippy::type_complexity)]
     let sent_at = std::time::Instant::now();
     let (mut status, resp_head, resp_body, mut mime, remainder, resp_latin1): (String, String, Vec<u8>, String, Option<Box<dyn Read + Send>>, bool) =
-        match send_upstream(sh, at, &wire, method.eq_ignore_ascii_case("HEAD")) {
+        match send_upstream_authed(sh, at, &wire, &method, &path, method.eq_ignore_ascii_case("HEAD")) {
             Ok(Upstream::Complete(text)) => {
                 // de-chunk first: history, the rules and the client all get the plain body,
                 // framed by Content-Length
@@ -2207,6 +2329,8 @@ mod tests {
             skip_extensions: Arc::new(Mutex::new(crate::rules::default_skip_extensions())),
             read_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(120)),
             upstream_proxy: Arc::new(Mutex::new(Default::default())),
+            platform_auth: Arc::new(Mutex::new(Vec::new())),
+            client_certs: Arc::new(Mutex::new(Vec::new())),
             // strict in tests, so certificate failures stay visible (the app's default is off)
             verify_upstream_tls: Arc::new(AtomicBool::new(true)),
             tls: Arc::new(Mutex::new(None)),
