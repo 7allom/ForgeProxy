@@ -1034,10 +1034,14 @@ fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::htt
 
 const SCAN_USAGE: &str = "\
 forgeproxy scan <url> [options]
+forgeproxy scan --req <file> [<url>] [options]
 
-Crawl and audit a URL, and report the issues found.
+Crawl and audit a URL, or audit one raw request as it is (a POST, a JSON API call, with its
+cookies and headers), and report the issues found.
 
 Options:
+  --req <path>           Audit this raw request rather than a GET of the URL. It is sent to
+                         the URL's origin when one is given, else to the request's own Host.
   --crawl                Follow same-site links, not just the one page.
   --intensity <level>    How hard to probe: passive, light, standard (default) or thorough.
   --login-user <name>    Submit these credentials to the first login form found, then crawl
@@ -1083,7 +1087,7 @@ fn pool_options(parsed: &SubArgs, settings: &crate::state::UserSettings, concurr
 fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--depth", "--max-pages", "--project", "--report", "--config", "--interactor", "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user", "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries"],
+        &["--depth", "--max-pages", "--project", "--report", "--config", "--interactor", "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user", "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries", "--req"],
         &["--crawl", "--fail-on-findings", "--json", "--no-backoff"],
         &["--header"],
     ) {
@@ -1094,10 +1098,27 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = write!(out, "{SCAN_USAGE}");
         return EXIT_OK;
     }
-    let Some(url) = parsed.positionals.first() else {
-        let _ = writeln!(err, "scan needs a URL: forgeproxy scan <url>.");
-        return EXIT_FAILED;
+    // a raw request (--req) is audited as it is, sent to the URL's origin when one is given and
+    // to its own Host otherwise; without one, the URL is fetched and audited
+    let req_raw = match parsed.value("--req") {
+        Some(path) => match read_request_file(path) {
+            Ok(raw) => Some(raw),
+            Err(e) => return refuse(err, &e),
+        },
+        None => None,
     };
+    let url: String = match (&req_raw, parsed.positionals.first()) {
+        (Some(raw), target) => match request_url(raw, target.map(String::as_str)) {
+            Ok(u) => u,
+            Err(e) => return refuse(err, &e),
+        },
+        (None, Some(u)) => u.clone(),
+        (None, None) => {
+            let _ = writeln!(err, "scan needs a URL: forgeproxy scan <url>, or a request: forgeproxy scan --req <file>.");
+            return EXIT_FAILED;
+        }
+    };
+    let url = &url;
     let intensity = match parsed.value("--intensity") {
         None => crate::checks::Intensity::default(),
         Some(v) => match crate::checks::Intensity::parse(v) {
@@ -1171,6 +1192,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         scope: project_scope.as_ref(),
         login: login.is_set().then_some(login),
         headers,
+        base: req_raw.as_deref().map(|raw| crate::insertion::BaseRequest::from_raw(url, raw)),
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");

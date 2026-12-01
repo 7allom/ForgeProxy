@@ -2614,6 +2614,7 @@ pub fn traffic_context_menu_targets(source_tab: Tab) -> Vec<(&'static str, actio
         ("Send to Comparer", Tab::Comparer, SendTo::Comparer),
         ("Send to Decoder", Tab::Decoder, SendTo::Decoder),
         ("Send to Organizer", Tab::Organizer, SendTo::Organizer),
+        ("Scan this request", Tab::Dashboard, SendTo::Scanner),
     ];
     all.into_iter()
         .filter(|(_, tab, _)| *tab != source_tab)
@@ -2680,6 +2681,16 @@ pub fn show_traffic_context_menu(
             actions::SendTo::Organizer => {
                 if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
                     actions::send_to_organizer(app, url, request, response.unwrap_or(""));
+                    ui.close_menu();
+                }
+            }
+            actions::SendTo::Scanner => {
+                if ui
+                    .add_enabled(has_req, egui::Button::new(btn_label))
+                    .on_hover_text("Actively audit this request as it is (method, headers, body) at the Settings > Scanner intensity")
+                    .clicked()
+                {
+                    actions::scan_request(app, &actions::repeater_target(request, url), request);
                     ui.close_menu();
                 }
             }

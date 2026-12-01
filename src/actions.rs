@@ -263,6 +263,18 @@ pub fn audit_traffic_passively(app: &mut App) {
 /// Start a scan task: optional crawl of same-site links within the crawl limits,
 /// passive checks on every page, then a benign marker check on the start page.
 pub fn start_scan(app: &mut App, url: String, crawl: bool) {
+    start_scan_of(app, url, crawl, None);
+}
+
+/// "Scan this request": audit a captured request as it is -- its method, headers and body --
+/// without crawling from it. The scan shows on the Dashboard like any other.
+pub fn scan_request(app: &mut App, url: &str, raw: &str) {
+    let base = crate::insertion::BaseRequest::from_raw(url, raw);
+    start_scan_of(app, url.to_string(), false, Some(base));
+    app.tab = crate::state::Tab::Dashboard;
+}
+
+fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::insertion::BaseRequest>) {
     let task = crate::state::next_task_id();
     // the Stop button and closing the project raise this; so does the crawl time limit
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -270,12 +282,15 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
         id: task,
         stop: Some(stop.clone()),
         kind: TaskKind::Scan { crawl },
-        url: url.clone(),
+        url: match &base {
+            Some(b) => format!("{} {url}", b.method),
+            None => url.clone(),
+        },
         capturing: false,
         running: true,
         requests: 0,
         findings: Vec::new(),
-        log: vec![format!("Started {}", if crawl { "crawl and audit" } else { "audit" })],
+        log: vec![format!("Started {}", if crawl { "crawl and audit" } else if base.is_some() { "audit of the selected request" } else { "audit" })],
     });
     app.task_sel = app.tasks.len() - 1;
     app.task_sub = 0;
@@ -309,7 +324,7 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
         let limit = std::time::Duration::from_secs(rules::CRAWL_MAX_TIME_MIN * 60);
         let stop_clock = stop.clone();
         let mut requests = 0usize;
-        let ctx = scan::ScanContext { scope: scope.as_ref(), login, ..Default::default() };
+        let ctx = scan::ScanContext { scope: scope.as_ref(), login, base, ..Default::default() };
         let outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
             let _ = record_bg_full(&rec, "Scanner", method, u, request.to_string(), elapsed, r);
             requests += 1;
@@ -569,6 +584,8 @@ pub enum SendTo {
     Decoder,
     Organizer,
     Scope,
+    /// Audit the request with the scanner, as it is ("Scan this request").
+    Scanner,
     /// A program the user registered, by its place in `UserSettings::external_tools`. Open
     /// rather than closed, so a tool can be added without the menus knowing what it is.
     External(usize),
@@ -941,6 +958,7 @@ pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
         }
         SendTo::Organizer => send_to_organizer(app, &entry_url(e), &raw_request(e), &e.response.text()),
         SendTo::Scope => app.target_scope.add(&scope_prefix(e)),
+        SendTo::Scanner => scan_request(app, &entry_url(e), &raw_request(e)),
         SendTo::External(i) => run_external_tool(app, i, &entry_url(e), &raw_request(e), &e.response.text()),
     }
 }
@@ -961,6 +979,7 @@ pub fn send_message_to(app: &mut App, to: SendTo, url: &str, request: &str, resp
         SendTo::Sequencer => send_to_sequencer(app, url, request),
         SendTo::Organizer => send_to_organizer(app, url, request, response),
         SendTo::Decoder => send_text_to_decoder(app, request.to_string()),
+        SendTo::Scanner => scan_request(app, &repeater_target(request, url), request),
         // the rest need an entry of their own, and the menus route them directly
         SendTo::Comparer | SendTo::ComparerRequest | SendTo::Scope => {}
     }
@@ -1809,15 +1828,16 @@ mod tests {
         use crate::state::Tab;
 
         let cases = [
-            (Tab::Repeater, 5, Some("Send to Repeater")),
-            (Tab::Intruder, 5, Some("Send to Intruder")),
-            (Tab::Sequencer, 5, Some("Send to Sequencer")),
-            (Tab::Comparer, 5, Some("Send to Comparer")),
-            (Tab::Decoder, 5, Some("Send to Decoder")),
-            (Tab::Organizer, 5, Some("Send to Organizer")),
-            (Tab::Proxy, 6, None),
-            (Tab::Target, 6, None),
-            (Tab::Logger, 6, None),
+            (Tab::Repeater, 6, Some("Send to Repeater")),
+            (Tab::Intruder, 6, Some("Send to Intruder")),
+            (Tab::Sequencer, 6, Some("Send to Sequencer")),
+            (Tab::Comparer, 6, Some("Send to Comparer")),
+            (Tab::Decoder, 6, Some("Send to Decoder")),
+            (Tab::Organizer, 6, Some("Send to Organizer")),
+            (Tab::Dashboard, 6, Some("Scan this request")),
+            (Tab::Proxy, 7, None),
+            (Tab::Target, 7, None),
+            (Tab::Logger, 7, None),
         ];
 
         assert_table!(cases, |idx, (tab, expected_len, hidden_label)| {

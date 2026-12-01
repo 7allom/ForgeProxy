@@ -108,6 +108,23 @@ impl BaseRequest {
         BaseRequest { method: "GET".into(), url: url.to_string(), headers: Vec::new(), body: String::new() }
     }
 
+    /// A captured request (raw text, as history or Repeater holds it) to audit as it is, sent to
+    /// `url`: its method, its headers -- cookies, tokens and content type included -- and its
+    /// body. The headers the client writes itself are left out: the Host (the connection's own),
+    /// a length that the probes' bodies would make wrong, and the framing of the connection.
+    pub fn from_raw(url: &str, raw: &str) -> Self {
+        let (method, _, headers, body) = crate::actions::parse_raw_request(raw);
+        let headers = headers
+            .into_iter()
+            .filter(|(k, _)| {
+                let k = k.trim().to_ascii_lowercase();
+                !matches!(k.as_str(), "host" | "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "proxy-connection" | "te" | "upgrade" | "expect")
+            })
+            .collect();
+        let method = if method.trim().is_empty() { "GET".to_string() } else { method };
+        BaseRequest { method, url: url.to_string(), headers, body }
+    }
+
     /// What makes this request the same *endpoint* as another: its method, its path, and the
     /// names of its insertion points -- never their values. A crawl turns up the same endpoint
     /// under many values (`/s?q=hi`, `/s?q=there`), and auditing each of them repeats every
@@ -435,6 +452,23 @@ pub fn nonce() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// A captured request becomes a base to audit as it is: its method, body and the headers
+    /// that describe it, without the ones the client writes itself.
+    #[test]
+    fn a_captured_request_is_audited_as_it_is() {
+        let raw = "POST /api/search?page=2 HTTP/1.1\r\nHost: shop.test\r\nContent-Type: application/json\r\nContent-Length: 13\r\nCookie: sid=abc\r\nConnection: keep-alive\r\nAuthorization: Bearer t\r\n\r\n{\"q\":\"shoe\"}";
+        let b = BaseRequest::from_raw("https://shop.test/api/search?page=2", raw);
+        assert_eq!(b.method, "POST");
+        assert_eq!(b.url, "https://shop.test/api/search?page=2");
+        assert_eq!(b.body, "{\"q\":\"shoe\"}");
+        let names: Vec<&str> = b.headers.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["Content-Type", "Cookie", "Authorization"], "Host, Content-Length and Connection are the client's to write");
+        assert_eq!(b.body_kind(), BodyKind::Json);
+        let points: Vec<String> = b.points().into_iter().map(|p| p.name).collect();
+        assert_eq!(points, ["page", "/q", "sid"], "the query, the JSON field (by its pointer) and the cookie");
+    }
+
     use super::*;
     use crate::test_utils::assert_table;
 

@@ -1209,6 +1209,10 @@ pub struct ScanContext<'a> {
     /// Headers sent with every request the scan makes -- an API token, say. A `Cookie` among
     /// them starts the scan's cookie jar rather than being sent beside it.
     pub headers: Vec<(String, String)>,
+    /// A captured request to audit rather than a GET of the start URL ("Scan this request"):
+    /// its method, headers and body are what is sent first and what the active checks probe,
+    /// so a POST or a JSON API call is audited as the application really receives it.
+    pub base: Option<crate::insertion::BaseRequest>,
 }
 
 // The scan engine's inputs are distinct runtime concerns -- where to start, how far to go, the
@@ -1292,14 +1296,27 @@ pub fn run_scan(
             break;
         }
         requests += 1;
-        let sent_at = std::time::Instant::now();
-        let r = pool.send(stop, || scan_send(&agent, "GET", &page, &carried(&cookie_header), "", opts));
-        let elapsed = sent_at.elapsed();
-        let raw = get_raw(&page, &carried(&cookie_header));
-        record_exchange(&mut history, &mut next_id, "GET", &page, &raw, elapsed, &r);
+        // the start is the captured request itself when there is one: its method and body,
+        // with its own headers before what every request carries
+        let (method, headers, body) = match ctx.base.as_ref().filter(|_| page == start) {
+            Some(b) => {
+                let mut h = b.headers.clone();
+                for (k, v) in carried(&cookie_header) {
+                    if !h.iter().any(|(n, _)| n.eq_ignore_ascii_case(&k)) {
+                        h.push((k, v));
+                    }
+                }
+                (b.method.clone(), h, b.body.clone())
+            }
+            None => ("GET".to_string(), carried(&cookie_header), String::new()),
+        };
+        let r = pool.send(stop, || scan_send(&agent, &method, &page, &headers, &body, opts));
+        let elapsed = r.elapsed;
+        let raw = crate::insertion::PreparedRequest { method: method.clone(), url: page.clone(), headers, body }.to_raw();
+        record_exchange(&mut history, &mut next_id, &method, &page, &raw, elapsed, &r);
         let (host, path) = crate::http::split_url(&page);
         findings.extend(passive_checks(&host, &path, page.starts_with("https"), &r.headers, &r.body));
-        sink("GET", &page, &raw, elapsed, &r);
+        sink(&method, &page, &raw, elapsed, &r);
         // a session the site refreshes, or a cookie it sets on the way, rides on what follows
         merge_cookies(&mut cookie_header, &r.headers);
         if let Some(o) = origin_of_url(&page).filter(|o| Some(o) != start_origin.as_ref()) {
@@ -1402,7 +1419,7 @@ pub fn run_scan(
     // confirmed before it reports. Skipped at the passive-only level and once the scan is stopped.
     if limits.intensity > crate::checks::Intensity::PassiveOnly && !stop.load(Ordering::Relaxed) {
         let (host, path) = crate::http::split_url(start);
-        let base = crate::insertion::BaseRequest::get(start);
+        let base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
         // a second client that does not follow redirects, so a check can read a Location or the
         // raw response headers (open redirect, CRLF, host-header, exposed files)
         let agent_nf = crate::http::agent(false, opts).ok();
@@ -1464,7 +1481,7 @@ pub fn run_scan(
             if let Some(note) = oast.note.take() {
                 warnings.push(note);
             }
-            let start_base = crate::insertion::BaseRequest::get(start);
+            let start_base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
             let targets: Vec<&crate::insertion::BaseRequest> =
                 std::iter::once(&start_base).chain(form_targets.iter()).chain(page_targets.iter()).collect();
             for ex in oast.plant(start, &targets, &carried(&cookie_header), &net) {
@@ -1942,6 +1959,44 @@ mod tests {
     ///
     /// Scope is the operator's promise about what may be touched, and the audit sends far more
     /// traffic than the crawl does, so an excluded page must be probed by neither.
+    /// "Scan this request": a captured JSON POST is sent and audited as it is. The reflection
+    /// is in the JSON body, which a GET of the URL would never reach.
+    #[test]
+    fn a_captured_request_is_scanned_as_it_is() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (head, body) = crate::test_utils::read_http_request(&stream);
+                let post = head.starts_with("POST /api/search");
+                // echoes the JSON "q" into a page, unescaped: only for a POST with a JSON body
+                let page = match serde_json::from_str::<serde_json::Value>(&body).ok().filter(|_| post) {
+                    Some(v) => format!("<html><body><p>results for {}</p></body></html>", v["q"].as_str().unwrap_or("")),
+                    None => "<html><body>send a search</body></html>".to_string(),
+                };
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+                let mut stream = stream;
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let url = format!("{base}/api/search");
+        let raw = format!("POST /api/search HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n{{\"q\":\"shoe\"}}");
+        let ctx = ScanContext { base: Some(crate::insertion::BaseRequest::from_raw(&url, &raw)), ..Default::default() };
+        let limits = ScanLimits { depth: 0, intensity: crate::checks::Intensity::Standard, ..Default::default() };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let out = run_scan(&url, false, limits, None, &crate::http::SendOptions::default(), &ctx, &stop, &mut |_, _, _, _, _| {});
+        let first = &out.history[0];
+        assert_eq!(first.method, "POST", "the captured request is what is sent first");
+        assert!(first.request.text().ends_with("{\"q\":\"shoe\"}"), "{:?}", first.request);
+        let xss = out.findings.iter().find(|f| f.name == REFLECTED_XSS.1).expect("the reflection in the JSON body is found");
+        assert!(xss.point.contains('q'), "at the JSON field: {}", xss.point);
+
+        // a GET of the same URL never reaches it
+        let plain = run_scan(&url, false, ScanLimits { depth: 0, intensity: crate::checks::Intensity::Standard, ..Default::default() }, None, &crate::http::SendOptions::default(), &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
+        assert!(!plain.findings.iter().any(|f| f.name == REFLECTED_XSS.1));
+    }
+
     /// A target that answers 429 is given the room it asked for: the scan pauses, asks again,
     /// carries on with the answer, and says it was held back.
     #[test]
