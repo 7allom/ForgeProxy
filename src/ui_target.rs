@@ -178,9 +178,27 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 {
                     app.site_map_scope_only = !app.site_map_scope_only;
                 }
+                theme::chrome_divider(ui, p);
+                crate::ui_proxy::expression_field(ui, p, &mut app.site_map_expression, "site_map_expression");
             });
         });
     ui.add_space(4.0);
+}
+
+/// Whether the site map's expression keeps a request: always without one (or with one that
+/// doesn't parse yet); from the row, or from what the worker reading the messages has found.
+fn site_map_keeps(app: &App, ctx: &egui::Context) -> impl Fn(&crate::http::EntryRow) -> bool {
+    let src = app.site_map_expression.trim().to_string();
+    let parsed = (!src.is_empty()).then(|| crate::filter::compiled(&src).ok()).flatten();
+    let hits = parsed.as_ref().filter(|e| e.needs_messages()).map(|e| {
+        let repaint = ctx.clone();
+        app.site_map_expression_search.expression_hits(&src, e.clone(), &app.history, move || repaint.request_repaint()).hits
+    });
+    move |row: &crate::http::EntryRow| match (&parsed, &hits) {
+        (None, _) => true,
+        (Some(_), Some(hits)) => hits.contains(&row.id),
+        (Some(e), None) => e.matches_row(row),
+    }
 }
 
 /// Site map request columns, as (minimum width, share of the spare width): #, Time, Method,
@@ -233,6 +251,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
 
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
+        let expression_keeps = site_map_keeps(app, ui.ctx());
         // the requests filed under the selected branch (O(1) lookup by id)
         let by_id: std::collections::HashMap<usize, &std::sync::Arc<crate::http::EntryRow>> =
             all.iter().map(|e| (e.id, e)).collect();
@@ -244,7 +263,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         let rows: Vec<std::sync::Arc<crate::http::EntryRow>> = ids
             .iter()
             .filter_map(|id| by_id.get(id).copied())
-            .filter(|e| filter.keeps_url(&actions::entry_url(e)))
+            .filter(|e| filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e))
             .cloned()
             .collect();
 

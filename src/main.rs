@@ -12,6 +12,7 @@ mod comparer;
 mod decoder_ops;
 mod editor;
 mod export;
+mod filter;
 mod graphql;
 mod http;
 mod intruder;

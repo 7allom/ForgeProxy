@@ -708,6 +708,8 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
                     }
                 }
                 theme::chrome_divider(ui, p);
+                expression_field(ui, p, &mut f.expression, "history_expression");
+                theme::chrome_divider(ui, p);
                 let col = if shown < total { p.accent } else { p.disabled };
                 ui.label(RichText::new(format!("Showing {shown} of {total} requests")).size(theme::FONT_CAPTION).color(col));
                 if searching {
@@ -720,6 +722,40 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
             });
         });
 }
+
+/// A filter expression field (see `filter.rs`): red, with the problem on hover, while what is
+/// typed doesn't parse; otherwise its tooltip says what can be written.
+pub fn expression_field(ui: &mut Ui, p: &Palette, expression: &mut String, salt: &str) {
+    let src = expression.trim();
+    let problem = (!src.is_empty()).then(|| crate::filter::compiled(src).err()).flatten();
+    let mut edit = egui::TextEdit::singleline(expression)
+        .id_salt(salt)
+        .hint_text("Expression, e.g. status == 4xx and method == POST")
+        .desired_width(ui.available_width().min(320.0).max(160.0))
+        .font(egui::FontId::monospace(theme::FONT_CODE));
+    if problem.is_some() {
+        edit = edit.text_color(p.error);
+    }
+    let r = ui.add(edit);
+    match problem {
+        Some(e) => {
+            r.on_hover_text(e);
+        }
+        None => {
+            r.on_hover_text(EXPRESSION_HELP);
+        }
+    }
+}
+
+/// The filter expression field's tooltip: what can be written in it.
+const EXPRESSION_HELP: &str = "Filter with an expression, joined by and / or / not, grouped with ( ):\n\
+  method == POST and status >= 400\n\
+  host contains api and not path ends .js\n\
+  status == 5xx or resp.header(\"Set-Cookie\") contains samesite=none\n\n\
+Fields: id, tool, method, host, path, url, status, length, mime, operation, elapsed,\n\
+req, resp, req.body, resp.body, req.header(\"Name\"), resp.header(\"Name\").\n\
+Comparisons: == != contains starts ends matches < <= > >=. Text ignores case;\n\
+put a value with spaces in double quotes. Fields of the messages are read from disk.";
 
 fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
     theme::pill(ui, p, label, on)
@@ -845,11 +881,11 @@ mod filter_tests {
         let tunnel = entry("https://a.test/", "200 (Tunnel)");
         let failed = entry("https://c.test/", crate::http::CONNECTION_FAILED);
         let hide_failed = HistoryFilter { hide_no_response: true, ..Default::default() };
-        assert!(hide_failed.matches(&tunnel, &scope, &skip, None));
-        assert!(!hide_failed.matches(&failed, &scope, &skip, None));
+        assert!(hide_failed.matches(&tunnel, &scope, &skip, &Default::default()));
+        assert!(!hide_failed.matches(&failed, &scope, &skip, &Default::default()));
         let no_2xx = HistoryFilter { show_2xx: false, ..Default::default() };
-        assert!(!no_2xx.matches(&tunnel, &scope, &skip, None));
-        assert!(no_2xx.matches(&failed, &scope, &skip, None), "rows without a status aren't affected by the status pills");
+        assert!(!no_2xx.matches(&tunnel, &scope, &skip, &Default::default()));
+        assert!(no_2xx.matches(&failed, &scope, &skip, &Default::default()), "rows without a status aren't affected by the status pills");
     }
 }
 

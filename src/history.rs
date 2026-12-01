@@ -40,6 +40,9 @@ pub struct HistoryFilter {
     pub show_3xx: bool,
     pub show_4xx: bool,
     pub show_5xx: bool,
+    /// A filter expression (see [`crate::filter`]), applied with the rest. Empty for none; one
+    /// that doesn't parse is ignored until fixed, and the bar says why.
+    pub expression: String,
     pub sort_column: Option<HistorySortColumn>,
     pub sort_ascending: bool,
 }
@@ -57,6 +60,7 @@ impl Default for HistoryFilter {
             show_3xx: true,
             show_4xx: true,
             show_5xx: true,
+            expression: String::new(),
             sort_column: Some(HistorySortColumn::Id),
             sort_ascending: true,
         }
@@ -96,9 +100,16 @@ impl HistoryFilter {
         self.is_regex && !self.search_term.trim().is_empty() && self.search_regex().is_none()
     }
 
-    /// Does the row pass every filter? `message_hits` holds the ids whose request or response
-    /// holds the search (see [`MessageSearch`]); a row's own columns are searched here.
-    pub fn matches(&self, e: &EntryRow, scope: &crate::scope::TargetScope, skip_extensions: &[String], message_hits: Option<&HashSet<usize>>) -> bool {
+    /// The filter expression, parsed, when there is one: `Some(Err(..))` says what is wrong.
+    pub fn parsed_expression(&self) -> Option<Result<Arc<crate::filter::Expr>, String>> {
+        let src = self.expression.trim();
+        (!src.is_empty()).then(|| crate::filter::compiled(src))
+    }
+
+    /// Does the row pass every filter? `hits` holds what the workers found in the messages:
+    /// the rows whose request or response holds the search, and those an expression that reads
+    /// the messages keeps (see [`BackgroundHits`]). A row's own columns are checked here.
+    pub fn matches(&self, e: &EntryRow, scope: &crate::scope::TargetScope, skip_extensions: &[String], hits: &FilterHits) -> bool {
         if self.only_in_scope && !scope.is_in_scope(&crate::actions::entry_url(e)) {
             return false;
         }
@@ -113,7 +124,13 @@ impl HistoryFilter {
             Some(5) if !self.show_5xx => return false,
             _ => {}
         }
-        self.search_matches(e, message_hits)
+        if let Some(Ok(expr)) = self.parsed_expression() {
+            let kept = if expr.needs_messages() { hits.expression.as_ref().is_some_and(|h| h.contains(&e.id)) } else { expr.matches_row(e) };
+            if !kept {
+                return false;
+            }
+        }
+        self.search_matches(e, hits.messages.as_deref())
     }
 
     /// The search term against method, host, path, status and MIME type: any field
@@ -238,22 +255,35 @@ pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: 
 }
 
 /// "14:05:09" (UTC) for the Time column; empty for entries recorded before times were kept.
-/// "Search request and response" over the traffic store. The messages are on disk, so the
-/// search reads them there on a worker thread and hands back the ids that hold it; once it
-/// has read everything it carries on from where it stopped as more traffic is recorded, so a
-/// live capture does not start it over. Changing the search starts it again.
+/// What the workers have found in the messages so far, for [`HistoryFilter::matches`].
 #[derive(Clone, Default)]
-pub struct MessageSearch(Arc<Mutex<SearchState>>);
+pub struct FilterHits {
+    /// The rows whose request or response holds the search ("Search request and response").
+    pub messages: Option<Arc<HashSet<usize>>>,
+    /// The rows a filter expression that reads the messages keeps.
+    pub expression: Option<Arc<HashSet<usize>>>,
+}
+
+/// A question asked of every message in the traffic store -- "Search request and response", or
+/// a filter expression that reads the messages. The messages are on disk, so a worker reads
+/// them there and hands back the ids that answer yes; once it has read everything it carries on
+/// from where it stopped as more traffic is recorded, so a live capture does not start it
+/// over. Asking something else starts it again.
+#[derive(Clone, Default)]
+pub struct BackgroundHits(Arc<Mutex<SearchState>>);
+
+/// The message search's worker (the filter bar's "In messages").
+pub type MessageSearch = BackgroundHits;
 
 #[derive(Default)]
 struct SearchState {
-    /// The search the hits are for: its text, and whether it is a regex.
-    key: Option<(String, bool)>,
+    /// What the hits answer, as a key: a new key is a new question.
+    key: Option<String>,
     hits: Arc<HashSet<usize>>,
-    /// Every entry up to this id has been searched.
+    /// Every entry up to this id has been read.
     searched_to: usize,
     running: bool,
-    /// Counts up with every new search, so a worker still reading for an old one is ignored.
+    /// Counts up with every new question, so a worker still reading for an old one is ignored.
     generation: u64,
 }
 
@@ -265,17 +295,35 @@ pub struct MessageHits {
     pub searching: bool,
 }
 
-impl MessageSearch {
-    /// The ids whose messages hold `filter`'s search, as far as it has got, starting or
-    /// continuing the search on a worker when there is more to read. `None` when the messages
-    /// are not being searched. `done` is called from the worker each time it finishes, so the
-    /// window can redraw with what it found.
+impl BackgroundHits {
+    /// The ids whose messages hold `filter`'s search, as far as it has got. `None` when the
+    /// messages are not being searched. `done` is called from the worker each time it
+    /// finishes, so the window can redraw with what it found.
     pub fn hits(&self, filter: &HistoryFilter, store: &crate::store::Store, done: impl Fn() + Send + 'static) -> Option<MessageHits> {
         let matcher = filter.message_matcher()?;
-        let key = (filter.search_term.trim().to_string(), filter.is_regex);
+        let key = format!("{}\u{0}{}", filter.is_regex, filter.search_term.trim());
+        Some(self.ask(key, store, move |store, after| store.search_messages(after, &matcher), done))
+    }
+
+    /// The ids `expr` (an expression that reads the messages) keeps, as far as it has got.
+    pub fn expression_hits(&self, src: &str, expr: Arc<crate::filter::Expr>, store: &crate::store::Store, done: impl Fn() + Send + 'static) -> MessageHits {
+        self.ask(src.trim().to_string(), store, move |store, after| {
+            let mut found = Vec::new();
+            store.for_each_where(|r| r.id > after, |e| {
+                if expr.matches(&e) {
+                    found.push(e.id);
+                }
+            });
+            found
+        }, done)
+    }
+
+    /// Ask the question `key` of every entry after the last one already asked; `read` does the
+    /// reading on the worker, given the store and the id to start after.
+    fn ask(&self, key: String, store: &crate::store::Store, read: impl FnOnce(&crate::store::Store, usize) -> Vec<usize> + Send + 'static, done: impl Fn() + Send + 'static) -> MessageHits {
         let last_id = store.rows().last().map_or(0, |r| r.id);
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // a new search, or a store that started over (another project, or cleared)
+        // a new question, or a store that started over (another project, or cleared)
         if st.key.as_ref() != Some(&key) || last_id < st.searched_to {
             st.generation += 1;
             *st = SearchState { key: Some(key), generation: st.generation, ..SearchState::default() };
@@ -285,7 +333,7 @@ impl MessageSearch {
             let (after, generation) = (st.searched_to, st.generation);
             let (state, store) = (self.0.clone(), store.clone());
             std::thread::spawn(move || {
-                let found = store.search_messages(after, matcher);
+                let found = read(&store, after);
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.generation == generation {
                     let mut hits = (*st.hits).clone();
@@ -298,7 +346,7 @@ impl MessageSearch {
                 }
             });
         }
-        Some(MessageHits { hits: st.hits.clone(), searching: st.running })
+        MessageHits { hits: st.hits.clone(), searching: st.running }
     }
 }
 
@@ -367,13 +415,13 @@ mod tests {
 
         let mut f = HistoryFilter::default();
         f.search_term = "signin".into();
-        assert!(f.matches(&rows[0], &scope, &skip(), None), "a search matches the operation, whatever its case");
+        assert!(f.matches(&rows[0], &scope, &skip(), &Default::default()), "a search matches the operation, whatever its case");
 
         f.search_term = "mutation".into();
-        assert!(f.matches(&rows[0], &scope, &skip(), None), "and matches the kind on its own");
+        assert!(f.matches(&rows[0], &scope, &skip(), &Default::default()), "and matches the kind on its own");
 
         f.search_term = "signup".into();
-        assert!(!f.matches(&rows[0], &scope, &skip(), None), "and does not match an operation that isn't there");
+        assert!(!f.matches(&rows[0], &scope, &skip(), &Default::default()), "and does not match an operation that isn't there");
     }
 
     /// Sorting by the operation groups a GraphQL session by what it was doing.
@@ -844,7 +892,7 @@ mod tests {
 
         assert_table!(cases, |case| {
             assert_eq!(
-                case.filter.matches(&case.entry, &case.scope, &case.skip_ext, None),
+                case.filter.matches(&case.entry, &case.scope, &case.skip_ext, &Default::default()),
                 case.expected,
                 "case '{}'",
                 case.name
@@ -880,8 +928,8 @@ mod tests {
                 rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the search finishes");
                 hits = search.hits(f, &store, || {});
             }
-            let hits = hits.map(|h| h.hits);
-            store.rows().iter().filter(|r| f.matches(r, &scope, &[], hits.as_deref())).map(|r| r.id).collect()
+            let hits = FilterHits { messages: hits.map(|h| h.hits), ..Default::default() };
+            store.rows().iter().filter(|r| f.matches(r, &scope, &[], &hits)).map(|r| r.id).collect()
         };
         let mut f = HistoryFilter { search_term: "tok_abc".into(), ..HistoryFilter::default() };
         assert_eq!(shown(&f), Vec::<usize>::new(), "the columns alone do not hold it");
@@ -892,6 +940,47 @@ mod tests {
         f.search_term = r"tok_[a-z]+\d{3}".into();
         f.is_regex = true;
         assert_eq!(shown(&f), vec![1], "a regex reaches the messages too");
+    }
+
+    /// The filter bar's expression: one about the row is checked as the table filters; one that
+    /// reads the messages is checked by a worker against the store; one that doesn't parse
+    /// filters nothing until it is fixed.
+    #[test]
+    fn the_filter_expression_picks_rows() {
+        let store = crate::store::Store::temporary();
+        let make = |id: usize, method: &str, status: &str, resp: &str| {
+            let mut e = crate::test_utils::HttpFixture::get("a.test", "/").into_history_entry(id, "Proxy");
+            e.method = method.into();
+            e.status = status.into();
+            e.response = format!("HTTP/1.1 {status}\nSet-Cookie: {resp}\n\nbody").into();
+            e
+        };
+        store.push(make(1, "GET", "200 OK", "sid=1; Secure"));
+        store.push(make(2, "POST", "500 Error", "sid=2"));
+        store.push(make(3, "POST", "200 OK", "sid=3"));
+        let scope = crate::scope::TargetScope::default();
+        let shown = |expression: &str| -> Vec<usize> {
+            let f = HistoryFilter { expression: expression.into(), ..HistoryFilter::default() };
+            let mut hits = FilterHits::default();
+            if let Some(Ok(expr)) = f.parsed_expression() {
+                if expr.needs_messages() {
+                    let search = BackgroundHits::default();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let first = search.expression_hits(&f.expression, expr.clone(), &store, move || { let _ = tx.send(()); });
+                    if first.searching {
+                        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the worker finishes");
+                    }
+                    hits.expression = Some(search.expression_hits(&f.expression, expr, &store, || {}).hits);
+                }
+            }
+            store.rows().iter().filter(|r| f.matches(r, &scope, &[], &hits)).map(|r| r.id).collect()
+        };
+        assert_eq!(shown("method == POST"), vec![2, 3]);
+        assert_eq!(shown("method == POST and status == 2xx"), vec![3]);
+        assert_eq!(shown("not resp.header(\"Set-Cookie\") contains secure"), vec![2, 3], "read from the messages on disk");
+        assert_eq!(shown("method == POST and resp.header(\"Set-Cookie\") contains sid=2"), vec![2]);
+        assert_eq!(shown("method =="), vec![1, 2, 3], "an expression that doesn't parse filters nothing");
+        assert!(!HistoryFilter { expression: "method == GET".into(), ..HistoryFilter::default() }.is_default_filter(), "Reset clears it");
     }
 
     /// Once a search has read the store it carries on from there as traffic arrives, and a

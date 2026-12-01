@@ -2421,9 +2421,9 @@ struct TrafficKey {
     filter: crate::history::HistoryFilter,
     scope: crate::scope::TargetScope,
     skip: Vec<String>,
-    /// The message search's results as of this build (their address: a new set each time
-    /// the search finds more).
-    hits: usize,
+    /// The workers' results as of this build (their addresses: a new set each time one finds
+    /// more): the message search, and a filter expression that reads the messages.
+    hits: (usize, usize),
 }
 
 #[derive(Clone)]
@@ -2438,10 +2438,7 @@ struct TrafficRows {
 /// changed, else rebuilt and cached.
 fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>, usize, bool) {
     let id = egui::Id::new(("traffic_rows", view as u8));
-    let repaint = ctx.clone();
-    let message_hits = app.message_search.hits(&app.history_filter, &app.history, move || repaint.request_repaint());
-    let searching = message_hits.as_ref().is_some_and(|h| h.searching);
-    let hits = message_hits.as_ref().map(|h| h.hits.clone());
+    let (hits, searching) = filter_hits(app, ctx);
     let all = app.history.rows();
     let key = TrafficKey {
         len: all.len(),
@@ -2450,7 +2447,10 @@ fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<V
         filter: app.history_filter.clone(),
         scope: app.target_scope.clone(),
         skip: app.skip_extensions.clone(),
-        hits: hits.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
+        hits: (
+            hits.messages.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
+            hits.expression.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
+        ),
     };
     if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
         return (c.rows, c.in_view, searching);
@@ -2458,7 +2458,7 @@ fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<V
     let in_view: Vec<&std::sync::Arc<crate::http::EntryRow>> = all.iter().filter(|e| view != View::ProxyHistory || e.tool == "Proxy").collect();
     let mut rows: Vec<std::sync::Arc<crate::http::EntryRow>> = in_view
         .iter()
-        .filter(|e| app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, hits.as_deref()))
+        .filter(|e| app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, &hits))
         .map(|e| (*e).clone())
         .collect();
     let in_view_len = in_view.len();
@@ -2467,6 +2467,22 @@ fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<V
     let rows = std::sync::Arc::new(rows);
     ctx.data_mut(|d| d.insert_temp(id, TrafficRows { key, rows: rows.clone(), in_view: in_view_len }));
     (rows, in_view_len, searching)
+}
+
+/// What the workers reading the messages have found for the filter bar's search and
+/// expression, starting or continuing them as needed, and whether either is still reading.
+pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHits, bool) {
+    let repaint = ctx.clone();
+    let messages = app.message_search.hits(&app.history_filter, &app.history, move || repaint.request_repaint());
+    let expression = match app.history_filter.parsed_expression() {
+        Some(Ok(expr)) if expr.needs_messages() => {
+            let repaint = ctx.clone();
+            Some(app.expression_search.expression_hits(&app.history_filter.expression, expr, &app.history, move || repaint.request_repaint()))
+        }
+        _ => None,
+    };
+    let searching = messages.as_ref().is_some_and(|h| h.searching) || expression.as_ref().is_some_and(|h| h.searching);
+    (crate::history::FilterHits { messages: messages.map(|h| h.hits), expression: expression.map(|h| h.hits) }, searching)
 }
 
 /// Recorded traffic: all tools (Logger) or Proxy only (HTTP history), with filter ribbon,

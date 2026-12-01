@@ -574,6 +574,10 @@ pub struct App {
     pub site_map_scope_only: bool,
     /// Site map filter bar: plain-text search over node names and URLs.
     pub site_map_search: String,
+    /// The site map's filter expression (see `filter.rs`), over the requests listed beside the
+    /// tree; one that reads the messages is checked on a worker.
+    pub site_map_expression: String,
+    pub site_map_expression_search: crate::history::BackgroundHits,
     /// The site map node (its `full_url`) whose requests are shown, if any.
     pub target_selected_node: Option<String>,
     /// The history id open in the site map's request/response viewer, if any.
@@ -816,6 +820,8 @@ pub struct App {
     pub history_filter: crate::history::HistoryFilter,
     /// "Search request and response": reads the messages on disk on a worker.
     pub message_search: crate::history::MessageSearch,
+    /// A filter expression that reads the messages: checked against the store on a worker.
+    pub expression_search: crate::history::BackgroundHits,
     /// "Find in message" was asked for: the pane in use opens its find bar this frame.
     pub find_in_message: bool,
     pub sitemap_path: Option<String>,
@@ -946,6 +952,8 @@ impl App {
             site_map_cursor: 0,
             site_map_scope_only: false,
             site_map_search: String::new(),
+            site_map_expression: String::new(),
+            site_map_expression_search: Default::default(),
             target_selected_node: None,
             target_selected_history_id: None,
             scope_sel: None,
@@ -1076,6 +1084,7 @@ impl App {
             history_sel: None,
             history_filter: crate::history::HistoryFilter::default(),
             message_search: Default::default(),
+            expression_search: Default::default(),
             find_in_message: false,
             sitemap_path: None,
             cli_proxy_host: None,
