@@ -904,7 +904,9 @@ mod tests {
     }
 
     /// Build an enabled External Command rule of `kind` running `command`, resolved through a
-    /// registered program the way every caller resolves rules.
+    /// registered program the way every caller resolves rules. The tests that run one use Unix
+    /// tools (`tr`, `sleep`), so it is built there only.
+    #[cfg(unix)]
     fn cmd(kind: RuleType, command: &str, timeout_ms: u64) -> Rule {
         let rule = Rule { action: RuleAction::TransformCommand, program: "filter".into(), timeout_ms, ..Rule::new(kind) };
         resolve(&[rule], &[tool("filter", command)]).remove(0)

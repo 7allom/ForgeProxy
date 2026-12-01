@@ -2148,7 +2148,10 @@ fn refuse(err: &mut dyn Write, message: &str) -> i32 {
 mod tests {
     use super::*;
     use crate::test_utils::assert_table;
-    use crate::tooling::{ExternalTool, PipelineStep, StepFailurePolicy};
+    use crate::tooling::PipelineStep;
+    // the tests that register and run a program use a Unix shell
+    #[cfg(unix)]
+    use crate::tooling::{ExternalTool, StepFailurePolicy};
 
     /// A command line written as it would be typed.
     fn line(text: &str) -> Vec<String> {

@@ -1385,7 +1385,7 @@ mod tests {
 
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
-        let row = find(&update, "Send to Repeater (Ctrl+R)").expect("the row is drawn with its keys");
+        let row = find(&update, &format!("Send to Repeater ({}+R)", crate::hotkeys::COMMAND_KEY)).expect("the row is drawn with its keys");
 
         // click it, then press something usable
         click(&ctx, &mut app, row.center());
@@ -1399,7 +1399,7 @@ mod tests {
 
         // keys the text boxes own are refused, and the binding is left alone
         let update = frame(&ctx, &mut app, vec![]);
-        let row = find(&update, "Send to Repeater (Ctrl+Shift+J)").expect("the row shows its new keys");
+        let row = find(&update, &format!("Send to Repeater ({}+Shift+J)", crate::hotkeys::COMMAND_KEY)).expect("the row shows its new keys");
         click(&ctx, &mut app, row.center());
         frame(&ctx, &mut app, key(egui::Key::C, true, false));
         frame(&ctx, &mut app, vec![]);
@@ -1411,7 +1411,7 @@ mod tests {
 
         // so is one another action already holds
         let update = frame(&ctx, &mut app, vec![]);
-        let row = find(&update, "Send to Repeater (Ctrl+Shift+J)").expect("the row");
+        let row = find(&update, &format!("Send to Repeater ({}+Shift+J)", crate::hotkeys::COMMAND_KEY)).expect("the row");
         click(&ctx, &mut app, row.center());
         frame(&ctx, &mut app, key(egui::Key::F, true, false));
         frame(&ctx, &mut app, vec![]);
@@ -1423,7 +1423,7 @@ mod tests {
 
         // Escape gives up without changing anything
         let update = frame(&ctx, &mut app, vec![]);
-        let row = find(&update, "Send to Repeater (Ctrl+Shift+J)").expect("the row");
+        let row = find(&update, &format!("Send to Repeater ({}+Shift+J)", crate::hotkeys::COMMAND_KEY)).expect("the row");
         click(&ctx, &mut app, row.center());
         frame(&ctx, &mut app, key(egui::Key::Escape, false, false));
         frame(&ctx, &mut app, vec![]);
@@ -1435,7 +1435,7 @@ mod tests {
         click(&ctx, &mut app, reset_all.center());
         assert!(app.settings.hotkeys.is_empty(), "every override is gone");
         let update = frame(&ctx, &mut app, vec![]);
-        assert!(find(&update, "Send to Repeater (Ctrl+R)").is_some(), "the row is back on its default");
+        assert!(find(&update, &format!("Send to Repeater ({}+R)", crate::hotkeys::COMMAND_KEY)).is_some(), "the row is back on its default");
     }
 
     /// A capture is never left holding the shortcuts down: closing the window, or walking off
