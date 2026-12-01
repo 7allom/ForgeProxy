@@ -585,7 +585,9 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
         let int_url = app.int_target.clone();
         let int_req = app.int_template.clone();
-        attach_editor_context_menu(&out, &int_req, &int_req, app, Tab::Intruder, &int_url, &int_req, None, "Intruder request");
+        if let Some(c) = attach_editable_context_menu(&out, &int_req, app, Tab::Intruder, &int_url, None, "Intruder request") {
+            c.apply_to(&mut app.int_template);
+        }
     });
     sync_intruder_target(app, &target_before, &template_before);
 }
@@ -915,7 +917,11 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             let cur_url = app.repeater_tabs[i].url.clone();
             let cur_req = app.repeater_tabs[i].request.clone();
             let what = format!("Repeater tab {tab_title} request");
-            attach_editor_context_menu(&out, &cur_req, &cur_req, app, Tab::Repeater, &cur_url, &cur_req, tab_resp.as_deref(), &what);
+            if let Some(c) = attach_editable_context_menu(&out, &cur_req, app, Tab::Repeater, &cur_url, tab_resp.as_deref(), &what) {
+                if let Some(t) = app.repeater_tabs.get_mut(i).filter(|t| t.id == tab_id) {
+                    c.apply_to(&mut t.request);
+                }
+            }
         });
     if let Some((url, template)) = to_sequencer {
         actions::send_to_sequencer(app, &url, &template);
@@ -2457,19 +2463,6 @@ const HISTORY_COLS: [(f32, f32); 10] = [(50.0, 0.0), (72.0, 0.0), (80.0, 0.0), (
     (150.0, 0.65), (130.0, 0.0), (170.0, 0.0), (80.0, 0.0), (150.0, 0.15)];
 
 
-/// Carry out a message editor's right-click choice. `what` names the message for a
-/// Comparer item's label ("Repeater response", "Proxy history #3 request").
-#[allow(dead_code)]
-pub(crate) fn apply_menu_pick(app: &mut App, m: editor::MenuPick, what: &str) {
-    match m.to {
-        editor::SendText::Decoder => actions::send_text_to_decoder(app, m.text),
-        editor::SendText::Comparer => {
-            crate::comparer::add_text(app, m.label(what), &m.text);
-            app.tab = Tab::Comparer;
-        }
-    }
-}
-
 /// Standard inter-tool routing targets offered in traffic context menus, excluding the calling tool (`source_tab`).
 pub fn traffic_context_menu_targets(source_tab: Tab) -> Vec<(&'static str, actions::SendTo)> {
     use actions::SendTo;
@@ -2668,10 +2661,72 @@ pub fn attach_editor_context_menu(
     response: Option<&str>,
     label: &str,
 ) {
+    let _ = message_context_menu(out, shown, raw_active, app, source_tab, url, request, response, label, false);
+}
+
+/// [`attach_editor_context_menu`] for a message the user edits: the menu also offers to
+/// convert the selection in place (URL, Base64, HTML), which the caller applies to its own
+/// buffer with [`editor::Conversion::apply_to`].
+#[allow(clippy::too_many_arguments)]
+pub fn attach_editable_context_menu(
+    out: &egui::text_edit::TextEditOutput,
+    text: &str,
+    app: &mut App,
+    source_tab: Tab,
+    url: &str,
+    response: Option<&str>,
+    label: &str,
+) -> Option<editor::Conversion> {
+    message_context_menu(out, text, text, app, source_tab, url, text, response, label, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn message_context_menu(
+    out: &egui::text_edit::TextEditOutput,
+    shown: &str,
+    raw_active: &str,
+    app: &mut App,
+    source_tab: Tab,
+    url: &str,
+    request: &str,
+    response: Option<&str>,
+    label: &str,
+    editable: bool,
+) -> Option<editor::Conversion> {
     let selection = editor::prepare_context_menu(out, shown);
+    // the selection by character, kept across the right-click (see `prepare_context_menu`)
+    let range = out.state.cursor.char_range().map(|r| r.primary.index.min(r.secondary.index)..r.primary.index.max(r.secondary.index)).filter(|r| !r.is_empty());
+    let mut picked = None;
     out.response.context_menu(|ui| {
         show_traffic_context_menu(ui, app, source_tab, url, request, response, raw_active, selection.as_deref(), label);
+        if editable {
+            ui.separator();
+            let sel = selection.as_deref().filter(|_| range.is_some());
+            ui.add_enabled_ui(sel.is_some(), |ui| {
+                ui.menu_button("Convert selection", |ui| {
+                    for convert in editor::Convert::ALL {
+                        let can = sel.and_then(|s| convert.apply(s)).is_some();
+                        let b = ui.add_enabled(can, egui::Button::new(convert.label()));
+                        if b.clicked() {
+                            picked = range.clone().map(|range| editor::Conversion { convert, range });
+                            ui.close_menu();
+                        }
+                    }
+                });
+            })
+            .response
+            .on_disabled_hover_text("Select some text first");
+        }
+        ui.separator();
+        let keys = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::FindInMessage);
+        let find = ui.button("Find in message…");
+        let find = match keys { Some(k) => find.on_hover_text(k), None => find };
+        if find.clicked() {
+            editor::request_find(ui.ctx(), out.response.id);
+            ui.close_menu();
+        }
     });
+    picked
 }
 
 /// Attach [`show_traffic_context_menu`] to an [`editor::MessageView`] output while preserving

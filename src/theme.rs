@@ -127,6 +127,10 @@ pub struct Palette {
     pub diff_del: Color32,
     pub diff_mod: Color32,
     pub diff_text: Color32,
+    /// Find in a message: behind every match, and behind the current one. The editor's text
+    /// colours stay readable on both.
+    pub find_match: Color32,
+    pub find_current: Color32,
     /// JWT segment accents (Decoder > JWT Inspector).
     pub jwt_header: Color32,
     pub jwt_payload: Color32,
@@ -192,6 +196,8 @@ pub const DARK_WORKSTATION: Palette = Palette {
     diff_del: c(0x59222C),
     diff_mod: c(0x4A3D17),
     diff_text: c(0xFFFFFF),
+    find_match: c(0x3F3410),
+    find_current: c(0x6B5410),
     jwt_header: c(0xE8556A),
     jwt_payload: c(0xB589F5),
     jwt_sig: c(0x38BDF8),
@@ -260,6 +266,8 @@ pub const LIGHT_WORKSTATION: Palette = Palette {
     diff_del: c(0xF7CDD2),
     diff_mod: c(0xF7E8B5),
     diff_text: c(0x111820),
+    find_match: c(0xFFF1A8),
+    find_current: c(0xFCD34D),
     jwt_header: c(0xAE2531),
     jwt_payload: c(0x5347B8),
     jwt_sig: c(0x0A6C9B),
@@ -1640,7 +1648,7 @@ mod tests {
                 ("parameter values", p.ed_param_value),
             ];
             for (what, fg) in editor {
-                for (surface, bg) in [("bg_input", p.bg_input), ("deep", p.deep)] {
+                for (surface, bg) in [("bg_input", p.bg_input), ("deep", p.deep), ("find_match", p.find_match), ("find_current", p.find_current)] {
                     let r = contrast(fg, bg);
                     if r < 3.0 { bad.push(format!("{theme}: {what} on {surface} is {r:.2}:1 (needs 3.0)")); }
                 }

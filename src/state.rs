@@ -813,6 +813,8 @@ pub struct App {
     pub history_filter: crate::history::HistoryFilter,
     /// "Search request and response": reads the messages on disk on a worker.
     pub message_search: crate::history::MessageSearch,
+    /// "Find in message" was asked for: the pane in use opens its find bar this frame.
+    pub find_in_message: bool,
     pub sitemap_path: Option<String>,
 
     // one-off CLI startup overrides: honored for this session without overwriting settings.json
@@ -1069,6 +1071,7 @@ impl App {
             history_sel: None,
             history_filter: crate::history::HistoryFilter::default(),
             message_search: Default::default(),
+            find_in_message: false,
             sitemap_path: None,
             cli_proxy_host: None,
             cli_proxy_port: None,
@@ -1616,6 +1619,9 @@ impl eframe::App for App {
             crate::proxy::log_error(&self.proxy.events, e);
         }
         crate::project::autosave(self);
+        if std::mem::take(&mut self.find_in_message) {
+            crate::editor::request_find_in_active_pane(ctx);
+        }
         crate::ui_core::frame(self, ctx);
         self.flush_user_settings(ctx);
 

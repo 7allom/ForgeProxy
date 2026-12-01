@@ -172,7 +172,9 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
         crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "intercept", &held, &app.held_edit, None);
         let out = editor::message_editor(ui, p, "held", &mut app.held_edit, true, false, (ui.available_height() - 4.0).max(80.0));
         let cur_req = app.held_edit.clone();
-        crate::ui_tools::attach_editor_context_menu(&out, &cur_req, &cur_req, app, crate::state::Tab::Proxy, &url, &cur_req, None, "Intercepted request");
+        if let Some(c) = crate::ui_tools::attach_editable_context_menu(&out, &cur_req, app, crate::state::Tab::Proxy, &url, None, "Intercepted request") {
+            c.apply_to(&mut app.held_edit);
+        }
         return;
     }
     let on = app.proxy.intercept.load(Ordering::SeqCst);

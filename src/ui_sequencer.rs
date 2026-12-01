@@ -158,7 +158,13 @@ fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
             let out = editor::message_editor(ui, p, "seq_template", &mut app.seq_template, !app.seq_running, false, 140.0);
             let seq_url = app.seq_origin.clone();
             let seq_req = app.seq_template.clone();
-            crate::ui_tools::attach_editor_context_menu(&out, &seq_req, &seq_req, app, crate::state::Tab::Sequencer, &seq_url, &seq_req, None, "Sequencer request");
+            match crate::ui_tools::attach_editable_context_menu(&out, &seq_req, app, crate::state::Tab::Sequencer, &seq_url, None, "Sequencer request") {
+                // the template is locked while a capture runs
+                Some(c) if !app.seq_running => {
+                    c.apply_to(&mut app.seq_template);
+                }
+                _ => {}
+            }
         }
 
         ui.add_space(10.0);

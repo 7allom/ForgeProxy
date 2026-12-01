@@ -32,28 +32,6 @@ fn keep_selection_on_right_click(out: &egui::text_edit::TextEditOutput) {
     }
 }
 
-/// Where a message editor's right-click menu sends text.
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum SendText { Decoder, Comparer }
-
-/// What was picked in a message editor's right-click menu: the destination, the text, and
-/// whether it was a selection (rather than the whole message).
-#[allow(dead_code)]
-pub struct MenuPick {
-    pub to: SendText,
-    pub text: String,
-    pub selection: bool,
-}
-
-#[allow(dead_code)]
-impl MenuPick {
-    /// Comparer item label: "Repeater response" or "Repeater response selection (142 bytes)".
-    pub fn label(&self, what: &str) -> String {
-        if self.selection { format!("{what} selection ({} bytes)", self.text.len()) } else { what.to_string() }
-    }
-}
-
 /// Preserve the editor's selection across a secondary-button click and offer any focused
 /// selection to the Inspector's Auto-Decoder. Returns the currently selected text, if any.
 pub fn prepare_context_menu(out: &egui::text_edit::TextEditOutput, shown: &str) -> Option<String> {
@@ -67,40 +45,84 @@ pub fn prepare_context_menu(out: &egui::text_edit::TextEditOutput, shown: &str) 
     selection
 }
 
-/// Right-click menu on a message editor: send the selection (or the whole message when
-/// nothing is selected) to the Decoder or the Comparer, or copy the selection.
-#[allow(dead_code)]
-pub fn message_menu(out: &egui::text_edit::TextEditOutput, text: &str) -> Option<MenuPick> {
-    menu_for(out, text, text, "message")
+/// A transformation of the selected text that an editable message offers in its right-click
+/// menu: the selection is replaced by what it becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Convert {
+    UrlEncodeKey,
+    UrlEncodeAll,
+    UrlDecode,
+    Base64Encode,
+    Base64Decode,
+    HtmlEncode,
+    HtmlDecode,
 }
 
-/// The menu for a view showing `shown` (Pretty or Hex text) of the message `raw`: a
-/// selection is taken from what's shown; "the message" is always the original.
-/// `noun` names the whole message in the menu ("message", "response").
-#[allow(dead_code)]
-fn menu_for(out: &egui::text_edit::TextEditOutput, shown: &str, raw: &str, noun: &str) -> Option<MenuPick> {
-    let selection = prepare_context_menu(out, shown);
-    let mut pick = None;
-    out.response.context_menu(|ui| {
-        let what = if selection.is_some() { "selection" } else { noun };
-        for (to, name) in [(SendText::Decoder, "Decoder"), (SendText::Comparer, "Comparer")] {
-            if ui.button(format!("Send {what} to {name}")).clicked() {
-                pick = Some(MenuPick { to, text: selection.clone().unwrap_or_else(|| raw.to_string()), selection: selection.is_some() });
-                ui.close_menu();
+impl Convert {
+    pub const ALL: [Convert; 7] = [
+        Convert::UrlEncodeKey,
+        Convert::UrlEncodeAll,
+        Convert::UrlDecode,
+        Convert::Base64Encode,
+        Convert::Base64Decode,
+        Convert::HtmlEncode,
+        Convert::HtmlDecode,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Convert::UrlEncodeKey => "URL-encode key characters",
+            Convert::UrlEncodeAll => "URL-encode all characters",
+            Convert::UrlDecode => "URL-decode",
+            Convert::Base64Encode => "Base64-encode",
+            Convert::Base64Decode => "Base64-decode",
+            Convert::HtmlEncode => "HTML-encode",
+            Convert::HtmlDecode => "HTML-decode",
+        }
+    }
+
+    /// What `text` becomes, or `None` when it can't be turned into text that way (Base64 that
+    /// decodes to bytes which are not UTF-8: replacing the selection with them would lose them).
+    pub fn apply(self, text: &str) -> Option<String> {
+        use crate::codec;
+        Some(match self {
+            Convert::UrlEncodeKey => codec::url_encode(text, false),
+            Convert::UrlEncodeAll => codec::url_encode(text, true),
+            Convert::UrlDecode => codec::url_decode(text),
+            Convert::Base64Encode => codec::base64_encode(text.as_bytes(), false, true),
+            Convert::Base64Decode => String::from_utf8(codec::base64_decode(text)).ok()?,
+            Convert::HtmlEncode => codec::html_encode(text, codec::HtmlMode::Standard),
+            Convert::HtmlDecode => codec::html_decode(text),
+        })
+    }
+}
+
+/// A conversion picked in an editable message's menu, for the characters `range` (by char
+/// index) of the text it was picked on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conversion {
+    pub convert: Convert,
+    pub range: std::ops::Range<usize>,
+}
+
+impl Conversion {
+    /// Replace the range in `text` with what it converts to. Returns whether `text` changed: a
+    /// range that no longer fits it (the text changed meanwhile), or a conversion that can't
+    /// be made, leaves it alone.
+    pub fn apply_to(&self, text: &mut String) -> bool {
+        let byte = |chars: usize| text.char_indices().nth(chars).map(|(b, _)| b).or((chars == text.chars().count()).then_some(text.len()));
+        let (Some(a), Some(b)) = (byte(self.range.start), byte(self.range.end)) else { return false };
+        if a >= b {
+            return false;
+        }
+        match self.convert.apply(&text[a..b]) {
+            Some(new) if new != text[a..b] => {
+                text.replace_range(a..b, &new);
+                true
             }
+            _ => false,
         }
-        if let Some(sel) = &selection {
-            if ui.button("Copy selection").clicked() {
-                ui.ctx().copy_text(sel.clone());
-                ui.close_menu();
-            }
-        }
-        if ui.button(format!("Copy whole {noun}")).on_hover_text("Exactly as received, whatever the view").clicked() {
-            ui.ctx().copy_text(raw.to_string());
-            ui.close_menu();
-        }
-    });
-    pick
+    }
 }
 
 /// What the Inspector's Auto-Decoder looks at: the last Inspector row clicked or text
@@ -129,7 +151,7 @@ pub fn offer_to_decoder(ctx: &egui::Context, source: &str, text: &str) {
 /// Clear the Auto-Decoder's input when what's on screen changes. `slot` is what's being
 /// tracked ("view": the tab and sub-tab; "message": the message the Inspector shows) and
 /// `key` its current value; a change from the last frame's value clears the input. Text
-/// still selected in the focused pane comes straight back (see `menu_for`), so an active
+/// still selected in the focused pane comes straight back (see `prepare_context_menu`), so an active
 /// highlight survives.
 pub fn decoder_context(ctx: &egui::Context, slot: &'static str, key: String) {
     let id = egui::Id::new("auto_decoder_context").with(slot);
@@ -348,19 +370,6 @@ impl MessageView {
     /// Text as currently rendered in this view (Pretty/Hex formatting, or `raw` in Raw mode).
     pub fn shown_text<'a>(&'a self, raw: &'a str) -> &'a str {
         self.shown.as_deref().unwrap_or(raw)
-    }
-
-    /// The right-click menu (see `message_menu`): selections come from what's shown, the
-    /// whole message is always `raw`, the original.
-    #[allow(dead_code)]
-    pub fn menu(&self, raw: &str) -> Option<MenuPick> {
-        self.menu_named(raw, "message")
-    }
-
-    /// `menu`, with the whole message called `noun` ("Send response to Comparer").
-    #[allow(dead_code)]
-    pub fn menu_named(&self, raw: &str, noun: &str) -> Option<MenuPick> {
-        menu_for(&self.out, self.shown_text(raw), raw, noun)
     }
 }
 
@@ -655,6 +664,170 @@ fn show_message(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, positions: bool
     show_text(ui, p, id, buf, Style::Http { positions }, min_height)
 }
 
+// ---- find in a message ----------------------------------------------------------------
+//
+// Every message pane -- a read-only view in any mode, or an editor -- can search the text it
+// shows: a bar above the pane with the search, how many matches and which one is current,
+// and previous/next. All matches are marked; the current one is selected and scrolled to.
+
+/// Most matches marked in one message: past this the count says "10000+" and only these are
+/// marked, which bounds the work a one-letter search of a large body costs each frame.
+const MAX_MATCHES: usize = 10_000;
+
+/// One pane's find bar.
+#[derive(Clone, Default)]
+struct FindState {
+    open: bool,
+    query: String,
+    /// Which match is current (an index into the matches).
+    current: usize,
+    /// Put the keyboard in the search field on the next frame (the bar was just opened).
+    focus_field: bool,
+    /// Select the current match and scroll it into view on the next frame.
+    reveal: bool,
+}
+
+fn find_state_id(pane: &str) -> egui::Id {
+    egui::Id::new(("message_find", pane))
+}
+
+/// The pane a find was asked for (its text widget's id), until that pane takes it.
+fn find_request_id() -> egui::Id {
+    egui::Id::new("message_find_request")
+}
+
+/// The text widget's id of the pane named `pane`, as it was last drawn.
+fn find_widget_id(pane: &str) -> egui::Id {
+    egui::Id::new(("message_find_widget", pane))
+}
+
+/// The pane last focused and the pane last under the pointer (their text widgets' ids).
+fn active_pane_ids() -> (egui::Id, egui::Id) {
+    (egui::Id::new("message_find_focused"), egui::Id::new("message_find_hovered"))
+}
+
+/// Open the find bar of the pane whose text widget is `widget` (from a right-click menu).
+pub fn request_find(ctx: &egui::Context, widget: egui::Id) {
+    ctx.data_mut(|d| d.insert_temp(find_request_id(), widget));
+    ctx.request_repaint();
+}
+
+/// The "Find in message" shortcut: the pane being typed in, or else the one under the pointer.
+pub fn request_find_in_active_pane(ctx: &egui::Context) {
+    let (focused, hovered) = active_pane_ids();
+    let target = ctx.memory(|m| m.focused()).and_then(|f| {
+        let last: Option<egui::Id> = ctx.data(|d| d.get_temp(focused));
+        last.filter(|id| *id == f)
+    });
+    if let Some(widget) = target.or_else(|| ctx.data(|d| d.get_temp(hovered))) {
+        request_find(ctx, widget);
+    }
+}
+
+/// Where `query` occurs in `text`, ignoring the case of ASCII letters, as byte ranges that
+/// don't overlap, at most [`MAX_MATCHES`] of them. Empty for an empty query.
+pub fn find_matches(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    if query.is_empty() {
+        return out;
+    }
+    let (hay, needle) = (text.as_bytes(), query.as_bytes());
+    let mut i = 0;
+    while i + needle.len() <= hay.len() && out.len() < MAX_MATCHES {
+        // an ASCII byte never sits inside a multi-byte character, so a match found byte by
+        // byte starts and ends on character boundaries whenever the query does
+        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) && text.is_char_boundary(i) && text.is_char_boundary(i + needle.len()) {
+            out.push(i..i + needle.len());
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Give the parts of `job` that `ranges` cover the `bg` background, and the range at
+/// `current` the `current_bg` one, splitting sections where a match starts or ends.
+fn mark_matches(job: &mut LayoutJob, ranges: &[std::ops::Range<usize>], current: Option<usize>, bg: Color32, current_bg: Color32) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(job.sections.len() + ranges.len() * 2);
+    let mut r = 0;
+    for section in job.sections.drain(..) {
+        let mut start = section.byte_range.start;
+        let end = section.byte_range.end;
+        while start < end {
+            while r < ranges.len() && ranges[r].end <= start {
+                r += 1;
+            }
+            let (piece_end, hit) = match ranges.get(r) {
+                Some(m) if m.start <= start => (m.end.min(end), Some(r)),
+                Some(m) => (m.start.min(end), None),
+                None => (end, None),
+            };
+            let mut piece = section.clone();
+            piece.byte_range = start..piece_end;
+            if let Some(i) = hit {
+                piece.format.background = if Some(i) == current { current_bg } else { bg };
+            }
+            out.push(piece);
+            start = piece_end;
+        }
+    }
+    job.sections = out;
+}
+
+/// The find bar, while it is open: the search, the count, previous/next and close. Returns the
+/// state as it is to be used this frame.
+fn find_bar(ui: &mut Ui, p: &Palette, pane: &str, mut st: FindState, total: usize) -> FindState {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut st.query)
+                .id_salt((pane, "find_field"))
+                .hint_text("Find in message")
+                .desired_width(ui.available_width().min(220.0).max(100.0)),
+        );
+        if std::mem::take(&mut st.focus_field) {
+            field.request_focus();
+        }
+        if field.changed() {
+            st.current = 0;
+            st.reveal = true;
+        }
+        let (enter, shift, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
+        let typing = field.has_focus() || field.lost_focus();
+        let count = match total {
+            0 if st.query.is_empty() => String::new(),
+            0 => "No matches".to_string(),
+            n if n >= MAX_MATCHES => format!("{} of {MAX_MATCHES}+", st.current + 1),
+            n => format!("{} of {n}", st.current + 1),
+        };
+        ui.label(egui::RichText::new(count).size(crate::theme::FONT_CAPTION).color(if total == 0 && !st.query.is_empty() { p.error } else { p.disabled }));
+        let prev = crate::theme::plain_button(ui, p, "↑", total > 0).on_hover_text("Previous match (Shift+Enter)").clicked();
+        let next = crate::theme::plain_button(ui, p, "↓", total > 0).on_hover_text("Next match (Enter)").clicked();
+        if total > 0 && (next || (typing && enter && !shift)) {
+            st.current = (st.current + 1) % total;
+            st.reveal = true;
+            field.request_focus();
+        } else if total > 0 && (prev || (typing && enter && shift)) {
+            st.current = (st.current + total - 1) % total;
+            st.reveal = true;
+            field.request_focus();
+        }
+        let close = ui
+            .add(egui::Button::new(egui::RichText::new("×").size(crate::theme::FONT_TITLE).color(p.disabled)).frame(false))
+            .on_hover_text("Close (Esc)")
+            .clicked();
+        if close || (typing && escape) {
+            st.open = false;
+        }
+    });
+    st.current = st.current.min(total.saturating_sub(1));
+    st
+}
+
 /// How `show_text` colours its text.
 #[derive(Clone, Copy)]
 enum Style {
@@ -666,12 +839,33 @@ enum Style {
 fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_height: f32) -> egui::text_edit::TextEditOutput {
     let pal = *p;
     let size = font_size(ui.ctx());
+    let ctx = ui.ctx().clone();
+
+    // find: open when this pane was asked for (by its text widget's id as last drawn)
+    let mut find: FindState = ctx.data(|d| d.get_temp(find_state_id(id))).unwrap_or_default();
+    let widget: Option<egui::Id> = ctx.data(|d| d.get_temp(find_widget_id(id)));
+    if widget.is_some() && ctx.data(|d| d.get_temp::<egui::Id>(find_request_id())) == widget {
+        ctx.data_mut(|d| d.remove::<egui::Id>(find_request_id()));
+        (find.open, find.focus_field, find.reveal) = (true, true, true);
+    }
+    if find.open {
+        let shown: &str = match &buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
+        let total = find_matches(shown, &find.query).len();
+        find = find_bar(ui, p, id, find, total);
+    }
+    let marking = (find.open && !find.query.is_empty()).then(|| (find.query.clone(), find.current));
+
     let mut layouter = move |ui: &Ui, s: &str, wrap: f32| {
         let mut job = match style {
             Style::Http { positions } => highlight(&pal, s, positions),
             Style::Pretty(kind) => crate::viewer::pretty_job(&pal, s, kind, size),
             Style::Hex => crate::viewer::hex_job(&pal, s, size),
         };
+        // the matches are worked out from the text being laid out, so they always fit it,
+        // even while it is being edited
+        if let Some((query, current)) = &marking {
+            mark_matches(&mut job, &find_matches(s, query), Some(*current), pal.find_match, pal.find_current);
+        }
         let _ = wrap;
         for section in &mut job.sections {
             section.format.font_id.size = size;
@@ -748,16 +942,27 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
                     Buffer::Edit(t) => egui::TextEdit::multiline(*t),
                     Buffer::View(t) => egui::TextEdit::multiline(t),
                 };
-                out = Some(
-                    te.id_salt(id)
-                        .frame(false)
-                        .margin(egui::Margin { left: 6, right: 6, top: 3, bottom: 2 })
-                        .desired_width(hex_width)
-                        .desired_rows(rows)
-                        .font(FontId::monospace(size))
-                        .layouter(&mut layouter)
-                        .show(ui),
-                );
+                let shown = te.id_salt(id)
+                    .frame(false)
+                    .margin(egui::Margin { left: 6, right: 6, top: 3, bottom: 2 })
+                    .desired_width(hex_width)
+                    .desired_rows(rows)
+                    .font(FontId::monospace(size))
+                    .layouter(&mut layouter)
+                    .show(ui);
+                // the current match: selected, and brought into view
+                if find.open && std::mem::take(&mut find.reveal) {
+                    let text = shown.galley.text();
+                    if let Some(m) = find_matches(text, &find.query).get(find.current) {
+                        let (a, b) = (text[..m.start].chars().count(), text[..m.end].chars().count());
+                        let mut state = shown.state.clone();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+                        state.store(ui.ctx(), shown.response.id);
+                        let at = shown.galley.pos_from_ccursor(egui::text::CCursor::new(a)).translate(shown.galley_pos.to_vec2());
+                        ui.scroll_to_rect(at.expand(row_h), Some(egui::Align::Center));
+                    }
+                }
+                out = Some(shown);
             });
             let prev: f32 = ui.ctx().data(|d| d.get_temp(offset_id)).unwrap_or(0.0);
             if (area.state.offset.y - prev).abs() > 0.5 {
@@ -766,7 +971,22 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
             }
         });
     });
-    out.unwrap()
+    let out = out.unwrap();
+    // remembered for find: which widget this pane is, and whether it is the one in use
+    let (focused, hovered) = active_pane_ids();
+    // read before the context's data is locked below: asking about focus locks it too
+    let (has_focus, is_hovered) = (out.response.has_focus(), out.response.hovered());
+    ctx.data_mut(|d| {
+        d.insert_temp(find_widget_id(id), out.response.id);
+        if has_focus {
+            d.insert_temp(focused, out.response.id);
+        }
+        if is_hovered {
+            d.insert_temp(hovered, out.response.id);
+        }
+        d.insert_temp(find_state_id(id), find);
+    });
+    out
 }
 
 #[cfg(test)]
@@ -793,6 +1013,122 @@ mod tests {
             });
         });
         assert_eq!(shown, "mutation Pay {\n  pay\n}", "the view shows the document");
+    }
+
+    /// Converting a selection replaces just those characters, counting by character (not
+    /// byte), and leaves the text alone when the range no longer fits or the result could not
+    /// be text.
+    #[test]
+    fn a_selection_converts_in_place() {
+        use super::{Conversion, Convert};
+        let convert = |text: &str, range: std::ops::Range<usize>, convert: Convert| {
+            let mut t = text.to_string();
+            let changed = Conversion { convert, range }.apply_to(&mut t);
+            (changed, t)
+        };
+        // "é" is two bytes but one character: the range counts characters
+        let req = "GET /?q=é a&b HTTP/1.1";
+        let (start, end) = (8, 13);
+        assert_eq!(&req.chars().skip(start).take(end - start).collect::<String>(), "é a&b");
+        assert_eq!(convert(req, start..end, Convert::UrlEncodeKey), (true, "GET /?q=%c3%a9%20a%26b HTTP/1.1".into()));
+        assert_eq!(convert("x=%41%42", 2..8, Convert::UrlDecode), (true, "x=AB".into()));
+        assert_eq!(convert("ab", 0..2, Convert::UrlEncodeAll), (true, "%61%62".into()));
+        assert_eq!(convert("t=hi", 2..4, Convert::Base64Encode), (true, "t=aGk=".into()));
+        assert_eq!(convert("t=aGk=", 2..6, Convert::Base64Decode), (true, "t=hi".into()));
+        assert_eq!(convert("<b>", 0..3, Convert::HtmlEncode), (true, "&lt;b&gt;".into()));
+        assert_eq!(convert("&lt;b&gt;", 0..9, Convert::HtmlDecode), (true, "<b>".into()));
+        // Base64 of bytes that are not text is refused rather than mangled
+        let binary = crate::codec::base64_encode(&[0xff, 0xfe], false, true);
+        assert_eq!(convert(&binary, 0..binary.len(), Convert::Base64Decode), (false, binary.clone()));
+        assert!(Convert::Base64Decode.apply(&binary).is_none(), "and the menu offers it disabled");
+        // a range past the end (the text was edited meanwhile) changes nothing
+        assert_eq!(convert("short", 3..40, Convert::UrlEncodeAll), (false, "short".into()));
+        assert_eq!(convert("short", 2..2, Convert::UrlEncodeAll), (false, "short".into()));
+    }
+
+    /// Find matches ignore the case of ASCII letters, never overlap, never split a character,
+    /// and stop at the cap.
+    #[test]
+    fn find_matches_matrix() {
+        assert_eq!(super::find_matches("Set-Cookie: SID=1; sid=2", "sid"), vec![12..15, 19..22]);
+        assert_eq!(super::find_matches("aaaa", "aa"), vec![0..2, 2..4], "no overlaps");
+        assert!(super::find_matches("abc", "").is_empty());
+        assert!(super::find_matches("ab", "abc").is_empty());
+        assert_eq!(super::find_matches("é é", "é"), vec![0..2, 3..5], "a multi-byte query matches whole characters");
+        let many = "x".repeat(super::MAX_MATCHES + 50);
+        assert_eq!(super::find_matches(&many, "x").len(), super::MAX_MATCHES, "capped");
+    }
+
+    /// Marking splits the coloured sections where matches start and end, gives the matches the
+    /// highlight, the current one its own, and leaves the text and its colours alone.
+    #[test]
+    fn marks_split_sections_without_changing_the_text() {
+        let p = crate::theme::DARK_WORKSTATION;
+        let mut job = super::highlight(&p, "GET /a?q=token HTTP/1.1\nX-Token: token\n\n", false);
+        let before: Vec<(std::ops::Range<usize>, Color32)> = job.sections.iter().map(|s| (s.byte_range.clone(), s.format.color)).collect();
+        let ranges = super::find_matches(&job.text, "token");
+        assert_eq!(ranges.len(), 3);
+        super::mark_matches(&mut job, &ranges, Some(1), p.find_match, p.find_current);
+        // the sections still tile the text, in order, each keeping the colour it had
+        let mut at = 0;
+        for s in &job.sections {
+            assert_eq!(s.byte_range.start, at);
+            at = s.byte_range.end;
+            let colour = before.iter().find(|(r, _)| r.start <= s.byte_range.start && s.byte_range.end <= r.end).map(|(_, c)| *c);
+            assert_eq!(Some(s.format.color), colour, "{:?}", s.byte_range);
+        }
+        assert_eq!(at, job.text.len());
+        let bg_of = |r: &std::ops::Range<usize>| job.sections.iter().filter(|s| s.byte_range.start >= r.start && s.byte_range.end <= r.end).map(|s| s.format.background).collect::<Vec<_>>();
+        assert!(bg_of(&ranges[0]).iter().all(|c| *c == p.find_match));
+        assert!(bg_of(&ranges[1]).iter().all(|c| *c == p.find_current), "the current match stands out");
+        assert!(bg_of(&ranges[2]).iter().all(|c| *c == p.find_match));
+        let outside = job.sections.iter().filter(|s| !ranges.iter().any(|r| r.start <= s.byte_range.start && s.byte_range.end <= r.end));
+        assert!(outside.into_iter().all(|s| s.format.background != p.find_match && s.format.background != p.find_current));
+    }
+
+    /// The shortcut opens the bar of the pane in use; a search marks and selects the first
+    /// match, and "next" moves the selection to the one after it.
+    #[test]
+    fn find_opens_in_the_pane_in_use_and_steps_through_matches() {
+        let text = "GET /a HTTP/1.1\nCookie: sid=one\n\nsid=two";
+        // the view draws one pane per mode; Raw's is this one
+        const PANE: &str = "find_test:Raw";
+        let ctx = egui::Context::default();
+        let frame = |ctx: &egui::Context| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut widget = None;
+            let _ = ctx.run(input, |ctx| {
+                super::set_view_mode(ctx, "find_test", super::MessageViewMode::Raw);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let view = super::message_view(ui, &crate::theme::DARK_WORKSTATION, "find_test", text, 300.0);
+                    widget = Some(view.out.response.id);
+                });
+            });
+            widget.expect("drawn")
+        };
+        let widget = frame(&ctx);
+        // the pane is the one in use (focused), then the shortcut asks for find
+        ctx.memory_mut(|m| m.request_focus(widget));
+        frame(&ctx);
+        super::request_find_in_active_pane(&ctx);
+        frame(&ctx);
+        let state = |ctx: &egui::Context| ctx.data(|d| d.get_temp::<super::FindState>(super::find_state_id(PANE))).unwrap_or_default();
+        assert!(state(&ctx).open, "the bar is open");
+        // a search (as typed into the bar), then a frame to select the first match
+        ctx.data_mut(|d| d.insert_temp(super::find_state_id(PANE), super::FindState { open: true, query: "SID".into(), reveal: true, ..Default::default() }));
+        frame(&ctx);
+        let selected = |ctx: &egui::Context| egui::text_edit::TextEditState::load(ctx, widget).and_then(|s| s.cursor.char_range()).map(|r| (r.primary.index.min(r.secondary.index), r.primary.index.max(r.secondary.index)));
+        let first = text.find("sid").unwrap();
+        assert_eq!(selected(&ctx), Some((first, first + 3)), "the first match is selected");
+        // "next"
+        let next = super::FindState { current: 1, reveal: true, ..state(&ctx) };
+        ctx.data_mut(|d| d.insert_temp(super::find_state_id(PANE), next));
+        frame(&ctx);
+        let second = text.rfind("sid").unwrap();
+        assert_eq!(selected(&ctx), Some((second, second + 3)), "and then the second");
     }
 
     /// A recorded binary body shows its own bytes in Hex, not the UTF-8 of the replacement

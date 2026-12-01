@@ -26,6 +26,7 @@ pub enum Action {
     NextTab,
     PreviousTab,
     ToggleInspector,
+    FindInMessage,
     GoTo(Tab),
 }
 
@@ -186,6 +187,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     info(Action::DropHeld, "drop_held", "Drop intercepted message", Binding::ctrl(Key::D)),
     info(Action::CommandPalette, "command_palette", "Open command palette", Binding::ctrl(Key::K)),
     info(Action::ToggleInspector, "toggle_inspector", "Toggle Inspector panel", Binding::ctrl_shift(Key::N)),
+    info(Action::FindInMessage, "find_in_message", "Find in message", Binding::ctrl_shift(Key::F)),
     info(Action::NextTab, "next_tab", "Go to next tab", Binding::ctrl(Key::Equals)),
     info(Action::PreviousTab, "previous_tab", "Go to previous tab", Binding::ctrl(Key::Minus)),
     info(Action::GoTo(Tab::Dashboard), "go_dashboard", "Switch to Dashboard", Binding::ctrl_shift(Key::D)),
@@ -298,6 +300,8 @@ pub fn perform(app: &mut App, action: Action) {
         Action::ForwardHeld => ui_proxy::forward(app),
         Action::DropHeld => ui_proxy::drop_held(app),
         Action::ToggleInspector => app.inspector.show_inspector = !app.inspector.show_inspector,
+        // the pane is found by the window, which this has no hold of: see `App::update`
+        Action::FindInMessage => app.find_in_message = true,
         Action::CommandPalette => {
             app.show_palette = !app.show_palette;
             app.palette_query.clear();
