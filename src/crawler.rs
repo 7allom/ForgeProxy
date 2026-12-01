@@ -168,6 +168,7 @@ fn assemble(form: &Form, mut value: impl FnMut(&Field) -> String) -> BaseRequest
                 ("Content-Length".into(), body.len().to_string()),
             ],
             body,
+            custom_points: Vec::new(),
         };
     }
     let body = pairs
@@ -184,6 +185,7 @@ fn assemble(form: &Form, mut value: impl FnMut(&Field) -> String) -> BaseRequest
                 ("Content-Length".into(), body.len().to_string()),
             ],
             body,
+            custom_points: Vec::new(),
         }
     } else {
         let action = form.action.split('?').next().unwrap_or(&form.action);

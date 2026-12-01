@@ -94,7 +94,7 @@ pub fn audit_in_band_with_stop(
     let added = base.points().is_empty();
     let target = if added {
         let url = if base.url.contains('?') { format!("{}&q=1", base.url) } else { format!("{}?q=1", base.url) };
-        owned = BaseRequest { method: base.method.clone(), url, headers: base.headers.clone(), body: base.body.clone() };
+        owned = BaseRequest { method: base.method.clone(), url, headers: base.headers.clone(), body: base.body.clone(), custom_points: Vec::new() };
         &owned
     } else {
         base
@@ -125,6 +125,27 @@ pub fn audit_in_band_with_stop(
         }
         if intensity >= crate::checks::Intensity::Thorough && !stop.load(Ordering::Relaxed) {
             out.extend(with_evidence(injection::timing(target, &point, intensity, send), &last));
+        }
+    }
+    // Extended structural insertion points (URL path segments & filename, parameter names, whole
+    // body) and header-borne injection points run at Standard+ so Light stays fast.
+    if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
+        for point in base.extended_points() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            out.extend(with_evidence(injection::reflected(base, &point, send), &last));
+            out.extend(with_evidence(injection::sql_error(base, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::ssti(base, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::path_traversal(base, &point, &baseline, send), &last));
+        }
+        for point in base.injectable_header_points() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            out.extend(with_evidence(injection::reflected(base, &point, send), &last));
+            out.extend(with_evidence(injection::sql_error(base, &point, &baseline, send), &last));
+            out.extend(with_evidence(injection::ssti(base, &point, &baseline, send), &last));
         }
     }
     // Host-wide checks: the Host header a back end may trust, and (at Thorough) a

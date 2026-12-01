@@ -236,15 +236,16 @@ pub fn path_traversal(base: &BaseRequest, point: &InsertionPoint, baseline: &Bas
         if sig.is_match(&baseline.result.body) {
             continue;
         }
-        let vectors = [
-            format!("{}{target}", "../".repeat(8)),
-            format!("{}{target}", "..%2f".repeat(8)),
-            format!("{}{target}", "....//".repeat(8)),
-            format!("{}{}", "..\\".repeat(8), target.replace('/', "\\")),
-            format!("/{target}"),
+        let vectors: [(String, bool); 5] = [
+            (format!("{}{target}", "../".repeat(8)), false),
+            (format!("{}{target}", "..%2f".repeat(8)), true),
+            (format!("{}{target}", "....//".repeat(8)), false),
+            (format!("{}{}", "..\\".repeat(8), target.replace('/', "\\")), false),
+            (format!("/{target}"), false),
         ];
-        for v in vectors {
-            let r = send(&base.apply(point, &v), true);
+        for (v, raw) in vectors {
+            let req = if raw { base.apply_raw(point, &v) } else { base.apply(point, &v) };
+            let r = send(&req, true);
             if sig.is_match(&r.body) {
                 let mut f = Finding::new(
                     PATH_TRAVERSAL,
