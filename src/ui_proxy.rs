@@ -933,8 +933,8 @@ fn highlight_swatch(ui: &mut Ui, p: &Palette, colour: Option<egui::Color32>) {
             ui.painter().rect_filled(rect, 2.0, c);
         }
         None => {
-            ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, p.border_subtle), egui::StrokeKind::Inside);
-            ui.painter().line_segment([rect.left_bottom(), rect.right_top()], egui::Stroke::new(1.0, p.disabled));
+            ui.painter().rect_stroke(rect, 2.0_f32, egui::Stroke::new(1.0_f32, p.border_subtle), egui::StrokeKind::Inside);
+            ui.painter().line_segment([rect.left_bottom(), rect.right_top()], egui::Stroke::new(1.0_f32, p.disabled));
         }
     }
 }
