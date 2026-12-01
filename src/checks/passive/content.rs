@@ -2,7 +2,7 @@
 //! scripts with no integrity guarantee, and active content framed in from another origin.
 
 use crate::checks::PassiveCtx;
-use crate::scan::{Confidence, Finding, MISSING_SRI, MIXED_CONTENT, UNTRUSTED_INCLUSION};
+use crate::scan::{Confidence, Finding, MISSING_SRI, MIXED_CONTENT, OUTDATED_LIBRARY, UNTRUSTED_INCLUSION};
 
 /// The host a subresource URL points at when it is on another origin than `page_host`; `None`
 /// for a same-host or relative reference.
@@ -176,6 +176,107 @@ pub fn untrusted_inclusion(ctx: &PassiveCtx) -> Vec<Finding> {
     Vec::new()
 }
 
+/// A client-side library rule: library name, minimum safe semver `(major, minor, patch)`, and
+/// optional advisory note. Users can extend or override the built-in rules by placing a JSON file
+/// at `<config_dir>/forgeproxy/client_libs.json`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LibraryRule {
+    pub name: String,
+    pub min_safe: (u32, u32, u32),
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_library_rules() -> Vec<LibraryRule> {
+    vec![
+        LibraryRule { name: "jquery".into(), min_safe: (3, 5, 0), note: "jQuery versions prior to 3.5.0 have known HTML sanitization issues".into() },
+        LibraryRule { name: "angular".into(), min_safe: (1, 8, 3), note: "AngularJS 1.x is end-of-life; migrate to a supported framework".into() },
+        LibraryRule { name: "lodash".into(), min_safe: (4, 17, 21), note: "Lodash versions prior to 4.17.21 have known object-merge issues".into() },
+        LibraryRule { name: "bootstrap".into(), min_safe: (4, 3, 1), note: "Bootstrap versions prior to 4.3.1 have known tooltip/popover sanitization issues".into() },
+        LibraryRule { name: "moment".into(), min_safe: (2, 29, 4), note: "Moment.js versions prior to 2.29.4 have known ReDoS/path issues".into() },
+        LibraryRule { name: "dompurify".into(), min_safe: (3, 0, 0), note: "DOMPurify versions prior to 3.0.0 have known sanitizer bypasses".into() },
+    ]
+}
+
+fn load_library_rules() -> Vec<LibraryRule> {
+    let mut rules = default_library_rules();
+    if let Some(dir) = dirs::config_dir() {
+        let path = dir.join("forgeproxy").join("client_libs.json");
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(extra) = serde_json::from_str::<Vec<LibraryRule>>(&raw) {
+                for r in extra {
+                    if let Some(existing) = rules.iter_mut().find(|e| e.name.eq_ignore_ascii_case(&r.name)) {
+                        *existing = r;
+                    } else {
+                        rules.push(r);
+                    }
+                }
+            }
+        }
+    }
+    rules
+}
+
+/// Parse a `major.minor[.patch]` version tuple out of a script path/filename for `lib_name`,
+/// e.g. `jquery-3.4.1.min.js` or `/libs/lodash/4.17.15/lodash.min.js`.
+fn extract_lib_version(src: &str, lib_name: &str) -> Option<(u32, u32, u32)> {
+    let low = src.to_ascii_lowercase();
+    let needle = lib_name.to_ascii_lowercase();
+    if !low.contains(&needle) {
+        return None;
+    }
+    // Look for a semver run `digits.digits(.digits)?` in the URL path (excluding query)
+    let path = low.split(['?', '#']).next().unwrap_or(&low);
+    let re = crate::regex_cache::get(r"(\d+)\.(\d+)(?:\.(\d+))?")?;
+    let caps = re.captures(path)?;
+    let maj = caps.get(1)?.as_str().parse::<u32>().ok()?;
+    let min = caps.get(2)?.as_str().parse::<u32>().ok()?;
+    let pat = caps.get(3).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+    Some((maj, min, pat))
+}
+
+/// Detect outdated client-side JavaScript libraries referenced by `<script src="...">` tags
+/// against the built-in and user-updatable library database.
+pub fn outdated_libraries(ctx: &PassiveCtx) -> Vec<Finding> {
+    if !ctx.is_document() {
+        return Vec::new();
+    }
+    let rules = load_library_rules();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tag in tags(ctx.body, "script") {
+        let Some(src) = attr(tag, "src") else { continue };
+        for rule in &rules {
+            if let Some(ver) = extract_lib_version(&src, &rule.name) {
+                if ver < rule.min_safe && seen.insert(rule.name.to_ascii_lowercase()) {
+                    let mut f = Finding::new(
+                        OUTDATED_LIBRARY,
+                        Confidence::Firm,
+                        ctx.host,
+                        ctx.path,
+                        &format!(
+                            "The page loads {} {}.{}.{} (from \"{}\"), which is older than the minimum \
+                             recommended version {}.{}.{}. {}",
+                            rule.name,
+                            ver.0,
+                            ver.1,
+                            ver.2,
+                            src,
+                            rule.min_safe.0,
+                            rule.min_safe.1,
+                            rule.min_safe.2,
+                            rule.note
+                        ),
+                    );
+                    f.point = format!("script {} {}.{}.{}", rule.name, ver.0, ver.1, ver.2);
+                    out.push(f);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +303,16 @@ mod tests {
         assert_eq!(mixed_content(&css)[0].severity, crate::scan::Severity::Medium);
         let img = PassiveCtx::new("a.test", "/", true, "", "<img src=http://cdn.test/a.png>");
         assert_eq!(mixed_content(&img)[0].severity, crate::scan::Severity::Low);
+    }
+
+    #[test]
+    fn outdated_libraries_flags_older_versions_and_skips_current() {
+        let old = PassiveCtx::new("a.test", "/", true, "Content-Type: text/html", r#"<script src="/js/jquery-3.4.1.min.js"></script>"#);
+        let f = outdated_libraries(&old);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].name, OUTDATED_LIBRARY.1);
+
+        let cur = PassiveCtx::new("a.test", "/", true, "Content-Type: text/html", r#"<script src="/js/jquery-3.7.1.min.js"></script>"#);
+        assert!(outdated_libraries(&cur).is_empty());
     }
 }

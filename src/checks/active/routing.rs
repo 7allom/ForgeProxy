@@ -2,10 +2,13 @@
 //! header the back end echoes into links, and a parameter that pollutes a shared object. Each
 //! uses a fresh canary host or marker so a match is unmistakable.
 
-use crate::checks::active::Sender;
+use crate::checks::active::{Baseline, Sender};
 use crate::checks::header_value;
 use crate::insertion::{BaseRequest, InsertionPoint, PreparedRequest};
-use crate::scan::{Confidence, Finding, HOST_HEADER_INJECTION, OPEN_REDIRECT, PROTOTYPE_POLLUTION};
+use crate::scan::{
+    Confidence, Finding, CORS_ORIGIN_REFLECTED, HOST_HEADER_INJECTION, HTTP_VERB_TAMPERING,
+    OPEN_REDIRECT, PROTOTYPE_POLLUTION,
+};
 
 /// The authority (host[:port]) a redirect Location points at, ignoring a query that merely
 /// contains a URL. `None` when the Location is not absolute or protocol-relative.
@@ -188,6 +191,108 @@ pub fn prototype_pollution(base: &BaseRequest, send: &mut Sender) -> Vec<Finding
                  this probe may persist in the server process until it restarts.",
             );
             f.payload = shown;
+            return vec![f];
+        }
+    }
+    Vec::new()
+}
+
+/// Active CORS origin reflection check: send an untrusted `Origin` header and inspect whether
+/// `Access-Control-Allow-Origin` echoes it back (especially alongside credentials).
+pub fn cors_reflection(base: &BaseRequest, send: &mut Sender) -> Vec<Finding> {
+    let origin_pt = base.header_point("Origin");
+    let nonce = crate::insertion::nonce();
+    let (host, _) = crate::http::split_url(&base.url);
+    let host_only = host.split(':').next().unwrap_or(&host);
+    let candidates = [
+        format!("https://{nonce}.example"),
+        format!("https://{host_only}.{nonce}.example"),
+    ];
+    for candidate in candidates {
+        let r = send(&base.apply(&origin_pt, &candidate), false);
+        let Some(acao) = header_value(&r.headers, "access-control-allow-origin") else { continue };
+        if acao.trim().eq_ignore_ascii_case(&candidate) {
+            let creds = header_value(&r.headers, "access-control-allow-credentials")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+            let mut f = Finding::new(
+                CORS_ORIGIN_REFLECTED,
+                Confidence::Firm,
+                "",
+                "",
+                &format!(
+                    "Sending Origin: {candidate} produced Access-Control-Allow-Origin: {acao}{}. \
+                     Reflecting arbitrary request origins allows third-party sites to read responses \
+                     cross-origin; validate Origin against a strict allow-list.",
+                    if creds { " with Access-Control-Allow-Credentials: true" } else { "" }
+                ),
+            );
+            if !creds {
+                f.severity = crate::scan::Severity::Medium;
+            }
+            f.point = "\"Origin\" header".into();
+            f.payload = candidate;
+            return vec![f];
+        }
+    }
+    Vec::new()
+}
+
+/// Check for HTTP verb tampering / method-override handling:
+/// 1) On a `401`/`403`/`405` endpoint, test whether an alternate HTTP verb returns `200` with
+///    different content.
+/// 2) On a `POST` endpoint, test whether `X-HTTP-Method-Override: GET` causes the response to
+///    diverge meaningfully from the baseline (indicating method-override support that can bypass
+///    route-level verb policies).
+pub fn verb_tampering(base: &BaseRequest, baseline: &Baseline, send: &mut Sender) -> Vec<Finding> {
+    let base_code = crate::http::status_code(&baseline.result.status);
+    if matches!(base_code, Some(401 | 403 | 405)) {
+        let alt_methods: &[&str] = match base.method.as_str() {
+            "GET" => &["POST", "HEAD"],
+            "POST" => &["GET", "PUT"],
+            _ => &["GET", "POST"],
+        };
+        for &m in alt_methods {
+            let req = PreparedRequest {
+                method: m.into(),
+                url: base.url.clone(),
+                headers: base.headers.clone(),
+                body: if m == "GET" || m == "HEAD" { String::new() } else { base.body.clone() },
+            };
+            let r = send(&req, false);
+            if crate::http::status_code(&r.status) == Some(200) && (m == "HEAD" || baseline.differs_from(&r)) {
+                let mut f = Finding::new(
+                    HTTP_VERB_TAMPERING,
+                    Confidence::Tentative,
+                    "",
+                    "",
+                    &format!(
+                        "The endpoint answered {} to {} but returned 200 OK when requested with {}. \
+                         Ensure access controls apply consistently across all HTTP methods.",
+                        baseline.result.status, base.method, m
+                    ),
+                );
+                f.point = format!("HTTP method ({m})");
+                f.payload = m.into();
+                return vec![f];
+            }
+        }
+    } else if base.method.eq_ignore_ascii_case("POST") && base_code == Some(200) {
+        let override_pt = base.header_point("X-HTTP-Method-Override");
+        let r = send(&base.apply(&override_pt, "DELETE"), false);
+        let code = crate::http::status_code(&r.status);
+        if matches!(code, Some(405)) {
+            let mut f = Finding::new(
+                HTTP_VERB_TAMPERING,
+                Confidence::Firm,
+                "",
+                "",
+                "The server honored X-HTTP-Method-Override on a POST request (returning 405 Method Not \
+                 Allowed when overriding to DELETE). Disable method-override headers unless explicitly \
+                 required and enforced by authorization checks.",
+            );
+            f.severity = crate::scan::Severity::Low;
+            f.point = "\"X-HTTP-Method-Override\" header".into();
+            f.payload = "DELETE".into();
             return vec![f];
         }
     }

@@ -1,7 +1,10 @@
 //! Passive checks on the flags carried by Set-Cookie headers.
 
 use crate::checks::{header_lines, PassiveCtx};
-use crate::scan::{Confidence, Finding, COOKIE_NO_HTTPONLY, TLS_COOKIE_NO_SECURE};
+use crate::scan::{
+    Confidence, Finding, COOKIE_BROAD_SCOPE, COOKIE_NO_HTTPONLY, COOKIE_PREFIX_INVALID,
+    TLS_COOKIE_NO_SECURE,
+};
 
 /// Attribute tokens after the first `;` of a `Set-Cookie` header (lowercased, trimmed).
 fn cookie_attrs(line: &str) -> Vec<String> {
@@ -105,6 +108,81 @@ pub fn cookie_samesite(ctx: &PassiveCtx) -> Vec<crate::scan::Finding> {
     out
 }
 
+/// Check cookie naming prefix invariants (`__Host-`, `__Secure-`) and overly broad `Domain=`
+/// scoping that exposes cookies to sibling subdomains.
+pub fn cookie_prefixes_and_scope(ctx: &PassiveCtx) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let req_host = ctx.host.split(':').next().unwrap_or(ctx.host).trim_end_matches('.').to_ascii_lowercase();
+    for cookie in header_lines(ctx.headers, "set-cookie") {
+        let attrs = cookie_attrs(cookie);
+        let name = cookie_name(cookie);
+        let has_secure = attrs.iter().any(|a| a == "secure");
+        let domain = attrs.iter().find_map(|a| a.strip_prefix("domain=")).map(|d| d.trim().trim_start_matches('.').to_string());
+        let path = attrs.iter().find_map(|a| a.strip_prefix("path=")).map(|p| p.trim().to_string());
+
+        if name.starts_with("__Host-") {
+            let mut missing = Vec::new();
+            if !has_secure {
+                missing.push("Secure");
+            }
+            if path.as_deref() != Some("/") {
+                missing.push("Path=/");
+            }
+            if domain.is_some() {
+                missing.push("no Domain attribute");
+            }
+            if !missing.is_empty() {
+                let mut f = Finding::new(
+                    COOKIE_PREFIX_INVALID,
+                    Confidence::Certain,
+                    ctx.host,
+                    ctx.path,
+                    &format!(
+                        "The cookie \"{name}\" uses the __Host- prefix without satisfying RFC 6265bis \
+                         requirements ({}). Browsers reject malformed __Host- cookies.",
+                        missing.join(", ")
+                    ),
+                );
+                f.point = format!("cookie \"{name}\"");
+                out.push(f);
+            }
+        } else if name.starts_with("__Secure-") && !has_secure {
+            let mut f = Finding::new(
+                COOKIE_PREFIX_INVALID,
+                Confidence::Certain,
+                ctx.host,
+                ctx.path,
+                &format!(
+                    "The cookie \"{name}\" uses the __Secure- prefix without the Secure attribute. \
+                     Browsers reject __Secure- cookies that omit Secure."
+                ),
+            );
+            f.point = format!("cookie \"{name}\"");
+            out.push(f);
+        }
+
+        if let Some(ref dom) = domain {
+            // A cookie whose Domain is a parent domain strictly shorter than the host (e.g.
+            // `example.com` set from `app.example.com`) is sent to every sibling subdomain.
+            if !dom.is_empty() && !req_host.is_empty() && req_host != *dom && req_host.ends_with(&format!(".{dom}")) {
+                let mut f = Finding::new(
+                    COOKIE_BROAD_SCOPE,
+                    Confidence::Firm,
+                    ctx.host,
+                    ctx.path,
+                    &format!(
+                        "The cookie \"{name}\" sets Domain={dom}, wider than the serving host {req_host}. \
+                         Every subdomain under {dom} receives this cookie; omit Domain to host-lock it."
+                    ),
+                );
+                f.point = format!("cookie \"{name}\"");
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +201,23 @@ mod tests {
         let f = cookie_flags(&ctx);
         let points: Vec<&str> = f.iter().map(|f| f.point.as_str()).collect();
         assert!(points.contains(&"cookie \"a\"") && points.contains(&"cookie \"b\""), "{points:?}");
+    }
+
+    #[test]
+    fn cookie_prefixes_and_broad_domain_are_checked() {
+        let bad = PassiveCtx::new(
+            "app.example.com",
+            "/",
+            true,
+            "Set-Cookie: __Host-sid=1; Path=/app; Domain=example.com\nSet-Cookie: __Secure-tok=2",
+            "",
+        );
+        let f = cookie_prefixes_and_scope(&bad);
+        assert!(f.iter().any(|x| x.name == COOKIE_PREFIX_INVALID.1 && x.point.contains("__Host-sid")));
+        assert!(f.iter().any(|x| x.name == COOKIE_PREFIX_INVALID.1 && x.point.contains("__Secure-tok")));
+        assert!(f.iter().any(|x| x.name == COOKIE_BROAD_SCOPE.1 && x.point.contains("__Host-sid")));
+
+        let good = PassiveCtx::new("app.example.com", "/", true, "Set-Cookie: __Host-sid=1; Secure; Path=/", "");
+        assert!(cookie_prefixes_and_scope(&good).is_empty());
     }
 }

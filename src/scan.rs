@@ -116,6 +116,12 @@ pub const SOURCE_MAP_EXPOSED: IssueDef = (540, "Source map reference exposed", S
 pub const STACK_TRACE: IssueDef = (209, "Error message reveals internal detail", Severity::Low);
 pub const DOM_XSS_SINK: IssueDef = (79, "Client-side input may reach a dangerous sink (DOM XSS)", Severity::Low);
 pub const POSTMESSAGE_NO_ORIGIN: IssueDef = (345, "Cross-document message handler without an origin check", Severity::Low);
+pub const CSP_WEAK: IssueDef = (693, "Content security policy: weak directives", Severity::Low);
+pub const PERMISSIONS_POLICY: IssueDef = (693, "Permissions-Policy header not set", Severity::Info);
+pub const CROSS_ORIGIN_ISOLATION: IssueDef = (693, "Cross-origin isolation headers not set", Severity::Info);
+pub const COOKIE_PREFIX_INVALID: IssueDef = (16, "Cookie prefix requirements not met", Severity::Low);
+pub const COOKIE_BROAD_SCOPE: IssueDef = (16, "Cookie scoped to a broad domain", Severity::Low);
+pub const OUTDATED_LIBRARY: IssueDef = (829, "Outdated client-side library detected", Severity::Medium);
 
 // --- Active injection and exposure checks (traffic gated by scan intensity) -----------------
 pub const REFLECTED_XSS: IssueDef = (79, "Reflected cross-site scripting", Severity::High);
@@ -130,6 +136,8 @@ pub const PROTOTYPE_POLLUTION: IssueDef = (1321, "Prototype pollution", Severity
 pub const EXPOSED_FILE: IssueDef = (538, "Sensitive file exposed", Severity::Medium);
 pub const GRAPHQL_INTROSPECTION: IssueDef = (200, "GraphQL introspection enabled", Severity::Low);
 pub const GRAPHQL_BATCHING: IssueDef = (400, "GraphQL query batching not limited", Severity::Medium);
+pub const CORS_ORIGIN_REFLECTED: IssueDef = (942, "Cross-origin resource sharing: arbitrary origin reflected", Severity::High);
+pub const HTTP_VERB_TAMPERING: IssueDef = (16, "HTTP method override or unexpected verb accepted", Severity::Medium);
 // Time-based variants (Thorough intensity only): confirmed by a response delay the probe caused.
 pub const TIMED_SQL_INJECTION: IssueDef = (89, "SQL injection (time-based)", Severity::High);
 pub const TIMED_COMMAND_INJECTION: IssueDef = (78, "OS command injection (time-based)", Severity::High);
@@ -159,6 +167,8 @@ pub const ALL_CHECKS: &[IssueDef] = &[
     EXPOSED_FILE,
     GRAPHQL_INTROSPECTION,
     GRAPHQL_BATCHING,
+    CORS_ORIGIN_REFLECTED,
+    HTTP_VERB_TAMPERING,
     TIMED_SQL_INJECTION,
     TIMED_COMMAND_INJECTION,
     CSRF_MISSING,
@@ -173,6 +183,9 @@ pub const ALL_CHECKS: &[IssueDef] = &[
     PASSWORD_AUTOCOMPLETE,
     HSTS_NOT_ENFORCED,
     CSP_NOT_ENFORCED,
+    CSP_WEAK,
+    PERMISSIONS_POLICY,
+    CROSS_ORIGIN_ISOLATION,
     FRAMEABLE,
     INPUT_REFLECTED,
     DIRECTORY_LISTING,
@@ -187,7 +200,10 @@ pub const ALL_CHECKS: &[IssueDef] = &[
     MIXED_CONTENT,
     MISSING_SRI,
     UNTRUSTED_INCLUSION,
+    OUTDATED_LIBRARY,
     COOKIE_NO_SAMESITE,
+    COOKIE_PREFIX_INVALID,
+    COOKIE_BROAD_SCOPE,
     TOKEN_IN_URL,
     JWT_UNSIGNED,
     JWT_UNPROTECTED,
@@ -316,9 +332,12 @@ impl Finding {
 /// Issues that describe how a host answers rather than one page: a missing header on one
 /// document is missing on all of them. They are reported once per host, saying how many
 /// responses showed it, instead of once per URL.
-const HOST_LEVEL: [IssueDef; 7] = [
+const HOST_LEVEL: [IssueDef; 10] = [
     HSTS_NOT_ENFORCED,
     CSP_NOT_ENFORCED,
+    CSP_WEAK,
+    PERMISSIONS_POLICY,
+    CROSS_ORIGIN_ISOLATION,
     FRAMEABLE,
     CONTENT_TYPE_OPTIONS,
     REFERRER_POLICY,

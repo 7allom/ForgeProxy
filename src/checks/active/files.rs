@@ -27,8 +27,65 @@ struct Probe {
 const PROBES: &[Probe] = &[
     Probe { path: "/.git/HEAD", signature: "ref:", note: "a version-control metadata file is served, so the repository history is reachable" },
     Probe { path: "/.git/config", signature: "[core]", note: "a version-control configuration file is served, so the repository history is reachable" },
+    Probe { path: "/.svn/entries", signature: "re:(?m)^(\\d+|dir)$", note: "Subversion repository metadata is served" },
+    Probe { path: "/.hg/requires", signature: "revlogv1", note: "Mercurial repository metadata is served" },
     Probe { path: "/.env", signature: "re:(?m)^[A-Z][A-Z0-9_]+=", note: "an environment file is served, which usually holds credentials and keys" },
+    Probe { path: "/.env.local", signature: "re:(?m)^[A-Z][A-Z0-9_]+=", note: "a local environment file is served, which may hold credentials and keys" },
+    Probe { path: "/.env.production", signature: "re:(?m)^[A-Z][A-Z0-9_]+=", note: "a production environment file is served, which may hold credentials and keys" },
 ];
+
+/// Probe backup and temporary copies of a discovered file URL (e.g. `index.php.bak`, `config.json~`,
+/// `app.js.orig`, `settings.yml.old`), guarded by a per-directory soft-404 baseline.
+pub fn backup_copies(url: &str, in_scope: &dyn Fn(&str) -> bool, send: &mut Sender) -> Vec<Finding> {
+    let origin = origin(url);
+    let path = url[origin.len()..].split(['?', '#']).next().unwrap_or("");
+    let Some(filename) = path.rsplit('/').next().filter(|f| !f.is_empty() && f.contains('.')) else {
+        return Vec::new();
+    };
+    let dir = &path[..path.len() - filename.len()];
+    let get = |u: &str| PreparedRequest { method: "GET".into(), url: u.to_string(), headers: Vec::new(), body: String::new() };
+    let missing = format!("{origin}{dir}{}.bak", crate::insertion::nonce());
+    let soft = in_scope(&missing)
+        .then(|| send(&get(&missing), false))
+        .filter(|r| r.status.starts_with("200"))
+        .map(|r| r.body);
+
+    let mut out = Vec::new();
+    for suffix in [".bak", "~", ".orig", ".old"] {
+        let candidate = format!("{origin}{path}{suffix}");
+        if !in_scope(&candidate) {
+            continue;
+        }
+        let req = get(&candidate);
+        let r = send(&req, false);
+        if !r.status.starts_with("200") || r.body.trim().is_empty() {
+            continue;
+        }
+        if soft.as_deref().is_some_and(|s| s == r.body) {
+            continue;
+        }
+        let low = r.body.to_ascii_lowercase();
+        if low.contains("<html") || low.contains("<!doctype") {
+            continue;
+        }
+        let (host, p) = crate::http::split_url(&candidate);
+        let mut f = Finding::new(
+            EXPOSED_FILE,
+            Confidence::Firm,
+            &host,
+            &p,
+            &format!(
+                "A backup or temporary copy of \"{filename}\" is served at {p}. Backup files often \
+                 expose unparsed source code or configuration secrets; remove them from the web root."
+            ),
+        );
+        f.point = p;
+        f.request = req.to_raw();
+        f.response = r.raw_response();
+        out.push(f);
+    }
+    out
+}
 
 /// Request each well-known path at the target's origin and report the files whose content
 /// matches, skipping anything that merely returns a 200 HTML page (a soft error).

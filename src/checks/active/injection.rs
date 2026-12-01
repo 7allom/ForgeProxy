@@ -597,7 +597,7 @@ mod tests {
     fn path_traversal_finds_the_windows_file_too() {
         let base = BaseRequest::get("https://a.test/f?q=home");
         let point = base.points().into_iter().next().unwrap();
-        let baseline = Baseline { result: ok() };
+        let baseline = Baseline::single(ok());
         let mut srv = |p: &PreparedRequest, _f: bool| {
             let v = q(p).to_ascii_lowercase().replace('\\', "/");
             if v.contains("windows/win.ini") { typed(Some("text/plain"), "; for 16-bit app support\n[fonts]\n".into()) } else { ok() }
