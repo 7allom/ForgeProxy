@@ -139,7 +139,7 @@ The Dashboard also has a **live passive crawl** task. While its **Capturing** sw
 | Tool | What it does |
 | --- | --- |
 | **Repeater** | Edit and resend requests, each in its own tab, with the address bar, method and `Host` header kept in sync. Can follow redirects. |
-| **Intruder** | Mark positions with `§...§` and run an input list through them: one position at a time, the same value everywhere, two lists in parallel, or every combination of two lists. Lists are typed or pasted in, or loaded from a text file. |
+| **Intruder** | Mark positions with `§...§` and run an input list through them: one position at a time, the same value everywhere, two lists in parallel, or every combination of two lists. Each input set is a typed or pasted list, a number range (stepped, zero-padded, prefixed), every string of a character set up to a length, every combination of a few slots of values, or a wordlist file read a line at a time as the attack runs. Generated sets are worked out value by value as requests go out, so a million-value range costs no memory up front. The command line's `intruder` takes `--wordlist`, `--numbers` or `--charset`. |
 | **Interactor** | Generate unique callback addresses, plant them in requests, and watch for the DNS, HTTP, SMTP and other interactions they trigger on the relay. |
 | **Sequencer** | Collect session tokens live or paste them in, then measure their randomness with character-level and bit-level statistical tests and an effective-entropy estimate. |
 | **Decoder** | Chain URL, HTML, Base64, Base64URL, hex, octal, binary and gzip encode and decode steps, compute hashes, try smart decode, or split a JWT into its header and payload. |

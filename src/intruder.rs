@@ -387,118 +387,264 @@ fn fill_values(
 }
 
 
-/// Configurable payload generators for Intruder payload sets.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum PayloadGenerator {
-    /// Static list of strings.
-    SimpleList(Vec<String>),
-    /// Inclusive numeric range `from..=to` with `step`, optional `prefix`, and zero-padding width.
-    NumberRange {
-        from: i64,
-        to: i64,
-        step: i64,
-        pad_width: usize,
-        prefix: String,
-    },
-    /// Cartesian product of per-slot token lists joined by `separator`.
-    CustomIterator {
-        slots: Vec<Vec<String>>,
-        separator: String,
-    },
-    /// Exhaustive character-set combinations from `min_len..=max_len` with an optional `prefix`.
-    BruteForce {
-        charset: String,
-        min_len: usize,
-        max_len: usize,
-        prefix: String,
-    },
+/// Where an input iteration set's values come from, as the Intruder panel and a project keep
+/// it. [`InputSource::build`] turns it into the [`InputSet`] an attack reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind")]
+pub enum InputSource {
+    /// The panel's list, one value per line.
+    #[default]
+    List,
+    /// `from` to `to` (both included) in steps of `step`, zero-padded to `pad` digits, each
+    /// after `prefix`.
+    Numbers { from: i64, to: i64, step: i64, pad: usize, prefix: String },
+    /// Every string of `min_len` to `max_len` characters from `charset`, each after `prefix`.
+    Characters { charset: String, min_len: usize, max_len: usize, prefix: String },
+    /// Every combination of one value from each slot, joined by `separator`. `slots` holds one
+    /// slot per line, its values separated by `|`.
+    Combinations { slots: String, separator: String },
+    /// A text file read a line at a time while the attack runs, never loaded whole.
+    File { path: String },
 }
 
-/// Maximum generated payload count for `PayloadGenerator` so huge ranges/products cannot OOM.
-const MAX_GENERATED_PAYLOADS: usize = 1_000_000;
+impl InputSource {
+    pub const KINDS: [&'static str; 5] = ["List", "Numbers", "Characters", "Combinations", "File"];
 
-#[allow(dead_code)]
-impl PayloadGenerator {
-    pub fn generate(&self) -> Vec<String> {
+    /// Which of [`InputSource::KINDS`] this is.
+    pub fn kind_index(&self) -> usize {
         match self {
-            PayloadGenerator::SimpleList(list) => list.iter().take(MAX_GENERATED_PAYLOADS).cloned().collect(),
-            PayloadGenerator::NumberRange { from, to, step, pad_width, prefix } => {
-                if *step == 0 || (*step > 0 && from > to) || (*step < 0 && from < to) {
-                    return Vec::new();
-                }
-                let mut out = Vec::new();
-                let mut cur = *from;
-                while ((*step > 0 && cur <= *to) || (*step < 0 && cur >= *to)) && out.len() < MAX_GENERATED_PAYLOADS {
-                    if *pad_width > 0 && cur >= 0 {
-                        out.push(format!("{prefix}{cur:0width$}", width = *pad_width));
-                    } else {
-                        out.push(format!("{prefix}{cur}"));
-                    }
-                    match cur.checked_add(*step) {
-                        Some(next) => cur = next,
-                        None => break,
-                    }
-                }
-                out
-            }
-            PayloadGenerator::CustomIterator { slots, separator } => {
-                if slots.is_empty() || slots.iter().any(Vec::is_empty) {
-                    return Vec::new();
-                }
-                let mut acc = vec![String::new()];
-                for (idx, slot) in slots.iter().enumerate() {
-                    let cap = acc.len().checked_mul(slot.len()).unwrap_or(MAX_GENERATED_PAYLOADS).min(MAX_GENERATED_PAYLOADS);
-                    let mut next = Vec::with_capacity(cap);
-                    'outer: for prefix in &acc {
-                        for item in slot {
-                            if next.len() >= MAX_GENERATED_PAYLOADS {
-                                break 'outer;
-                            }
-                            if idx == 0 {
-                                next.push(item.clone());
-                            } else {
-                                next.push(format!("{prefix}{separator}{item}"));
-                            }
-                        }
-                    }
-                    acc = next;
-                }
-                acc
-            }
-            PayloadGenerator::BruteForce { charset, min_len, max_len, prefix } => {
-                let chars: Vec<char> = charset.chars().collect();
-                if chars.is_empty() || min_len > max_len || *max_len == 0 {
-                    return Vec::new();
-                }
-                let mut out = Vec::new();
-                for len in (*min_len).max(1)..=*max_len {
-                    let mut level = vec![prefix.clone()];
-                    for _ in 0..len {
-                        let cap = level.len().checked_mul(chars.len()).unwrap_or(MAX_GENERATED_PAYLOADS).min(MAX_GENERATED_PAYLOADS);
-                        let mut next = Vec::with_capacity(cap);
-                        'outer: for p in &level {
-                            for &ch in &chars {
-                                if next.len() >= MAX_GENERATED_PAYLOADS {
-                                    break 'outer;
-                                }
-                                let mut s = p.clone();
-                                s.push(ch);
-                                next.push(s);
-                            }
-                        }
-                        level = next;
-                    }
-                    for item in level {
-                        if out.len() >= MAX_GENERATED_PAYLOADS {
-                            return out;
-                        }
-                        out.push(item);
-                    }
-                }
-                out
+            InputSource::List => 0,
+            InputSource::Numbers { .. } => 1,
+            InputSource::Characters { .. } => 2,
+            InputSource::Combinations { .. } => 3,
+            InputSource::File { .. } => 4,
+        }
+    }
+
+    /// A source of kind `index` (of [`InputSource::KINDS`]) with its usual starting settings.
+    pub fn of_kind(index: usize) -> InputSource {
+        match index {
+            1 => InputSource::Numbers { from: 1, to: 100, step: 1, pad: 0, prefix: String::new() },
+            2 => InputSource::Characters { charset: "abcdefghijklmnopqrstuvwxyz0123456789".into(), min_len: 1, max_len: 3, prefix: String::new() },
+            3 => InputSource::Combinations { slots: String::new(), separator: String::new() },
+            4 => InputSource::File { path: String::new() },
+            _ => InputSource::List,
+        }
+    }
+
+    /// The set an attack reads. `list` is the panel's list, used by [`InputSource::List`].
+    pub fn build(&self, list: &str) -> Result<InputSet, String> {
+        Ok(match self {
+            InputSource::List => InputSet::List(crate::actions::payload_lines(list)),
+            InputSource::Numbers { from, to, step, pad, prefix } => InputSet::numbers(*from, *to, *step, *pad, prefix),
+            InputSource::Characters { charset, min_len, max_len, prefix } => InputSet::characters(charset, *min_len, *max_len, prefix),
+            InputSource::Combinations { slots, separator } => InputSet::combinations(
+                slots.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split('|').map(str::to_string).collect()).collect(),
+                separator,
+            ),
+            InputSource::File { path } => InputSet::File(WordFile::open(std::path::Path::new(path))?),
+        })
+    }
+}
+
+/// An input iteration set: values worked out by index when a request needs one, rather than
+/// generated up front, so a range of a million numbers or every 4-character string costs
+/// nothing until it is sent.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputSet {
+    List(Vec<String>),
+    Numbers { from: i64, step: i64, count: usize, pad: usize, prefix: String },
+    Characters { chars: Vec<char>, min_len: usize, max_len: usize, prefix: String, count: usize },
+    Combinations { slots: Vec<Vec<String>>, separator: String, count: usize },
+    File(WordFile),
+}
+
+impl InputSet {
+    pub fn numbers(from: i64, to: i64, step: i64, pad: usize, prefix: &str) -> InputSet {
+        let count = if step == 0 || (step > 0 && from > to) || (step < 0 && from < to) {
+            0
+        } else {
+            // in i128, so a range across the whole of i64 cannot overflow while it is measured
+            let span = (to as i128 - from as i128).unsigned_abs() / (step as i128).unsigned_abs();
+            usize::try_from(span).map_or(usize::MAX, |n| n.saturating_add(1))
+        };
+        InputSet::Numbers { from, step, count, pad, prefix: prefix.to_string() }
+    }
+
+    pub fn characters(charset: &str, min_len: usize, max_len: usize, prefix: &str) -> InputSet {
+        let mut chars: Vec<char> = Vec::new();
+        for c in charset.chars() {
+            if !chars.contains(&c) {
+                chars.push(c);
             }
         }
+        let min_len = min_len.max(1);
+        let count = if chars.is_empty() || min_len > max_len {
+            0
+        } else {
+            (min_len..=max_len).try_fold(0usize, |acc, len| chars.len().checked_pow(len as u32).and_then(|n| acc.checked_add(n))).unwrap_or(usize::MAX)
+        };
+        InputSet::Characters { chars, min_len, max_len, prefix: prefix.to_string(), count }
+    }
+
+    pub fn combinations(slots: Vec<Vec<String>>, separator: &str) -> InputSet {
+        let count = if slots.is_empty() || slots.iter().any(Vec::is_empty) {
+            0
+        } else {
+            slots.iter().try_fold(1usize, |acc, s| acc.checked_mul(s.len())).unwrap_or(usize::MAX)
+        };
+        InputSet::Combinations { slots, separator: separator.to_string(), count }
+    }
+
+    /// How many values the set holds (`usize::MAX` for one too large to count).
+    pub fn len(&self) -> usize {
+        match self {
+            InputSet::List(v) => v.len(),
+            InputSet::Numbers { count, .. } | InputSet::Characters { count, .. } | InputSet::Combinations { count, .. } => *count,
+            InputSet::File(f) => f.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Value `i`, or `None` past the end (or a file line that can no longer be read).
+    pub fn get(&self, i: usize) -> Option<String> {
+        if i >= self.len() {
+            return None;
+        }
+        match self {
+            InputSet::List(v) => v.get(i).cloned(),
+            InputSet::Numbers { from, step, pad, prefix, .. } => {
+                let n = *from as i128 + i as i128 * *step as i128;
+                Some(if *pad > 0 && n >= 0 { format!("{prefix}{n:0pad$}") } else { format!("{prefix}{n}") })
+            }
+            InputSet::Characters { chars, min_len, max_len, prefix, .. } => {
+                // the strings of each length in turn, shortest first; within a length, the
+                // index read as a number in base `chars.len()`, most significant digit first
+                let mut rest = i;
+                for len in *min_len..=*max_len {
+                    let here = chars.len().checked_pow(len as u32).unwrap_or(usize::MAX);
+                    if rest < here {
+                        let mut digits = vec![chars[0]; len];
+                        let mut n = rest;
+                        for d in digits.iter_mut().rev() {
+                            *d = chars[n % chars.len()];
+                            n /= chars.len();
+                        }
+                        return Some(format!("{prefix}{}", digits.into_iter().collect::<String>()));
+                    }
+                    rest -= here;
+                }
+                None
+            }
+            InputSet::Combinations { slots, separator, .. } => {
+                // the last slot varies fastest, as nested loops over the slots would
+                let mut picks = vec![""; slots.len()];
+                let mut n = i;
+                for (k, slot) in slots.iter().enumerate().rev() {
+                    picks[k] = &slot[n % slot.len()];
+                    n /= slot.len();
+                }
+                Some(picks.join(separator))
+            }
+            InputSet::File(f) => f.get(i),
+        }
+    }
+}
+
+/// A wordlist read from disk as an attack goes: one value per line that isn't blank. Only the
+/// position of every [`WordFile::STRIDE`]th line is kept in memory, and lines are read as they
+/// are asked for, so a list of millions costs a few hundred kilobytes.
+pub struct WordFile {
+    path: std::path::PathBuf,
+    count: usize,
+    /// Byte offset of every `STRIDE`th value's line.
+    marks: Vec<u64>,
+    /// The open file and the index of the value it will read next, for the common case of
+    /// values asked for in order.
+    reader: std::sync::Mutex<Option<(std::io::BufReader<std::fs::File>, usize)>>,
+}
+
+impl WordFile {
+    pub const STRIDE: usize = 512;
+
+    pub fn open(path: &std::path::Path) -> Result<WordFile, String> {
+        use std::io::BufRead;
+        let file = std::fs::File::open(path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+        let mut r = std::io::BufReader::new(file);
+        let (mut count, mut marks, mut at, mut line) = (0usize, Vec::new(), 0u64, Vec::new());
+        loop {
+            line.clear();
+            let n = r.read_until(b'\n', &mut line).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            if !String::from_utf8_lossy(&line).trim().is_empty() {
+                if count % Self::STRIDE == 0 {
+                    marks.push(at);
+                }
+                count += 1;
+            }
+            at += n as u64;
+        }
+        Ok(WordFile { path: path.to_path_buf(), count, marks, reader: std::sync::Mutex::new(None) })
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    fn get(&self, i: usize) -> Option<String> {
+        use std::io::{BufRead, Seek};
+        if i >= self.count {
+            return None;
+        }
+        let mut guard = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        // carry on from where the last read stopped when that is at or before `i` within the
+        // same stretch; otherwise jump to the nearest mark at or before it
+        let reuse = matches!(&*guard, Some((_, next)) if *next <= i && i / Self::STRIDE == *next / Self::STRIDE);
+        if !reuse {
+            let mut r = std::io::BufReader::new(std::fs::File::open(&self.path).ok()?);
+            r.seek(std::io::SeekFrom::Start(self.marks[i / Self::STRIDE])).ok()?;
+            *guard = Some((r, i / Self::STRIDE * Self::STRIDE));
+        }
+        let (r, next) = guard.as_mut()?;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if r.read_until(b'\n', &mut line).ok()? == 0 {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&line);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let value = text.trim_end_matches(['\n', '\r']).to_string();
+            *next += 1;
+            if *next - 1 == i {
+                return Some(value);
+            }
+        }
+    }
+}
+
+impl Clone for WordFile {
+    fn clone(&self) -> Self {
+        WordFile { path: self.path.clone(), count: self.count, marks: self.marks.clone(), reader: std::sync::Mutex::new(None) }
+    }
+}
+
+impl PartialEq for WordFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.count == other.count
+    }
+}
+
+impl std::fmt::Debug for WordFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WordFile({}, {} values)", self.path.display(), self.count)
     }
 }
 
@@ -642,7 +788,7 @@ pub struct AttackPlan {
     kind: AttackType,
     parts: Vec<String>,
     defaults: Vec<String>,
-    sets: Vec<Vec<String>>,
+    sets: Vec<InputSet>,
     len: usize,
     encoding: PayloadEncoding,
     contexts: Vec<PositionContext>,
@@ -650,24 +796,29 @@ pub struct AttackPlan {
 }
 
 impl AttackPlan {
+    #[cfg(test)]
     pub fn new(kind: AttackType, template: &str, sets: &[Vec<String>]) -> Self {
+        Self::with_sets(kind, template, sets.iter().cloned().map(InputSet::List).collect())
+    }
+
+    /// An attack over input iteration sets of any kind (lists, ranges, combinations, files).
+    pub fn with_sets(kind: AttackType, template: &str, sets: Vec<InputSet>) -> Self {
         let sync_cl = !content_length_marked(template);
         let (parts, defaults) = split_template(template);
         let positions = defaults.len();
-        let sets = sets.to_vec();
         let s0 = sets.first().map_or(0, |s| s.len());
         // lists that actually vary a marker (non-empty, within the marker count); empty
         // when the primary set is empty, so the attack then produces nothing
         let driving: Vec<usize> = if s0 == 0 {
             Vec::new()
         } else {
-            (0..positions).filter_map(|k| sets.get(k).map(Vec::len).filter(|&n| n > 0)).collect()
+            (0..positions).filter_map(|k| sets.get(k).map(InputSet::len).filter(|&n| n > 0)).collect()
         };
         let len = if positions == 0 {
             0
         } else {
             match kind {
-                AttackType::Sniper => s0 * positions,
+                AttackType::Sniper => s0.saturating_mul(positions),
                 AttackType::BatteringRam => s0,
                 AttackType::Pitchfork => driving.iter().copied().min().unwrap_or(0),
                 AttackType::ClusterBomb => driving.iter().try_fold(1usize, |a, &n| a.checked_mul(n)).unwrap_or(usize::MAX),
@@ -680,12 +831,18 @@ impl AttackPlan {
 
     /// Two payload lists, the shape the current UI produces: Sniper and Battering ram take
     /// only `set_a`; Pitchfork and Cluster bomb take both.
+    #[cfg(test)]
     pub fn from_two(kind: AttackType, template: &str, set_a: &[String], set_b: &[String]) -> Self {
+        Self::from_two_sets(kind, template, InputSet::List(set_a.to_vec()), InputSet::List(set_b.to_vec()))
+    }
+
+    /// [`AttackPlan::from_two`] over input iteration sets of any kind.
+    pub fn from_two_sets(kind: AttackType, template: &str, set_a: InputSet, set_b: InputSet) -> Self {
         let sets = match kind {
-            AttackType::Sniper | AttackType::BatteringRam => vec![set_a.to_vec()],
-            AttackType::Pitchfork | AttackType::ClusterBomb => vec![set_a.to_vec(), set_b.to_vec()],
+            AttackType::Sniper | AttackType::BatteringRam => vec![set_a],
+            AttackType::Pitchfork | AttackType::ClusterBomb => vec![set_a, set_b],
         };
-        Self::new(kind, template, &sets)
+        Self::with_sets(kind, template, sets)
     }
 
     /// How payloads are written into the request. Encoding is the default; this is how a
@@ -713,7 +870,7 @@ impl AttackPlan {
             AttackType::Sniper => {
                 if positions > 0 {
                     if let Some(p) = self.sets.first().and_then(|s| s.get(i / positions)) {
-                        values[i % positions] = Some(p.clone());
+                        values[i % positions] = Some(p);
                     }
                 }
             }
@@ -727,7 +884,7 @@ impl AttackPlan {
             AttackType::Pitchfork => {
                 for k in 0..positions {
                     if let Some(p) = self.sets.get(k).filter(|s| !s.is_empty()).and_then(|s| s.get(i)) {
-                        values[k] = Some(p.clone());
+                        values[k] = Some(p);
                     }
                 }
             }
@@ -740,7 +897,7 @@ impl AttackPlan {
                 let mut idx = i;
                 for &k in active.iter().rev() {
                     let s = &self.sets[k];
-                    values[k] = Some(s[idx % s.len()].clone());
+                    values[k] = s.get(idx % s.len());
                     idx /= s.len();
                 }
             }
@@ -1200,82 +1357,83 @@ mod tests {
         assert_eq!(has_host(&dispatch_headers("GET / HTTP/1.1\nAccept: */*\n\n", false)), None);
     }
 
+    /// A wordlist on disk is read a line at a time as values are asked for, in order or not:
+    /// blank lines are skipped, line endings dropped, and the values match the list as the
+    /// panel would read it.
     #[test]
-    fn payload_generators_matrix() {
-        let cases: Vec<(&str, PayloadGenerator, Vec<&str>)> = vec![
-            (
-                "SimpleList preserves exact items",
-                PayloadGenerator::SimpleList(v(&["admin", "guest", "root"])),
-                vec!["admin", "guest", "root"],
-            ),
-            (
-                "NumberRange ascending with step 5 and prefix",
-                PayloadGenerator::NumberRange {
-                    from: 10,
-                    to: 25,
-                    step: 5,
-                    pad_width: 0,
-                    prefix: "id_".into(),
-                },
-                vec!["id_10", "id_15", "id_20", "id_25"],
-            ),
-            (
-                "NumberRange with zero-padding width 3",
-                PayloadGenerator::NumberRange {
-                    from: 1,
-                    to: 3,
-                    step: 1,
-                    pad_width: 3,
-                    prefix: "u".into(),
-                },
-                vec!["u001", "u002", "u003"],
-            ),
-            (
-                "NumberRange descending with negative step",
-                PayloadGenerator::NumberRange {
-                    from: 3,
-                    to: 1,
-                    step: -1,
-                    pad_width: 0,
-                    prefix: String::new(),
-                },
-                vec!["3", "2", "1"],
-            ),
-            (
-                "NumberRange invalid step 0 returns empty",
-                PayloadGenerator::NumberRange {
-                    from: 1,
-                    to: 5,
-                    step: 0,
-                    pad_width: 0,
-                    prefix: String::new(),
-                },
-                vec![],
-            ),
-            (
-                "CustomIterator joins 2 slots with separator",
-                PayloadGenerator::CustomIterator {
-                    slots: vec![v(&["admin", "dev"]), v(&["1", "2"])],
-                    separator: ":".into(),
-                },
-                vec!["admin:1", "admin:2", "dev:1", "dev:2"],
-            ),
-            (
-                "BruteForce charset 'ab' length 1..=2 with prefix 'p_'",
-                PayloadGenerator::BruteForce {
-                    charset: "ab".into(),
-                    min_len: 1,
-                    max_len: 2,
-                    prefix: "p_".into(),
-                },
-                vec!["p_a", "p_b", "p_aa", "p_ab", "p_ba", "p_bb"],
-            ),
-        ];
+    fn a_word_file_is_read_lazily_and_matches_the_list() {
+        let dir = std::env::temp_dir().join(format!("forge-wordfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("words.txt");
+        // more than two strides of values, with blank lines, CRLF endings and a line that is
+        // not UTF-8 among them
+        let mut body = Vec::new();
+        for n in 0..(WordFile::STRIDE * 2 + 37) {
+            body.extend_from_slice(format!("word{n}").as_bytes());
+            body.extend_from_slice(if n % 3 == 0 { b"\r\n" } else { b"\n" });
+            if n % 100 == 0 {
+                body.extend_from_slice(b"   \n\n");
+            }
+        }
+        body.extend_from_slice(&[b'x', 0xff, b'\n']);
+        std::fs::write(&path, &body).unwrap();
+        let expected: Vec<String> = crate::actions::payload_lines(&String::from_utf8_lossy(&body)).into_iter().map(|l| l.trim_end_matches('\r').to_string()).collect();
 
-        assert_table!(cases, |idx, (name, gen, expected)| {
-            let expected_owned: Vec<String> = expected.into_iter().map(String::from).collect();
-            assert_eq!(gen.generate(), expected_owned, "case #{idx} ({name})");
+        let set = InputSource::File { path: path.display().to_string() }.build("").expect("it opens");
+        assert_eq!(set.len(), expected.len());
+        let in_order: Vec<String> = (0..set.len()).map(|i| set.get(i).unwrap()).collect();
+        assert_eq!(in_order, expected, "read in order");
+        for i in [expected.len() - 1, 0, WordFile::STRIDE, WordFile::STRIDE - 1, 700, 3, expected.len() / 2] {
+            assert_eq!(set.get(i).as_deref(), Some(expected[i].as_str()), "read out of order: {i}");
+        }
+        assert_eq!(set.get(expected.len()), None);
+        if let InputSet::File(f) = &set {
+            assert_eq!(f.marks.len(), expected.len().div_ceil(WordFile::STRIDE), "one mark per stride, not one per line");
+        }
+        assert!(InputSource::File { path: dir.join("absent.txt").display().to_string() }.build("").is_err());
+
+        // an attack over a generated set and the file: Cluster bomb pairs every value of each
+        let plan = AttackPlan::from_two_sets(AttackType::ClusterBomb, "GET /?a=§1§&b=§2§ HTTP/1.1\n\n", InputSet::numbers(1, 2, 1, 0, ""), set.clone());
+        assert_eq!(plan.len(), 2 * expected.len());
+        assert_eq!(plan.request(1).1, format!("GET /?a=1&b={} HTTP/1.1\n\n", expected[1]));
+        assert_eq!(plan.request(expected.len()).1, format!("GET /?a=2&b={} HTTP/1.1\n\n", expected[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every kind of input iteration set yields its values by index, in the same order the
+    /// old generators built them, without building them first.
+    #[test]
+    fn input_sets_matrix() {
+        let cases: Vec<(&str, InputSet, Vec<&str>)> = vec![
+            ("a list keeps its items exactly", InputSet::List(v(&["admin", "guest", "root"])), vec!["admin", "guest", "root"]),
+            ("numbers ascending in steps of 5, with a prefix", InputSet::numbers(10, 25, 5, 0, "id_"), vec!["id_10", "id_15", "id_20", "id_25"]),
+            ("numbers zero-padded to 3", InputSet::numbers(1, 3, 1, 3, "u"), vec!["u001", "u002", "u003"]),
+            ("numbers descending", InputSet::numbers(3, 1, -1, 0, ""), vec!["3", "2", "1"]),
+            ("a step of 0 gives nothing", InputSet::numbers(1, 5, 0, 0, ""), vec![]),
+            ("a step that never reaches the end gives nothing", InputSet::numbers(5, 1, 1, 0, ""), vec![]),
+            ("a step past the end stops before it", InputSet::numbers(0, 10, 4, 0, ""), vec!["0", "4", "8"]),
+            ("combinations, the last slot fastest", InputSet::combinations(vec![v(&["admin", "dev"]), v(&["1", "2"])], ":"), vec!["admin:1", "admin:2", "dev:1", "dev:2"]),
+            ("an empty slot gives nothing", InputSet::combinations(vec![v(&["a"]), vec![]], ":"), vec![]),
+            ("characters, shortest first", InputSet::characters("ab", 1, 2, "p_"), vec!["p_a", "p_b", "p_aa", "p_ab", "p_ba", "p_bb"]),
+            ("a repeated character counts once", InputSet::characters("aab", 1, 1, ""), vec!["a", "b"]),
+        ];
+        assert_table!(cases, |idx, (name, set, expected)| {
+            let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+            assert_eq!(set.len(), expected.len(), "case #{idx} ({name}): the count");
+            let got: Vec<String> = (0..set.len()).map(|i| set.get(i).expect("in range")).collect();
+            assert_eq!(got, expected, "case #{idx} ({name})");
+            assert_eq!(set.get(set.len()), None, "case #{idx} ({name}): nothing past the end");
         });
+
+        // huge sets are counted without being built, and any value is reachable directly
+        let all = InputSet::numbers(i64::MIN, i64::MAX, 1, 0, "");
+        assert_eq!(all.len(), usize::MAX, "a span too large to count saturates");
+        let four = InputSet::characters("abcdefghijklmnopqrstuvwxyz0123456789", 4, 4, "");
+        assert_eq!(four.len(), 36usize.pow(4));
+        assert_eq!(four.get(0).as_deref(), Some("aaaa"));
+        assert_eq!(four.get(36usize.pow(4) - 1).as_deref(), Some("9999"));
+        assert_eq!(four.get(37).as_deref(), Some("aabb"), "index 37 is 1*36 + 1");
+        assert_eq!(InputSet::characters("ab", 1, 64, "").len(), usize::MAX, "a length too long to count saturates");
 
         // Built-in PRESETS table
         assert_eq!(preset_lines("HTTP verbs").unwrap().lines().next(), Some("GET"));

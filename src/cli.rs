@@ -1366,14 +1366,20 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
 // ---- intruder ------------------------------------------------------------
 
 const INTRUDER_USAGE: &str = "\
-forgeproxy intruder --req <file> --wordlist <file> [options]
+forgeproxy intruder --req <file> (--wordlist <file> | --numbers <range> | --charset <chars>) [options]
 
-Replay a request with each word of a wordlist in its marked positions. Mark a position by
-wrapping it in section signs, like id=\u{00a7}1\u{00a7}.
+Replay a request with each value of an input iteration set in its marked positions. Mark a
+position by wrapping it in section signs, like id=\u{00a7}1\u{00a7}.
 
 Options:
   --req <path>           The raw request, with \u{00a7}\u{00a7} marks. Required.
-  --wordlist <path>      One payload per line. Required.
+  --wordlist <path>      One value per line, read from the file as the run goes (a large
+                         list is never loaded whole).
+  --numbers <range>      The numbers FROM:TO, or FROM:TO:STEP, or FROM:TO:STEP:PAD to
+                         zero-pad each to PAD digits (e.g. 1:500, 0:1000:10:4).
+  --charset <chars>      Every string made of these characters, of the lengths --length gives.
+  --length <min[:max]>   With --charset: the lengths to make (default 1).
+  --prefix <text>        With --numbers or --charset: put this before every value.
   --target <url>         Where to send the requests. Without this the request's Host is used.
   --battering-ram        Put the same word in every position at once, rather than one at a time.
   --threads <n>          How many requests to keep in flight (default 10).
@@ -1386,10 +1392,56 @@ Options:
   --config <dir>         Read settings.json from here.
 ";
 
+/// The input iteration set `intruder` was given: exactly one of `--wordlist`, `--numbers` and
+/// `--charset`.
+fn intruder_source(parsed: &SubArgs) -> Result<crate::intruder::InputSource, String> {
+    use crate::intruder::InputSource;
+    let given: Vec<&str> = ["--wordlist", "--numbers", "--charset"].into_iter().filter(|o| parsed.value(o).is_some()).collect();
+    if given.len() != 1 {
+        return Err(match given.len() {
+            0 => "intruder needs one of --wordlist, --numbers or --charset.".to_string(),
+            _ => format!("Give only one of {}.", given.join(", ")),
+        });
+    }
+    let prefix = parsed.value("--prefix").unwrap_or("").to_string();
+    if let Some(path) = parsed.value("--wordlist") {
+        return Ok(InputSource::File { path: path.to_string() });
+    }
+    if let Some(range) = parsed.value("--numbers") {
+        let bad = || format!("--numbers wants FROM:TO[:STEP[:PAD]], like 1:500 or 0:1000:10:4, not {range:?}.");
+        let parts: Vec<&str> = range.split(':').map(str::trim).collect();
+        if !(2..=4).contains(&parts.len()) {
+            return Err(bad());
+        }
+        let num = |s: &str| s.parse::<i64>().map_err(|_| bad());
+        let (from, to) = (num(parts[0])?, num(parts[1])?);
+        let step = parts.get(2).map_or(Ok(if to >= from { 1 } else { -1 }), |s| num(s))?;
+        let pad = parts.get(3).map_or(Ok(0), |s| s.parse::<usize>().map_err(|_| bad()))?;
+        if step == 0 {
+            return Err("--numbers can't step by 0.".to_string());
+        }
+        return Ok(InputSource::Numbers { from, to, step, pad, prefix });
+    }
+    let charset = parsed.value("--charset").unwrap_or("").to_string();
+    let length = parsed.value("--length").unwrap_or("1");
+    let bad = || format!("--length wants MIN or MIN:MAX (1 to 16), like 1:4, not {length:?}.");
+    let (min, max) = match length.split_once(':') {
+        Some((a, b)) => (a.trim().parse::<usize>().map_err(|_| bad())?, b.trim().parse::<usize>().map_err(|_| bad())?),
+        None => {
+            let n = length.trim().parse::<usize>().map_err(|_| bad())?;
+            (n, n)
+        }
+    };
+    if min == 0 || max < min || max > 16 {
+        return Err(bad());
+    }
+    Ok(InputSource::Characters { charset, min_len: min, max_len: max, prefix })
+}
+
 fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--req", "--wordlist", "--target", "--threads", "--match-status", "--hide-length", "--project", "--config"],
+        &["--req", "--wordlist", "--numbers", "--charset", "--length", "--prefix", "--target", "--threads", "--match-status", "--hide-length", "--project", "--config"],
         &["--battering-ram", "--json", "--raw-payloads"],
         &[],
     ) {
@@ -1400,9 +1452,13 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         let _ = write!(out, "{INTRUDER_USAGE}");
         return EXIT_OK;
     }
-    let (Some(req_path), Some(list_path)) = (parsed.value("--req"), parsed.value("--wordlist")) else {
-        let _ = writeln!(err, "intruder needs --req <file> and --wordlist <file>.");
+    let Some(req_path) = parsed.value("--req") else {
+        let _ = writeln!(err, "intruder needs --req <file>, and one of --wordlist, --numbers or --charset.");
         return EXIT_FAILED;
+    };
+    let source = match intruder_source(&parsed) {
+        Ok(s) => s,
+        Err(e) => return refuse(err, &e),
     };
     let template = match read_request_file(req_path) {
         Ok(t) => t,
@@ -1412,12 +1468,12 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         let _ = writeln!(err, "The request has no \u{00a7}\u{00a7} marks, so there is nothing to vary.");
         return EXIT_FAILED;
     }
-    let words: Vec<String> = match read_text_file(list_path, "wordlist") {
-        Ok(t) => t.lines().map(|l| l.to_string()).filter(|l| !l.is_empty()).collect(),
+    let words = match source.build("") {
+        Ok(set) => set,
         Err(e) => return refuse(err, &e),
     };
     if words.is_empty() {
-        let _ = writeln!(err, "The wordlist is empty.");
+        let _ = writeln!(err, "The input set is empty.");
         return EXIT_FAILED;
     }
     let kind = if parsed.has("--battering-ram") {
@@ -1450,7 +1506,7 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         crate::intruder::PayloadEncoding::Auto
     };
     let plan =
-        std::sync::Arc::new(crate::intruder::AttackPlan::new(kind, &template, &[words]).with_encoding(encoding));
+        std::sync::Arc::new(crate::intruder::AttackPlan::with_sets(kind, &template, vec![words]).with_encoding(encoding));
     let total = plan.len();
     if total == 0 {
         let _ = writeln!(err, "These payloads produce no requests for this attack type.");
@@ -3396,6 +3452,47 @@ mod subcommand_tests {
         let saved = crate::project::read_all(&project.display().to_string()).expect("the project");
         assert_eq!(saved.history.len(), 3);
         assert!(saved.history.iter().all(|e| e.tool == "Intruder"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// intruder takes its values from a generated set as well as a file: a number range,
+    /// zero-padded and prefixed, or every string of a character set, and says what is wrong
+    /// with a set it can't use.
+    #[test]
+    fn intruder_generates_its_input_sets() {
+        let origin = serve(|_, body| if body == "id007" { (200, "found".into()) } else { (404, "no".into()) });
+        let dir = work_dir("intruder-gen");
+        let req = dir.join("req.txt");
+        std::fs::write(&req, "POST /look HTTP/1.1\r\nHost: h.test\r\nContent-Length: 1\r\n\r\n\u{00a7}x\u{00a7}").unwrap();
+        let req = req.to_str().unwrap();
+
+        let (code, out, _) = run(sub_intruder, &["--req", req, "--numbers", "1:10:1:3", "--prefix", "id", "--target", &origin, "--json"]);
+        assert_eq!(code, EXIT_OK, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        let results = v["results"].as_array().unwrap();
+        assert_eq!(results.len(), 10, "one per number");
+        assert!(results.iter().any(|r| r["payload"] == "id007" && r["status_code"] == 200), "{out}");
+
+        let (code, out, _) = run(sub_intruder, &["--req", req, "--charset", "ab", "--length", "1:2", "--target", &origin, "--json"]);
+        assert_eq!(code, EXIT_OK, "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("json");
+        let mut sent: Vec<String> = v["results"].as_array().unwrap().iter().map(|r| r["payload"].as_str().unwrap().to_string()).collect();
+        sent.sort();
+        assert_eq!(sent, ["a", "aa", "ab", "b", "ba", "bb"]);
+
+        for (args, says) in [
+            (vec!["--numbers", "1-10"], "FROM:TO"),
+            (vec!["--numbers", "1:10:0"], "step by 0"),
+            (vec!["--charset", "ab", "--length", "0"], "--length"),
+            (vec!["--numbers", "1:2", "--charset", "ab"], "only one of"),
+            (vec![], "one of --wordlist"),
+        ] {
+            let mut argv = vec!["--req", req, "--target", &origin];
+            argv.extend(args.iter().copied());
+            let (code, _, err) = run(sub_intruder, &argv);
+            assert_eq!(code, EXIT_FAILED, "{args:?}");
+            assert!(err.contains(says), "{args:?}: {err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

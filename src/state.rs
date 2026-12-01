@@ -596,6 +596,9 @@ pub struct App {
     pub int_template: String,
     pub int_payloads: String,
     pub int_payloads_b: String,
+    /// Where each input iteration set's values come from: the list above, or a generator.
+    pub int_source_a: crate::intruder::InputSource,
+    pub int_source_b: crate::intruder::InputSource,
     pub int_attack: AttackType,
     pub int_results: Vec<IntResult>,
     pub int_running: bool,
@@ -955,6 +958,8 @@ impl App {
             int_template: DEFAULT_INT_TEMPLATE.into(),
             int_payloads: String::new(),
             int_payloads_b: String::new(),
+            int_source_a: Default::default(),
+            int_source_b: Default::default(),
             int_attack: AttackType::Sniper,
             int_results: Vec::new(),
             int_running: false,
@@ -1276,6 +1281,8 @@ impl App {
             || self.target_scope != crate::scope::TargetScope::default()
             || !self.int_payloads.trim().is_empty()
             || !self.int_payloads_b.trim().is_empty()
+            || self.int_source_a != Default::default()
+            || self.int_source_b != Default::default()
             || !self.interactor_interactions.is_empty()
             || !self.interactor_payloads.is_empty()
             || self.overrides != Overrides::default()

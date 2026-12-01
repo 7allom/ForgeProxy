@@ -50,6 +50,12 @@ pub struct ProjectFile {
     pub intruder_template: String,
     pub intruder_payloads: String,
     pub intruder_payloads_b: String,
+    /// Where each Intruder input iteration set's values come from. Absent from older files,
+    /// whose sets are the lists above.
+    #[serde(default)]
+    pub intruder_source_a: crate::intruder::InputSource,
+    #[serde(default)]
+    pub intruder_source_b: crate::intruder::InputSource,
     /// The relay this project uses. `None` in a file that never carried the field, which
     /// takes the default from Settings; `Some("")` in one where the relay was cleared on
     /// purpose, which is left cleared.
@@ -132,6 +138,8 @@ pub fn snapshot(app: &App) -> ProjectFile {
         intruder_template: app.int_template.clone(),
         intruder_payloads: app.int_payloads.clone(),
         intruder_payloads_b: app.int_payloads_b.clone(),
+        intruder_source_a: app.int_source_a.clone(),
+        intruder_source_b: app.int_source_b.clone(),
         interactor_server: Some(app.interactor_server.clone()),
         interactor_token: app.interactor_token.clone(),
         interactor_session: app.interactor_session.clone(),
@@ -622,6 +630,8 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     }
     app.int_payloads = f.intruder_payloads;
     app.int_payloads_b = f.intruder_payloads_b;
+    app.int_source_a = f.intruder_source_a;
+    app.int_source_b = f.intruder_source_b;
     app.int_results.clear();
     app.int_result_sel = None;
     // a project opened on another machine keeps its session: the payloads already out in the
@@ -1122,6 +1132,33 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(read(&b).unwrap().intruder_payloads, "b's own", "too soon");
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project keeps where each Intruder input iteration set comes from; one saved before
+    /// sets had sources opens with both as lists.
+    #[test]
+    fn intruder_input_sources_survive_a_save() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+        app.int_source_a = crate::intruder::InputSource::Numbers { from: 1, to: 9, step: 2, pad: 3, prefix: "u".into() };
+        app.int_source_b = crate::intruder::InputSource::Characters { charset: "xy".into(), min_len: 1, max_len: 2, prefix: String::new() };
+        let dir = std::env::temp_dir().join(format!("forge-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("p.forge").display().to_string();
+        save(&app, &path).expect("saved");
+        let ctx2 = egui::Context::default();
+        let cc2 = eframe::CreationContext::_new_kittest(ctx2);
+        let mut back = App::new(&cc2, Some("/dev/null".into()), None, false);
+        open(&mut back, &path).expect("opened");
+        assert_eq!(back.int_source_a, app.int_source_a);
+        assert_eq!(back.int_source_b, app.int_source_b);
+        let old: ProjectFile = serde_json::from_str(r#"{"version":1,"name":"o","match_replace":[],"tasks":[],"organizer":[],
+            "repeater_url":"","repeater_request":"","intruder_target":"","intruder_template":"",
+            "intruder_payloads":"a","intruder_payloads_b":""}"#).expect("an older project reads");
+        assert_eq!(old.intruder_source_a, crate::intruder::InputSource::List);
+        drop((app, back));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

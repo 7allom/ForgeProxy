@@ -107,12 +107,23 @@ pub fn attack_problem(app: &App) -> Option<String> {
     if intruder::count_positions(&app.int_template) == 0 {
         return Some("Mark at least one payload position with § (Add § or Auto §)".into());
     }
-    if payload_lines(&app.int_payloads).is_empty() {
-        return Some("Enter at least one payload".into());
+    let set_problem = |source: &intruder::InputSource, list: &str, which: &str| match source.build(list) {
+        Err(e) => Some(e),
+        Ok(set) if set.is_empty() => Some(match source {
+            intruder::InputSource::List => format!("Enter at least one payload{which}"),
+            intruder::InputSource::File { path } if path.trim().is_empty() => format!("Choose a wordlist file{which}"),
+            _ => format!("The input set{which} produces no values"),
+        }),
+        Ok(_) => None,
+    };
+    if let Some(p) = set_problem(&app.int_source_a, &app.int_payloads, "") {
+        return Some(p);
     }
     let two_sets = matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb);
-    if two_sets && intruder::count_positions(&app.int_template) > 1 && payload_lines(&app.int_payloads_b).is_empty() {
-        return Some("Enter at least one payload in payload set 2".into());
+    if two_sets && intruder::count_positions(&app.int_template) > 1 {
+        if let Some(p) = set_problem(&app.int_source_b, &app.int_payloads_b, " in payload set 2") {
+            return Some(p);
+        }
     }
     None
 }
@@ -139,8 +150,16 @@ pub fn start_attack(app: &mut App) {
     reset_attack(app);
     // the plan computes each request from its index on demand, so a large Cluster bomb is
     // never materialised in memory
-    let plan = intruder::AttackPlan::from_two(app.int_attack, &app.int_template,
-        &payload_lines(&app.int_payloads), &payload_lines(&app.int_payloads_b))
+    let (set_a, set_b) = match (app.int_source_a.build(&app.int_payloads), app.int_source_b.build(&app.int_payloads_b)) {
+        (Ok(a), Ok(b)) => (a, b),
+        // set 2 only matters to the attack types that use it
+        (Ok(a), Err(_)) if !matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb) => (a, intruder::InputSet::List(Vec::new())),
+        (Err(e), _) | (_, Err(e)) => {
+            app.int_msg = e;
+            return;
+        }
+    };
+    let plan = intruder::AttackPlan::from_two_sets(app.int_attack, &app.int_template, set_a, set_b)
         .with_encoding(app.int_payload_encoding);
     if plan.is_empty() {
         app.int_msg = "These payloads produce no requests for this attack type".into();

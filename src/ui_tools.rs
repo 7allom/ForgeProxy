@@ -504,8 +504,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.label(bold("Payloads", theme::FONT_TITLE).color(p.strong));
                 ui.add_space(6.0);
                 let two = matches!(app.int_attack, AttackType::Pitchfork | AttackType::ClusterBomb);
-                let count = app.int_payloads.lines().filter(|l| !l.trim().is_empty()).count();
-                let count_b = app.int_payloads_b.lines().filter(|l| !l.trim().is_empty()).count();
+                let count = input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads).unwrap_or(0);
+                let count_b = input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b).unwrap_or(0);
                 let positions = intruder::count_positions(&app.int_template);
                 let total = intruder::request_count(app.int_attack, positions, count, count_b);
                 egui::Grid::new("int_payload_meta").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
@@ -513,10 +513,10 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.label(RichText::new(if two { "1" } else { "All positions" }).size(theme::FONT_UI).color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Payloads").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.label(RichText::new(count.to_string()).size(theme::FONT_UI).monospace().color(p.text));
+                    ui.label(RichText::new(count_label(count)).size(theme::FONT_UI).monospace().color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Requests").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.label(RichText::new(total.to_string()).size(theme::FONT_UI).monospace().color(p.strong));
+                    ui.label(RichText::new(count_label(total)).size(theme::FONT_UI).monospace().color(p.strong));
                     ui.end_row();
                 });
                 ui.add_space(8.0);
@@ -538,9 +538,11 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                 };
-                payload_box(ui, &mut app.int_payloads, 8, "int_payloads_a");
-                ui.add_space(4.0);
-                payload_controls(ui, p, &mut app.int_payloads, &mut app.int_msg, "a");
+                if input_source_picker(ui, p, &mut app.int_source_a, "a") {
+                    payload_box(ui, &mut app.int_payloads, 8, "int_payloads_a");
+                    ui.add_space(4.0);
+                    payload_controls(ui, p, &mut app.int_payloads, &mut app.int_msg, "a");
+                }
                 if two {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -548,9 +550,11 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.label(RichText::new(format!("({count_b})")).size(theme::FONT_CAPTION).monospace().color(p.disabled));
                     });
                     ui.add_space(4.0);
-                    payload_box(ui, &mut app.int_payloads_b, 5, "int_payloads_b");
-                    ui.add_space(4.0);
-                    payload_controls(ui, p, &mut app.int_payloads_b, &mut app.int_msg, "b");
+                    if input_source_picker(ui, p, &mut app.int_source_b, "b") {
+                        payload_box(ui, &mut app.int_payloads_b, 5, "int_payloads_b");
+                        ui.add_space(4.0);
+                        payload_controls(ui, p, &mut app.int_payloads_b, &mut app.int_msg, "b");
+                    }
                 }
             });
         });
@@ -630,6 +634,127 @@ fn append_payloads(target: &mut String, lines: &str) {
         target.push('\n');
     }
     target.push_str(add);
+}
+
+/// How many values an input iteration set holds, or why it can't be read. A file is counted once
+/// per path and modification time, not every frame.
+fn input_set_len(ctx: &egui::Context, source: &intruder::InputSource, list: &str) -> Result<usize, String> {
+    match source {
+        intruder::InputSource::List => Ok(actions::payload_lines(list).len()),
+        intruder::InputSource::File { path } => {
+            if path.trim().is_empty() {
+                return Ok(0);
+            }
+            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            let key = egui::Id::new(("int_file_len", path.as_str()));
+            if let Some((when, n)) = ctx.data(|d| d.get_temp::<(Option<std::time::SystemTime>, Result<usize, String>)>(key)) {
+                if when == modified {
+                    return n;
+                }
+            }
+            let n = source.build("").map(|s| s.len());
+            ctx.data_mut(|d| d.insert_temp(key, (modified, n.clone())));
+            n
+        }
+        _ => source.build(list).map(|s| s.len()),
+    }
+}
+
+/// A count for the panel: "too many to count" for a set whose size doesn't fit.
+fn count_label(n: usize) -> String {
+    if n == usize::MAX { "too many to count".to_string() } else { n.to_string() }
+}
+
+/// An input iteration set's source: a choice of kind, and the settings of a generated one or a
+/// file. Returns true for a list, whose text box the caller draws.
+fn input_source_picker(ui: &mut Ui, p: &Palette, source: &mut intruder::InputSource, salt: &str) -> bool {
+    use intruder::InputSource as S;
+    let mut kind = source.kind_index();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Source").size(theme::FONT_CAPTION).color(p.disabled));
+        egui::ComboBox::from_id_salt(("int_source", salt)).selected_text(S::KINDS[kind]).width(130.0).show_ui(ui, |ui| {
+            for (i, name) in S::KINDS.iter().enumerate() {
+                ui.selectable_value(&mut kind, i, *name);
+            }
+        });
+    });
+    if kind != source.kind_index() {
+        *source = S::of_kind(kind);
+    }
+    let caption = |ui: &mut Ui, text: &str| {
+        ui.label(RichText::new(text).size(theme::FONT_CAPTION).color(p.disabled));
+    };
+    ui.add_space(4.0);
+    match source {
+        S::List => return true,
+        S::Numbers { from, to, step, pad, prefix } => {
+            egui::Grid::new(("int_numbers", salt)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                caption(ui, "From");
+                ui.add(egui::DragValue::new(from));
+                ui.end_row();
+                caption(ui, "To");
+                ui.add(egui::DragValue::new(to));
+                ui.end_row();
+                caption(ui, "Step");
+                ui.add(egui::DragValue::new(step));
+                ui.end_row();
+                caption(ui, "Zero-pad to");
+                ui.add(egui::DragValue::new(pad).range(0..=20).suffix(" digits"));
+                ui.end_row();
+                caption(ui, "Prefix");
+                ui.add(egui::TextEdit::singleline(prefix).desired_width(160.0).font(FontId::monospace(theme::FONT_CODE)));
+                ui.end_row();
+            });
+        }
+        S::Characters { charset, min_len, max_len, prefix } => {
+            egui::Grid::new(("int_chars", salt)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                caption(ui, "Characters");
+                ui.add(egui::TextEdit::singleline(charset).desired_width(200.0).font(FontId::monospace(theme::FONT_CODE)));
+                ui.end_row();
+                caption(ui, "Length");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(min_len).range(1..=16));
+                    caption(ui, "to");
+                    ui.add(egui::DragValue::new(max_len).range(1..=16));
+                });
+                ui.end_row();
+                caption(ui, "Prefix");
+                ui.add(egui::TextEdit::singleline(prefix).desired_width(160.0).font(FontId::monospace(theme::FONT_CODE)));
+                ui.end_row();
+            });
+            if *max_len < *min_len {
+                *max_len = *min_len;
+            }
+        }
+        S::Combinations { slots, separator } => {
+            caption(ui, "One slot per line, its values separated by |. Every combination is sent, the last slot changing fastest.");
+            theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                let width = ui.available_width();
+                ui.add(egui::TextEdit::multiline(slots).id_salt(("int_slots", salt)).desired_rows(4).desired_width(width)
+                    .font(FontId::monospace(theme::FONT_CODE)).frame(false).hint_text("admin|root|test\n2024|2025"));
+            });
+            ui.horizontal(|ui| {
+                caption(ui, "Joined by");
+                ui.add(egui::TextEdit::singleline(separator).desired_width(80.0).font(FontId::monospace(theme::FONT_CODE)));
+            });
+        }
+        S::File { path } => {
+            ui.horizontal_wrapped(|ui| {
+                let shown = if path.is_empty() { "No file chosen".to_string() } else { path.clone() };
+                ui.add(egui::Label::new(RichText::new(shown).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate());
+                if theme::plain_button(ui, p, "Choose file…", true).clicked() {
+                    if let Some(chosen) = rfd::FileDialog::new().add_filter("Wordlist", &["txt", "lst", "csv"]).add_filter("All files", &["*"]).pick_file() {
+                        *path = chosen.display().to_string();
+                    }
+                }
+            });
+            caption(ui, "Read a line at a time while the attack runs, so a large list is never loaded whole.");
+            if let Err(e) = input_set_len(ui.ctx(), source, "") {
+                ui.label(RichText::new(e).size(theme::FONT_CAPTION).color(p.error));
+            }
+        }
+    }
+    false
 }
 
 /// A payload list's controls: a presets dropdown, a native "Load file..." picker and Clear.
