@@ -1667,9 +1667,19 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 let _ = reader.read_line(&mut first);
+                let mut length = 0usize;
                 let mut line = String::new();
                 while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
                     line.clear();
+                }
+                if length > 0 {
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
                 }
                 let target = first.split_whitespace().nth(1).unwrap_or("");
                 let (code, answer) = if target.starts_with("/register") {
@@ -1680,6 +1690,8 @@ mod tests {
                 let _ = stream.write_all(
                     format!("HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes(),
                 );
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         let server = format!("127.0.0.1:{port}");
