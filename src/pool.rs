@@ -130,16 +130,25 @@ impl ResourcePool {
         Slot(self)
     }
 
-    /// Wait until this request may start, and book the start after it `delay_ms` later.
+    /// Wait until this request may start, and push the next allowed start `delay_ms` past the
+    /// actual departure time. Re-checking after sleeping avoids bursts when a worker wakes up
+    /// late and ensures a backoff `hold` also pauses workers already waiting for their turn.
     fn wait_turn(&self, stop: &AtomicBool) {
-        let at = {
-            let mut next = self.next_start.lock().unwrap_or_else(|e| e.into_inner());
-            let at = (*next).max(Instant::now());
-            *next = at + Duration::from_millis(self.settings.delay_ms);
-            at
-        };
-        while Instant::now() < at && !stop.load(Ordering::SeqCst) {
-            std::thread::sleep((at - Instant::now()).min(WAKE));
+        let delay = Duration::from_millis(self.settings.delay_ms);
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let wait = {
+                let mut next = self.next_start.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if now >= *next {
+                    *next = now + delay;
+                    return;
+                }
+                (*next - now).min(WAKE)
+            };
+            std::thread::sleep(wait);
         }
     }
 
@@ -248,7 +257,7 @@ mod tests {
     /// requests are ever in flight together.
     #[test]
     fn the_delay_and_the_concurrency_hold_across_workers() {
-        let p = pool(PoolSettings { concurrency: 2, delay_ms: 40, ..Default::default() });
+        let p = pool(PoolSettings { concurrency: 2, delay_ms: 50, ..Default::default() });
         let stop = Arc::new(AtomicBool::new(false));
         let starts = Arc::new(Mutex::new(Vec::new()));
         let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -276,8 +285,10 @@ mod tests {
         let mut starts = starts.lock().unwrap().clone();
         starts.sort();
         assert_eq!(starts.len(), 12);
+        let span = *starts.last().unwrap() - starts[0];
+        assert!(span >= Duration::from_millis(500), "total span reflects 11 delays: {:?}", span);
         for pair in starts.windows(2) {
-            assert!(pair[1] - pair[0] >= Duration::from_millis(35), "spaced by the delay: {:?}", pair[1] - pair[0]);
+            assert!(pair[1] - pair[0] >= Duration::from_millis(30), "spaced by the delay: {:?}", pair[1] - pair[0]);
         }
     }
 
@@ -307,5 +318,30 @@ mod tests {
         });
         assert_eq!(calls, 0, "nothing is sent once stopped");
         assert!(r.error.is_some());
+    }
+
+    /// A backoff hold pushed while another worker is waiting for its turn delays that worker too.
+    #[test]
+    fn hold_pauses_workers_already_waiting() {
+        let p = pool(PoolSettings { concurrency: 2, delay_ms: 80, ..Default::default() });
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        // First request takes the immediate turn and sets next_start = now + 80ms.
+        p.send(&stop, || answer("200 OK", ""));
+        // Second worker starts waiting for the 80ms delay; meanwhile a hold extends the pause.
+        let p2 = p.clone();
+        let s2 = stop.clone();
+        let w = std::thread::spawn(move || {
+            let mut at = None;
+            p2.send(&s2, || {
+                at = Some(Instant::now());
+                answer("200 OK", "")
+            });
+            at.unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        p.hold(Duration::from_millis(160));
+        let sent_at = w.join().unwrap();
+        assert!(sent_at - started >= Duration::from_millis(170), "waiting worker respected hold: {:?}", sent_at - started);
     }
 }
