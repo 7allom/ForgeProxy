@@ -78,7 +78,8 @@ pub fn start_listener(app: &mut App) -> bool {
         Ok(port) => crate::upstream::authority(host, port),
         Err(_) => format!("{host}:{port_str}"),
     };
-    if let Err(e) = proxy::start(app.proxy.clone(), addr) {
+    let opts = proxy::ListenerOptions { invisible: app.settings.proxy_invisible, ..Default::default() };
+    if let Err(e) = proxy::start_with(app.proxy.clone(), addr, opts, app.proxy.running.clone(), app.proxy.stop.clone()) {
         proxy::log_error(&app.proxy.events, e.clone());
         app.proxy_msg = e;
         false
@@ -88,6 +89,47 @@ pub fn start_listener(app: &mut App) -> bool {
             proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&app.proxy_host));
         }
         true
+    }
+}
+
+/// Look up (or create) the runtime state for an additional listener by `id`.
+pub fn extra_listener_runtime(app: &mut App, id: u64) -> usize {
+    if let Some(i) = app.extra_listeners.iter().position(|l| l.id == id) {
+        return i;
+    }
+    app.extra_listeners.push(crate::state::ExtraListenerRuntime::new(id));
+    app.extra_listeners.len() - 1
+}
+
+/// Start an additional listener configured at `settings.extra_listeners[idx]`.
+pub fn start_extra_listener(app: &mut App, idx: usize) -> bool {
+    let Some(cfg) = app.settings.extra_listeners.get(idx).cloned() else { return false };
+    let rt_idx = extra_listener_runtime(app, cfg.id);
+    let running = app.extra_listeners[rt_idx].running.clone();
+    let stop = app.extra_listeners[rt_idx].stop.clone();
+    let addr = crate::upstream::authority(cfg.host.trim(), cfg.port);
+    let opts = proxy::ListenerOptions::from(&cfg);
+    match proxy::start_with(app.proxy.clone(), addr, opts, running, stop) {
+        Ok(()) => {
+            app.extra_listeners[rt_idx].error.clear();
+            if !proxy::is_loopback_interface(&cfg.host) {
+                proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&cfg.host));
+            }
+            true
+        }
+        Err(e) => {
+            proxy::log_error(&app.proxy.events, e.clone());
+            app.extra_listeners[rt_idx].error = e;
+            false
+        }
+    }
+}
+
+/// Stop an additional listener configured at `settings.extra_listeners[idx]`.
+pub fn stop_extra_listener(app: &mut App, idx: usize) {
+    let Some(id) = app.settings.extra_listeners.get(idx).map(|c| c.id) else { return };
+    if let Some(rt) = app.extra_listeners.iter().find(|l| l.id == id) {
+        rt.stop.store(true, Ordering::SeqCst);
     }
 }
 

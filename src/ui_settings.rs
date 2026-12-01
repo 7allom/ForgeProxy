@@ -668,10 +668,10 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
                 editing = !editing;
             }
         });
-        // (minimum width, share of the spare width) for Running, Interface, Status
-        const COLS: [(f32, f32); 3] = [(70.0, 0.0), (160.0, 0.6), (100.0, 0.4)];
+        // (minimum width, share of the spare width) for Running, Interface, Mode, Status
+        const COLS: [(f32, f32); 4] = [(70.0, 0.0), (150.0, 0.55), (86.0, 0.0), (96.0, 0.45)];
         theme::fitted_table(ui, p, "listener_table", 22.0 + theme::WIDGET_ROW_HEIGHT + 2.0, &COLS, |ui, w| {
-            theme::table_header(ui, p, &[("Running", w[0]), ("Interface", w[1]), ("Status", w[2])]);
+            theme::table_header(ui, p, &[("Running", w[0]), ("Interface", w[1]), ("Mode", w[2]), ("Status", w[3])]);
             let (_, cells) = theme::table_row_cells(ui, p, "proxy_listener_row", w, theme::WIDGET_ROW_HEIGHT, false, false, None);
             let mut on = running;
             let cb = egui::Rect::from_center_size(cells[0].center(), egui::vec2(18.0, 18.0));
@@ -679,9 +679,11 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
                 if on { ui_proxy::start_listener(app); } else { app.proxy.stop.store(true, Ordering::SeqCst); }
             }
             let iface = format!("{}:{}", app.proxy_host.trim(), app.proxy_port.trim());
+            let mode = if app.settings.proxy_invisible { "Invisible" } else { "Standard" };
             let status = if running { "Running" } else { "Stopped" };
             theme::cell_text(ui, cells[1], &iface, p.text);
-            theme::cell_text(ui, cells[2], status, if running { p.st_done } else { p.disabled });
+            theme::cell_text(ui, cells[2], mode, p.disabled);
+            theme::cell_text(ui, cells[3], status, if running { p.st_done } else { p.disabled });
         });
     });
     if editing {
@@ -691,9 +693,11 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.proxy_host).desired_width(140.0));
             theme::grid_label(ui, p, "Port:");
             ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.proxy_port).desired_width(64.0));
+            ui.add_enabled(!running, egui::Checkbox::new(&mut app.settings.proxy_invisible, "Invisible / transparent mode"))
+                .on_hover_text("Accept origin-form HTTP (via Host header) and direct TLS (via SNI) from non-proxy-aware clients");
         });
         if running {
-            ui.label(RichText::new("Stop the listener to change its address.").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.label(RichText::new("Stop the listener to change its address or mode.").size(theme::FONT_CAPTION).color(p.disabled));
         }
     }
     if !app.proxy_msg.is_empty() {
@@ -716,6 +720,109 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
     }
     ui.data_mut(|d| d.insert_temp(edit_id, editing));
+
+    ui.add_space(10.0);
+    ui.label(bold("Additional listeners", theme::FONT_UI).color(p.strong));
+    ui.label(RichText::new("Run extra interfaces or ports (including invisible/transparent listeners for non-proxy-aware clients).").size(theme::FONT_CAPTION).color(p.disabled));
+    ui.add_space(4.0);
+    let extra_sel_id = egui::Id::new("extra_listener_sel");
+    let mut sel: Option<usize> = ui.data(|d| d.get_temp(extra_sel_id));
+    sel = sel.filter(|&i| i < app.settings.extra_listeners.len());
+    let mut toggle_action: Option<(usize, bool)> = None;
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            if theme::side_button(ui, p, "Add", true).clicked() {
+                let next_id = app.settings.extra_listeners.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+                let next_port = app.settings.extra_listeners.iter().map(|l| l.port).max().unwrap_or(8080).saturating_add(1);
+                app.settings.extra_listeners.push(crate::proxy::ListenerConfig { id: next_id, port: next_port, ..Default::default() });
+                sel = Some(app.settings.extra_listeners.len() - 1);
+            }
+            if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
+                if let Some(i) = sel {
+                    ui_proxy::stop_extra_listener(app, i);
+                    let id = app.settings.extra_listeners.remove(i).id;
+                    app.extra_listeners.retain(|r| r.id != id);
+                    sel = None;
+                }
+            }
+        });
+        const ECOLS: [(f32, f32); 5] = [(64.0, 0.0), (140.0, 0.4), (78.0, 0.0), (130.0, 0.4), (80.0, 0.2)];
+        theme::fitted_table(ui, p, "extra_listeners_table", 120.0, &ECOLS, |ui, w| {
+            theme::table_header(ui, p, &[("Running", w[0]), ("Interface", w[1]), ("Mode", w[2]), ("Redirect", w[3]), ("Status", w[4])]);
+            egui::ScrollArea::vertical().id_salt("extra_listeners_rows").auto_shrink([false, true]).show(ui, |ui| {
+                for (i, cfg) in app.settings.extra_listeners.iter().enumerate() {
+                    let rt_running = app.extra_listeners.iter().find(|r| r.id == cfg.id).is_some_and(|r| r.running.load(Ordering::SeqCst));
+                    let (row, cells) = theme::table_row_cells(ui, p, ("extra_l", cfg.id), w, theme::WIDGET_ROW_HEIGHT, sel == Some(i), i % 2 == 1, None);
+                    let mut on = rt_running;
+                    let cb = egui::Rect::from_center_size(cells[0].center(), egui::vec2(18.0, 18.0));
+                    if ui.put(cb, egui::Checkbox::without_text(&mut on)).changed() {
+                        toggle_action = Some((i, on));
+                    }
+                    let iface = crate::upstream::authority(cfg.host.trim(), cfg.port);
+                    let mode = if cfg.invisible { "Invisible" } else { "Standard" };
+                    let redir = if cfg.redirect_host.trim().is_empty() {
+                        "—".to_string()
+                    } else if cfg.redirect_port != 0 {
+                        format!("{}:{}", cfg.redirect_host.trim(), cfg.redirect_port)
+                    } else {
+                        cfg.redirect_host.trim().to_string()
+                    };
+                    let fg = if sel == Some(i) { p.selection_text } else { p.text };
+                    theme::cell_text(ui, cells[1], &iface, fg);
+                    theme::cell_text(ui, cells[2], mode, if sel == Some(i) { p.selection_text } else { p.disabled });
+                    theme::cell_text(ui, cells[3], &redir, fg);
+                    theme::cell_text(ui, cells[4], if rt_running { "Running" } else { "Stopped" }, if rt_running { p.st_done } else { p.disabled });
+                    if row.clicked() {
+                        sel = Some(i);
+                    }
+                }
+            });
+        });
+    });
+    if let Some((i, start_it)) = toggle_action {
+        if start_it {
+            ui_proxy::start_extra_listener(app, i);
+        } else {
+            ui_proxy::stop_extra_listener(app, i);
+        }
+    }
+    if let Some(i) = sel.filter(|&i| i < app.settings.extra_listeners.len()) {
+        let id = app.settings.extra_listeners[i].id;
+        let rt_running = app.extra_listeners.iter().find(|r| r.id == id).is_some_and(|r| r.running.load(Ordering::SeqCst));
+        let rt_err = app.extra_listeners.iter().find(|r| r.id == id).map(|r| r.error.clone()).unwrap_or_default();
+        let cfg = &mut app.settings.extra_listeners[i];
+        ui.add_space(6.0);
+        ui.add_enabled_ui(!rt_running, |ui| {
+            egui::Grid::new("extra_listener_edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Interface / Port:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut cfg.host).desired_width(140.0).hint_text("127.0.0.1"));
+                    ui.add(egui::DragValue::new(&mut cfg.port).range(1..=65535));
+                });
+                ui.end_row();
+                theme::grid_label(ui, p, "Mode:");
+                ui.checkbox(&mut cfg.invisible, "Invisible / transparent mode (Host header & TLS SNI)");
+                ui.end_row();
+                if cfg.invisible {
+                    theme::grid_label(ui, p, "Redirect to host / port:");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut cfg.redirect_host).desired_width(160.0).hint_text("optional fixed target"));
+                        ui.add(egui::DragValue::new(&mut cfg.redirect_port).range(0..=65535))
+                            .on_hover_text("0 = use port from Host header (or 80/443)");
+                    });
+                    ui.end_row();
+                    theme::grid_label(ui, p, "Upstream TLS:");
+                    ui.checkbox(&mut cfg.force_tls, "Force HTTPS to target");
+                    ui.end_row();
+                }
+            });
+        });
+        if !rt_err.is_empty() {
+            ui.label(RichText::new(rt_err).size(theme::FONT_CAPTION).color(p.error));
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(extra_sel_id, sel));
+
     ui.add_space(10.0);
     ca_controls(app, ui, p);
 }
@@ -1530,6 +1637,15 @@ fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
             if let Some(cache) = &app.tls_cache {
                 ui.label(RichText::new(format!("Host certificates issued this session: {}", cache.len())).size(theme::FONT_CAPTION).color(p.disabled));
             }
+            ui.label(
+                RichText::new(format!(
+                    "Phone / device download page: http://forgeproxy/ (via proxy) or http://{}:{}/",
+                    app.proxy_host.trim(),
+                    app.proxy_port.trim()
+                ))
+                .size(theme::FONT_CAPTION)
+                .color(p.disabled),
+            );
         }
         (None, Some(e)) => { ui.label(RichText::new(format!("Unavailable: {e}")).size(theme::FONT_CAPTION).color(p.error)); }
         (None, None) => { ui.label(RichText::new("Not loaded.").size(theme::FONT_CAPTION).color(p.disabled)); }

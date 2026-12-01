@@ -218,9 +218,21 @@ fn log_level(events: &Events, level: Level, msg: impl Into<String>) {
 }
 
 /// Start listening on `addr`. Returns an error text if the port can't be opened.
+#[cfg(test)]
 pub fn start(shared: Shared, addr: String) -> Result<(), String> {
     // the app stops the listener through `shared.stop`; the handle is not needed here
     listen(shared, addr).map(drop)
+}
+
+/// Start a listener with explicit options and independent `running`/`stop` flags.
+pub fn start_with(
+    shared: Shared,
+    addr: String,
+    opts: ListenerOptions,
+    running: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    listen_with(shared, addr, opts, running, stop).map(drop)
 }
 
 /// A running listener: what is needed to stop it and wait for the traffic it let in.
@@ -261,19 +273,86 @@ impl Drop for InFlight {
 /// Maximum concurrent proxy worker threads so a connection flood cannot exhaust OS threads or RAM.
 const MAX_CONCURRENT_CONNECTIONS: usize = 512;
 
+/// Configuration for a proxy listener (additional listeners, and invisible/transparent mode).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ListenerConfig {
+    pub id: u64,
+    pub host: String,
+    pub port: u16,
+    /// Invisible/transparent mode: accept origin-form HTTP requests (routed via `Host` or
+    /// `redirect_host`) and direct TLS ClientHello connections (routed via SNI or `redirect_host`).
+    pub invisible: bool,
+    /// Optional fixed target host for invisible/transparent redirection.
+    pub redirect_host: String,
+    /// Optional fixed target port (0 = derive from Host header, or 80/443).
+    pub redirect_port: u16,
+    /// Connect to upstream over HTTPS even when the client arrived over plain HTTP.
+    pub force_tls: bool,
+}
+
+impl Default for ListenerConfig {
+    fn default() -> Self {
+        ListenerConfig {
+            id: 0,
+            host: crate::rules::PROXY_HOST.into(),
+            port: 8081,
+            invisible: false,
+            redirect_host: String::new(),
+            redirect_port: 0,
+            force_tls: false,
+        }
+    }
+}
+
+/// Per-listener routing options passed to connection handlers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListenerOptions {
+    pub invisible: bool,
+    pub redirect_host: String,
+    pub redirect_port: u16,
+    pub force_tls: bool,
+}
+
+impl From<&ListenerConfig> for ListenerOptions {
+    fn from(c: &ListenerConfig) -> Self {
+        ListenerOptions {
+            invisible: c.invisible,
+            redirect_host: c.redirect_host.trim().to_string(),
+            redirect_port: c.redirect_port,
+            force_tls: c.force_tls,
+        }
+    }
+}
+
 /// Start listening on `addr` and return the handle that stops it. Setting `shared.stop` stops
 /// it as well; the handle adds a join of the accept loop and a wait for open connections.
 pub fn listen(shared: Shared, addr: String) -> Result<Listener, String> {
+    let running = shared.running.clone();
+    let stop = shared.stop.clone();
+    listen_with(shared, addr, ListenerOptions::default(), running, stop)
+}
+
+/// Start a listener on `addr` with explicit options and its own `running`/`stop` flags so
+/// multiple listeners can run concurrently against the same [`Shared`] state.
+pub fn listen_with(
+    shared: Shared,
+    addr: String,
+    opts: ListenerOptions,
+    running: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> Result<Listener, String> {
     let listener = TcpListener::bind(&addr).map_err(|e| format!("Proxy could not listen on {addr}: {e}"))?;
     listener.set_nonblocking(true).ok();
-    shared.running.store(true, Ordering::SeqCst);
-    shared.stop.store(false, Ordering::SeqCst);
-    log(&shared.events, format!("Proxy service started on {addr}"));
-    let stop = shared.stop.clone();
+    running.store(true, Ordering::SeqCst);
+    stop.store(false, Ordering::SeqCst);
+    let mode = if opts.invisible { " (invisible mode)" } else { "" };
+    log(&shared.events, format!("Proxy listener started on {addr}{mode}"));
+    let stop_ret = stop.clone();
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let open = in_flight.clone();
     let accept_loop = std::thread::spawn(move || {
-        while !shared.stop.load(Ordering::SeqCst) {
+        while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     if open.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
@@ -282,12 +361,13 @@ pub fn listen(shared: Shared, addr: String) -> Result<Listener, String> {
                         continue;
                     }
                     let sh = shared.clone();
+                    let conn_opts = opts.clone();
                     open.fetch_add(1, Ordering::SeqCst);
                     let guard = InFlight(open.clone());
                     let spawned = std::thread::Builder::new().name("proxy-conn".into()).spawn(move || {
                         let _guard = guard;
                         let _ = stream.set_nonblocking(false);
-                        handle(sh, stream);
+                        handle_with(sh, stream, &conn_opts);
                     });
                     if let Err(e) = spawned {
                         log_error(&shared.events, format!("Proxy could not spawn worker thread: {e}"));
@@ -303,10 +383,10 @@ pub fn listen(shared: Shared, addr: String) -> Result<Listener, String> {
             }
         }
         drop(listener);
-        shared.running.store(false, Ordering::SeqCst);
-        log(&shared.events, "Proxy service stopped");
+        running.store(false, Ordering::SeqCst);
+        log(&shared.events, format!("Proxy listener stopped on {addr}"));
     });
-    Ok(Listener { stop, accept_loop, in_flight })
+    Ok(Listener { stop: stop_ret, accept_loop, in_flight })
 }
 
 impl Shared {
@@ -578,8 +658,123 @@ impl Shared {
     }
 }
 
-fn handle(sh: Shared, client: TcpStream) {
+/// Parse the Server Name Indication (SNI, extension type 0x0000) hostname out of a raw TLS
+/// ClientHello record (RFC 5246 / RFC 8446). Returns `None` if the bytes are truncated or
+/// carry no DNS hostname SNI.
+pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
+    // TLS record header (5 bytes): type 0x16 (Handshake), version (2), length (2)
+    if buf.len() < 5 || buf[0] != 0x16 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    let rec = buf.get(5..5 + rec_len.min(buf.len() - 5))?;
+    // Handshake header (4 bytes): type 0x01 (ClientHello), length (3)
+    if rec.len() < 4 || rec[0] != 0x01 {
+        return None;
+    }
+    let mut i = 4usize;
+    // client_version (2) + random (32)
+    i = i.checked_add(34)?;
+    // session_id (1-byte length prefix)
+    let sid_len = *rec.get(i)? as usize;
+    i = i.checked_add(1 + sid_len)?;
+    // cipher_suites (2-byte length prefix)
+    let cs_len = u16::from_be_bytes([*rec.get(i)?, *rec.get(i + 1)?]) as usize;
+    i = i.checked_add(2 + cs_len)?;
+    // compression_methods (1-byte length prefix)
+    let cm_len = *rec.get(i)? as usize;
+    i = i.checked_add(1 + cm_len)?;
+    // extensions (2-byte total length)
+    let ext_total = u16::from_be_bytes([*rec.get(i)?, *rec.get(i + 1)?]) as usize;
+    i += 2;
+    let ext_end = (i + ext_total).min(rec.len());
+    while i + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([rec[i], rec[i + 1]]);
+        let ext_len = u16::from_be_bytes([rec[i + 2], rec[i + 3]]) as usize;
+        i += 4;
+        if i + ext_len > ext_end {
+            break;
+        }
+        if ext_type == 0x0000 && ext_len >= 5 {
+            // server_name_list: 2-byte list len, then entries (1-byte type, 2-byte name len, bytes)
+            let mut j = i + 2;
+            let end = i + ext_len;
+            while j + 3 <= end {
+                let name_type = rec[j];
+                let name_len = u16::from_be_bytes([rec[j + 1], rec[j + 2]]) as usize;
+                j += 3;
+                if j + name_len > end {
+                    break;
+                }
+                if name_type == 0x00 {
+                    return std::str::from_utf8(&rec[j..j + name_len]).ok().map(String::from);
+                }
+                j += name_len;
+            }
+        }
+        i += ext_len;
+    }
+    None
+}
+
+/// Handle a direct TLS connection arriving on an invisible/transparent listener (no CONNECT).
+fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni: Option<String>) {
+    let cert_host = sni
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!opts.redirect_host.is_empty()).then(|| opts.redirect_host.clone()));
+    let dest_host = if !opts.redirect_host.is_empty() {
+        opts.redirect_host.clone()
+    } else {
+        match &sni {
+            Some(h) if !h.trim().is_empty() => h.clone(),
+            _ => {
+                log_warning(&sh.events, "Invisible TLS connection had no SNI and no redirect host; closing.");
+                return;
+            }
+        }
+    };
+    let dest_port = if opts.redirect_port != 0 { opts.redirect_port } else { 443 };
+    let Some(cert_host) = cert_host else { return };
+    let tls_cache = sh.tls.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(cache) = tls_cache else {
+        log_error(&sh.events, format!("Invisible TLS to {dest_host}:{dest_port} requires a loaded root CA."));
+        return;
+    };
+    let cfg = match cache.get_server_config(&cert_host) {
+        Ok(c) => c,
+        Err(e) => {
+            log_error(&sh.events, format!("No certificate for invisible TLS host {cert_host}: {e}"));
+            return;
+        }
+    };
+    let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
+    while conn.is_handshaking() {
+        if let Err(e) = conn.complete_io(&mut client) {
+            log_error(&sh.events, format!("Invisible TLS handshake failed for {cert_host}: {e}"));
+            return;
+        }
+    }
+    let at = Target { https: true, host: dest_host, port: dest_port };
+    let mut io = BufReader::new(rustls::StreamOwned::new(conn, client));
+    serve_requests(&sh, &mut io, &at);
+    let _ = io.get_mut().flush();
+    io.get_mut().conn.send_close_notify();
+    let _ = io.get_mut().flush();
+}
+
+fn handle_with(sh: Shared, client: TcpStream, opts: &ListenerOptions) {
     let _ = client.set_read_timeout(Some(sh.read_timeout()));
+    if opts.invisible {
+        let mut peek = [0u8; 4096];
+        if let Ok(n) = client.peek(&mut peek) {
+            if n > 0 && peek[0] == 0x16 {
+                let sni = extract_tls_sni(&peek[..n]);
+                invisible_tls(sh, client, opts, sni);
+                return;
+            }
+        }
+    }
     let Ok(client_w) = client.try_clone() else { return };
     let mut reader = BufReader::new(client);
     let head_bytes = match read_head_bytes(&mut reader) {
@@ -613,7 +808,7 @@ fn handle(sh: Shared, client: TcpStream) {
         }
     } else {
         drop(client_w);
-        plain(sh, reader, head, latin1, method, target);
+        plain_with(sh, reader, head, latin1, method, target, opts);
     }
 }
 
@@ -1262,13 +1457,112 @@ fn hold_item(sh: &Shared, kind: HeldKind, raw: String, url: String, note: String
 }
 
 
-fn plain(sh: Shared, mut io: BufReader<TcpStream>, head: String, latin1: bool, method: String, target: String) {
-    let Some((host, port, path)) = split_target(&target) else {
-        let msg = "This proxy expects absolute http:// addresses. Point your browser's proxy setting here.";
+/// Serve the built-in CA download portal (`http://forgeproxy/` or a direct GET to the proxy
+/// listener on `/`, `/cert`, `/cert.der`, `/cert.pem`). Returns `true` when handled.
+fn try_serve_ca_portal(sh: &Shared, client: &mut impl Write, head: &str, method: &str, target: &str, opts: &ListenerOptions) -> bool {
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    let host_hdr = header(head, "host").unwrap_or("");
+    let host_bare = host_hdr.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+    let (is_portal_host, path) = if let Some((h, _, p)) = split_target(target) {
+        (h.eq_ignore_ascii_case("forgeproxy"), p)
+    } else if target.starts_with('/') {
+        let direct_cert_hit = host_bare == "forgeproxy"
+            || (!opts.invisible
+                && matches!(target.split('?').next().unwrap_or(""), "/" | "/cert" | "/cert.der" | "/cacert.der" | "/cert.pem" | "/cacert.pem"));
+        (direct_cert_hit, target.to_string())
+    } else {
+        return false;
+    };
+    if !is_portal_host {
+        return false;
+    }
+    let clean_path = path.split('?').next().unwrap_or("/");
+    let ca = sh.tls.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|c| c.ca().clone());
+    let head_only = method.eq_ignore_ascii_case("HEAD");
+    let send = |client: &mut dyn Write, status: &str, ctype: &str, extra: &str, body: &[u8]| {
+        let _ = client.write_all(
+            format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes(),
+        );
+        if !head_only {
+            let _ = client.write_all(body);
+        }
+        let _ = client.flush();
+    };
+    let Some(ca) = ca else {
+        send(client, "404 Not Found", "text/plain; charset=utf-8", "", b"ForgeProxy Root CA is not loaded.\n");
+        return true;
+    };
+    match clean_path {
+        "/cert" | "/cert.der" | "/cacert.der" => {
+            send(
+                client,
+                "200 OK",
+                "application/x-x509-ca-cert",
+                "Content-Disposition: attachment; filename=\"forgeproxy-ca.der\"\r\n",
+                &ca.ca_cert_der,
+            );
+        }
+        "/cert.pem" | "/cacert.pem" => {
+            send(
+                client,
+                "200 OK",
+                "application/x-pem-file",
+                "Content-Disposition: attachment; filename=\"forgeproxy-ca.pem\"\r\n",
+                ca.ca_cert_pem.as_bytes(),
+            );
+        }
+        _ => {
+            let fp = ca.fingerprint();
+            let html = format!(
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+                 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+                 <title>ForgeProxy Root CA</title>\
+                 <style>body{{font-family:system-ui,sans-serif;max-width:600px;margin:40px auto;padding:0 16px;background:#111418;color:#e6edf3;line-height:1.5}}\
+                 a.btn{{display:inline-block;margin:8px 10px 8px 0;padding:10px 16px;border-radius:6px;background:#2f81f7;color:#fff;text-decoration:none;font-weight:600}}\
+                 code{{background:#1c2128;padding:2px 6px;border-radius:4px;font-size:0.9em;word-break:break-all}}</style></head>\
+                 <body><h1>ForgeProxy Root CA</h1>\
+                 <p>Install this root certificate on your phone, tablet, or browser to inspect HTTPS traffic.</p>\
+                 <p><a class=\"btn\" href=\"/cert.der\">Download CA Certificate (DER)</a>\
+                 <a class=\"btn\" href=\"/cert.pem\">Download CA Certificate (PEM)</a></p>\
+                 <p><strong>SHA-256 fingerprint:</strong><br><code>{fp}</code></p>\
+                 <p>Remove this certificate from your device trust store once testing is complete.</p></body></html>"
+            );
+            send(client, "200 OK", "text/html; charset=utf-8", "", html.as_bytes());
+        }
+    }
+    true
+}
+
+fn plain_with(sh: Shared, mut io: BufReader<TcpStream>, head: String, latin1: bool, method: String, target: String, opts: &ListenerOptions) {
+    if try_serve_ca_portal(&sh, io.get_mut(), &head, &method, &target, opts) {
+        return;
+    }
+    let resolved = if let Some((host, port, path)) = split_target(&target) {
+        Some((host, port, path, opts.force_tls))
+    } else if opts.invisible && target.starts_with('/') {
+        let default_port = if opts.force_tls { 443 } else { 80 };
+        if !opts.redirect_host.is_empty() {
+            let port = if opts.redirect_port != 0 { opts.redirect_port } else { default_port };
+            Some((opts.redirect_host.clone(), port, target, opts.force_tls))
+        } else if let Some(host_hdr) = header(&head, "host").filter(|h| !h.trim().is_empty()) {
+            let (h, p) = crate::http::split_authority(host_hdr.trim());
+            let host = h.trim_start_matches('[').trim_end_matches(']').to_string();
+            let port = if opts.redirect_port != 0 { opts.redirect_port } else { p.unwrap_or(default_port) };
+            Some((host, port, target, opts.force_tls))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some((host, port, path, https)) = resolved else {
+        let msg = "This proxy expects absolute http:// addresses (or enable Invisible mode in Settings > Proxy). Visit / to download the Root CA.";
         let _ = io.get_mut().write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{msg}", msg.len()).as_bytes());
         return;
     };
-    let at = Target { https: false, host, port };
+    let at = Target { https, host, port };
     if wants_websocket(&head) {
         websocket_exchange(&sh, &mut io, &head, &path, &at);
         return;
@@ -4882,5 +5176,114 @@ mod tests {
         assert_eq!(*server_saw.lock().unwrap(), vec!["edited".to_string()], "dropped message never reached server");
 
         sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn ca_download_portal_serves_html_der_and_pem() {
+        let ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let (sh, pp) = mitm_proxy(ca.clone(), None);
+        // 1. HTML portal via http://forgeproxy/
+        let html = through_proxy(pp, "http://forgeproxy/");
+        assert!(html.starts_with("HTTP/1.1 200 OK"), "{html}");
+        assert!(html.contains(&ca.fingerprint()), "portal shows CA fingerprint: {html}");
+        assert!(html.contains("/cert.der") && html.contains("/cert.pem"), "{html}");
+
+        // 2. Direct GET /cert.der (as a phone/browser hitting the listener directly)
+        let der_resp = bytes_through(pp, b"GET /cert.der HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let split = der_resp.windows(4).position(|w| w == b"\r\n\r\n").expect("head/body");
+        let head = String::from_utf8_lossy(&der_resp[..split]);
+        assert!(head.contains("application/x-x509-ca-cert"), "{head}");
+        assert_eq!(&der_resp[split + 4..], ca.ca_cert_der.as_slice());
+
+        // 3. Direct GET /cert.pem
+        let pem_resp = String::from_utf8_lossy(&bytes_through(pp, b"GET /cert.pem HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).into_owned();
+        assert!(pem_resp.contains("application/x-pem-file"), "{pem_resp}");
+        assert!(pem_resp.ends_with(&ca.ca_cert_pem), "exact PEM returned");
+        assert!(sh.history.is_empty(), "CA portal hits do not pollute target history");
+        sh.stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn invisible_mode_proxies_origin_form_http_and_direct_tls_sni() {
+        // 1. Plain HTTP origin-form routed via Host header
+        let up = upstream();
+        let ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let server_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let https_up = mock_https(server_ca.clone(), 1);
+        let sh = shared();
+        *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(ca.clone())));
+        sh.verify_upstream_tls.store(false, Ordering::SeqCst);
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let running = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let opts = ListenerOptions { invisible: true, ..Default::default() };
+        let listener = listen_with(sh.clone(), format!("127.0.0.1:{port}"), opts, running.clone(), stop.clone()).unwrap();
+        let raw = format!("GET /invisible-http HTTP/1.1\r\nHost: 127.0.0.1:{up}\r\n\r\n");
+        let resp = String::from_utf8_lossy(&bytes_through(port, raw.as_bytes())).into_owned();
+        assert!(resp.contains("got GET /invisible-http"), "{resp}");
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+
+        // 2. Direct TLS (no CONNECT) with SNI "app.invisible.test" redirected to https_up
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        drop(l2);
+        let running2 = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let opts2 = ListenerOptions {
+            invisible: true,
+            redirect_host: "127.0.0.1".into(),
+            redirect_port: https_up,
+            force_tls: false,
+        };
+        let listener2 = listen_with(sh.clone(), format!("127.0.0.1:{port2}"), opts2, running2, stop2).unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls_pki_types::CertificateDer::from(ca.ca_cert_der.clone())).unwrap();
+        let cfg = client_config_with(roots);
+        let sni = rustls_pki_types::ServerName::try_from("app.invisible.test".to_string()).unwrap();
+        let conn = rustls::ClientConnection::new(cfg, sni).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let tls = rustls::StreamOwned::new(conn, tcp);
+        let mut io = BufReader::new(tls);
+        let (head, body) = https_round_trip(&mut io, "GET /invisible-tls HTTP/1.1\r\nHost: app.invisible.test\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(body.contains("got GET /invisible-tls"), "{body}");
+        drop(io);
+        assert_eq!(listener2.shutdown(Duration::from_secs(2)), 0);
+        assert_eq!(sh.history.len(), 2, "both invisible exchanges recorded");
+    }
+
+    #[test]
+    fn multiple_listeners_share_one_store_and_stop_independently() {
+        let up = upstream();
+        let up2 = upstream();
+        let sh = shared();
+        let pick_port = || {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let p1 = pick_port();
+        let p2 = pick_port();
+        let r1 = Arc::new(AtomicBool::new(false));
+        let s1 = Arc::new(AtomicBool::new(false));
+        let r2 = Arc::new(AtomicBool::new(false));
+        let s2 = Arc::new(AtomicBool::new(false));
+        let l1 = listen_with(sh.clone(), format!("127.0.0.1:{p1}"), ListenerOptions::default(), r1.clone(), s1.clone()).unwrap();
+        let l2 = listen_with(sh.clone(), format!("127.0.0.1:{p2}"), ListenerOptions::default(), r2.clone(), s2.clone()).unwrap();
+
+        assert!(through_proxy(p1, &format!("http://127.0.0.1:{up}/one")).contains("got GET /one"));
+        assert!(through_proxy(p2, &format!("http://127.0.0.1:{up}/two")).contains("got GET /two"));
+
+        // Stopping listener 2 leaves listener 1 running and serving
+        assert_eq!(l2.shutdown(Duration::from_secs(2)), 0);
+        assert!(!r2.load(Ordering::SeqCst));
+        assert!(r1.load(Ordering::SeqCst));
+        assert!(through_proxy(p1, &format!("http://127.0.0.1:{up2}/three")).contains("got GET /three"));
+        assert_eq!(sh.history.len(), 3);
+        assert_eq!(l1.shutdown(Duration::from_secs(2)), 0);
     }
 }

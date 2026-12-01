@@ -290,6 +290,11 @@ impl TlsConfigCache {
         TlsConfigCache { ca, cache: Mutex::new(HashMap::new()) }
     }
 
+    /// The root CA backing this cache (used to serve the built-in CA download page).
+    pub fn ca(&self) -> &Arc<CertificateAuthority> {
+        &self.ca
+    }
+
     /// Hosts with a cached configuration.
     pub fn len(&self) -> usize {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()

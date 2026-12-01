@@ -279,6 +279,12 @@ pub struct UserSettings {
     // mirror live `App` fields, synced in on startup and out on exit (see `App`).
     pub proxy_host: String,
     pub proxy_port: String,
+    /// Invisible/transparent mode on the primary proxy listener.
+    #[serde(default)]
+    pub proxy_invisible: bool,
+    /// Additional proxy listeners (multiple ports/interfaces, invisible/transparent redirection).
+    #[serde(default)]
+    pub extra_listeners: Vec<crate::proxy::ListenerConfig>,
     pub intercept_rules: bool,
     pub intercept_requests: bool,
     pub intercept_responses: bool,
@@ -371,6 +377,8 @@ impl Default for UserSettings {
             protocol: ProtocolSettings::default(),
             proxy_host: crate::rules::PROXY_HOST.into(),
             proxy_port: crate::rules::PROXY_PORT.to_string(),
+            proxy_invisible: false,
+            extra_listeners: Vec::new(),
             intercept_rules: true,
             intercept_requests: true,
             intercept_responses: false,
@@ -549,6 +557,26 @@ pub fn default_tasks() -> Vec<Task> {
     vec![Task { id: next_task_id(), stop: None, kind: TaskKind::LiveCrawl, url: String::new(), capturing: true, running: true, requests: 0, findings: Vec::new(), log: Vec::new() }]
 }
 
+/// Runtime flags for one additional proxy listener in `settings.extra_listeners`.
+#[derive(Clone, Debug)]
+pub struct ExtraListenerRuntime {
+    pub id: u64,
+    pub running: Arc<std::sync::atomic::AtomicBool>,
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
+    pub error: String,
+}
+
+impl ExtraListenerRuntime {
+    pub fn new(id: u64) -> Self {
+        ExtraListenerRuntime {
+            id,
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            error: String::new(),
+        }
+    }
+}
+
 pub struct App {
     /// The user settings as they stood on the previous frame, to notice a change against.
     /// A change restarts the clock below, so a run of edits is written once, when it stops.
@@ -598,6 +626,7 @@ pub struct App {
     pub proxy_host: String,
     pub proxy_port: String,
     pub proxy_msg: String,
+    pub extra_listeners: Vec<ExtraListenerRuntime>,
     pub held_edit: String,
     /// The held request whose text `held_edit` holds (None: nothing loaded).
     pub held_loaded: Option<u64>,
@@ -994,6 +1023,7 @@ impl App {
             proxy_host: rules::PROXY_HOST.into(),
             proxy_port: rules::PROXY_PORT.to_string(),
             proxy_msg: String::new(),
+            extra_listeners: Vec::new(),
             held_edit: String::new(),
             held_loaded: None,
             mr_sel: None,
@@ -1564,6 +1594,10 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.proxy.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for l in &self.extra_listeners {
+            l.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(path) = self.project_path.clone() {
             let _ = crate::project::save(self, &path);
         }
