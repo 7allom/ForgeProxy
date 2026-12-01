@@ -377,6 +377,9 @@ pub struct SendResult {
     /// The body's bytes, when they are not UTF-8 (so `body` could not hold them). `None` when
     /// `body` is the body exactly.
     pub raw_body: Option<Vec<u8>>,
+    /// How long the exchange itself took, from sending to the last byte read: what a timing
+    /// check measures, without any wait a resource pool put before it.
+    pub elapsed: std::time::Duration,
     /// The response's header block, one `name: value` line each, as the response is recorded
     /// rather than as it arrived: see [`SendResult::raw_response`] for what that means.
     pub headers: String,
@@ -561,6 +564,7 @@ pub fn send(
             version: String::new(),
             body: format!("Request not sent: {e}"),
             raw_body: None,
+            elapsed: Default::default(),
             headers: String::new(),
             length: 0,
             mime: String::new(),
@@ -587,6 +591,21 @@ pub fn send_with(
 }
 
 pub fn send_with_limit(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+    unpack: bool,
+    max_body: u64,
+) -> SendResult {
+    let started = std::time::Instant::now();
+    let mut r = send_with_limit_untimed(agent, method, url, headers, body, unpack, max_body);
+    r.elapsed = started.elapsed();
+    r
+}
+
+fn send_with_limit_untimed(
     agent: &ureq::Agent,
     method: &str,
     url: &str,
@@ -654,13 +673,14 @@ pub fn send_with_limit(
             if !has_length {
                 hdr.push_str(&format!("content-length: {length}\n"));
             }
-            SendResult { status, version, body: text, raw_body, headers: hdr, length, mime, error: None }
+            SendResult { status, version, body: text, raw_body, elapsed: Default::default(), headers: hdr, length, mime, error: None }
         }
         Err(e) => SendResult {
             status: "— (transport error)".into(),
             version: String::new(),
             body: format!("Request failed: {e}"),
             raw_body: None,
+            elapsed: Default::default(),
             headers: String::new(),
             length: 0,
             mime: String::new(),
@@ -672,12 +692,13 @@ pub fn send_with_limit(
 impl SendResult {
     /// A result standing in for a request that never got an answer: the note goes where the
     /// body would, which is how the rest of the app already shows a failed send.
-    fn transport_error(note: &str) -> SendResult {
+    pub(crate) fn transport_error(note: &str) -> SendResult {
         SendResult {
             status: "— (transport error)".into(),
             version: String::new(),
             body: note.to_string(),
             raw_body: None,
+            elapsed: Default::default(),
             headers: String::new(),
             length: 0,
             mime: String::new(),
@@ -712,6 +733,21 @@ const MAX_HOPS: usize = 10;
 /// only the reading is ours. `follow_redirects` walks `Location` the way a browser would, up
 /// to [`MAX_HOPS`]; `unpack` decompresses a `content-encoding` the way [`send`] does.
 pub fn send_raw(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+    follow_redirects: bool,
+    unpack: bool,
+    opts: &SendOptions,
+) -> SendResult {
+    let started = std::time::Instant::now();
+    let mut r = send_raw_untimed(method, url, headers, body, follow_redirects, unpack, opts);
+    r.elapsed = started.elapsed();
+    r
+}
+
+fn send_raw_untimed(
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -935,7 +971,7 @@ fn parse_raw_response(head: &str, raw: Vec<u8>, unpack: bool) -> SendResult {
     if !wrote_length {
         headers.push_str(&format!("Content-Length: {body_len}\n"));
     }
-    SendResult { status, version, body: text, raw_body, headers, length: wire_len, mime, error: None }
+    SendResult { status, version, body: text, raw_body, elapsed: Default::default(), headers, length: wire_len, mime, error: None }
 }
 
 /// Join a chunked body. A malformed chunk ends the body where it stops, which is what a

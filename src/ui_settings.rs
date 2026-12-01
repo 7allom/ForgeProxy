@@ -49,11 +49,14 @@ const PAGES: &[PageInfo] = &[
     PageInfo { page: SettingsPage::Scanner, group: Some("Tools"), name: "Scanner", cards: &[
         card("Audit intensity", "How hard a new scan probes: passive only, or increasingly thorough active checks.", Home::User),
         card("Crawl limits", "How far a crawl follows same-site links, and the most pages one scan visits.", Home::User),
+        card("Request pacing", "The least time between two of a scan's requests, for a target that can't take a steady stream.", Home::User),
+        card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
         card("Login credentials", "Credentials the crawler submits to the first login form it finds, so it can audit pages behind a login. Kept with this project.", Home::Project),
     ]},
     PageInfo { page: SettingsPage::Intruder, group: Some("Tools"), name: "Intruder", cards: &[
         card("Attack execution", "How many requests an attack sends at once, and the pause between them.", Home::User),
         card("Automatic payload placement", "How each filled-in request is addressed.", Home::User),
+        card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
     ]},
     PageInfo { page: SettingsPage::Repeater, group: Some("Tools"), name: "Repeater", cards: &[
         card("Connections", "How long requests sent by the tools (Repeater, Intruder, Scanner, Sequencer) wait for the target.", Home::Override),
@@ -459,6 +462,29 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             });
             ui.add_space(2.0);
             ui.label(RichText::new("Depth 0 audits only the start page.").size(theme::FONT_CAPTION).color(p.disabled));
+        }
+        (SettingsPage::Scanner, "Request pacing") => {
+            egui::Grid::new("settings_scan_pacing").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Delay between requests:");
+                ui.add(egui::DragValue::new(&mut app.settings.scan_delay_ms).range(0..=60000).suffix(" ms"));
+                ui.end_row();
+            });
+            ui.add_space(2.0);
+            ui.label(RichText::new("A scan sends one request at a time; 0 sends the next as soon as the last is answered.").size(theme::FONT_CAPTION).color(p.disabled));
+        }
+        (SettingsPage::Scanner | SettingsPage::Intruder, "Retries and backing off") => {
+            egui::Grid::new(("settings_pool", title)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Retries on network failure:");
+                ui.add(egui::DragValue::new(&mut app.settings.pool_retries).range(0..=10));
+                ui.end_row();
+                theme::grid_label(ui, p, "Longest pause:");
+                ui.add(egui::DragValue::new(&mut app.settings.pool_max_backoff_secs).range(1..=600).suffix(" s"));
+                ui.end_row();
+            });
+            ui.checkbox(&mut app.settings.pool_back_off, "Pause and retry when the target answers 429 or 503")
+                .on_hover_text("Every request waits: for the Retry-After the target gave, or a pause that doubles each time");
+            ui.add_space(2.0);
+            ui.label(RichText::new("A request that got no response is tried again after 0.5 s, then 1 s, 2 s…; the delay between requests applies across every worker.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Intruder, "Attack execution") => {
             egui::Grid::new("settings_intruder_exec").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {

@@ -214,6 +214,7 @@ mod tests {
             version: "HTTP/1.1".into(),
             body: body.into(),
             raw_body: None,
+            elapsed: Default::default(),
             headers: headers.into(),
             length: body.len(),
             mime: "text/html".into(),

@@ -339,12 +339,14 @@ pub fn crlf(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) -> Ve
     Vec::new()
 }
 
-/// Measure how long one prepared request takes, in seconds. The small recording overhead inside
-/// the sender is negligible against the whole-second delays these checks look for.
+/// Measure how long one prepared request takes, in seconds: the exchange as the client timed
+/// it, not the call, which may also hold a wait the resource pool put before the request (a
+/// delay between requests, or a pause the target asked for) and would read as a slow response.
+/// A sender that doesn't time its exchanges (a test's) is measured around the call instead.
 fn timed(send: &mut Sender, req: &crate::insertion::PreparedRequest) -> f64 {
     let t0 = std::time::Instant::now();
-    let _ = send(req, true);
-    t0.elapsed().as_secs_f64()
+    let r = send(req, true);
+    if r.elapsed.is_zero() { t0.elapsed() } else { r.elapsed }.as_secs_f64()
 }
 
 /// Time-based injection: a payload that makes the back end wait, confirmed by the response taking
@@ -435,12 +437,32 @@ mod tests {
     use crate::http::SendResult;
     use crate::insertion::{BaseRequest, PreparedRequest};
 
+    /// A timing check reads how long the exchange itself took, so a wait the resource pool put
+    /// before the request (a delay, a pause for a 429) can't pass for a payload that slept.
+    #[test]
+    fn a_pool_wait_is_not_a_slow_response() {
+        let req = PreparedRequest { method: "GET".into(), url: "http://a.test/".into(), headers: Vec::new(), body: String::new() };
+        let mut waited_then_fast = |_: &PreparedRequest, _: bool| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            SendResult { elapsed: std::time::Duration::from_millis(10), ..ok() }
+        };
+        let took = super::timed(&mut waited_then_fast, &req);
+        assert!(took < 0.05, "the exchange's own time, not the call's: {took}");
+        // a sender that doesn't time its exchanges is measured around the call
+        let mut untimed = |_: &PreparedRequest, _: bool| {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            ok()
+        };
+        assert!(super::timed(&mut untimed, &req) >= 0.05);
+    }
+
     fn ok() -> SendResult {
         SendResult {
             status: "200 OK".into(),
             version: "HTTP/1.1".into(),
             body: "ok".into(),
             raw_body: None,
+            elapsed: Default::default(),
             headers: String::new(),
             length: 2,
             mime: "text/html".into(),
@@ -496,6 +518,7 @@ mod tests {
             length: body.len(),
             body,
             raw_body: None,
+            elapsed: Default::default(),
             headers: ct.map(|c| format!("content-type: {c}\n")).unwrap_or_default(),
             mime: String::new(),
             error: None,
@@ -560,6 +583,7 @@ mod tests {
             version: "HTTP/1.1".into(),
             body: String::new(),
             raw_body: None,
+            elapsed: Default::default(),
             headers: format!("location: {}\n", p.url),
             length: 0,
             mime: String::new(),

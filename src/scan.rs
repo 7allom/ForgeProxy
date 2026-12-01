@@ -707,7 +707,7 @@ pub fn extract_links(base: &str, body: &str) -> Vec<String> {
 
 /// How far a headless scan goes, so a command line can hold it in where the GUI leans on the
 /// fixed crawl limits.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanLimits {
     /// Follow same-site links out to this depth. 0 audits only the start page.
     pub depth: usize,
@@ -720,6 +720,10 @@ pub struct ScanLimits {
     /// How hard the active checks probe. Passive checks run at every level; the engine skips
     /// active checks whose minimum level is above this one.
     pub intensity: crate::checks::Intensity,
+    /// How the scan's requests are paced: the least time between two, retries after a network
+    /// failure, and pausing when the target answers 429 or 503. The scan sends one request at a
+    /// time, so the pool's concurrency is not used.
+    pub pool: crate::pool::PoolSettings,
 }
 
 impl Default for ScanLimits {
@@ -729,8 +733,17 @@ impl Default for ScanLimits {
             max_pages: crate::rules::CRAWL_MAX_UNIQUE_LOCATIONS,
             oast_settle: DEFAULT_OAST_SETTLE,
             intensity: crate::checks::Intensity::default(),
+            pool: crate::pool::PoolSettings::default(),
         }
     }
+}
+
+/// How a scan sends: the network options, the resource pool every request goes through, and
+/// the stop flag its waits watch.
+pub struct ScanNet<'a> {
+    pub opts: &'a crate::http::SendOptions,
+    pub pool: &'a crate::pool::ResourcePool,
+    pub stop: &'a std::sync::atomic::AtomicBool,
 }
 
 /// The settle window a scan waits between planting its out-of-band canaries and polling the
@@ -856,14 +869,13 @@ impl ScanInteractor {
     }
 
     /// Send one probe with the scan's session cookies, timed, and hand the exchange back.
-    fn fire(req: crate::insertion::PreparedRequest, cookies: &[(String, String)], opts: &crate::http::SendOptions) -> ProbeExchange {
+    fn fire(req: crate::insertion::PreparedRequest, cookies: &[(String, String)], net: &ScanNet<'_>) -> ProbeExchange {
         let mut req = req;
         if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
             req.headers.extend(cookies.iter().cloned());
         }
-        let sent_at = std::time::Instant::now();
-        let result = crate::http::send(&req.method, &req.url, &req.headers, &req.body, crate::rules::AUDIT_FOLLOW_REDIRECTS, true, opts);
-        ProbeExchange { method: req.method.clone(), url: req.url.clone(), request: req.to_raw(), elapsed: sent_at.elapsed(), result }
+        let result = net.pool.send(net.stop, || crate::http::send(&req.method, &req.url, &req.headers, &req.body, crate::rules::AUDIT_FOLLOW_REDIRECTS, true, net.opts));
+        ProbeExchange { method: req.method.clone(), url: req.url.clone(), request: req.to_raw(), elapsed: result.elapsed, result }
     }
 
     /// Plant out-of-band canaries: in the forwarding headers and an XML body of the start URL,
@@ -876,7 +888,7 @@ impl ScanInteractor {
         start: &str,
         targets: &[&crate::insertion::BaseRequest],
         cookies: &[(String, String)],
-        opts: &crate::http::SendOptions,
+        net: &ScanNet<'_>,
     ) -> Vec<ProbeExchange> {
         let (host, path) = crate::http::split_url(start);
         let mut out = Vec::new();
@@ -891,7 +903,7 @@ impl ScanInteractor {
         // a back-end that trusts those headers may fetch.
         let (uid, payload) = self.mint();
         let canary_url = format!("http://{payload}/");
-        let ex = Self::fire(get(start, vec![("X-Forwarded-Host".into(), payload.clone()), ("Referer".into(), canary_url)]), cookies, opts);
+        let ex = Self::fire(get(start, vec![("X-Forwarded-Host".into(), payload.clone()), ("Referer".into(), canary_url)]), cookies, net);
         self.remember(uid, BLIND_SSRF, &host, &path, "X-Forwarded-Host and Referer forwarding headers", ex.request.clone());
         out.push(ex);
 
@@ -904,7 +916,7 @@ impl ScanInteractor {
             headers: vec![("Content-Type".into(), "application/xml".into())],
             body,
         };
-        let ex = Self::fire(req, cookies, opts);
+        let ex = Self::fire(req, cookies, net);
         self.remember(uid, BLIND_XXE, &host, &path, "XML request body external entity", ex.request.clone());
         out.push(ex);
 
@@ -919,12 +931,12 @@ impl ScanInteractor {
                 }
                 planted += 1;
                 let (uid, payload) = self.mint();
-                let ex = Self::fire(target.apply(&point, &format!("http://{payload}/")), cookies, opts);
+                let ex = Self::fire(target.apply(&point, &format!("http://{payload}/")), cookies, net);
                 self.remember(uid, BLIND_SSRF, &thost, &tpath, &point.label(), ex.request.clone());
                 out.push(ex);
 
                 let (uid, payload) = self.mint();
-                let ex = Self::fire(target.apply(&point, &command_substitution_vector(&payload)), cookies, opts);
+                let ex = Self::fire(target.apply(&point, &command_substitution_vector(&payload)), cookies, net);
                 self.remember(uid, OOB_COMMAND_INJECTION, &thost, &tpath, &point.label(), ex.request.clone());
                 out.push(ex);
             }
@@ -934,13 +946,13 @@ impl ScanInteractor {
         if planted == 0 {
             let (uid, payload) = self.mint();
             let url = add_query_param(start, "url", &format!("http://{payload}/"));
-            let ex = Self::fire(get(&url, Vec::new()), cookies, opts);
+            let ex = Self::fire(get(&url, Vec::new()), cookies, net);
             self.remember(uid, BLIND_SSRF, &host, &path, "url query parameter (added by the scanner)", ex.request.clone());
             out.push(ex);
 
             let (uid, payload) = self.mint();
             let url = add_query_param(start, "cmd", &command_substitution_vector(&payload));
-            let ex = Self::fire(get(&url, Vec::new()), cookies, opts);
+            let ex = Self::fire(get(&url, Vec::new()), cookies, net);
             self.remember(uid, OOB_COMMAND_INJECTION, &host, &path, "cmd query parameter (added by the scanner)", ex.request.clone());
             out.push(ex);
         }
@@ -1055,7 +1067,7 @@ fn attempt_login(
     page: &str,
     pre: &crate::http::SendResult,
     login: &Login,
-    opts: &crate::http::SendOptions,
+    net: &ScanNet<'_>,
     in_scope: &dyn Fn(&str) -> bool,
     history: &mut Vec<crate::http::HttpEntry>,
     next_id: &mut usize,
@@ -1081,9 +1093,8 @@ fn attempt_login(
     // Sent without following redirects: a login almost always answers 303/302 to the landing
     // page, and the session is set by *that* response. Followed, the Set-Cookie is left behind
     // on a hop the caller never sees and the scan carries on anonymously.
-    let sent_at = std::time::Instant::now();
-    let post = crate::http::send(&req.method, &req.url, &req.headers, &req.body, false, true, opts);
-    let elapsed = sent_at.elapsed();
+    let post = net.pool.send(net.stop, || crate::http::send(&req.method, &req.url, &req.headers, &req.body, false, true, net.opts));
+    let elapsed = post.elapsed;
     let raw = crate::insertion::PreparedRequest { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.body.clone() }.to_raw();
     record_exchange(history, next_id, &req.method, &req.url, &raw, elapsed, &post);
     sink(&req.method, &req.url, &raw, elapsed, &post);
@@ -1222,6 +1233,10 @@ pub fn run_scan(
     // One client for the whole crawl and the marker probe; falls back to a per-request client
     // only if it cannot be built, so a scan never fails for want of connection pooling.
     let agent = crate::http::agent(crate::rules::AUDIT_FOLLOW_REDIRECTS, opts).ok();
+    // every request the scan makes goes through one pool: paced, retried, and held back when
+    // the target says it is overloaded
+    let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings { concurrency: 1, ..limits.pool.clone() });
+    let net = ScanNet { opts, pool: &pool, stop };
 
     // Scope is a hard boundary: a configured scope gates every crawled link and submitted form,
     // and an empty scope lets the same-origin rule stand, so behaviour is unchanged until one is
@@ -1254,13 +1269,13 @@ pub fn run_scan(
     let mut logged_in = false;
     if wants_login && !stop.load(Ordering::Relaxed) {
         let sent_at = std::time::Instant::now();
-        let pre = scan_send(&agent, "GET", start, &carried(&cookie_header), "", opts);
+        let pre = pool.send(stop, || scan_send(&agent, "GET", start, &carried(&cookie_header), "", opts));
         let elapsed = sent_at.elapsed();
         let raw = get_raw(start, &carried(&cookie_header));
         record_exchange(&mut history, &mut next_id, "GET", start, &raw, elapsed, &pre);
         sink("GET", start, &raw, elapsed, &pre);
         let login = ctx.login.as_ref().expect("checked by wants_login");
-        if let Some(c) = attempt_login(start, &pre, login, opts, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
+        if let Some(c) = attempt_login(start, &pre, login, &net, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
             cookie_header = c;
             logged_in = true;
         }
@@ -1278,7 +1293,7 @@ pub fn run_scan(
         }
         requests += 1;
         let sent_at = std::time::Instant::now();
-        let r = scan_send(&agent, "GET", &page, &carried(&cookie_header), "", opts);
+        let r = pool.send(stop, || scan_send(&agent, "GET", &page, &carried(&cookie_header), "", opts));
         let elapsed = sent_at.elapsed();
         let raw = get_raw(&page, &carried(&cookie_header));
         record_exchange(&mut history, &mut next_id, "GET", &page, &raw, elapsed, &r);
@@ -1297,7 +1312,7 @@ pub fn run_scan(
         // Still anonymous: this page may be the one holding the login form.
         if wants_login && !logged_in {
             let login = ctx.login.as_ref().expect("checked by wants_login");
-            if let Some(c) = attempt_login(&page, &r, login, opts, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
+            if let Some(c) = attempt_login(&page, &r, login, &net, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
                 cookie_header = c;
                 logged_in = true;
                 // Walk the site again with the session in hand. Pages that answered the
@@ -1405,12 +1420,11 @@ pub fn run_scan(
                 }
             }
             let client = if follow { &agent } else { &agent_nf };
-            let sent_at = std::time::Instant::now();
-            let r = match client {
+            let r = pool.send(stop, || match client {
                 Some(a) => crate::http::send_with_limit(a, &p.method, &p.url, &hdrs, &p.body, true, opts.max_body),
                 None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
-            };
-            let elapsed = sent_at.elapsed();
+            });
+            let elapsed = r.elapsed;
             let raw = crate::insertion::PreparedRequest { headers: hdrs, ..p.clone() }.to_raw();
             record_exchange(&mut history, &mut next_id, &p.method, &p.url, &raw, elapsed, &r);
             sink(&p.method, &p.url, &raw, elapsed, &r);
@@ -1453,7 +1467,7 @@ pub fn run_scan(
             let start_base = crate::insertion::BaseRequest::get(start);
             let targets: Vec<&crate::insertion::BaseRequest> =
                 std::iter::once(&start_base).chain(form_targets.iter()).chain(page_targets.iter()).collect();
-            for ex in oast.plant(start, &targets, &carried(&cookie_header), opts) {
+            for ex in oast.plant(start, &targets, &carried(&cookie_header), &net) {
                 record_exchange(&mut history, &mut next_id, &ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
                 sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
             }
@@ -1461,6 +1475,15 @@ pub fn run_scan(
         }
     }
 
+    // what the pool had to do is worth knowing: a target that kept asking for room was not
+    // scanned at the pace that was set
+    let stats = pool.stats();
+    if stats.throttled > 0 {
+        warnings.push(format!("The target answered 429 or 503 {} time(s); the scan paused and tried again each time.", stats.throttled));
+    }
+    if stats.retried > 0 {
+        warnings.push(format!("{} request(s) got no response and were tried again.", stats.retried));
+    }
     ScanOutcome { findings: consolidate(findings), history, warnings }
 }
 
@@ -1874,7 +1897,7 @@ mod tests {
             depth: 2,
             max_pages: 20,
             oast_settle: std::time::Duration::from_millis(10),
-            intensity: crate::checks::Intensity::Standard,
+            intensity: crate::checks::Intensity::Standard, pool: Default::default()
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1901,7 +1924,7 @@ mod tests {
             depth: 2,
             max_pages: 20,
             oast_settle: std::time::Duration::from_millis(10),
-            intensity: crate::checks::Intensity::Standard,
+            intensity: crate::checks::Intensity::Standard, pool: Default::default()
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1919,6 +1942,39 @@ mod tests {
     ///
     /// Scope is the operator's promise about what may be touched, and the audit sends far more
     /// traffic than the crawl does, so an excluded page must be probed by neither.
+    /// A target that answers 429 is given the room it asked for: the scan pauses, asks again,
+    /// carries on with the answer, and says it was held back.
+    #[test]
+    fn a_scan_backs_off_when_the_target_asks() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked_t = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = crate::test_utils::read_http_request(&stream);
+                let n = asked_t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = if n == 0 {
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let page = "<html><body>calm now</body></html>";
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len())
+                };
+                let mut stream = stream;
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let limits = ScanLimits { depth: 0, intensity: crate::checks::Intensity::PassiveOnly, ..Default::default() };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let out = run_scan(&base, false, limits, None, &crate::http::SendOptions::default(), &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900), "it waited the second it was asked to");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "and asked again once");
+        assert!(out.history.iter().any(|e| e.status.starts_with("200")), "the page it then got is what was audited");
+        assert!(out.warnings.iter().any(|w| w.contains("429 or 503")), "{:?}", out.warnings);
+    }
+
     #[test]
     fn crawled_pages_are_probed_only_in_scope_and_only_at_active_intensities() {
         let run = |intensity, scope: Option<&crate::scope::TargetScope>| {
@@ -1928,6 +1984,7 @@ mod tests {
                 max_pages: 20,
                 oast_settle: std::time::Duration::from_millis(10),
                 intensity,
+                pool: Default::default(),
             };
             let opts = crate::http::SendOptions::default();
             let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1964,7 +2021,7 @@ mod tests {
             depth: 3,
             max_pages: 40,
             oast_settle: std::time::Duration::from_millis(10),
-            intensity: crate::checks::Intensity::PassiveOnly,
+            intensity: crate::checks::Intensity::PassiveOnly, pool: Default::default()
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -2009,7 +2066,7 @@ mod tests {
             depth: 1,
             max_pages: 5,
             oast_settle: std::time::Duration::from_millis(10),
-            intensity: crate::checks::Intensity::PassiveOnly,
+            intensity: crate::checks::Intensity::PassiveOnly, pool: Default::default()
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);

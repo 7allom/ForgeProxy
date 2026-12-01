@@ -128,6 +128,7 @@ mod tests {
             version: "HTTP/1.1".into(),
             body: "NOT_FOUND=1\n".into(),
             raw_body: None,
+            elapsed: Default::default(),
             headers: String::new(),
             length: 12,
             mime: "text/plain".into(),

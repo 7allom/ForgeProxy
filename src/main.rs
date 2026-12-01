@@ -18,6 +18,7 @@ mod http;
 mod intruder;
 mod organizer;
 mod paths;
+mod pool;
 mod project;
 mod history;
 mod hotkeys;

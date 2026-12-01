@@ -178,14 +178,13 @@ pub fn start_attack(app: &mut App) {
     let plan = Arc::new(plan);
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let workers = app.int_concurrency.max(1).min(total);
-    let delay = app.int_delay_ms;
     let opts = app.send_options();
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // the delay paces the attack as a whole: each request takes the next free slot, a delay
-    // after the one before it, whichever worker sends it
-    let pace = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    // the delay paces the attack as a whole, whichever worker sends; failures are retried and a
+    // target answering 429/503 is given room (Settings > Resource pool)
+    let pool = crate::pool::ResourcePool::new(app.settings.pool(workers, app.int_delay_ms));
     for _ in 0..workers {
-        let (plan, next, done, origin, stop, pace) = (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pace.clone());
+        let (plan, next, done, origin, stop, pool) = (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pool.clone());
         let (tx, rec) = (app.tx.clone(), app.recorder());
         let opts = opts.clone();
         std::thread::spawn(move || {
@@ -195,19 +194,6 @@ pub fn start_attack(app: &mut App) {
                 if i >= total {
                     break;
                 }
-                if delay > 0 {
-                    let wait = {
-                        let mut slot = pace.lock().unwrap_or_else(|e| e.into_inner());
-                        let now = std::time::Instant::now();
-                        let at = (*slot).max(now);
-                        *slot = at + std::time::Duration::from_millis(delay);
-                        at - now
-                    };
-                    std::thread::sleep(wait);
-                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        break;
-                    }
-                }
                 let (label, raw) = plan.request(i);
                 // the target supplies scheme and host to connect to; the filled-in request supplies
                 // method, path, headers and body (and the Host header when update_host is off)
@@ -215,14 +201,16 @@ pub fn start_attack(app: &mut App) {
                 let headers = intruder::dispatch_headers(&raw, update_host);
                 let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 let full = format!("{origin}{path}");
-                let started = std::time::Instant::now();
-                let r = match &agent {
+                let r = pool.send(&stop, || match &agent {
                     Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
                     Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
-                };
+                });
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 // keep the full substituted request (line, headers, body) so the results
                 // inspector and "Copy as cURL" show exactly what was generated for this payload
-                let history_id = record_bg_full(&rec, "Intruder", &method, &full, raw, started.elapsed(), &r);
+                let history_id = record_bg_full(&rec, "Intruder", &method, &full, raw, r.elapsed, &r);
                 let result = IntResult {
                     request: i + 1,
                     payload: label,
@@ -296,6 +284,7 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
     let (relay, token) = (app.interactor_server.clone(), app.interactor_token.clone());
     let (intensity, depth, max_pages) =
         (app.settings.scan_intensity, app.settings.scan_depth, app.settings.scan_max_pages);
+    let pool = app.settings.pool(1, app.settings.scan_delay_ms);
     // A scope the user has set bounds the crawl and the probes; a default (empty) scope leaves
     // the same-origin rule to do the bounding, exactly as before.
     let scope = (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone());
@@ -311,6 +300,7 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
             max_pages,
             oast_settle: scan::DEFAULT_OAST_SETTLE,
             intensity,
+            pool,
         };
         // The drawn scan is held to the crawl time limit exactly as before: the sink raises the
         // shared stop flag once the wall clock is passed, and the engine checks it between

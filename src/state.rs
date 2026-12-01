@@ -277,6 +277,13 @@ pub struct UserSettings {
     pub fix_length: bool,
     pub int_concurrency: usize,
     pub int_delay_ms: u64,
+    /// Settings > Resource pool: what the scanner and Intruder share. Further tries after a
+    /// network failure; pausing on 429/503; the longest pause; and the scanner's least time
+    /// between requests (Intruder has its own beside its concurrency).
+    pub pool_retries: u32,
+    pub pool_back_off: bool,
+    pub pool_max_backoff_secs: u64,
+    pub scan_delay_ms: u64,
     pub int_update_host: bool,
     /// How Intruder writes a payload into a marked position.
     #[serde(default)]
@@ -355,6 +362,10 @@ impl Default for UserSettings {
             fix_length: true,
             int_concurrency: crate::rules::POOL_CONCURRENT_LIMIT,
             int_delay_ms: 0,
+            pool_retries: crate::pool::PoolSettings::default().retries,
+            pool_back_off: crate::pool::PoolSettings::default().back_off,
+            pool_max_backoff_secs: crate::pool::PoolSettings::default().max_backoff_secs,
+            scan_delay_ms: 0,
             int_update_host: true,
             int_payload_encoding: crate::intruder::PayloadEncoding::default(),
             rep_follow: crate::rules::REPEATER_FOLLOW_REDIRECTS,
@@ -383,6 +394,19 @@ impl Default for UserSettings {
 }
 
 impl UserSettings {
+    /// The resource pool for a run of `concurrency` requests at once, `delay_ms` apart, with
+    /// the retries and backing off set here.
+    pub fn pool(&self, concurrency: usize, delay_ms: u64) -> crate::pool::PoolSettings {
+        crate::pool::PoolSettings {
+            concurrency,
+            delay_ms,
+            retries: self.pool_retries,
+            back_off: self.pool_back_off,
+            max_backoff_secs: self.pool_max_backoff_secs,
+        }
+        .clamped()
+    }
+
     pub const FONT_RANGE: std::ops::RangeInclusive<f32> = 9.0..=24.0;
     /// Fast enough to feel live, slow enough not to hammer a relay that rate-limits.
     pub const INTERACTOR_POLL_RANGE: std::ops::RangeInclusive<u64> = 2..=300;
@@ -403,6 +427,8 @@ impl UserSettings {
         self.proxy_read_timeout_secs = self.proxy_read_timeout_secs.clamp(*p.start(), *p.end());
         self.int_concurrency = self.int_concurrency.clamp(1, 50);
         self.int_delay_ms = self.int_delay_ms.min(60_000);
+        let pool = self.pool(1, self.scan_delay_ms);
+        (self.pool_retries, self.pool_max_backoff_secs, self.scan_delay_ms) = (pool.retries, pool.max_backoff_secs, pool.delay_ms);
         self.sequencer_threads = self.sequencer_threads.clamp(1, 20);
         self.scan_depth = self.scan_depth.min(Self::SCAN_DEPTH_MAX);
         self.scan_max_pages = self.scan_max_pages.clamp(1, Self::SCAN_MAX_PAGES_MAX);

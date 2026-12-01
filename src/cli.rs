@@ -1058,14 +1058,33 @@ Options:
   --interactor-token <t> Authorization token for a relay that requires one.
   --oast-settle-ms <n>   Wait this long after the out-of-band probes before polling the relay
                          (default 2000).
+  --delay-ms <n>         Wait at least this long between requests (default from settings, 0).
+  --retries <n>          Try a request that got no response this many more times (default 2).
+  --no-backoff           Don't pause and retry when the target answers 429 or 503.
   --config <dir>         Read settings.json from here.
 ";
+
+/// The resource pool a run uses: the settings file's, with `--delay-ms`, `--retries` and
+/// `--no-backoff` over it.
+fn pool_options(parsed: &SubArgs, settings: &crate::state::UserSettings, concurrency: usize, delay_ms: u64) -> Result<crate::pool::PoolSettings, String> {
+    let mut pool = settings.pool(concurrency, delay_ms);
+    if parsed.value("--delay-ms").is_some() {
+        pool.delay_ms = parsed.number("--delay-ms", 0)? as u64;
+    }
+    if parsed.value("--retries").is_some() {
+        pool.retries = parsed.number("--retries", 0)? as u32;
+    }
+    if parsed.has("--no-backoff") {
+        pool.back_off = false;
+    }
+    Ok(pool.clamped())
+}
 
 fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--depth", "--max-pages", "--project", "--report", "--config", "--interactor", "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user", "--login-password", "--fail-on", "--cookie"],
-        &["--crawl", "--fail-on-findings", "--json"],
+        &["--depth", "--max-pages", "--project", "--report", "--config", "--interactor", "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user", "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries"],
+        &["--crawl", "--fail-on-findings", "--json", "--no-backoff"],
         &["--header"],
     ) {
         Ok(p) => p,
@@ -1086,7 +1105,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             None => return refuse(err, &format!("--intensity wants passive, light, standard or thorough, not {v:?}.")),
         },
     };
-    let limits = crate::scan::ScanLimits {
+    let mut limits = crate::scan::ScanLimits {
         depth: match parsed.number("--depth", crate::scan::ScanLimits::default().depth) {
             Ok(n) => n,
             Err(e) => return refuse(err, &e),
@@ -1100,6 +1119,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             Err(e) => return refuse(err, &e),
         },
         intensity,
+        pool: Default::default(),
     };
     // Open `--project` before running the scan so its scope gates the crawl/probes and unreadable
     // project paths fail immediately rather than after the scan finishes.
@@ -1112,6 +1132,10 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let project_scope = project.as_ref().map(|(_, f)| f.scope());
     let settings = settings_of_config(&parsed, err);
+    limits.pool = match pool_options(&parsed, &settings, 1, settings.scan_delay_ms) {
+        Ok(p) => p,
+        Err(e) => return refuse(err, &e),
+    };
     let opts = settings.send_options();
     let crawl = parsed.has("--crawl");
     // An Interactor relay from the flag, else the one settings name; absent means no out-of-band
@@ -1383,6 +1407,9 @@ Options:
   --target <url>         Where to send the requests. Without this the request's Host is used.
   --battering-ram        Put the same word in every position at once, rather than one at a time.
   --threads <n>          How many requests to keep in flight (default 10).
+  --delay-ms <n>         Wait at least this long between requests, across all threads.
+  --retries <n>          Try a request that got no response this many more times (default 2).
+  --no-backoff           Don't pause and retry when the target answers 429 or 503.
   --match-status <csv>   Keep only these status codes or classes (e.g. 200,3xx).
   --hide-length <csv>    Drop results whose length is one of these.
   --raw-payloads         Substitute each word byte for byte. Without this, characters that
@@ -1441,8 +1468,8 @@ fn intruder_source(parsed: &SubArgs) -> Result<crate::intruder::InputSource, Str
 fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--req", "--wordlist", "--numbers", "--charset", "--length", "--prefix", "--target", "--threads", "--match-status", "--hide-length", "--project", "--config"],
-        &["--battering-ram", "--json", "--raw-payloads"],
+        &["--req", "--wordlist", "--numbers", "--charset", "--length", "--prefix", "--target", "--threads", "--match-status", "--hide-length", "--project", "--config", "--delay-ms", "--retries"],
+        &["--battering-ram", "--json", "--raw-payloads", "--no-backoff"],
         &[],
     ) {
         Ok(p) => p,
@@ -1520,9 +1547,16 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     let opts = settings.send_options();
     let update_host = settings.int_update_host;
     let keep_bodies = parsed.value("--project").is_some();
+    let workers = threads.min(total);
+    let pool = match pool_options(&parsed, &settings, workers, settings.int_delay_ms) {
+        Ok(p) => crate::pool::ResourcePool::new(p),
+        Err(e) => return refuse(err, &e),
+    };
+    // a headless run is stopped by ending the process: the pool's waits never see a stop
+    let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles = Vec::new();
-    for _ in 0..threads.min(total) {
-        let (plan, rows, next, origin, opts) = (plan.clone(), rows.clone(), next.clone(), origin.clone(), opts.clone());
+    for _ in 0..workers {
+        let (plan, rows, next, origin, opts, pool, never) = (plan.clone(), rows.clone(), next.clone(), origin.clone(), opts.clone(), pool.clone(), never.clone());
         handles.push(std::thread::spawn(move || {
             let agent = crate::http::agent(false, &opts).ok();
             loop {
@@ -1535,12 +1569,11 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
                 let headers = crate::intruder::dispatch_headers(&raw, update_host);
                 let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 let full = format!("{origin}{path}");
-                let started = std::time::Instant::now();
-                let mut r = match &agent {
+                let mut r = pool.send(&never, || match &agent {
                     Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
                     None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
-                };
-                let elapsed_ms = started.elapsed().as_millis();
+                });
+                let elapsed_ms = r.elapsed.as_millis();
                 let req_kept = if keep_bodies { raw } else { String::new() };
                 if !keep_bodies {
                     r.body.clear();
@@ -3456,6 +3489,21 @@ mod subcommand_tests {
         assert_eq!(saved.history.len(), 3);
         assert!(saved.history.iter().all(|e| e.tool == "Intruder"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The resource pool a run uses is the settings file's, with the command line's
+    /// --delay-ms, --retries and --no-backoff over it, held to sane bounds.
+    #[test]
+    fn pool_options_override_the_settings() {
+        let settings = crate::state::UserSettings { pool_retries: 4, pool_back_off: true, ..Default::default() };
+        let parse = |args: &[&str]| SubArgs::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &["--delay-ms", "--retries"], &["--no-backoff"], &[]).unwrap();
+        let p = pool_options(&parse(&[]), &settings, 3, 250).unwrap();
+        assert_eq!((p.concurrency, p.delay_ms, p.retries, p.back_off), (3, 250, 4, true));
+        let p = pool_options(&parse(&["--delay-ms", "1000", "--retries", "0", "--no-backoff"]), &settings, 3, 250).unwrap();
+        assert_eq!((p.delay_ms, p.retries, p.back_off), (1000, 0, false));
+        let p = pool_options(&parse(&["--retries", "99"]), &settings, 3, 0).unwrap();
+        assert_eq!(p.retries, 10, "held to the bound");
+        assert!(pool_options(&parse(&["--delay-ms", "soon"]), &settings, 3, 0).is_err());
     }
 
     /// intruder takes its values from a generated set as well as a file: a number range,
