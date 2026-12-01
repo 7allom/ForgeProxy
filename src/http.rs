@@ -578,13 +578,23 @@ impl Default for SendOptions {
 /// against Mozilla's roots or not checked at all. Err when the upstream proxy is on but
 /// unusable (no address), so nothing goes out directly by mistake.
 pub fn agent(follow_redirects: bool, opts: &SendOptions) -> Result<ureq::Agent, String> {
+    agent_for_host(follow_redirects, opts, "")
+}
+
+/// Like [`agent`], resolving per-host upstream routing rules for `host`.
+pub fn agent_for_host(follow_redirects: bool, opts: &SendOptions, host: &str) -> Result<ureq::Agent, String> {
     let mut b = ureq::AgentBuilder::new()
         .timeout(opts.timeout)
         .redirects(if follow_redirects { 5 } else { 0 });
     if !opts.net.verify_tls {
         b = b.tls_config(crate::upstream::insecure_client_config());
     }
-    if let Some(route) = opts.net.upstream.route()? {
+    let route = if host.is_empty() {
+        opts.net.upstream.route()?
+    } else {
+        opts.net.upstream.route_for(host)?
+    };
+    if let Some(route) = route {
         b = b.proxy(crate::upstream::ureq_proxy(&route)?);
     }
     Ok(b.build())
@@ -602,7 +612,9 @@ pub fn send(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
-    let agent = match agent(follow_redirects, opts) {
+    let (authority, _) = split_url(url.trim());
+    let (host, _) = split_authority(&authority);
+    let agent = match agent_for_host(follow_redirects, opts, &host) {
         Ok(a) => a,
         Err(e) => return SendResult {
             status: "— (transport error)".into(),
@@ -868,7 +880,7 @@ fn send_raw_once(
         Some(hp) => hp,
         None => return SendResult::transport_error(&format!("{url} names no host")),
     };
-    let route = match opts.net.upstream.route() {
+    let route = match opts.net.upstream.route_for(&host) {
         Ok(r) => r,
         Err(e) => return SendResult::transport_error(&e.to_string()),
     };
@@ -1515,7 +1527,7 @@ mod client_tests {
     }
 
     fn proxy(kind: UpstreamProxyType, port: u16) -> UpstreamProxyConfig {
-        UpstreamProxyConfig { enabled: true, proxy_type: kind, host: "127.0.0.1".into(), port }
+        UpstreamProxyConfig { enabled: true, proxy_type: kind, host: "127.0.0.1".into(), port, ..Default::default() }
     }
 
     #[test]

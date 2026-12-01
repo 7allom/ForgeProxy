@@ -22,16 +22,58 @@ pub enum UpstreamProxyType {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct UpstreamRule {
+    pub enabled: bool,
+    /// Destination host pattern: exact host (`api.internal`), wildcard (`*.internal`), or `*`.
+    pub destination: String,
+    pub proxy_type: UpstreamProxyType,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl Default for UpstreamRule {
+    fn default() -> Self {
+        UpstreamRule {
+            enabled: true,
+            destination: String::new(),
+            proxy_type: UpstreamProxyType::Direct,
+            host: String::new(),
+            port: 8080,
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UpstreamProxyConfig {
     pub enabled: bool,
     pub proxy_type: UpstreamProxyType,
     pub host: String,
     pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    /// Per-host routing overrides evaluated top-to-bottom before the default upstream proxy.
+    #[serde(default)]
+    pub rules: Vec<UpstreamRule>,
 }
 
 impl Default for UpstreamProxyConfig {
     fn default() -> Self {
-        UpstreamProxyConfig { enabled: false, proxy_type: UpstreamProxyType::HttpConnect, host: String::new(), port: 8080 }
+        UpstreamProxyConfig {
+            enabled: false,
+            proxy_type: UpstreamProxyType::HttpConnect,
+            host: String::new(),
+            port: 8080,
+            username: String::new(),
+            password: String::new(),
+            rules: Vec::new(),
+        }
     }
 }
 
@@ -56,12 +98,48 @@ pub struct Route {
     pub kind: UpstreamProxyType,
     pub host: String,
     pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl Route {
+    /// `Proxy-Authorization` header value (`Basic ...`) when credentials are configured.
+    pub fn proxy_authorization(&self) -> Option<String> {
+        if self.username.is_empty() {
+            return None;
+        }
+        let creds = format!("{}:{}", self.username, self.password);
+        Some(format!("Basic {}", crate::codec::base64_encode(creds.as_bytes(), false, true)))
+    }
+}
+
+/// Match a destination hostname against an upstream rule pattern (`*`, `*.example.com`,
+/// `.example.com`, or an exact hostname / IP literal). Case-insensitive.
+pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
+    let h = norm(host);
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(domain) = pat.strip_prefix("*.").or_else(|| pat.strip_prefix('.')) {
+        let domain = norm(domain);
+        !domain.is_empty() && (h == domain || (h.len() > domain.len() + 1 && h.ends_with(&format!(".{domain}"))))
+    } else {
+        norm(&pat) == h
+    }
 }
 
 impl UpstreamProxyConfig {
-    /// The route to use: None for direct connections; Err when the upstream proxy is on
-    /// but has no address. Connections then fail rather than quietly going direct (traffic
-    /// meant for the proxy mustn't leak past it).
+    /// The default route (ignoring per-host rules): None for direct connections; Err when the
+    /// default upstream proxy is on but has no address. Connections then fail rather than quietly
+    /// going direct (traffic meant for the proxy mustn't leak past it).
     pub fn route(&self) -> Result<Option<Route>, String> {
         if !self.enabled || self.proxy_type == UpstreamProxyType::Direct {
             return Ok(None);
@@ -70,7 +148,41 @@ impl UpstreamProxyConfig {
         if host.is_empty() || self.port == 0 {
             return Err("The upstream proxy is switched on but has no host or port (Settings > Network > Connections).".into());
         }
-        Ok(Some(Route { kind: self.proxy_type, host: host.to_string(), port: self.port }))
+        Ok(Some(Route {
+            kind: self.proxy_type,
+            host: host.to_string(),
+            port: self.port,
+            username: self.username.clone(),
+            password: self.password.clone(),
+        }))
+    }
+
+    /// Resolve the route for `dest_host`: first matching enabled per-host rule wins (including
+    /// an explicit `Direct` bypass), falling back to [`Self::route`].
+    pub fn route_for(&self, dest_host: &str) -> Result<Option<Route>, String> {
+        for rule in &self.rules {
+            if !rule.enabled || !host_matches_pattern(dest_host, &rule.destination) {
+                continue;
+            }
+            if rule.proxy_type == UpstreamProxyType::Direct {
+                return Ok(None);
+            }
+            let host = rule.host.trim();
+            if host.is_empty() || rule.port == 0 {
+                return Err(format!(
+                    "Upstream routing rule for {:?} has no proxy host or port (Settings > Network > Connections).",
+                    rule.destination
+                ));
+            }
+            return Ok(Some(Route {
+                kind: rule.proxy_type,
+                host: host.to_string(),
+                port: rule.port,
+                username: rule.username.clone(),
+                password: rule.password.clone(),
+            }));
+        }
+        self.route()
     }
 }
 
@@ -116,8 +228,8 @@ pub fn connect(route: Option<&Route>, host: &str, port: u16, timeout: Duration) 
     let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(timeout));
     match r.kind {
-        UpstreamProxyType::HttpConnect => http_connect(&mut s, host, port)?,
-        UpstreamProxyType::Socks5 => socks5_connect(&mut s, host, port)?,
+        UpstreamProxyType::HttpConnect => http_connect(&mut s, host, port, r.proxy_authorization().as_deref())?,
+        UpstreamProxyType::Socks5 => socks5_connect(&mut s, host, port, &r.username, &r.password)?,
         UpstreamProxyType::Direct => {}
     }
     Ok(s)
@@ -125,12 +237,16 @@ pub fn connect(route: Option<&Route>, host: &str, port: u16, timeout: Duration) 
 
 /// `CONNECT host:port`, then read the proxy's answer head byte by byte (so nothing after
 /// it, the tunnel's first bytes, is consumed). Any 2xx opens the tunnel.
-fn http_connect(s: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
+fn http_connect(s: &mut TcpStream, host: &str, port: u16, proxy_auth: Option<&str>) -> io::Result<()> {
     if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid CONNECT target host: {host:?}")));
     }
     let target = authority(host, port);
-    s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())?;
+    let auth_line = match proxy_auth {
+        Some(v) => format!("Proxy-Authorization: {v}\r\n"),
+        None => String::new(),
+    };
+    s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth_line}\r\n").as_bytes())?;
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") && !head.ends_with(b"\n\n") {
@@ -151,17 +267,51 @@ fn http_connect(s: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
     }
 }
 
-/// SOCKS5 (RFC 1928), no authentication: CONNECT to the host by name (or IP literal).
-fn socks5_connect(s: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
+/// SOCKS5 (RFC 1928) with optional RFC 1929 username/password authentication: CONNECT to the
+/// host by name (or IP literal).
+fn socks5_connect(s: &mut TcpStream, host: &str, port: u16, username: &str, password: &str) -> io::Result<()> {
     let fail = |msg: String| io::Error::new(io::ErrorKind::ConnectionRefused, msg);
-    s.write_all(&[5, 1, 0])?;
+    if username.is_empty() {
+        s.write_all(&[5, 1, 0])?;
+    } else {
+        s.write_all(&[5, 2, 0, 2])?;
+    }
     let mut reply = [0u8; 2];
     s.read_exact(&mut reply)?;
     if reply[0] != 5 {
         return Err(fail("upstream proxy did not answer as SOCKS5".into()));
     }
-    if reply[1] != 0 {
-        return Err(fail("SOCKS5 proxy wants authentication, which isn't supported".into()));
+    match reply[1] {
+        0 => {}
+        2 if !username.is_empty() => {
+            let ub = username.as_bytes();
+            let pb = password.as_bytes();
+            if ub.len() > 255 || pb.len() > 255 {
+                return Err(fail("SOCKS5 username or password exceeds 255 bytes".into()));
+            }
+            let mut auth = Vec::with_capacity(3 + ub.len() + pb.len());
+            auth.push(1); // RFC 1929 subnegotiation version
+            auth.push(ub.len() as u8);
+            auth.extend_from_slice(ub);
+            auth.push(pb.len() as u8);
+            auth.extend_from_slice(pb);
+            s.write_all(&auth)?;
+            let mut auth_reply = [0u8; 2];
+            s.read_exact(&mut auth_reply)?;
+            if auth_reply[0] != 1 || auth_reply[1] != 0 {
+                return Err(fail("SOCKS5 proxy rejected the username or password".into()));
+            }
+        }
+        0xFF => {
+            return Err(fail(if username.is_empty() {
+                "SOCKS5 proxy wants authentication; set a username and password in Settings > Network > Connections".into()
+            } else {
+                "SOCKS5 proxy rejected the offered authentication methods".into()
+            }));
+        }
+        _ => {
+            return Err(fail("SOCKS5 proxy requested an unsupported authentication method".into()));
+        }
     }
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let mut req = vec![5, 1, 0];
@@ -201,14 +351,21 @@ fn socks5_connect(s: &mut TcpStream, host: &str, port: u16) -> io::Result<()> {
     Ok(())
 }
 
-/// The route as a ureq proxy ("http://host:port" or "socks5://host:port"; ureq resolves
-/// names through a SOCKS proxy, like socks5h).
+/// The route as a ureq proxy ("http://[user:pass@]host:port" or "socks5://[user:pass@]host:port";
+/// ureq resolves names through a SOCKS proxy, like socks5h).
 pub fn ureq_proxy(route: &Route) -> Result<ureq::Proxy, String> {
     let scheme = match route.kind {
         UpstreamProxyType::Socks5 => "socks5",
         _ => "http",
     };
-    ureq::Proxy::new(format!("{scheme}://{}", authority(&route.host, route.port))).map_err(|e| e.to_string())
+    let userinfo = if route.username.is_empty() {
+        String::new()
+    } else {
+        let u = crate::codec::url_encode(&route.username, false);
+        let p = crate::codec::url_encode(&route.password, false);
+        format!("{u}:{p}@")
+    };
+    ureq::Proxy::new(format!("{scheme}://{userinfo}{}", authority(&route.host, route.port))).map_err(|e| e.to_string())
 }
 
 /// Accepts any server certificate, but still checks the handshake signatures (so the
@@ -374,7 +531,7 @@ mod tests {
     use crate::test_utils::assert_table;
 
     fn route(kind: UpstreamProxyType, port: u16) -> Route {
-        Route { kind, host: "127.0.0.1".into(), port }
+        Route { kind, host: "127.0.0.1".into(), port, username: String::new(), password: String::new() }
     }
 
     fn read_all(mut s: TcpStream) -> String {
@@ -405,6 +562,7 @@ mod tests {
                     proxy_type: UpstreamProxyType::HttpConnect,
                     host: String::new(),
                     port: 8080,
+                    ..Default::default()
                 },
                 expected: Err(true),
             },
@@ -415,6 +573,7 @@ mod tests {
                     proxy_type: UpstreamProxyType::HttpConnect,
                     host: "   ".into(),
                     port: 8080,
+                    ..Default::default()
                 },
                 expected: Err(true),
             },
@@ -425,11 +584,14 @@ mod tests {
                     proxy_type: UpstreamProxyType::HttpConnect,
                     host: " proxy.lan ".into(),
                     port: 8080,
+                    ..Default::default()
                 },
                 expected: Ok(Some(Route {
                     kind: UpstreamProxyType::HttpConnect,
                     host: "proxy.lan".into(),
                     port: 8080,
+                    username: String::new(),
+                    password: String::new(),
                 })),
             },
             RouteCase {
@@ -439,6 +601,7 @@ mod tests {
                     proxy_type: UpstreamProxyType::Direct,
                     host: "proxy.lan".into(),
                     port: 8080,
+                    ..Default::default()
                 },
                 expected: Ok(None),
             },
@@ -449,11 +612,14 @@ mod tests {
                     proxy_type: UpstreamProxyType::Socks5,
                     host: "127.0.0.1".into(),
                     port: 1080,
+                    ..Default::default()
                 },
                 expected: Ok(Some(Route {
                     kind: UpstreamProxyType::Socks5,
                     host: "127.0.0.1".into(),
                     port: 1080,
+                    username: String::new(),
+                    password: String::new(),
                 })),
             },
             RouteCase {
@@ -463,6 +629,7 @@ mod tests {
                     proxy_type: UpstreamProxyType::Socks5,
                     host: "proxy.lan".into(),
                     port: 0,
+                    ..Default::default()
                 },
                 expected: Err(true),
             },
@@ -495,6 +662,7 @@ mod tests {
             proxy_type: UpstreamProxyType::Socks5,
             host: "10.0.0.2".into(),
             port: 1080,
+            ..Default::default()
         };
         let json = serde_json::to_string(&c).unwrap();
         assert!(json.contains("\"socks5\""), "{json}");
@@ -535,5 +703,151 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let e = connect(Some(&route(UpstreamProxyType::HttpConnect, closed)), "a.test", 80, Duration::from_secs(5)).unwrap_err();
         assert!(e.to_string().contains(&format!("upstream proxy 127.0.0.1:{closed}")), "{e}");
+    }
+
+    #[test]
+    fn http_connect_sends_basic_proxy_authorization() {
+        let target = mock::hello_server();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = l.local_addr().unwrap().port();
+        let expected_auth = format!("Basic {}", crate::codec::base64_encode(b"alice:s3cr3t", false, true));
+        let exp = expected_auth.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(2).flatten() {
+                let exp = exp.clone();
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                        head.push(b[0]);
+                    }
+                    let text = String::from_utf8_lossy(&head);
+                    let authed = text.lines().any(|l| {
+                        l.split_once(':')
+                            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("proxy-authorization") && v.trim() == exp)
+                    });
+                    if !authed {
+                        let _ = s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+                        return;
+                    }
+                    let dest = text.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    let Ok(mut up) = TcpStream::connect(dest) else { return };
+                    let _ = s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                    let _ = io::copy(&mut up, &mut s);
+                });
+            }
+        });
+        // Missing credentials -> 407
+        let err = connect(Some(&route(UpstreamProxyType::HttpConnect, proxy_port)), "127.0.0.1", target, Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("407"), "{err}");
+        // Valid credentials -> tunnel succeeds
+        let authed_route = Route {
+            kind: UpstreamProxyType::HttpConnect,
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            username: "alice".into(),
+            password: "s3cr3t".into(),
+        };
+        let s = connect(Some(&authed_route), "127.0.0.1", target, Duration::from_secs(5)).unwrap();
+        assert_eq!(read_all(s), "hello\n");
+        assert!(ureq_proxy(&authed_route).is_ok());
+    }
+
+    #[test]
+    fn socks5_authenticates_with_rfc1929_username_and_password() {
+        let target = mock::hello_server();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(2).flatten() {
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut g = [0u8; 2];
+                    if s.read_exact(&mut g).is_err() { return; }
+                    let mut methods = vec![0u8; g[1] as usize];
+                    let _ = s.read_exact(&mut methods);
+                    if !methods.contains(&2) {
+                        let _ = s.write_all(&[5, 0xFF]);
+                        return;
+                    }
+                    let _ = s.write_all(&[5, 2]);
+                    let mut hdr = [0u8; 2];
+                    if s.read_exact(&mut hdr).is_err() { return; }
+                    let mut user = vec![0u8; hdr[1] as usize];
+                    let _ = s.read_exact(&mut user);
+                    let mut plen = [0u8; 1];
+                    let _ = s.read_exact(&mut plen);
+                    let mut pass = vec![0u8; plen[0] as usize];
+                    let _ = s.read_exact(&mut pass);
+                    if user != b"bob" || pass != b"p@ss" {
+                        let _ = s.write_all(&[1, 1]);
+                        return;
+                    }
+                    let _ = s.write_all(&[1, 0]);
+                    let mut h = [0u8; 4];
+                    if s.read_exact(&mut h).is_err() { return; }
+                    let mut ip = [0u8; 4];
+                    let _ = s.read_exact(&mut ip);
+                    let mut p = [0u8; 2];
+                    let _ = s.read_exact(&mut p);
+                    let port = u16::from_be_bytes(p);
+                    if let Ok(mut up) = TcpStream::connect((std::net::Ipv4Addr::from(ip), port)) {
+                        let _ = s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+                        let _ = io::copy(&mut up, &mut s);
+                    }
+                });
+            }
+        });
+        // Wrong password fails
+        let bad = Route { kind: UpstreamProxyType::Socks5, host: "127.0.0.1".into(), port: proxy_port, username: "bob".into(), password: "wrong".into() };
+        let err = connect(Some(&bad), "127.0.0.1", target, Duration::from_secs(5)).unwrap_err();
+        assert!(err.to_string().contains("rejected"), "{err}");
+        // Right credentials succeed
+        let good = Route { kind: UpstreamProxyType::Socks5, host: "127.0.0.1".into(), port: proxy_port, username: "bob".into(), password: "p@ss".into() };
+        let s = connect(Some(&good), "127.0.0.1", target, Duration::from_secs(5)).unwrap();
+        assert_eq!(read_all(s), "hello\n");
+    }
+
+    #[test]
+    fn per_host_routing_rules_override_default_proxy() {
+        let cfg = UpstreamProxyConfig {
+            enabled: true,
+            proxy_type: UpstreamProxyType::HttpConnect,
+            host: "default.proxy".into(),
+            port: 8080,
+            username: String::new(),
+            password: String::new(),
+            rules: vec![
+                UpstreamRule {
+                    enabled: true,
+                    destination: "localhost".into(),
+                    proxy_type: UpstreamProxyType::Direct,
+                    ..Default::default()
+                },
+                UpstreamRule {
+                    enabled: false,
+                    destination: "*.corp.internal".into(),
+                    proxy_type: UpstreamProxyType::Direct,
+                    ..Default::default()
+                },
+                UpstreamRule {
+                    enabled: true,
+                    destination: "*.corp.internal".into(),
+                    proxy_type: UpstreamProxyType::Socks5,
+                    host: "socks.corp".into(),
+                    port: 1080,
+                    username: "u".into(),
+                    password: "p".into(),
+                },
+            ],
+        };
+        assert_eq!(cfg.route_for("localhost").unwrap(), None, "Direct rule bypasses default proxy");
+        let corp = cfg.route_for("api.corp.internal").unwrap().expect("wildcard rule matched");
+        assert_eq!(corp.kind, UpstreamProxyType::Socks5);
+        assert_eq!(corp.host, "socks.corp");
+        assert_eq!(corp.username, "u");
+        let ext = cfg.route_for("example.com").unwrap().expect("falls back to default proxy");
+        assert_eq!(ext.host, "default.proxy");
     }
 }

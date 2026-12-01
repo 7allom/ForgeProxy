@@ -545,14 +545,14 @@ impl Shared {
         Duration::from_secs(self.read_timeout_secs.load(Ordering::SeqCst).max(1))
     }
 
-    /// The upstream proxy route now (None: direct; Err: switched on but unusable).
-    fn route(&self) -> Result<Option<crate::upstream::Route>, String> {
-        self.upstream_proxy.lock().unwrap_or_else(|e| e.into_inner()).route()
+    /// The upstream proxy route for `host` (None: direct; Err: switched on or rule matched but unusable).
+    fn route_for(&self, host: &str) -> Result<Option<crate::upstream::Route>, String> {
+        self.upstream_proxy.lock().unwrap_or_else(|e| e.into_inner()).route_for(host)
     }
 
     /// A connection to the target, directly or through the upstream proxy.
     fn connect_target(&self, host: &str, port: u16) -> Result<TcpStream, String> {
-        let route = self.route()?;
+        let route = self.route_for(host)?;
         crate::upstream::connect(route.as_ref(), host, port, self.read_timeout()).map_err(|e| e.to_string())
     }
 
@@ -835,12 +835,13 @@ fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request: bool) -> R
     // plain HTTP through an HTTP upstream proxy is forwarded to it with an absolute URL, the
     // way browsers do (many proxies refuse CONNECT to ports other than 443); everything
     // else goes through a tunnel (CONNECT or SOCKS5) or directly
-    let route = sh.route().map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
+    let route = sh.route_for(&at.host).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
     if let Some(r) = route.as_ref().filter(|r| !at.https && r.kind == crate::upstream::UpstreamProxyType::HttpConnect) {
         let proxy = crate::upstream::authority(&r.host, r.port);
         let mut tcp = crate::upstream::connect_tcp_timeout(&r.host, r.port, idle)
             .map_err(|e| format!("Could not connect to the upstream proxy {proxy}: {e}"))?;
-        tcp.write_all(&absolute_form(wire, at)).map_err(|e| format!("Could not send to the upstream proxy {proxy}: {e}"))?;
+        tcp.write_all(&absolute_form(wire, at, r.proxy_authorization().as_deref()))
+            .map_err(|e| format!("Could not send to the upstream proxy {proxy}: {e}"))?;
         poll_reads(&tcp)?;
         return read_response(tcp, at, idle, head_request);
     }
@@ -935,7 +936,7 @@ fn stream_rest(mut from: Box<dyn Read + Send>, to: &mut impl Write, idle: Durati
 
 /// `wire` with its request line's target made absolute ("GET /a" -> "GET http://host:81/a"),
 /// for sending to an HTTP proxy.
-fn absolute_form(wire: &[u8], at: &Target) -> Vec<u8> {
+fn absolute_form(wire: &[u8], at: &Target, proxy_auth: Option<&str>) -> Vec<u8> {
     let end = wire.windows(2).position(|w| w == b"\r\n").unwrap_or(wire.len());
     let line = String::from_utf8_lossy(&wire[..end]);
     let mut parts = line.splitn(3, ' ');
@@ -946,6 +947,9 @@ fn absolute_form(wire: &[u8], at: &Target) -> Vec<u8> {
         format!("http://{}{target}", crate::upstream::authority(&at.host, at.port))
     };
     let mut out = format!("{method} {req_target} {version}").into_bytes();
+    if let Some(auth) = proxy_auth {
+        out.extend_from_slice(format!("\r\nProxy-Authorization: {auth}").as_bytes());
+    }
     out.extend_from_slice(&wire[end..]);
     out
 }
@@ -3335,7 +3339,7 @@ mod tests {
             ),
         ];
         assert_table!(abs_cases, |(name, target, wire, expected)| {
-            assert_eq!(absolute_form(wire, &target), expected, "{name}");
+            assert_eq!(absolute_form(wire, &target, None), expected, "{name}");
         });
 
         // 3. TLS Passthrough Host Matching Matrix
@@ -4383,7 +4387,7 @@ mod tests {
     }
 
     fn via(kind: crate::upstream::UpstreamProxyType, port: u16) -> crate::upstream::UpstreamProxyConfig {
-        crate::upstream::UpstreamProxyConfig { enabled: true, proxy_type: kind, host: "127.0.0.1".into(), port }
+        crate::upstream::UpstreamProxyConfig { enabled: true, proxy_type: kind, host: "127.0.0.1".into(), port, ..Default::default() }
     }
 
     #[test]

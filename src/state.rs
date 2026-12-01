@@ -2045,7 +2045,7 @@ mod settings_tests {
         let dir = temp_dir("round");
         let s = UserSettings {
             theme: ThemeMode::LightWorkstation, editor_font_size: 15.5, http_timeout_secs: 45, proxy_read_timeout_secs: 300,
-            upstream_proxy: UpstreamProxyConfig { enabled: true, proxy_type: UpstreamProxyType::Socks5, host: "10.1.2.3".into(), port: 1080 },
+            upstream_proxy: UpstreamProxyConfig { enabled: true, proxy_type: UpstreamProxyType::Socks5, host: "10.1.2.3".into(), port: 1080, ..Default::default() },
             protocol: ProtocolSettings { verify_upstream_tls: true },
             ..Default::default()
         };

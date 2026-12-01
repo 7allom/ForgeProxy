@@ -712,15 +712,16 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
     ca_controls(app, ui, p);
 }
 
-/// Upstream proxy: on/off, HTTP CONNECT or SOCKS5, host and port, and what's wrong if it
-/// can't be used.
+/// Upstream proxy: on/off, HTTP CONNECT or SOCKS5, host, port, optional credentials, and
+/// per-host routing rules evaluated before the default proxy.
 fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
     use crate::state::UpstreamProxyType;
+    use crate::upstream::UpstreamRule;
     let up = match &mut app.overrides.upstream_proxy {
         Some(v) => v,
         None => &mut app.settings.upstream_proxy,
     };
-    ui.checkbox(&mut up.enabled, "Use an upstream proxy");
+    ui.checkbox(&mut up.enabled, "Use a default upstream proxy");
     ui.indent("upstream_proxy_fields", |ui| {
         ui.add_enabled_ui(up.enabled, |ui| {
             ui.horizontal(|ui| {
@@ -730,7 +731,7 @@ fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.radio_value(&mut up.proxy_type, UpstreamProxyType::HttpConnect, "HTTP (CONNECT)")
                     .on_hover_text("HTTPS/tunnels via CONNECT host:port; plain HTTP sent with full URL");
                 ui.radio_value(&mut up.proxy_type, UpstreamProxyType::Socks5, "SOCKS5")
-                    .on_hover_text("No authentication; host names resolved by the proxy");
+                    .on_hover_text("Host names resolved by the proxy; supports RFC 1929 username/password");
             });
             ui.horizontal_wrapped(|ui| {
                 theme::grid_label(ui, p, "Host:");
@@ -739,16 +740,122 @@ fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
                 theme::grid_label(ui, p, "Port:");
                 ui.add(egui::DragValue::new(&mut up.port).range(1..=65535));
             });
+            ui.horizontal_wrapped(|ui| {
+                theme::grid_label(ui, p, "Username:");
+                ui.add(egui::TextEdit::singleline(&mut up.username).desired_width(140.0).hint_text("optional"));
+                theme::grid_label(ui, p, "Password:");
+                ui.add(egui::TextEdit::singleline(&mut up.password).password(true).desired_width(140.0).hint_text("optional"));
+            });
         });
     });
     match up.route() {
         Err(e) => { ui.label(RichText::new(e).size(theme::FONT_CAPTION).color(p.error)); }
         Ok(Some(r)) => {
             let kind = if r.kind == UpstreamProxyType::Socks5 { "SOCKS5" } else { "HTTP" };
-            ui.label(RichText::new(format!("Routing through {kind} proxy at {}.", crate::upstream::authority(&r.host, r.port))).size(theme::FONT_CAPTION).color(p.disabled));
+            let auth = if r.username.is_empty() { "" } else { " (authenticated)" };
+            ui.label(RichText::new(format!("Default: {kind} proxy at {}{auth}.", crate::upstream::authority(&r.host, r.port))).size(theme::FONT_CAPTION).color(p.disabled));
         }
-        Ok(None) => { ui.label(RichText::new("Off: connecting to targets directly.").size(theme::FONT_CAPTION).color(p.disabled)); }
+        Ok(None) => { ui.label(RichText::new("Default: connecting to targets directly.").size(theme::FONT_CAPTION).color(p.disabled)); }
     }
+
+    ui.add_space(10.0);
+    ui.label(bold("Per-host routing rules", theme::FONT_UI).color(p.strong));
+    ui.label(RichText::new("Matched top to bottom before the default proxy (e.g. localhost -> Direct, *.corp.internal -> HTTP proxy).").size(theme::FONT_CAPTION).color(p.disabled));
+    ui.add_space(4.0);
+    let sel_id = egui::Id::new("upstream_rule_sel");
+    let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id));
+    sel = sel.filter(|&i| i < up.rules.len());
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            if theme::side_button(ui, p, "Add", true).clicked() {
+                up.rules.push(UpstreamRule::default());
+                sel = Some(up.rules.len() - 1);
+            }
+            if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
+                if let Some(i) = sel {
+                    up.rules.remove(i);
+                    sel = None;
+                }
+            }
+            if theme::side_button(ui, p, "Up", sel.is_some_and(|i| i > 0)).clicked() {
+                if let Some(i) = sel {
+                    up.rules.swap(i, i - 1);
+                    sel = Some(i - 1);
+                }
+            }
+            if theme::side_button(ui, p, "Down", sel.is_some_and(|i| i + 1 < up.rules.len())).clicked() {
+                if let Some(i) = sel {
+                    up.rules.swap(i, i + 1);
+                    sel = Some(i + 1);
+                }
+            }
+        });
+        const COLS: [(f32, f32); 4] = [(56.0, 0.0), (160.0, 0.45), (105.0, 0.0), (160.0, 0.55)];
+        theme::fitted_table(ui, p, "upstream_rules_table", 140.0, &COLS, |ui, w| {
+            theme::table_header(ui, p, &[("On", w[0]), ("Destination", w[1]), ("Route", w[2]), ("Upstream", w[3])]);
+            egui::ScrollArea::vertical().id_salt("upstream_rules_rows").auto_shrink([false, true]).show(ui, |ui| {
+                for (i, r) in up.rules.iter().enumerate() {
+                    let kind = match r.proxy_type {
+                        UpstreamProxyType::Direct => "Direct",
+                        UpstreamProxyType::HttpConnect => "HTTP",
+                        UpstreamProxyType::Socks5 => "SOCKS5",
+                    };
+                    let target = if r.proxy_type == UpstreamProxyType::Direct {
+                        "—".to_string()
+                    } else if r.host.trim().is_empty() {
+                        "(unset)".to_string()
+                    } else if r.username.is_empty() {
+                        crate::upstream::authority(r.host.trim(), r.port)
+                    } else {
+                        format!("{}@{}", r.username, crate::upstream::authority(r.host.trim(), r.port))
+                    };
+                    let cells = [
+                        (if r.enabled { "Yes" } else { "" }.to_string(), w[0], None),
+                        (r.destination.clone(), w[1], None),
+                        (kind.to_string(), w[2], None),
+                        (target, w[3], None),
+                    ];
+                    if theme::table_row(ui, p, &cells, sel == Some(i), i % 2 == 1).clicked() {
+                        sel = Some(i);
+                    }
+                }
+            });
+        });
+    });
+    if let Some(i) = sel.filter(|&i| i < up.rules.len()) {
+        let r = &mut up.rules[i];
+        ui.add_space(6.0);
+        egui::Grid::new("upstream_rule_edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            theme::grid_label(ui, p, "Enabled:");
+            ui.checkbox(&mut r.enabled, "");
+            ui.end_row();
+            theme::grid_label(ui, p, "Destination host:");
+            ui.add(egui::TextEdit::singleline(&mut r.destination).desired_width(220.0).hint_text("*.internal, localhost, or *"));
+            ui.end_row();
+            theme::grid_label(ui, p, "Route:");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut r.proxy_type, UpstreamProxyType::Direct, "Direct");
+                ui.radio_value(&mut r.proxy_type, UpstreamProxyType::HttpConnect, "HTTP (CONNECT)");
+                ui.radio_value(&mut r.proxy_type, UpstreamProxyType::Socks5, "SOCKS5");
+            });
+            ui.end_row();
+            if r.proxy_type != UpstreamProxyType::Direct {
+                theme::grid_label(ui, p, "Proxy host / port:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut r.host).desired_width(160.0).hint_text("127.0.0.1"));
+                    ui.add(egui::DragValue::new(&mut r.port).range(1..=65535));
+                });
+                ui.end_row();
+                theme::grid_label(ui, p, "Username / password:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut r.username).desired_width(120.0).hint_text("optional"));
+                    ui.add(egui::TextEdit::singleline(&mut r.password).password(true).desired_width(120.0).hint_text("optional"));
+                });
+                ui.end_row();
+            }
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(sel_id, sel));
 }
 
 /// Skipped file extensions: list + inline add input.
