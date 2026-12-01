@@ -435,12 +435,10 @@ pub fn poll_payload(
     let resp = agent.get(&url).set("Accept", "application/json").call();
     match resp {
         Ok(r) => {
-            let mut raw = Vec::new();
-            std::io::Read::read_to_end(
-                &mut std::io::Read::take(r.into_reader(), crate::http::MAX_BODY),
-                &mut raw,
-            )
-            .map_err(|e| format!("Could not read Interactor response from {server}: {e}"))?;
+            let raw = crate::http::read_body(move || r.into_reader(), crate::http::MAX_BODY).map_err(|e| match e {
+                crate::http::BodyError::Lost(note) => format!("Could not read Interactor response from {server}: {note}"),
+                crate::http::BodyError::Partial(_) => format!("Could not read Interactor response from {server}: it ended early"),
+            })?;
             let text = String::from_utf8_lossy(&raw);
             parse_poll_response(&text, payload)
         }
@@ -898,9 +896,13 @@ pub fn poll_session(session: &OastSession, token: &str, opts: &crate::http::Send
     }
     match req.call() {
         Ok(r) => {
-            let mut raw = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), opts.max_body), &mut raw)
-                .map_err(|e| PollError::Failed(format!("Could not read response from {}: {e}", server_host(&session.server))))?;
+            let raw = crate::http::read_body(move || r.into_reader(), opts.max_body).map_err(|e| {
+                let why = match e {
+                    crate::http::BodyError::Lost(note) => note,
+                    crate::http::BodyError::Partial(_) => "it ended early".to_string(),
+                };
+                PollError::Failed(format!("Could not read response from {}: {why}", server_host(&session.server)))
+            })?;
             let text = String::from_utf8_lossy(&raw).into_owned();
             read_sealed(session, &text).map_err(PollError::Failed)
         }

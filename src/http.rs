@@ -441,6 +441,33 @@ fn body_text(data: Vec<u8>) -> (String, Option<Vec<u8>>) {
     }
 }
 
+/// Why a response body could not be read whole.
+pub enum BodyError {
+    /// The read stopped part-way (the connection closed or timed out): what had arrived.
+    Partial(Vec<u8>),
+    /// Nothing could be read: ureq gave up while setting the body up (see [`read_body`]).
+    Lost(String),
+}
+
+/// Read a ureq response's body, at most `cap` bytes. `open` is `|| response.into_reader()`.
+///
+/// ureq 2 (2.12.1, the last of its line) can panic inside `into_reader`: once a short body is
+/// read it hands the connection back by resetting its timeouts, and on macOS that call fails
+/// for a socket the server has already closed, which ureq treats as impossible. Every body is
+/// read through here so that comes back as an error instead of taking the thread down.
+pub fn read_body<R: std::io::Read>(open: impl FnOnce() -> R, cap: u64) -> Result<Vec<u8>, BodyError> {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mut raw = Vec::new();
+        let done = std::io::Read::read_to_end(&mut std::io::Read::take(open(), cap), &mut raw);
+        (raw, done)
+    }));
+    match read {
+        Ok((raw, Ok(_))) => Ok(raw),
+        Ok((raw, Err(_))) => Err(BodyError::Partial(raw)),
+        Err(_) => Err(BodyError::Lost("the connection closed while the response was being read".into())),
+    }
+}
+
 /// Largest response body read (10 MiB, the same cap ureq's into_string uses).
 pub const MAX_BODY: u64 = 10 * 1024 * 1024;
 
@@ -594,8 +621,12 @@ pub fn send_with_limit(
                     raw_headers.push((name.clone(), v.to_string()));
                 }
             }
-            let mut raw = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), max_body), &mut raw);
+            let mut raw = match read_body(move || r.into_reader(), max_body) {
+                Ok(raw) => raw,
+                Err(BodyError::Lost(note)) => return SendResult::transport_error(&format!("Request failed: {note}")),
+                // a body cut short keeps what arrived, as it always has
+                Err(BodyError::Partial(raw)) => raw,
+            };
             let mut unpacked = false;
             if unpack {
                 if let Some(plain) = unpack_body(&encoding, &raw) {
@@ -1022,6 +1053,29 @@ pub fn split_url(url: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body is read through `read_body`: ureq's panic while setting a body up (it happens on
+    /// macOS when the server has already closed) comes back as an error, a read cut short keeps
+    /// what arrived, and a whole one is held to the cap.
+    #[test]
+    fn a_body_read_never_takes_the_thread_down() {
+        struct Broken(Vec<u8>);
+        impl std::io::Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"));
+                }
+                let n = self.0.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0.drain(..n);
+                Ok(n)
+            }
+        }
+        let panicked = read_body(|| -> std::io::Cursor<Vec<u8>> { panic!("returning stream to pool") }, 10);
+        assert!(matches!(panicked, Err(BodyError::Lost(ref note)) if note.contains("closed")));
+        assert!(matches!(read_body(|| Broken(b"half".to_vec()), 10), Err(BodyError::Partial(ref got)) if got == b"half"));
+        assert!(matches!(read_body(|| std::io::Cursor::new(b"0123456789abc".to_vec()), 10), Ok(ref got) if got == b"0123456789"));
+    }
     use crate::test_utils::{assert_table, HttpFixture};
     use std::io::Write;
 
