@@ -142,6 +142,9 @@ pub struct Task {
     /// task with nothing running behind it.
     #[serde(skip)]
     pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Raised to pause a running scan without stopping it; cleared to resume.
+    #[serde(skip)]
+    pub pause: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub kind: TaskKind,
     pub url: String,
     pub capturing: bool,
@@ -160,8 +163,24 @@ pub fn next_task_id() -> u64 {
 impl Task {
     /// Stop whatever is running behind this task. It reports its last findings and ends.
     pub fn request_stop(&self) {
+        if let Some(pause) = &self.pause {
+            pause.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(stop) = &self.stop {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// True while the task is paused.
+    pub fn is_paused(&self) -> bool {
+        self.pause.as_ref().is_some_and(|p| p.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Toggle pause/resume on a running scan.
+    pub fn toggle_pause(&self) {
+        if let Some(pause) = &self.pause {
+            let cur = pause.load(std::sync::atomic::Ordering::SeqCst);
+            pause.store(!cur, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -554,7 +573,7 @@ pub const DEFAULT_INT_TEMPLATE: &str = "POST /example?p1=§p1val§&p2=§p2val§ 
 
 /// A new project's Dashboard tasks: the live passive crawl.
 pub fn default_tasks() -> Vec<Task> {
-    vec![Task { id: next_task_id(), stop: None, kind: TaskKind::LiveCrawl, url: String::new(), capturing: true, running: true, requests: 0, findings: Vec::new(), log: Vec::new() }]
+    vec![Task { id: next_task_id(), stop: None, pause: None, kind: TaskKind::LiveCrawl, url: String::new(), capturing: true, running: true, requests: 0, findings: Vec::new(), log: Vec::new() }]
 }
 
 /// Runtime flags for one additional proxy listener in `settings.extra_listeners`.
@@ -858,6 +877,14 @@ pub struct App {
     pub new_scan_urls: String,
     pub new_scan_crawl: bool,
     pub report_msg: String,
+    /// Named scan profiles stored in the project (intensity, crawl bounds, per-check toggles).
+    pub scan_profiles: Vec<crate::scan::ScanProfile>,
+    /// Index into `scan_profiles` used by "New scan" and Settings > Scanner > Scan profiles.
+    pub active_scan_profile: usize,
+    /// New profile draft name in Settings > Scanner > Scan profiles.
+    pub new_profile_name: String,
+    /// Check filter query in Settings > Scanner > Check toggles.
+    pub scan_check_filter: String,
 
     // interactor
     pub interactor_server: String,
@@ -1151,6 +1178,10 @@ impl App {
             new_scan_urls: String::new(),
             new_scan_crawl: true,
             report_msg: String::new(),
+            scan_profiles: crate::scan::ScanProfile::builtins(),
+            active_scan_profile: 0,
+            new_profile_name: String::new(),
+            scan_check_filter: String::new(),
             interactor_server: crate::interactor::DEFAULT_SERVER.into(),
             interactor_token: String::new(),
             scan_login_user: String::new(),
@@ -1663,11 +1694,36 @@ impl eframe::App for App {
                     }
                 }
                 Job::ScanDone { task, findings } => {
+                    // Carry forward prior analyst triage (status, notes, severity override) from
+                    // earlier scan tasks and imported findings so re-scans never lose triage work.
+                    let mut prior: Vec<Finding> = self.findings.clone();
+                    for other in &self.tasks {
+                        if other.id != task {
+                            prior.extend(other.findings.iter().cloned());
+                        }
+                    }
+                    let prior_map: std::collections::HashMap<_, &Finding> =
+                        prior.iter().map(|f| (f.dedup_key(), f)).collect();
+                    let findings: Vec<Finding> = findings
+                        .into_iter()
+                        .map(|mut f| {
+                            if let Some(prev) = prior_map.get(&f.dedup_key()) {
+                                f.status = prev.status;
+                                f.notes = prev.notes.clone();
+                                f.severity_override = prev.severity_override;
+                                if prev.severity == crate::scan::Severity::FalsePositive || prev.severity_override.is_some() {
+                                    f.severity = prev.severity;
+                                }
+                            }
+                            f
+                        })
+                        .collect();
                     if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task) {
                         t.findings = findings;
                         t.running = false;
                         let stopped = t.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
                         t.stop = None;
+                        t.pause = None;
                         t.log.push(format!("{}: {} issues found", if stopped { "Stopped" } else { "Finished" }, t.findings.len()));
                     }
                 }
@@ -2063,6 +2119,7 @@ mod startup_tests {
             response: String::new(),
             point: String::new(),
             payload: String::new(),
+            ..Default::default()
         }];
         crate::project::write(&file, &path).expect("the project");
 

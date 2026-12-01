@@ -335,12 +335,91 @@ fn evidence(s: &str) -> String {
     format!("{}\n[... {} more bytes not included]", &s[..cut], s.len() - cut)
 }
 
+/// Render `text` as HTML-escaped markup with `spans` (`(start, end)` byte offsets) wrapped in
+/// `<mark>...</mark>`. Out-of-bounds or overlapping spans are clamped safely.
+fn render_highlighted_html(text: &str, spans: &[(usize, usize)]) -> String {
+    let mut valid: Vec<(usize, usize)> = spans
+        .iter()
+        .copied()
+        .filter(|&(s, e)| s < e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e))
+        .collect();
+    if valid.is_empty() {
+        return markup_escape(text);
+    }
+    valid.sort_unstable();
+    let mut out = String::with_capacity(text.len() + valid.len() * 16);
+    let mut cur = 0usize;
+    for (s, e) in valid {
+        if s < cur {
+            continue;
+        }
+        out.push_str(&markup_escape(&text[cur..s]));
+        out.push_str("<mark>");
+        out.push_str(&markup_escape(&text[s..e]));
+        out.push_str("</mark>");
+        cur = e;
+    }
+    out.push_str(&markup_escape(&text[cur..]));
+    out
+}
+
+/// Consolidated remediation group keyed by root cause across a report's findings.
+struct RemediationGroup {
+    root_cause: &'static str,
+    highest: crate::scan::Severity,
+    count: usize,
+    owasp: &'static str,
+    asvs: &'static str,
+    locations: Vec<String>,
+    advice: Vec<String>,
+}
+
+fn group_remediations(findings: &[Finding]) -> Vec<RemediationGroup> {
+    let mut by_cause: std::collections::HashMap<&'static str, RemediationGroup> = std::collections::HashMap::new();
+    for f in findings {
+        if f.severity == crate::scan::Severity::FalsePositive {
+            continue;
+        }
+        let st = crate::issue_defs::standards(f.cwe, f.severity);
+        let grp = by_cause.entry(st.root_cause).or_insert_with(|| RemediationGroup {
+            root_cause: st.root_cause,
+            highest: f.severity,
+            count: 0,
+            owasp: st.owasp_top10,
+            asvs: st.asvs,
+            locations: Vec::new(),
+            advice: Vec::new(),
+        });
+        grp.count += 1;
+        if f.severity > grp.highest {
+            grp.highest = f.severity;
+        }
+        let loc = format!("{}{}", f.host, f.path);
+        if !loc.is_empty() && !grp.locations.contains(&loc) && grp.locations.len() < 12 {
+            grp.locations.push(loc);
+        }
+        let rem = if f.remediation.trim().is_empty() {
+            crate::cwe_catalog::remediation(f.cwe).unwrap_or_default()
+        } else {
+            f.remediation.clone()
+        };
+        let first_para = rem.split("\n\n").next().unwrap_or("").trim().to_string();
+        if !first_para.is_empty() && !grp.advice.contains(&first_para) && grp.advice.len() < 3 {
+            grp.advice.push(first_para);
+        }
+    }
+    let mut groups: Vec<RemediationGroup> = by_cause.into_values().collect();
+    groups.sort_by(|a, b| b.highest.cmp(&a.highest).then_with(|| b.count.cmp(&a.count)).then_with(|| a.root_cause.cmp(b.root_cause)));
+    groups
+}
+
 pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
     let esc = markup_escape;
     match fmt {
         ReportFormat::Xml => {
             let mut s = String::from("<?xml version=\"1.0\"?>\n<issues>\n");
             for f in findings {
+                let st = crate::issue_defs::standards(f.cwe, f.severity);
                 let background = crate::cwe_catalog::lookup(f.cwe).map(|w| w.description.clone()).unwrap_or_default();
                 let remediation = if f.remediation.trim().is_empty() {
                     crate::cwe_catalog::remediation(f.cwe).unwrap_or_default()
@@ -348,9 +427,11 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                     f.remediation.clone()
                 };
                 s.push_str(&format!(
-                    "  <issue>\n    <cwe>{}</cwe>\n    <name>{}</name>\n    <severity>{}</severity>\n    <confidence>{}</confidence>\n    <host>{}</host>\n    <path>{}</path>\n    <point>{}</point>\n    <payload>{}</payload>\n    <detail>{}</detail>\n    <background>{}</background>\n    <remediation>{}</remediation>\n    <request>{}</request>\n    <response>{}</response>\n  </issue>\n",
-                    f.cwe, esc(&f.name), f.severity.label(), f.confidence.label(), esc(&f.host), esc(&f.path),
-                    esc(&f.point), esc(&f.payload), esc(&f.detail), esc(&background), esc(&remediation),
+                    "  <issue>\n    <cwe>{}</cwe>\n    <name>{}</name>\n    <severity>{}</severity>\n    <confidence>{}</confidence>\n    <status>{}</status>\n    <cvss>{:.1}</cvss>\n    <cvssVector>{}</cvssVector>\n    <owasp>{}</owasp>\n    <asvs>{}</asvs>\n    <rootCause>{}</rootCause>\n    <host>{}</host>\n    <path>{}</path>\n    <point>{}</point>\n    <payload>{}</payload>\n    <notes>{}</notes>\n    <detail>{}</detail>\n    <background>{}</background>\n    <remediation>{}</remediation>\n    <request>{}</request>\n    <response>{}</response>\n  </issue>\n",
+                    f.cwe, esc(&f.name), f.severity.label(), f.confidence.label(), f.status.label(),
+                    st.cvss_score, esc(st.cvss_vector), esc(st.owasp_top10), esc(st.asvs), esc(st.root_cause),
+                    esc(&f.host), esc(&f.path), esc(&f.point), esc(&f.payload), esc(&f.notes),
+                    esc(&f.detail), esc(&background), esc(&remediation),
                     esc(&evidence(&f.request)), esc(&evidence(&f.response))));
             }
             s.push_str("</issues>\n");
@@ -360,6 +441,7 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
             let items: Vec<serde_json::Value> = findings
                 .iter()
                 .map(|f| {
+                    let st = crate::issue_defs::standards(f.cwe, f.severity);
                     let background = crate::cwe_catalog::lookup(f.cwe).map(|w| w.description.clone()).unwrap_or_default();
                     let remediation = if f.remediation.trim().is_empty() {
                         crate::cwe_catalog::remediation(f.cwe).unwrap_or_default()
@@ -371,19 +453,43 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                         "name": f.name,
                         "severity": f.severity.label(),
                         "confidence": f.confidence.label(),
+                        "status": f.status.label(),
+                        "cvss_score": st.cvss_score,
+                        "cvss_vector": st.cvss_vector,
+                        "owasp_top10": st.owasp_top10,
+                        "asvs": st.asvs,
+                        "root_cause": st.root_cause,
                         "host": f.host,
                         "path": f.path,
                         "point": f.point,
                         "payload": f.payload,
+                        "notes": f.notes,
                         "detail": f.detail,
                         "background": background,
                         "remediation": remediation,
                         "request": evidence(&f.request),
                         "response": evidence(&f.response),
+                        "req_highlights": f.req_highlights,
+                        "resp_highlights": f.resp_highlights,
                     })
                 })
                 .collect();
-            serde_json::to_string_pretty(&serde_json::json!({ "issues": items })).unwrap_or_else(|_| "{\"issues\":[]}".into())
+            let groups: Vec<serde_json::Value> = group_remediations(findings)
+                .into_iter()
+                .map(|g| {
+                    serde_json::json!({
+                        "root_cause": g.root_cause,
+                        "highest_severity": g.highest.label(),
+                        "count": g.count,
+                        "owasp_top10": g.owasp,
+                        "asvs": g.asvs,
+                        "locations": g.locations,
+                        "advice": g.advice,
+                    })
+                })
+                .collect();
+            serde_json::to_string_pretty(&serde_json::json!({ "issues": items, "remediation_groups": groups }))
+                .unwrap_or_else(|_| "{\"issues\":[]}".into())
                 + "\n"
         }
         ReportFormat::Html => {
@@ -393,6 +499,7 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                 "<!doctype html><html><head><meta charset=\"utf-8\"><title>Scan report</title>\
                  <style>body{font-family:sans-serif;max-width:60em;margin:2em auto;padding:0 1em}\
                  pre{white-space:pre-wrap;word-break:break-all;background:#f4f4f4;padding:.6em;max-height:24em;overflow:auto}\
+                 mark{background:#fcd34d;color:#111;padding:0 2px;border-radius:2px}\
                  table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.2em .6em;text-align:left}</style>\
                  </head><body><h1>Scan report</h1>\n",
             );
@@ -402,17 +509,39 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                 let n = findings.iter().filter(|f| f.severity == sev).count();
                 s.push_str(&format!("<tr><td>{}</td><td>{n}</td></tr>", sev.label()));
             }
-            s.push_str("</table>\n<h2>Contents</h2><ol>");
+            s.push_str("</table>\n");
+            let groups = group_remediations(findings);
+            if !groups.is_empty() {
+                s.push_str("<h2>Remediation grouped by root cause</h2>\n<table><tr><th>Root cause</th><th>Highest</th><th>Issues</th><th>OWASP / ASVS</th><th>Guidance</th></tr>");
+                for g in &groups {
+                    let advice = g.advice.first().map(String::as_str).unwrap_or("");
+                    s.push_str(&format!(
+                        "<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td>{} · {}</td><td>{}</td></tr>",
+                        esc(g.root_cause), g.highest.label(), g.count, esc(g.owasp), esc(g.asvs), esc(advice)
+                    ));
+                }
+                s.push_str("</table>\n");
+            }
+            s.push_str("<h2>Contents</h2><ol>");
             for (i, f) in sorted.iter().enumerate() {
-                s.push_str(&format!("<li><a href=\"#issue-{i}\">{} — {}{}</a> ({})</li>", esc(&f.name), esc(&f.host), esc(&f.path), f.severity.label()));
+                let st = crate::issue_defs::standards(f.cwe, f.severity);
+                s.push_str(&format!(
+                    "<li><a href=\"#issue-{i}\">{} — {}{}</a> ({}, CVSS {:.1})</li>",
+                    esc(&f.name), esc(&f.host), esc(&f.path), f.severity.label(), st.cvss_score
+                ));
             }
             s.push_str("</ol>\n");
             for (i, f) in sorted.iter().enumerate() {
+                let st = crate::issue_defs::standards(f.cwe, f.severity);
                 let (r, g, b) = f.severity.rgb();
                 s.push_str(&format!(
-                    "<h2 id=\"issue-{i}\" style=\"color:#{r:02x}{g:02x}{b:02x}\">{} — {}</h2><p><b>Host:</b> {}{}<br><b>Confidence:</b> {}<br><b>Weakness:</b> {}</p><p>{}</p>\n",
-                    esc(&f.name), f.severity.label(), esc(&f.host), esc(&f.path), f.confidence.label(),
-                    esc(&crate::cwe_catalog::title(f.cwe)), esc(&f.detail)));
+                    "<h2 id=\"issue-{i}\" style=\"color:#{r:02x}{g:02x}{b:02x}\">{} — {}</h2><p><b>Host:</b> {}{}<br><b>Confidence:</b> {} · <b>Status:</b> {}<br><b>Weakness:</b> {}<br><b>Standards:</b> CVSS {:.1} (<code>{}</code>) · {} · ASVS {}<br><b>Root cause:</b> {}</p><p>{}</p>\n",
+                    esc(&f.name), f.severity.label(), esc(&f.host), esc(&f.path), f.confidence.label(), f.status.label(),
+                    esc(&crate::cwe_catalog::title(f.cwe)), st.cvss_score, esc(st.cvss_vector), esc(st.owasp_top10), esc(st.asvs),
+                    esc(st.root_cause), esc(&f.detail)));
+                if !f.notes.trim().is_empty() {
+                    s.push_str(&format!("<p><b>Analyst notes:</b> {}</p>\n", esc(&f.notes)));
+                }
                 if !f.point.is_empty() {
                     s.push_str(&format!("<p><b>Where:</b> {}</p>\n", esc(&f.point)));
                 }
@@ -420,10 +549,12 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                     s.push_str(&format!("<p><b>Value sent:</b> <code>{}</code></p>\n", esc(&f.payload)));
                 }
                 if !f.request.is_empty() {
-                    s.push_str(&format!("<h3>Request</h3><pre>{}</pre>\n", esc(&evidence(&f.request))));
+                    let ev = evidence(&f.request);
+                    s.push_str(&format!("<h3>Request</h3><pre>{}</pre>\n", render_highlighted_html(&ev, &f.req_highlights)));
                 }
                 if !f.response.is_empty() {
-                    s.push_str(&format!("<h3>Response</h3><pre>{}</pre>\n", esc(&evidence(&f.response))));
+                    let ev = evidence(&f.response);
+                    s.push_str(&format!("<h3>Response</h3><pre>{}</pre>\n", render_highlighted_html(&ev, &f.resp_highlights)));
                 }
                 if let Some(w) = crate::cwe_catalog::lookup(f.cwe) {
                     s.push_str(&format!("<h3>Issue background</h3><p>{}</p>\n", esc(&w.description)));
@@ -477,6 +608,7 @@ mod report_tests {
             response: String::new(),
             point: String::new(),
             payload: String::new(),
+            ..Default::default()
         }
     }
 
@@ -808,5 +940,37 @@ mod tests {
             assert!(r.contains("fpzmark"), "{fmt:?} has the value sent");
             assert!(r.contains("more bytes not included"), "{fmt:?} caps a long response");
         }
+    }
+
+    #[test]
+    fn reports_include_cvss_owasp_asvs_highlights_and_grouped_remediation() {
+        let mut f1 = Finding::new(crate::scan::REFLECTED_XSS, crate::scan::Confidence::Firm, "a.test", "/s", "reflected");
+        f1.payload = "fpzmarker".into();
+        f1.request = "GET /s?q=fpzmarker HTTP/1.1\nHost: a.test\n\n".into();
+        f1.response = "HTTP/1.1 200 OK\n\n<p>fpzmarker</p>".into();
+        f1.notes = "Verified in browser".into();
+        f1.populate_highlights();
+        assert_eq!(f1.req_highlights, vec![(9, 18)]);
+        assert_eq!(f1.resp_highlights, vec![(20, 29)]);
+
+        let f2 = Finding::new(crate::scan::CSP_NOT_ENFORCED, crate::scan::Confidence::Certain, "a.test", "/", "no csp");
+        let f3 = Finding::new(crate::scan::PERMISSIONS_POLICY, crate::scan::Confidence::Certain, "a.test", "/", "no pp");
+
+        let html = report(&[f1.clone(), f2.clone(), f3.clone()], ReportFormat::Html);
+        assert!(html.contains("<mark>fpzmarker</mark>"), "HTML highlights matched offsets");
+        assert!(html.contains("Remediation grouped by root cause"), "HTML includes grouped remediation table");
+        assert!(html.contains("A03:2021 Injection") && html.contains("ASVS V5.3.3") && html.contains("CVSS 6.1"));
+        assert!(html.contains("Verified in browser"));
+
+        let json: serde_json::Value = serde_json::from_str(&report(&[f1.clone(), f2.clone(), f3.clone()], ReportFormat::Json)).unwrap();
+        assert_eq!(json["issues"][0]["owasp_top10"], "A03:2021 Injection");
+        assert_eq!(json["issues"][0]["asvs"], "V5.3.3");
+        assert_eq!(json["issues"][0]["req_highlights"][0], serde_json::json!([9, 18]));
+        let groups = json["remediation_groups"].as_array().unwrap();
+        // f2 and f3 share the "HTTP Security Headers & Browser Hardening" root cause
+        assert!(groups.iter().any(|g| g["root_cause"] == "HTTP Security Headers & Browser Hardening" && g["count"] == 2), "{groups:?}");
+
+        let xml = report(&[f1], ReportFormat::Xml);
+        assert!(xml.contains("<cvss>6.1</cvss>") && xml.contains("<owasp>A03:2021 Injection</owasp>") && xml.contains("<asvs>V5.3.3</asvs>"));
     }
 }

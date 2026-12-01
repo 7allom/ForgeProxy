@@ -1142,6 +1142,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         },
         intensity,
         pool: Default::default(),
+        ..Default::default()
     };
     // Open `--project` before running the scan so its scope gates the crawl/probes and unreadable
     // project paths fail immediately rather than after the scan finishes.

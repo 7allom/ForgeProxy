@@ -252,6 +252,89 @@ fn de_cwe<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     <u32 as serde::Deserialize>::deserialize(d).map(cwe_from_legacy)
 }
 
+/// Analyst triage workflow state for a finding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FindingStatus {
+    #[default]
+    New,
+    Confirmed,
+    FalsePositive,
+    AcceptedRisk,
+    Resolved,
+}
+
+impl FindingStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FindingStatus::New => "New",
+            FindingStatus::Confirmed => "Confirmed",
+            FindingStatus::FalsePositive => "False positive",
+            FindingStatus::AcceptedRisk => "Accepted risk",
+            FindingStatus::Resolved => "Resolved",
+        }
+    }
+
+    pub const ALL: [FindingStatus; 5] = [
+        FindingStatus::New,
+        FindingStatus::Confirmed,
+        FindingStatus::FalsePositive,
+        FindingStatus::AcceptedRisk,
+        FindingStatus::Resolved,
+    ];
+}
+
+/// A named scanner configuration stored in the project: intensity, crawl bounds, pacing, and
+/// individual checks disabled by name or check id.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ScanProfile {
+    pub name: String,
+    pub intensity: crate::checks::Intensity,
+    pub depth: usize,
+    pub max_pages: usize,
+    pub delay_ms: u64,
+    /// Check names (from `ALL_CHECKS`) or passive check IDs that are turned off in this profile.
+    pub disabled_checks: Vec<String>,
+}
+
+impl Default for ScanProfile {
+    fn default() -> Self {
+        ScanProfile {
+            name: "Standard".into(),
+            intensity: crate::checks::Intensity::Standard,
+            depth: crate::rules::CRAWL_MAX_LINK_DEPTH,
+            max_pages: crate::rules::CRAWL_MAX_UNIQUE_LOCATIONS,
+            delay_ms: 0,
+            disabled_checks: Vec::new(),
+        }
+    }
+}
+
+impl ScanProfile {
+    /// Built-in profiles every new project starts with.
+    pub fn builtins() -> Vec<ScanProfile> {
+        vec![
+            ScanProfile::default(),
+            ScanProfile {
+                name: "Quick Passive".into(),
+                intensity: crate::checks::Intensity::PassiveOnly,
+                depth: 3,
+                max_pages: 300,
+                delay_ms: 0,
+                disabled_checks: Vec::new(),
+            },
+            ScanProfile {
+                name: "Thorough Audit".into(),
+                intensity: crate::checks::Intensity::Thorough,
+                depth: crate::rules::CRAWL_MAX_LINK_DEPTH,
+                max_pages: crate::rules::CRAWL_MAX_UNIQUE_LOCATIONS,
+                delay_ms: 100,
+                disabled_checks: Vec::new(),
+            },
+        ]
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Finding {
     /// The weakness class, as a CWE number ([`NO_CWE`] when unknown). Project files saved
@@ -284,6 +367,21 @@ pub struct Finding {
     /// Empty for passive findings and older project files.
     #[serde(default)]
     pub payload: String,
+    /// Analyst triage status (`New`, `Confirmed`, `FalsePositive`, `AcceptedRisk`, `Resolved`).
+    #[serde(default)]
+    pub status: FindingStatus,
+    /// Analyst notes attached to this finding.
+    #[serde(default)]
+    pub notes: String,
+    /// Optional manual severity override (separate from `severity` so the original can be restored).
+    #[serde(default)]
+    pub severity_override: Option<Severity>,
+    /// Byte offsets `(start, end)` highlighting the key signal inside `request`.
+    #[serde(default)]
+    pub req_highlights: Vec<(usize, usize)>,
+    /// Byte offsets `(start, end)` highlighting the key signal inside `response`.
+    #[serde(default)]
+    pub resp_highlights: Vec<(usize, usize)>,
 }
 
 /// A finding with nothing said about it: the shape a parser fills in field by field. Not a
@@ -304,6 +402,11 @@ impl Default for Finding {
             response: String::new(),
             point: String::new(),
             payload: String::new(),
+            status: FindingStatus::New,
+            notes: String::new(),
+            severity_override: None,
+            req_highlights: Vec::new(),
+            resp_highlights: Vec::new(),
         }
     }
 }
@@ -327,6 +430,69 @@ impl Finding {
             ..Default::default()
         }
     }
+
+    /// Stable deduplication key across scans: `(cwe, name, host, clean_path, point)`.
+    pub fn dedup_key(&self) -> (u32, String, String, String, String) {
+        let host_wide = HOST_LEVEL.iter().any(|d| d.0 == self.cwe && d.1 == self.name);
+        let path_key = if host_wide {
+            String::new()
+        } else {
+            self.path.split('?').next().unwrap_or(&self.path).to_string()
+        };
+        (self.cwe, self.name.clone(), self.host.clone(), path_key, self.point.clone())
+    }
+
+    /// Populate `req_highlights` and `resp_highlights` from `payload` or notable response markers
+    /// when not already populated by a check.
+    pub fn populate_highlights(&mut self) {
+        if self.req_highlights.is_empty() && !self.request.is_empty() && !self.payload.is_empty() {
+            if let Some(pos) = self.request.find(&self.payload) {
+                self.req_highlights.push((pos, pos + self.payload.len()));
+            } else {
+                let enc = crate::codec::url_encode(&self.payload, false);
+                if let Some(pos) = self.request.find(&enc) {
+                    self.req_highlights.push((pos, pos + enc.len()));
+                }
+            }
+        }
+        if self.resp_highlights.is_empty() && !self.response.is_empty() {
+            if !self.payload.is_empty() {
+                if let Some(pos) = self.response.find(&self.payload) {
+                    self.resp_highlights.push((pos, pos + self.payload.len()));
+                }
+            }
+            if self.resp_highlights.is_empty() && self.point.starts_with("cookie \"") {
+                let cname = self.point.trim_start_matches("cookie \"").trim_end_matches('"');
+                if !cname.is_empty() {
+                    if let Some(pos) = self.response.find(cname) {
+                        self.resp_highlights.push((pos, pos + cname.len()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Merge new findings into an existing finding list across scans, deduplicating on `dedup_key`
+/// while preserving any prior analyst triage (`status`, `notes`, `severity_override`, and
+/// `FalsePositive` marking) from earlier scans.
+pub fn merge_findings(existing: &[Finding], incoming: Vec<Finding>) -> Vec<Finding> {
+    let prior: std::collections::HashMap<(u32, String, String, String, String), &Finding> =
+        existing.iter().map(|f| (f.dedup_key(), f)).collect();
+    let mut combined: Vec<Finding> = existing.to_vec();
+    for mut f in incoming {
+        f.populate_highlights();
+        if let Some(prev) = prior.get(&f.dedup_key()) {
+            f.status = prev.status;
+            f.notes = prev.notes.clone();
+            f.severity_override = prev.severity_override;
+            if prev.severity == Severity::FalsePositive || prev.severity_override.is_some() {
+                f.severity = prev.severity;
+            }
+        }
+        combined.push(f);
+    }
+    consolidate(combined)
 }
 
 /// Issues that describe how a host answers rather than one page: a missing header on one
@@ -367,7 +533,8 @@ pub fn consolidate(fs: Vec<Finding>) -> Vec<Finding> {
     let mut index: std::collections::HashMap<(u32, String, String, String, String), usize> = std::collections::HashMap::new();
     let mut counts: Vec<usize> = Vec::new();
     let mut out: Vec<Finding> = Vec::new();
-    for f in fs {
+    for mut f in fs {
+        f.populate_highlights();
         let host_level = HOST_LEVEL.iter().any(|d| d.0 == f.cwe && d.1 == f.name);
         let path = if host_level {
             String::new()
@@ -407,10 +574,29 @@ pub fn consolidate(fs: Vec<Finding>) -> Vec<Finding> {
 /// them in registry order and gathers their findings. The signature and the findings produced
 /// are unchanged from when every check was inlined here.
 pub fn passive_checks(host: &str, path: &str, secure: bool, headers: &str, body: &str) -> Vec<Finding> {
+    passive_checks_filtered(host, path, secure, headers, body, &std::collections::HashSet::new())
+}
+
+/// Passive audit honoring a set of disabled check IDs or issue names (from a [`ScanProfile`]).
+pub fn passive_checks_filtered(
+    host: &str,
+    path: &str,
+    secure: bool,
+    headers: &str,
+    body: &str,
+    disabled: &std::collections::HashSet<String>,
+) -> Vec<Finding> {
     let ctx = crate::checks::PassiveCtx::new(host, path, secure, headers, body);
     let mut out = Vec::new();
-    for (_id, check) in crate::checks::passive_registry() {
-        out.extend(check(&ctx));
+    for (id, check) in crate::checks::passive_registry() {
+        if disabled.contains(*id) {
+            continue;
+        }
+        for f in check(&ctx) {
+            if !disabled.contains(&f.name) {
+                out.push(f);
+            }
+        }
     }
     out
 }
@@ -667,7 +853,7 @@ pub fn page_links(base: &str, body: &str) -> Vec<String> {
         None => base,
     };
     let mut out: Vec<String> = Vec::new();
-    for key in ["href", "src"] {
+    for key in ["href", "src", "data-url"] {
         let mut from = 0;
         while let Some(i) = low[from..].find(key) {
             let at = from + i;
@@ -690,6 +876,29 @@ pub fn page_links(base: &str, body: &str) -> Vec<String> {
             }
         }
     }
+    // srcset="img-1x.png 1x, img-2x.png 2x"
+    let mut from = 0;
+    while let Some(i) = low[from..].find("srcset") {
+        let at = from + i;
+        from = at + 6;
+        if !low[..at].ends_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        let after = &low[at + 6..];
+        let gap = after.len() - after.trim_start().len();
+        if !after[gap..].starts_with('=') {
+            continue;
+        }
+        let Some(v) = value_at(at + 6 + gap + 1) else { continue };
+        for candidate in v.split(',') {
+            let Some(raw) = candidate.split_whitespace().next() else { continue };
+            if let Some(url) = crate::crawler::resolve_url(base, raw) {
+                if !out.contains(&url) {
+                    out.push(url);
+                }
+            }
+        }
+    }
     // <meta http-equiv="refresh" content="0; url=/next">
     let mut from = 0;
     while let Some(i) = low[from..].find("http-equiv") {
@@ -706,6 +915,92 @@ pub fn page_links(base: &str, body: &str) -> Vec<String> {
             }
         }
         from = end;
+    }
+    for url in extract_js_endpoints(base, body) {
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    out
+}
+
+/// Extract statically referenced URLs and API route paths from `<script>` calls (`fetch(...)`,
+/// `axios.*(...)`, `open("METHOD", ...)`, `location.href = ...`) and rooted API literals.
+pub fn extract_js_endpoints(base: &str, body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(re) = crate::regex_cache::get(
+        r#"(?:fetch|axios\.(?:get|post|put|patch|delete|request)|\.open\s*\(\s*["'][A-Za-z]+["']\s*,)\s*\(\s*["']([^"'`\s<>]{2,200})["']|["'](/(?:api|v[0-9]+|graphql|auth|admin|rest|internal)[/A-Za-z0-9._?=&%-]{0,160})["']"#,
+    ) else {
+        return out;
+    };
+    for caps in re.captures_iter(body) {
+        let raw = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()).unwrap_or("");
+        if raw.is_empty() || raw.contains("${") || raw.contains(' ') {
+            continue;
+        }
+        if let Some(url) = crate::crawler::resolve_url(base, raw) {
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+/// Parse a `robots.txt` body for an origin, returning `(discovered_urls, sitemap_urls)`.
+pub fn parse_robots_txt(origin: &str, body: &str) -> (Vec<String>, Vec<String>) {
+    let base = origin.trim_end_matches('/');
+    let mut urls = Vec::new();
+    let mut sitemaps = Vec::new();
+    for line in body.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("sitemap") {
+            if let Some(u) = crate::crawler::resolve_url(&format!("{base}/"), v) {
+                if !sitemaps.contains(&u) {
+                    sitemaps.push(u);
+                }
+            }
+        } else if k.eq_ignore_ascii_case("disallow") || k.eq_ignore_ascii_case("allow") {
+            // Strip wildcard suffixes so `/admin/*` still seeds `/admin/`
+            let cleaned = v.split('*').next().unwrap_or("").trim_end_matches('$');
+            if cleaned.starts_with('/') && cleaned.len() > 1 {
+                if let Some(u) = crate::crawler::resolve_url(&format!("{base}/"), cleaned) {
+                    if !urls.contains(&u) {
+                        urls.push(u);
+                    }
+                }
+            }
+        }
+    }
+    (urls, sitemaps)
+}
+
+/// Parse a `sitemap.xml` (or sitemap index) body and return all `<loc>...</loc>` URLs.
+pub fn parse_sitemap_xml(origin: &str, body: &str) -> Vec<String> {
+    let base = format!("{}/", origin.trim_end_matches('/'));
+    let low = body.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = low[from..].find("<loc>") {
+        let start = from + rel + 5;
+        let Some(end_rel) = low[start..].find("</loc>") else { break };
+        let raw = body[start..start + end_rel]
+            .trim()
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">");
+        if let Some(u) = crate::crawler::resolve_url(&base, &raw) {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        from = start + end_rel + 6;
     }
     out
 }
@@ -743,6 +1038,10 @@ pub struct ScanLimits {
     /// failure, and pausing when the target answers 429 or 503. The scan sends one request at a
     /// time, so the pool's concurrency is not used.
     pub pool: crate::pool::PoolSettings,
+    /// Optional set of disabled check IDs or issue names (skipped by passive and active stages).
+    pub disabled_checks: std::collections::HashSet<String>,
+    /// Optional pause flag: while true, the scan sleeps between requests until resumed or stopped.
+    pub pause: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for ScanLimits {
@@ -753,7 +1052,21 @@ impl Default for ScanLimits {
             oast_settle: DEFAULT_OAST_SETTLE,
             intensity: crate::checks::Intensity::default(),
             pool: crate::pool::PoolSettings::default(),
+            disabled_checks: std::collections::HashSet::new(),
+            pause: None,
         }
+    }
+}
+
+/// Block cleanly in short intervals while the scan is paused, waking immediately on resume or stop.
+pub(crate) fn wait_if_paused(
+    pause: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+    let Some(p) = pause else { return };
+    while p.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -940,12 +1253,35 @@ impl ScanInteractor {
         out.push(ex);
 
         // Every insertion point of the audited requests: the place a real parameter takes a URL
-        // or reaches a shell is one the application chose, not a name guessed for it.
+        // or reaches a shell is one the application chose, not a name guessed for it. Also
+        // includes XML endpoints' own external-entity probes and extended path/header points
+        // within the per-scan cap.
         let mut planted = 0;
+        let mut xml_urls_probed = std::collections::HashSet::from([start.to_string()]);
         'targets: for target in targets {
+            if net.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             let (thost, tpath) = crate::http::split_url(&target.url);
+            if target.body_kind() == crate::insertion::BodyKind::Xml && xml_urls_probed.insert(target.url.clone()) && planted < MAX_OOB_POINTS {
+                planted += 1;
+                let (uid, payload) = self.mint();
+                let mut hdrs = target.headers.clone();
+                if !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+                    hdrs.push(("Content-Type".into(), "application/xml".into()));
+                }
+                let req = crate::insertion::PreparedRequest {
+                    method: target.method.clone(),
+                    url: target.url.clone(),
+                    headers: hdrs,
+                    body: xxe_probe_body(&payload),
+                };
+                let ex = Self::fire(req, cookies, net);
+                self.remember(uid, BLIND_XXE, &thost, &tpath, "XML request body external entity", ex.request.clone());
+                out.push(ex);
+            }
             for point in target.points() {
-                if planted >= MAX_OOB_POINTS {
+                if planted >= MAX_OOB_POINTS || net.stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break 'targets;
                 }
                 planted += 1;
@@ -1307,11 +1643,59 @@ pub fn run_scan(
 
     let mut queue = std::collections::VecDeque::from([(start.to_string(), 0usize)]);
     let mut seen = std::collections::HashSet::from([start.to_string()]);
+    // Seed crawl discovery from /robots.txt and /sitemap.xml on the start origin when crawling.
+    if crawl && limits.depth > 0 && limits.max_pages > 1 && !stop.load(Ordering::Relaxed) {
+        if let Some((ref scheme, ref host, port)) = start_origin {
+            let origin = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                format!("{scheme}://{host}")
+            } else {
+                format!("{scheme}://{host}:{port}")
+            };
+            let robots_url = format!("{origin}/robots.txt");
+            let mut sitemaps: Vec<String> = Vec::new();
+            if in_scope(&robots_url) {
+                wait_if_paused(limits.pause.as_ref(), stop);
+                if !stop.load(Ordering::Relaxed) {
+                    let r = pool.send(stop, || scan_send(&agent, "GET", &robots_url, &carried(&cookie_header), "", opts));
+                    if crate::http::status_code(&r.status) == Some(200) {
+                        let (paths, sms) = parse_robots_txt(&origin, &r.body);
+                        for u in paths {
+                            if !is_static_link(&u) && in_scope(&u) && seen.insert(u.clone()) {
+                                queue.push_back((u, 1));
+                            }
+                        }
+                        sitemaps = sms;
+                    }
+                }
+            }
+            if sitemaps.is_empty() {
+                sitemaps.push(format!("{origin}/sitemap.xml"));
+            }
+            for sm in sitemaps.into_iter().take(3) {
+                if !in_scope(&sm) || stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                wait_if_paused(limits.pause.as_ref(), stop);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let r = pool.send(stop, || scan_send(&agent, "GET", &sm, &carried(&cookie_header), "", opts));
+                if crate::http::status_code(&r.status) == Some(200) && r.body.to_ascii_lowercase().contains("<loc>") {
+                    for u in parse_sitemap_xml(&origin, &r.body).into_iter().take(limits.max_pages) {
+                        if !is_static_link(&u) && in_scope(&u) && seen.insert(u.clone()) {
+                            queue.push_back((u, 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut graphql_urls: Vec<String> = Vec::new();
     // other origins the scope let the crawl reach, each checked for exposed files once
     let mut other_origins: Vec<String> = Vec::new();
     let mut requests = 0usize;
     while let Some((page, depth)) = queue.pop_front() {
+        wait_if_paused(limits.pause.as_ref(), stop);
         if requests >= limits.max_pages || stop.load(Ordering::Relaxed) {
             break;
         }
@@ -1335,10 +1719,25 @@ pub fn run_scan(
         let raw = crate::insertion::PreparedRequest { method: method.clone(), url: page.clone(), headers, body }.to_raw();
         record_exchange(&mut history, &mut next_id, &method, &page, &raw, elapsed, &r);
         let (host, path) = crate::http::split_url(&page);
-        findings.extend(passive_checks(&host, &path, page.starts_with("https"), &r.headers, &r.body));
+        findings.extend(passive_checks_filtered(&host, &path, page.starts_with("https"), &r.headers, &r.body, &limits.disabled_checks));
         sink(&method, &page, &raw, elapsed, &r);
         // a session the site refreshes, or a cookie it sets on the way, rides on what follows
         merge_cookies(&mut cookie_header, &r.headers);
+        // Follow any explicit Location header into the crawl queue when in scope.
+        if crawl && depth < limits.depth {
+            if let Some(loc) = crate::checks::header_value(&r.headers, "location") {
+                if let Some(u) = crate::crawler::resolve_url(&page, &loc) {
+                    let clean = u.split('#').next().unwrap_or(&u).to_string();
+                    let allowed = match ctx.scope {
+                        Some(_) => in_scope(&clean),
+                        None => origin_of_url(&clean) == start_origin,
+                    };
+                    if allowed && !is_static_link(&clean) && !(logged_in && is_logout_link(&clean)) && seen.insert(clean.clone()) {
+                        queue.push_back((clean, depth + 1));
+                    }
+                }
+            }
+        }
         if let Some(o) = origin_of_url(&page).filter(|o| Some(o) != start_origin.as_ref()) {
             let root = format!("{}://{}:{}", o.0, o.1, o.2);
             if !other_origins.contains(&root) {
@@ -1444,6 +1843,7 @@ pub fn run_scan(
         // raw response headers (open redirect, CRLF, host-header, exposed files)
         let agent_nf = crate::http::agent(false, opts).ok();
         let mut send = |p: &crate::insertion::PreparedRequest, follow: bool| -> crate::http::SendResult {
+            wait_if_paused(limits.pause.as_ref(), stop);
             // Carry the authenticated session cookie on every active probe unless the probe
             // explicitly supplied its own Cookie header.
             let mut hdrs = p.headers.clone();
@@ -1520,6 +1920,9 @@ pub fn run_scan(
     }
     if stats.retried > 0 {
         warnings.push(format!("{} request(s) got no response and were tried again.", stats.retried));
+    }
+    if !limits.disabled_checks.is_empty() {
+        findings.retain(|f| !limits.disabled_checks.contains(&f.name));
     }
     ScanOutcome { findings: consolidate(findings), history, warnings }
 }
@@ -1936,7 +2339,7 @@ mod tests {
             depth: 2,
             max_pages: 20,
             oast_settle: std::time::Duration::from_millis(10),
-            intensity: crate::checks::Intensity::Standard, pool: Default::default()
+            intensity: crate::checks::Intensity::Standard, ..Default::default()
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1963,7 +2366,7 @@ mod tests {
             depth: 2,
             max_pages: 20,
             oast_settle: std::time::Duration::from_millis(10),
-            intensity: crate::checks::Intensity::Standard, pool: Default::default()
+            intensity: crate::checks::Intensity::Standard, ..Default::default()
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -2061,7 +2464,7 @@ mod tests {
                 max_pages: 20,
                 oast_settle: std::time::Duration::from_millis(10),
                 intensity,
-                pool: Default::default(),
+                ..Default::default()
             };
             let opts = crate::http::SendOptions::default();
             let stop = std::sync::atomic::AtomicBool::new(false);
@@ -2098,7 +2501,7 @@ mod tests {
             depth: 3,
             max_pages: 40,
             oast_settle: std::time::Duration::from_millis(10),
-            intensity: crate::checks::Intensity::PassiveOnly, pool: Default::default()
+            intensity: crate::checks::Intensity::PassiveOnly, ..Default::default()
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -2143,7 +2546,7 @@ mod tests {
             depth: 1,
             max_pages: 5,
             oast_settle: std::time::Duration::from_millis(10),
-            intensity: crate::checks::Intensity::PassiveOnly, pool: Default::default()
+            intensity: crate::checks::Intensity::PassiveOnly, ..Default::default()
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -2265,5 +2668,64 @@ mod tests {
             let low = h.to_ascii_lowercase();
             assert!(low.contains("authorization: bearer t0k") && low.contains("cookie: sid=abc"), "{h}");
         }
+    }
+
+    #[test]
+    fn robots_sitemap_and_js_endpoint_discovery_widen_static_crawl() {
+        let robots = "User-agent: *\nDisallow: /admin/\nAllow: /public/docs\nDisallow: /secret/*\nSitemap: https://a.test/custom-sitemap.xml\n";
+        let (paths, sitemaps) = parse_robots_txt("https://a.test", robots);
+        assert!(paths.contains(&"https://a.test/admin/".to_string()), "{paths:?}");
+        assert!(paths.contains(&"https://a.test/public/docs".to_string()), "{paths:?}");
+        assert!(paths.contains(&"https://a.test/secret/".to_string()), "{paths:?}");
+        assert_eq!(sitemaps, vec!["https://a.test/custom-sitemap.xml"]);
+
+        let xml = r#"<urlset><url><loc>https://a.test/p1</loc></url><url><loc>https://a.test/p2?a=1&amp;b=2</loc></url></urlset>"#;
+        let sm_urls = parse_sitemap_xml("https://a.test", xml);
+        assert_eq!(sm_urls, vec!["https://a.test/p1", "https://a.test/p2?a=1&b=2"]);
+
+        let html = r#"<div data-url="/dash"></div><img srcset="/img/a.png 1x, /img/b.png 2x"><script>fetch("/api/v2/orders"); const x = "/graphql";</script>"#;
+        let links = page_links("https://a.test/", html);
+        assert!(links.contains(&"https://a.test/dash".to_string()), "{links:?}");
+        assert!(links.contains(&"https://a.test/img/b.png".to_string()), "{links:?}");
+        assert!(links.contains(&"https://a.test/api/v2/orders".to_string()), "{links:?}");
+        assert!(links.contains(&"https://a.test/graphql".to_string()), "{links:?}");
+    }
+
+    #[test]
+    fn disabled_checks_and_triage_merge_preserve_analyst_decisions() {
+        let mut disabled = std::collections::HashSet::new();
+        disabled.insert(CSP_NOT_ENFORCED.1.to_string());
+        disabled.insert("permissions_policy".to_string());
+        let found = passive_checks_filtered("a.test", "/", true, "Content-Type: text/html", "<html></html>", &disabled);
+        assert!(!found.iter().any(|f| f.name == CSP_NOT_ENFORCED.1));
+        assert!(!found.iter().any(|f| f.name == PERMISSIONS_POLICY.1));
+
+        let mut prior = Finding::new(FRAMEABLE, Confidence::Firm, "a.test", "/", "frameable");
+        prior.status = FindingStatus::AcceptedRisk;
+        prior.notes = "Intentional embed widget".into();
+        prior.severity_override = Some(Severity::Low);
+        prior.severity = Severity::Low;
+
+        let fresh = Finding::new(FRAMEABLE, Confidence::Firm, "a.test", "/", "frameable");
+        let merged = merge_findings(&[prior], vec![fresh]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].status, FindingStatus::AcceptedRisk);
+        assert_eq!(merged[0].notes, "Intentional embed widget");
+        assert_eq!(merged[0].severity, Severity::Low);
+    }
+
+    #[test]
+    fn pause_flag_blocks_until_resumed() {
+        let pause = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p2 = pause.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            p2.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        wait_if_paused(Some(&pause), &stop);
+        t.join().unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(80));
     }
 }

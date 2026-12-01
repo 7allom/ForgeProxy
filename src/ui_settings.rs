@@ -51,6 +51,7 @@ const PAGES: &[PageInfo] = &[
         card("Crawl limits", "How far a crawl follows same-site links, and the most pages one scan visits.", Home::User),
         card("Request pacing", "The least time between two of a scan's requests, for a target that can't take a steady stream.", Home::User),
         card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
+        card("Scan profiles & checks", "Named scan configurations saved with the project, including per-check enable/disable toggles.", Home::Project),
         card("Login credentials", "Credentials the crawler submits to the first login form it finds, so it can audit pages behind a login. Kept with this project.", Home::Project),
     ]},
     PageInfo { page: SettingsPage::Intruder, group: Some("Tools"), name: "Intruder", cards: &[
@@ -467,6 +468,86 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 Intensity::Thorough => "Everything in Standard plus slower timing-based probes and a prototype-pollution probe that can change the running target.",
             };
             ui.label(RichText::new(note).size(theme::FONT_CAPTION).color(p.disabled));
+        }
+        (SettingsPage::Scanner, "Scan profiles & checks") => {
+            if app.scan_profiles.is_empty() {
+                app.scan_profiles = crate::scan::ScanProfile::builtins();
+            }
+            app.active_scan_profile = app.active_scan_profile.min(app.scan_profiles.len() - 1);
+            let cur_name = app.scan_profiles[app.active_scan_profile].name.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                egui::ComboBox::from_id_salt("settings_scan_profile")
+                    .selected_text(&cur_name)
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, prof) in app.scan_profiles.iter().enumerate() {
+                            ui.selectable_value(&mut app.active_scan_profile, idx, &prof.name);
+                        }
+                    });
+                ui.add(egui::TextEdit::singleline(&mut app.new_profile_name).desired_width(140.0).hint_text("New profile name"));
+                if theme::plain_button(ui, p, "Add", !app.new_profile_name.trim().is_empty()).clicked() {
+                    let mut p_new = app.scan_profiles[app.active_scan_profile].clone();
+                    p_new.name = app.new_profile_name.trim().to_string();
+                    app.scan_profiles.push(p_new);
+                    app.active_scan_profile = app.scan_profiles.len() - 1;
+                    app.new_profile_name.clear();
+                }
+                if theme::plain_button(ui, p, "Delete", app.scan_profiles.len() > 1).clicked() {
+                    app.scan_profiles.remove(app.active_scan_profile);
+                    app.active_scan_profile = app.active_scan_profile.min(app.scan_profiles.len() - 1);
+                }
+            });
+            ui.add_space(6.0);
+            let prof = &mut app.scan_profiles[app.active_scan_profile];
+            egui::Grid::new("settings_profile_fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Intensity:");
+                ui.horizontal_wrapped(|ui| {
+                    for level in [
+                        crate::checks::Intensity::PassiveOnly,
+                        crate::checks::Intensity::Light,
+                        crate::checks::Intensity::Standard,
+                        crate::checks::Intensity::Thorough,
+                    ] {
+                        ui.radio_value(&mut prof.intensity, level, level.label());
+                    }
+                });
+                ui.end_row();
+                theme::grid_label(ui, p, "Depth / Max pages:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut prof.depth).range(0..=crate::state::UserSettings::SCAN_DEPTH_MAX));
+                    ui.label(RichText::new("/").color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut prof.max_pages).range(1..=crate::state::UserSettings::SCAN_MAX_PAGES_MAX).speed(5.0));
+                });
+                ui.end_row();
+                theme::grid_label(ui, p, "Delay:");
+                ui.add(egui::DragValue::new(&mut prof.delay_ms).range(0..=60000).suffix(" ms"));
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Enabled checks:").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add(egui::TextEdit::singleline(&mut app.scan_check_filter).desired_width(180.0).hint_text("Filter checks…"));
+                let disabled_count = prof.disabled_checks.len();
+                ui.label(RichText::new(format!("{}/{} active", crate::scan::ALL_CHECKS.len().saturating_sub(disabled_count), crate::scan::ALL_CHECKS.len())).size(theme::FONT_CAPTION).color(p.disabled));
+            });
+            ui.add_space(4.0);
+            let needle = app.scan_check_filter.trim().to_ascii_lowercase();
+            egui::ScrollArea::vertical().id_salt("settings_check_toggles").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
+                for &(cwe, name, _) in crate::scan::ALL_CHECKS {
+                    if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) && !format!("cwe-{cwe}").contains(&needle) {
+                        continue;
+                    }
+                    let mut enabled = !prof.disabled_checks.iter().any(|d| d == name);
+                    if ui.checkbox(&mut enabled, format!("{name} (CWE-{cwe})")).changed() {
+                        if enabled {
+                            prof.disabled_checks.retain(|d| d != name);
+                        } else if !prof.disabled_checks.iter().any(|d| d == name) {
+                            prof.disabled_checks.push(name.to_string());
+                        }
+                    }
+                }
+            });
         }
         (SettingsPage::Scanner, "Login credentials") => {
             egui::Grid::new("settings_scan_login").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
