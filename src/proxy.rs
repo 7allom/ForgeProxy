@@ -938,6 +938,7 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
                     // the connection failed: there was nothing to time
                     elapsed_ms: 0,
                     graphql: String::new(),
+                    ..Default::default()
                 },
                 request: format!("CONNECT {target} HTTP/1.1\nHost: {target}").into(),
                 response: format!("Could not connect to {target}: {e}\n\n(The browser was sent 502 Bad Gateway.)").into(),
@@ -965,6 +966,7 @@ fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, targe
             // the tunnel stays open after this: what it carries is not one exchange to time
             elapsed_ms: 0,
             graphql: String::new(),
+            ..Default::default()
         },
         request: format!("CONNECT {target} HTTP/1.1\nHost: {target}").into(),
         response: "HTTP/1.1 200 Connection established\n\nThe HTTPS traffic inside this tunnel is passed through unchanged.".into(),
@@ -1295,6 +1297,7 @@ fn record_handshake(sh: &Shared, head: &str, answer_head: &str, path: &str, at: 
                 time: started,
                 elapsed_ms: crate::http::now_ms().saturating_sub(started),
                 graphql: String::new(),
+                ..Default::default()
             },
             request: request.into(),
             response: response.into(),
@@ -1871,6 +1874,7 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
             time: crate::http::now_ms(),
             elapsed_ms,
             graphql,
+            ..Default::default()
         },
         request: recorded_request,
         // head and body separated by a blank line, as every other tool records them: the

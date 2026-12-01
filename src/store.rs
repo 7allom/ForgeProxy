@@ -13,6 +13,7 @@ use crate::http::{EntryRow, HttpEntry, Message};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How many bytes of opened requests and responses the cache keeps (the newest one opened is
@@ -58,6 +59,9 @@ struct Inner {
     rows: Mutex<Vec<Arc<EntryRow>>>,
     db: Mutex<Db>,
     cache: Mutex<Cache>,
+    /// Bumped whenever rows are added, evicted, replaced, or annotated, so table caches
+    /// notice in-place annotation edits as well as new traffic.
+    revision: AtomicU64,
 }
 
 struct Db {
@@ -99,6 +103,16 @@ impl Cache {
     fn forget(&mut self, ids: &[usize]) {
         self.entries.retain(|e| !ids.contains(&e.id));
         self.bytes = self.entries.iter().map(|e| e.request.bytes().len() + e.response.bytes().len()).sum();
+    }
+
+    fn update_row(&mut self, row: &EntryRow) {
+        if let Some(slot) = self.entries.iter_mut().find(|e| e.id == row.id) {
+            *slot = Arc::new(HttpEntry {
+                row: row.clone(),
+                request: slot.request.clone(),
+                response: slot.response.clone(),
+            });
+        }
     }
 }
 
@@ -161,6 +175,20 @@ impl Db {
             }
         }
     }
+
+    fn update_row(&mut self, row: &EntryRow) {
+        if let Some(conn) = &self.conn {
+            let written = (|| -> rusqlite::Result<()> {
+                let json = serde_json::to_string(row).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                conn.prepare_cached("UPDATE entries SET row = ?1 WHERE id = ?2")?
+                    .execute(params![json, row.id as i64])?;
+                Ok(())
+            })();
+            if let Err(err) = written {
+                self.error = Some(format!("Couldn't update entry #{} in the project database: {err}", row.id));
+            }
+        }
+    }
 }
 
 /// The database file and the journal files SQLite keeps beside it.
@@ -219,16 +247,35 @@ impl Store {
     /// the project is closed. When none can be made the store keeps bodies in memory, and
     /// [`Store::take_error`] says why.
     pub fn temporary() -> Store {
-        let store = Store(Arc::new(Inner { rows: Mutex::new(Vec::new()), db: Mutex::new(Db::none()), cache: Mutex::new(Cache::default()) }));
+        let store = Store(Arc::new(Inner {
+            rows: Mutex::new(Vec::new()),
+            db: Mutex::new(Db::none()),
+            cache: Mutex::new(Cache::default()),
+            revision: AtomicU64::new(0),
+        }));
         store.reset_temporary();
         store
     }
 
     /// A store on the project file at `path` (see [`Store::open`]).
     pub fn at(path: &Path) -> Result<Store, String> {
-        let store = Store(Arc::new(Inner { rows: Mutex::new(Vec::new()), db: Mutex::new(Db::none()), cache: Mutex::new(Cache::default()) }));
+        let store = Store(Arc::new(Inner {
+            rows: Mutex::new(Vec::new()),
+            db: Mutex::new(Db::none()),
+            cache: Mutex::new(Cache::default()),
+            revision: AtomicU64::new(0),
+        }));
         store.open(path)?;
         Ok(store)
+    }
+
+    /// Monotonic counter bumped whenever rows are added, evicted, replaced, or annotated.
+    pub fn revision(&self) -> u64 {
+        self.0.revision.load(Ordering::Acquire)
+    }
+
+    fn bump_revision(&self) {
+        self.0.revision.fetch_add(1, Ordering::Release);
     }
 
     /// Start over on a new, empty temporary database (a new temporary project).
@@ -248,6 +295,7 @@ impl Store {
         }
         rows.clear();
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
+        self.bump_revision();
     }
 
     /// The rows, in recording order. Hold the guard briefly: recorders wait on it.
@@ -289,6 +337,43 @@ impl Store {
         rows.push(Arc::new(entry.row.clone()));
         // the newest entry is the one most likely to be opened next
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).put(Arc::new(entry));
+        self.bump_revision();
+    }
+
+    /// Update an entry's metadata row in memory, in the open cache, and on disk. Returns
+    /// `true` when the entry was found and updated.
+    pub fn update_row(&self, id: usize, f: impl FnOnce(&mut EntryRow)) -> bool {
+        let mut rows = self.rows();
+        let idx = match rows.binary_search_by_key(&id, |r| r.id) {
+            Ok(i) => i,
+            Err(_) => match rows.iter().position(|r| r.id == id) {
+                Some(i) => i,
+                None => return false,
+            },
+        };
+        let mut updated = (*rows[idx]).clone();
+        f(&mut updated);
+        self.db().update_row(&updated);
+        rows[idx] = Arc::new(updated.clone());
+        drop(rows);
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).update_row(&updated);
+        self.bump_revision();
+        true
+    }
+
+    /// Set or clear an entry's highlight colour index (`theme::HIGHLIGHTS`).
+    pub fn set_highlight(&self, id: usize, highlight: Option<usize>) -> bool {
+        self.update_row(id, |r| r.highlight = highlight)
+    }
+
+    /// Set an entry's comment.
+    pub fn set_comment(&self, id: usize, comment: String) -> bool {
+        self.update_row(id, |r| r.comment = comment)
+    }
+
+    /// Set an entry's tags.
+    pub fn set_tags(&self, id: usize, tags: Vec<String>) -> bool {
+        self.update_row(id, |r| r.tags = tags)
     }
 
     /// Add an entry to a store that keeps at most `limit`. Once full, either the oldest entries
@@ -326,6 +411,7 @@ impl Store {
         }
         drop(db);
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget(&ids);
+        self.bump_revision();
     }
 
     /// Entry `id` whole: its row, and its request and response read from disk (or the cache).
@@ -437,6 +523,7 @@ impl Store {
         *kept = rows;
         drop(db);
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
+        self.bump_revision();
         Ok(())
     }
 
@@ -724,6 +811,37 @@ mod tests {
         assert_eq!(cache.entries.back().map(|e| e.id), Some(4), "the newest stays");
         drop(cache);
         assert_eq!(store.load(1).unwrap().response.bytes().len(), big.len(), "what left the cache is read from disk");
+    }
+
+    #[test]
+    fn annotations_persist_on_disk_and_bump_revision() {
+        let store = Store::temporary();
+        let saved = std::env::temp_dir().join(format!("forgeproxy-ann-{}.forge", std::process::id()));
+        store.push(entry(1, "GET /1 HTTP/1.1\n\n", "HTTP/1.1 200 OK\n\nok"));
+        let rev0 = store.revision();
+        assert!(store.set_highlight(1, Some(0)));
+        assert!(store.set_comment(1, "check auth bypass".into()));
+        assert!(store.set_tags(1, EntryRow::parse_tags("auth, idor, AUTH, ")));
+        assert!(store.revision() > rev0, "annotations bump revision for table cache invalidation");
+
+        // Cached entry reflects updates immediately
+        let cached = store.load(1).unwrap();
+        assert_eq!(cached.highlight, Some(0));
+        assert_eq!(cached.comment, "check auth bypass");
+        assert_eq!(cached.tags, vec!["auth", "idor"]);
+
+        // Survives save_as + reopen from disk
+        store.save_as(&saved).unwrap();
+        let reopened = Store::at(&saved).unwrap();
+        let row = reopened.row(1).unwrap();
+        assert_eq!(row.highlight, Some(0));
+        assert_eq!(row.comment, "check auth bypass");
+        assert_eq!(row.tags, vec!["auth", "idor"]);
+        assert_eq!(row.note_summary(), "check auth bypass [auth, idor]");
+
+        drop(store);
+        drop(reopened);
+        remove_database(&saved);
     }
 
     #[test]

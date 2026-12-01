@@ -981,6 +981,7 @@ mod tests {
             row: crate::http::EntryRow {
                 id: 1, tool: "Proxy".into(), method: "GET".into(), host: "h".into(), path: "/".into(), status: "200 OK".into(),
                 length: 0, mime: String::new(), url: String::new(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
             }, request: Default::default(), response: Default::default(),
         });
         *app.next_id.lock().unwrap() = 1;
@@ -1029,6 +1030,7 @@ mod tests {
                 time: 1_700_000_000,
                 elapsed_ms: 12,
                 graphql: String::new(),
+                ..Default::default()
             },
             request: format!("GET {path} HTTP/1.1\nHost: {host}\n\n").into(),
             response: "HTTP/1.1 200 OK\n\nok".into(),

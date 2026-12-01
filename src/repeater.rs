@@ -303,6 +303,7 @@ mod tests {
                 id: 7, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/x".into(), status: "200 OK".into(),
                 length: 0, mime: String::new(),
                 url: "http://a.test/x".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
             }, request: "GET /x HTTP/1.1\nHost: a.test\n\n".into(), response: Default::default(),
         };
         crate::actions::send_to(&mut app, &e, crate::actions::SendTo::Repeater);

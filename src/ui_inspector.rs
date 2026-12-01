@@ -601,6 +601,7 @@ mod ui_tests {
             row: crate::http::EntryRow {
                 id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/".into(),
                 status: "200 OK".into(), length: response.len(), mime: "application/octet-stream".into(), url: "http://shop.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
             },
             request: request.into(), response: response.into(),
         });

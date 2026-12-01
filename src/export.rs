@@ -246,8 +246,8 @@ fn csv_field(s: &str) -> String {
     }
 }
 
-/// History as CSV: `#,Time,Method,URL,Status,Length,MIME,Note`. `Note` is always empty (history
-/// rows carry no note), kept so the columns line up with the Organizer's export.
+/// History as CSV: `#,Time,Method,URL,Status,Length,MIME,Note`. `Note` carries the entry's
+/// comment and tags (if any), lining up with the Organizer's export.
 pub fn to_csv<E: std::ops::Deref<Target = EntryRow>>(entries: &[E]) -> String {
     let mut out = String::from("#,Time,Method,URL,Status,Length,MIME,Note\r\n");
     for e in entries {
@@ -260,7 +260,7 @@ pub fn to_csv<E: std::ops::Deref<Target = EntryRow>>(entries: &[E]) -> String {
             e.status.clone(),
             e.length.to_string(),
             e.mime.clone(),
-            String::new(),
+            e.note_summary(),
         ];
         let row: Vec<String> = cells.iter().map(|c| csv_field(c)).collect();
         out.push_str(&row.join(","));
@@ -770,16 +770,20 @@ mod tests {
         // 3. RFC 4180 CSV export escaping + CWE-1236 formula neutralization
         let mut csv_entry = entry(1, "GET", "https://example.com/a?x=1,2", "200 \"OK\", really");
         csv_entry.mime = "text/plain".into();
+        csv_entry.comment = "Check auth".into();
+        csv_entry.tags = vec!["idor".into()];
         let mut formula_entry = entry(2, "=CMD", "https://example.com/b", "— (connection refused)");
         formula_entry.mime = "+1+1".into();
+        formula_entry.comment = "=SUM(A1:A2)".into();
         let csv = to_csv(&[csv_entry, formula_entry.clone()]);
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines[0], "#,Time,Method,URL,Status,Length,MIME,Note");
         assert!(lines[1].contains("\"https://example.com/a?x=1,2\""), "{}", lines[1]);
         assert!(lines[1].contains("\"200 \"\"OK\"\", really\""), "{}", lines[1]);
-        assert!(lines[1].ends_with(','));
+        assert!(lines[1].ends_with(",Check auth [idor]"), "{}", lines[1]);
         assert!(lines[2].contains("'=CMD"), "formula prefix neutralized: {}", lines[2]);
         assert!(lines[2].contains("'+1+1"), "plus prefix neutralized: {}", lines[2]);
+        assert!(lines[2].contains("'=SUM(A1:A2)"), "note formula prefix neutralized: {}", lines[2]);
 
         // 4. HAR reports status 0 for unparseable/failed entries instead of faking 200
         let failed_har: serde_json::Value =

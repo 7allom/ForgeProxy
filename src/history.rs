@@ -19,6 +19,7 @@ pub enum HistorySortColumn {
     Length,
     Mime,
     Operation,
+    Note,
 }
 
 /// The filter ribbon's settings, and the table's sort order.
@@ -31,6 +32,10 @@ pub struct HistoryFilter {
     /// a parameter, a header or something in a body.
     pub search_messages: bool,
     pub only_in_scope: bool,
+    /// Show only entries with a highlight colour.
+    pub only_highlighted: bool,
+    /// Show only entries with a comment or tag.
+    pub only_annotated: bool,
     /// Hide requests for files whose extension is in Settings > Proxy > Skipped file
     /// extensions (images, scripts, style sheets, fonts...).
     pub hide_static_assets: bool,
@@ -54,6 +59,8 @@ impl Default for HistoryFilter {
             is_regex: false,
             search_messages: false,
             only_in_scope: false,
+            only_highlighted: false,
+            only_annotated: false,
             hide_static_assets: false,
             hide_no_response: false,
             show_2xx: true,
@@ -113,6 +120,12 @@ impl HistoryFilter {
         if self.only_in_scope && !scope.is_in_scope(&crate::actions::entry_url(e)) {
             return false;
         }
+        if self.only_highlighted && e.highlight.is_none() {
+            return false;
+        }
+        if self.only_annotated && !e.has_annotation() {
+            return false;
+        }
         if self.hide_static_assets && is_static_asset(e, skip_extensions) {
             return false;
         }
@@ -141,15 +154,15 @@ impl HistoryFilter {
         if q.is_empty() {
             return true;
         }
-        let fields = [e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status.as_str(), e.mime.as_str(), e.graphql.as_str()];
+        let fields = [e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status.as_str(), e.mime.as_str(), e.graphql.as_str(), e.comment.as_str()];
         let in_columns = if self.is_regex {
             match self.search_regex() {
-                Some(re) => fields.iter().any(|f| re.is_match(f)),
+                Some(re) => fields.iter().any(|f| re.is_match(f)) || e.tags.iter().any(|t| re.is_match(t)),
                 None => return true,
             }
         } else {
             let q = q.to_lowercase();
-            fields.iter().any(|f| contains_ignore_case(f, &q))
+            fields.iter().any(|f| contains_ignore_case(f, &q)) || e.tags.iter().any(|t| contains_ignore_case(t, &q))
         };
         in_columns || (self.search_messages && message_hits.is_some_and(|h| h.contains(&e.id)))
     }
@@ -213,12 +226,19 @@ pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: 
             HistorySortColumn::Host => e.host.to_lowercase(),
             HistorySortColumn::Path => e.path.to_lowercase(),
             HistorySortColumn::Mime => e.mime.to_lowercase(),
+            HistorySortColumn::Note => e.note_summary().to_lowercase(),
             _ => e.graphql.to_lowercase(),
         }
     };
     let text_column = matches!(
         col,
-        HistorySortColumn::Tool | HistorySortColumn::Method | HistorySortColumn::Host | HistorySortColumn::Path | HistorySortColumn::Mime | HistorySortColumn::Operation
+        HistorySortColumn::Tool
+            | HistorySortColumn::Method
+            | HistorySortColumn::Host
+            | HistorySortColumn::Path
+            | HistorySortColumn::Mime
+            | HistorySortColumn::Operation
+            | HistorySortColumn::Note
     );
     if text_column {
         // ties stay in id order whichever way the column points
@@ -241,6 +261,7 @@ pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: 
             HistorySortColumn::Length => a.length.cmp(&b.length),
             HistorySortColumn::Mime => text(&a.mime, &b.mime),
             HistorySortColumn::Operation => text(&a.graphql, &b.graphql),
+            HistorySortColumn::Note => text(&a.note_summary(), &b.note_summary()),
             HistorySortColumn::Status => match (a.status_code(), b.status_code()) {
                 (Some(x), Some(y)) => x.cmp(&y),
                 // no response: always last

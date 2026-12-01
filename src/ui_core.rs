@@ -1840,6 +1840,7 @@ mod chrome_tests {
                     time: 0,
                     elapsed_ms: 1,
                     graphql: String::new(),
+                    ..Default::default()
                 },
                 request: format!("GET {path} HTTP/1.1\nHost: shop.test\n\n").into(),
                 response: "HTTP/1.1 200 OK\ncontent-length: 2\n\nok".into(),
@@ -2319,6 +2320,7 @@ mod kittest_ui_tests {
                         time: 1_700_000_000 + i as u64,
                         elapsed_ms: 12 + i as u64,
                         graphql: String::new(),
+                        ..Default::default()
                     },
                     request: format!("{method} {path} HTTP/1.1\r\nHost: app.example.test\r\n\r\n").into(),
                     response: format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{{\"ok\":true}}").into(),

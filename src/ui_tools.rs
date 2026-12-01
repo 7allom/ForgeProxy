@@ -2418,6 +2418,7 @@ struct TrafficKey {
     len: usize,
     first_id: usize,
     last_id: usize,
+    revision: u64,
     filter: crate::history::HistoryFilter,
     scope: crate::scope::TargetScope,
     skip: Vec<String>,
@@ -2444,6 +2445,7 @@ fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<V
         len: all.len(),
         first_id: all.first().map_or(0, |e| e.id),
         last_id: all.last().map_or(0, |e| e.id),
+        revision: app.history.revision(),
         filter: app.history_filter.clone(),
         scope: app.target_scope.clone(),
         skip: app.skip_extensions.clone(),
@@ -2532,6 +2534,8 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| crate::ui_inspector::toggle_button(ui, &mut app.inspector));
                 });
                 ui.add_space(4.0);
+                crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, "traffic_ann");
+                ui.add_space(4.0);
                 let name = format!("{} #{}", actions::history_name(&e), e.id);
                 // Inspector sits outside any ScrollArea as a sibling right panel
                 let (req_t, resp_t) = (e.request.text(), e.response.text());
@@ -2557,7 +2561,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
             use crate::history::HistorySortColumn as C;
             let cols: &[(&str, f32, C)] = &[("#", w[0], C::Id), ("Time", w[1], C::Time), ("Tool", w[2], C::Tool), ("Method", w[3], C::Method), ("Host", w[4], C::Host),
                 ("Path", w[5], C::Path), ("Operation", w[6], C::Operation), ("Status code", w[7], C::Status),
-                ("Length", w[8], C::Length), ("MIME type", w[9], C::Mime)];
+                ("Length", w[8], C::Length), ("MIME type", w[9], C::Mime), ("Note", w[10], C::Note)];
             if let Some(col) = theme::sort_header(ui, p, cols, app.history_filter.sort_column, app.history_filter.sort_ascending) {
                 app.history_filter.click_column(col);
             }
@@ -2569,19 +2573,21 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
             }
             egui::ScrollArea::vertical().id_salt(("traffic", view as u8)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, hist.len(), |ui, range| {
                 for (i, e) in hist.iter().enumerate().skip(range.start).take(range.len()) {
-                    let cells = [
-                        (e.id.to_string(), w[0], None),
-                        (crate::history::time_of_day(e.time), w[1], Some(p.disabled)),
-                        (e.tool.clone(), w[2], None),
-                        (e.method.clone(), w[3], Some(method_color(p, &e.method))),
-                        (e.host.clone(), w[4], None),
-                        (e.path.clone(), w[5], None),
-                        (e.graphql.clone(), w[6], Some(p.badge_info)),
-                        (e.status.clone(), w[7], Some(crate::ui_core::status_color(p, &e.status))),
-                        (e.length.to_string(), w[8], None),
-                        (e.mime.clone(), w[9], None),
-                    ];
-                    let row = theme::table_row(ui, p, &cells, sel_id == Some(e.id), i % 2 == 1);
+                    let selected = sel_id == Some(e.id);
+                    let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
+                    let (row, cells) = theme::table_row_cells(ui, p, ("tr_row", view as u8, e.id), w, theme::ROW_HEIGHT, selected, i % 2 == 1, tint);
+                    let fg = if selected { p.selection_text } else { p.text };
+                    theme::cell_text(ui, cells[0], &e.id.to_string(), fg);
+                    theme::cell_text(ui, cells[1], &crate::history::time_of_day(e.time), if selected { p.selection_text } else { p.disabled });
+                    theme::cell_text(ui, cells[2], &e.tool, fg);
+                    theme::cell_text(ui, cells[3], &e.method, method_color(p, &e.method));
+                    theme::cell_text(ui, cells[4], &e.host, fg);
+                    theme::cell_text(ui, cells[5], &e.path, fg);
+                    theme::cell_text(ui, cells[6], &e.graphql, p.badge_info);
+                    theme::cell_text(ui, cells[7], &e.status, crate::ui_core::status_color(p, &e.status));
+                    theme::cell_text(ui, cells[8], &e.length.to_string(), fg);
+                    theme::cell_text(ui, cells[9], &e.mime, fg);
+                    theme::cell_text(ui, cells[10], &e.note_summary(), fg);
                     if row.clicked() { clicked = Some(e.id); }
                     if row.secondary_clicked() { clicked = Some(e.id); }
                     let prefix = actions::scope_prefix(e);
@@ -2598,10 +2604,12 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
     }
 }
 
-/// HTTP history columns: Host, Path, and MIME share spare width cleanly while keeping minimums
-/// within the default 1162px budget.
-const HISTORY_COLS: [(f32, f32); 10] = [(50.0, 0.0), (72.0, 0.0), (80.0, 0.0), (70.0, 0.0), (180.0, 0.2),
-    (150.0, 0.65), (130.0, 0.0), (170.0, 0.0), (80.0, 0.0), (150.0, 0.15)];
+/// HTTP history columns: Host, Path, MIME, and Note share spare width cleanly while keeping
+/// minimums within the default 1162px budget (Status at [7], MIME at [9]).
+const HISTORY_COLS: [(f32, f32); 11] = [
+    (50.0, 0.0), (72.0, 0.0), (70.0, 0.0), (64.0, 0.0), (140.0, 0.15),
+    (130.0, 0.50), (100.0, 0.0), (170.0, 0.0), (64.0, 0.0), (150.0, 0.15), (98.0, 0.20),
+];
 
 
 /// Standard inter-tool routing targets offered in traffic context menus, excluding the calling tool (`source_tab`).

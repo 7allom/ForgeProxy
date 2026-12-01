@@ -550,6 +550,7 @@ pub fn record_bg_full(
             time: http::now_ms(),
             elapsed_ms: elapsed.as_millis() as u64,
             graphql,
+            ..Default::default()
         },
         request: request.into(),
         // the status line, the headers, then the body after a blank line -- and, when the
@@ -956,7 +957,13 @@ pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
             let text = if !e.request.text().trim().is_empty() { raw_request(e) } else { e.response.text().into_owned() };
             send_text_to_decoder(app, text);
         }
-        SendTo::Organizer => send_to_organizer(app, &entry_url(e), &raw_request(e), &e.response.text()),
+        SendTo::Organizer => {
+            send_to_organizer(app, &entry_url(e), &raw_request(e), &e.response.text());
+            if let Some(last) = app.organizer.last_mut() {
+                last.highlight = e.highlight;
+                last.note = e.note_summary();
+            }
+        }
         SendTo::Scope => app.target_scope.add(&scope_prefix(e)),
         SendTo::Scanner => scan_request(app, &entry_url(e), &raw_request(e)),
         SendTo::External(i) => run_external_tool(app, i, &entry_url(e), &raw_request(e), &e.response.text()),
@@ -2084,6 +2091,7 @@ mod tests {
                 id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/cart".into(),
                 status: "200 OK".into(), length: 2, mime: "text/html".into(),
                 url: "http://shop.test/cart".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
             },
             request: "GET /cart HTTP/1.1\r\nHost: shop.test\r\n\r\n".into(),
             response: "HTTP/1.1 200 OK\r\n\r\nok".into(),

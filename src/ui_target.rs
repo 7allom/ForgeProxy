@@ -18,6 +18,8 @@ enum NodeAction {
     AddHostToScope(usize),
     /// Send a request under the node to another tool.
     Send(usize, actions::SendTo),
+    /// Set or clear a row's highlight colour.
+    Highlight(usize, Option<usize>),
     /// Copy the node's URL to the clipboard.
     CopyUrl(String),
 }
@@ -78,6 +80,9 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
             if let Some(e) = app.history.load(id) {
                 actions::send_to(app, &e, to);
             }
+        }
+        NodeAction::Highlight(id, h) => {
+            app.history.set_highlight(id, h);
         }
         NodeAction::CopyUrl(url) => ctx.copy_text(url),
     }
@@ -206,8 +211,10 @@ fn site_map_keeps(app: &App, ctx: &egui::Context) -> impl Fn(&crate::http::Entry
 /// table scrolls sideways instead of cutting the last columns off. Status code is as wide as it
 /// is in HTTP history, so "405 Method Not Allowed" reads in full, and Operation is as wide as
 /// it is there too.
-pub(crate) const SITE_MAP_COLS: [(f32, f32); 8] = [(50.0, 0.0), (72.0, 0.0), (70.0, 0.0),
-    (170.0, 0.0), (200.0, 1.0), (130.0, 0.0), (170.0, 0.0), (80.0, 0.0)];
+pub(crate) const SITE_MAP_COLS: [(f32, f32); 9] = [
+    (50.0, 0.0), (72.0, 0.0), (70.0, 0.0), (140.0, 0.0), (150.0, 0.75),
+    (100.0, 0.0), (170.0, 0.0), (64.0, 0.0), (86.0, 0.25),
+];
 
 pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the rows only: a request or response is read from the store when it is opened
@@ -315,6 +322,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                     ui.add_space(4.0);
+                    crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, "sitemap_ann");
+                    ui.add_space(4.0);
                     let (req_t, resp_t) = (e.request.text(), e.response.text());
                     crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "sitemap", &e.id.to_string(), &req_t, Some(&resp_t));
                     let name = format!("{} #{}", actions::history_name(&e), e.id);
@@ -347,7 +356,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::fitted_table(ui, p, "site_map_table", table_h, &SITE_MAP_COLS, |ui, w| {
                 use crate::history::time_of_day;
                 theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Method", w[2]), ("Host", w[3]), ("Path", w[4]),
-                    ("Operation", w[5]), ("Status code", w[6]), ("Length", w[7])]);
+                    ("Operation", w[5]), ("Status code", w[6]), ("Length", w[7]), ("Note", w[8])]);
                 if rows.is_empty() {
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                         ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
@@ -359,7 +368,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                 let mut right_clicked = None;
                 egui::ScrollArea::vertical().id_salt("site_map_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
                     for (i, e) in rows.iter().enumerate().skip(range.start).take(range.len()) {
-                        let (row, cells) = theme::table_row_cells(ui, p, ("sm_row", e.id), w, theme::ROW_HEIGHT, sel == Some(e.id), i % 2 == 1, None);
+                        let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
+                        let (row, cells) = theme::table_row_cells(ui, p, ("sm_row", e.id), w, theme::ROW_HEIGHT, sel == Some(e.id), i % 2 == 1, tint);
                         let text_col = if sel == Some(e.id) { p.selection_text } else { p.text };
                         theme::cell_text(ui, cells[0], &e.id.to_string(), text_col);
                         theme::cell_text(ui, cells[1], &time_of_day(e.time), p.disabled);
@@ -369,6 +379,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         theme::cell_text(ui, cells[5], &e.graphql, p.badge_info);
                         theme::cell_text(ui, cells[6], &e.status, crate::ui_core::status_color(p, &e.status));
                         theme::cell_text(ui, cells[7], &e.length.to_string(), text_col);
+                        theme::cell_text(ui, cells[8], &e.note_summary(), text_col);
                         if row.clicked() {
                             clicked = Some(e.id);
                         }
@@ -376,6 +387,10 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                             right_clicked = Some(e.id);
                         }
                         row.context_menu(|ui| {
+                            if let Some(hl) = crate::ui_proxy::highlight_submenu(ui, p, e.highlight) {
+                                menu = Some(NodeAction::Highlight(e.id, hl));
+                            }
+                            ui.separator();
                             if ui.button("Add host to scope").clicked() {
                                 menu = Some(NodeAction::AddHostToScope(e.id));
                                 ui.close_menu();

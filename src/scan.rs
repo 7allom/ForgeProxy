@@ -1169,6 +1169,7 @@ fn record_exchange(
             time: crate::http::now_ms(),
             elapsed_ms: elapsed.as_millis() as u64,
             graphql: String::new(),
+            ..Default::default()
         },
         request: request.into(),
         response: r.recorded_response(),
@@ -1853,6 +1854,7 @@ mod tests {
                 time: 0,
                 elapsed_ms: 0,
                 graphql: String::new(),
+                ..Default::default()
             },
             request: "GET /".into(),
             response: response.into(),
@@ -1892,6 +1894,7 @@ mod tests {
                 time: 0,
                 elapsed_ms: 0,
                 graphql: String::new(),
+                ..Default::default()
             },
             request: request.into(),
             response: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n".into(),

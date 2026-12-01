@@ -1722,6 +1722,7 @@ mod close_tests {
         crate::http::HttpEntry {
             row: crate::http::EntryRow { id: 1, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/".into(), status: "200 OK".into(),
                 length: 0, mime: String::new(), url: "http://a.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
             }, request: Default::default(), response: Default::default(),
         }
     }

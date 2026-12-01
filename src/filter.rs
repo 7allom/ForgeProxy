@@ -57,6 +57,9 @@ enum Field {
     Mime,
     Operation,
     Elapsed,
+    Highlight,
+    Comment,
+    Tag,
     Request,
     Response,
     RequestBody,
@@ -269,11 +272,14 @@ impl Parser {
             "mime" => Field::Mime,
             "operation" => Field::Operation,
             "elapsed" => Field::Elapsed,
+            "highlight" => Field::Highlight,
+            "comment" | "note" => Field::Comment,
+            "tag" | "tags" => Field::Tag,
             "req" | "request" => Field::Request,
             "resp" | "response" => Field::Response,
             "req.body" => Field::RequestBody,
             "resp.body" => Field::ResponseBody,
-            other => return Err(format!("Unknown field \"{other}\". Fields: id, tool, method, host, path, url, status, length, mime, operation, elapsed, req, resp, req.body, resp.body, req.header(\"Name\"), resp.header(\"Name\")")),
+            other => return Err(format!("Unknown field \"{other}\". Fields: id, tool, method, host, path, url, status, length, mime, operation, elapsed, highlight, comment, tag, req, resp, req.body, resp.body, req.header(\"Name\"), resp.header(\"Name\")")),
         })
     }
 
@@ -298,9 +304,11 @@ impl Parser {
             _ => None,
         };
         let Some(op) = op else {
-            // a header on its own: is it there?
+            // a header or annotation field on its own: is it present?
             return match field {
-                Field::RequestHeader(_) | Field::ResponseHeader(_) => Ok(Cond { field, test: None }),
+                Field::RequestHeader(_) | Field::ResponseHeader(_) | Field::Highlight | Field::Comment | Field::Tag => {
+                    Ok(Cond { field, test: None })
+                }
                 _ => Err(format!("Expected a comparison after {}: ==, !=, contains, starts, ends, matches, <, <=, >, >=", field_name(&field))),
             };
         };
@@ -410,6 +418,30 @@ impl Expr {
 
 impl Cond {
     fn eval(&self, row: &EntryRow, full: Option<&HttpEntry>) -> bool {
+        if self.field == Field::Tag {
+            let Some((op, value)) = &self.test else {
+                return !row.tags.is_empty();
+            };
+            let matches_one = |t: &str| match (op, value) {
+                (Op::Matches, Value::Regex(re, _)) => re.is_match(t),
+                (Op::Eq | Op::Ne, v) => t.eq_ignore_ascii_case(v.text()),
+                (Op::Contains, v) => contains_ignore_case(t, v.text()),
+                (Op::Starts, v) => {
+                    let want = v.text();
+                    t.len() >= want.len() && t.is_char_boundary(want.len()) && t[..want.len()].eq_ignore_ascii_case(want)
+                }
+                (Op::Ends, v) => {
+                    let want = v.text();
+                    t.len() >= want.len() && t.is_char_boundary(t.len() - want.len()) && t[t.len() - want.len()..].eq_ignore_ascii_case(want)
+                }
+                _ => false,
+            };
+            return if *op == Op::Ne {
+                !row.tags.iter().any(|t| matches_one(t))
+            } else {
+                row.tags.iter().any(|t| matches_one(t))
+            };
+        }
         let number = match self.field {
             Field::Id => Some(row.id as i64),
             Field::Status => row.status_code().map(i64::from),
@@ -425,6 +457,9 @@ impl Cond {
             Field::Url => Some(crate::actions::entry_url(row).into()),
             Field::Mime => Some(row.mime.as_str().into()),
             Field::Operation => Some(row.graphql.as_str().into()),
+            Field::Highlight => Some(row.highlight_name().into()),
+            Field::Comment => Some(row.comment.as_str().into()),
+            Field::Tag => None,
             Field::Id | Field::Status | Field::Length | Field::Elapsed => number.map(|n| n.to_string().into()),
             Field::Request => full.map(|e| e.request.text()),
             Field::Response => full.map(|e| e.response.text()),
@@ -434,8 +469,11 @@ impl Cond {
             Field::ResponseHeader(name) => full.and_then(|e| header_of(&e.response.text(), name)).map(Into::into),
         };
         let Some((op, value)) = &self.test else {
-            // a header on its own
-            return text.is_some();
+            return match self.field {
+                Field::Highlight => row.highlight.is_some(),
+                Field::Comment => !row.comment.trim().is_empty(),
+                _ => text.is_some(),
+            };
         };
         // a field with nothing in it (no status, no such header, messages not to hand) only
         // satisfies "is not"
@@ -608,5 +646,40 @@ mod tests {
         });
         assert!(compiled("method == GET").is_ok());
         assert!(Arc::ptr_eq(&compiled("method == GET").unwrap(), &compiled("method == GET").unwrap()), "parsed once");
+    }
+
+    #[test]
+    fn annotation_fields_match_highlight_comment_and_tags() {
+        let mut a = HttpFixture::get("a.test", "/1").with_response("200 OK", "ok").into_history_entry(1, "Proxy");
+        a.row.highlight = Some(0); // Red
+        a.row.comment = "Possible IDOR on profile".into();
+        a.row.tags = vec!["auth".into(), "idor".into()];
+
+        let mut b = HttpFixture::get("a.test", "/2").with_response("200 OK", "ok").into_history_entry(2, "Proxy");
+        b.row.tags = vec!["noise".into()];
+
+        let c = HttpFixture::get("a.test", "/3").with_response("200 OK", "ok").into_history_entry(3, "Proxy");
+
+        let all = [a, b, c];
+        let cases: Vec<(&str, Vec<usize>)> = vec![
+            ("highlight", vec![1]),
+            ("not highlight", vec![2, 3]),
+            ("highlight == red", vec![1]),
+            ("highlight == none", vec![2, 3]),
+            ("comment", vec![1]),
+            ("note contains idor", vec![1]),
+            ("tag", vec![1, 2]),
+            ("not tag", vec![3]),
+            ("tag == idor", vec![1]),
+            ("tag != noise", vec![1, 3]),
+            ("tag contains id", vec![1]),
+            ("highlight and tag == auth", vec![1]),
+        ];
+        assert_table!(cases, |idx, (src, want)| {
+            let e = Expr::parse(src).unwrap_or_else(|err| panic!("case #{idx} ({src}): {err}"));
+            assert!(!e.needs_messages(), "annotation filters run on rows in memory");
+            let got: Vec<usize> = all.iter().filter(|x| e.matches_row(&x.row)).map(|x| x.id).collect();
+            assert_eq!(got, want, "case #{idx} ({src})");
+        });
     }
 }

@@ -273,6 +273,7 @@ impl HttpFixture {
                 time: 0,
                 elapsed_ms: 0,
                 graphql,
+                ..Default::default()
             },
             request: req.into(),
             response: resp.into(),

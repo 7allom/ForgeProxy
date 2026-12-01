@@ -1024,6 +1024,7 @@ fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::htt
             time: crate::http::now_ms(),
             elapsed_ms,
             graphql,
+            ..Default::default()
         },
         request: request.into(),
         response: r.recorded_response(),

@@ -695,6 +695,12 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
                 if pill(ui, p, "Scope only", f.only_in_scope).on_hover_text("Only requests inside Target > Scope").clicked() {
                     f.only_in_scope = !f.only_in_scope;
                 }
+                if pill(ui, p, "Highlighted", f.only_highlighted).on_hover_text("Only rows with a highlight colour").clicked() {
+                    f.only_highlighted = !f.only_highlighted;
+                }
+                if pill(ui, p, "Annotated", f.only_annotated).on_hover_text("Only rows with a comment or tag").clicked() {
+                    f.only_annotated = !f.only_annotated;
+                }
                 if pill(ui, p, "Hide static", f.hide_static_assets).on_hover_text("Hide skipped static asset extensions").clicked() {
                     f.hide_static_assets = !f.hide_static_assets;
                 }
@@ -751,9 +757,10 @@ pub fn expression_field(ui: &mut Ui, p: &Palette, expression: &mut String, salt:
 const EXPRESSION_HELP: &str = "Filter with an expression, joined by and / or / not, grouped with ( ):\n\
   method == POST and status >= 400\n\
   host contains api and not path ends .js\n\
+  highlight == red or tag == idor or comment contains token\n\
   status == 5xx or resp.header(\"Set-Cookie\") contains samesite=none\n\n\
 Fields: id, tool, method, host, path, url, status, length, mime, operation, elapsed,\n\
-req, resp, req.body, resp.body, req.header(\"Name\"), resp.header(\"Name\").\n\
+highlight, comment (or note), tag, req, resp, req.body, resp.body, req.header(\"Name\"), resp.header(\"Name\").\n\
 Comparisons: == != contains starts ends matches < <= > >=. Text ignores case;\n\
 put a value with spaces in double quotes. Fields of the messages are read from disk.";
 
@@ -763,7 +770,116 @@ fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
 
 /// What was chosen in a row's right-click menu.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum RowAction { AddToScope, RemoveFromScope, Send(crate::actions::SendTo) }
+pub enum RowAction { AddToScope, RemoveFromScope, Highlight(Option<usize>), Send(crate::actions::SendTo) }
+
+/// Draw a small highlight swatch chip (matching Organizer's palette swatches).
+fn highlight_swatch(ui: &mut Ui, p: &Palette, colour: Option<egui::Color32>) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    match colour {
+        Some(c) => {
+            ui.painter().rect_filled(rect, 2.0, c);
+        }
+        None => {
+            ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, p.border_subtle), egui::StrokeKind::Inside);
+            ui.painter().line_segment([rect.left_bottom(), rect.right_top()], egui::Stroke::new(1.0, p.disabled));
+        }
+    }
+}
+
+/// Shared "Highlight" context submenu used by HTTP history, Logger, and Site map rows.
+/// Returns `Some(choice)` when the user clicks a colour (or `None` to clear).
+pub fn highlight_submenu(ui: &mut Ui, p: &Palette, current: Option<usize>) -> Option<Option<usize>> {
+    let mut picked = None;
+    ui.menu_button("Highlight", |ui| {
+        ui.set_min_width(132.0);
+        let entry = |ui: &mut Ui, label: &str, col: Option<egui::Color32>, active: bool| -> bool {
+            let mut clicked = false;
+            ui.horizontal(|ui| {
+                highlight_swatch(ui, p, col);
+                let text = if active { bold(label, theme::FONT_UI).color(p.accent) } else { RichText::new(label).size(theme::FONT_UI).color(p.text) };
+                if ui.selectable_label(active, text).clicked() {
+                    clicked = true;
+                }
+            });
+            clicked
+        };
+        if entry(ui, "None", None, current.is_none()) {
+            picked = Some(None);
+            ui.close_menu();
+        }
+        for (h, (name, col)) in theme::HIGHLIGHTS.iter().enumerate() {
+            if entry(ui, name, Some(*col), current == Some(h)) {
+                picked = Some(Some(h));
+                ui.close_menu();
+            }
+        }
+    });
+    picked
+}
+
+/// Compact annotation bar (highlight colour, comment, tags) shown in traffic detail panes
+/// (HTTP history, Logger, Site map). Changes write straight into the store and persist with the project.
+pub fn annotation_bar(ui: &mut Ui, p: &Palette, store: &crate::store::Store, row: &crate::http::EntryRow, salt: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let current_col = row.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
+        highlight_swatch(ui, p, current_col);
+        egui::ComboBox::from_id_salt((salt, "hl", row.id))
+            .selected_text(row.highlight_name())
+            .width(84.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(row.highlight.is_none(), "None").clicked() {
+                    store.set_highlight(row.id, None);
+                }
+                for (h, (name, col)) in theme::HIGHLIGHTS.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        highlight_swatch(ui, p, Some(*col));
+                        if ui.selectable_label(row.highlight == Some(h), *name).clicked() {
+                            store.set_highlight(row.id, Some(h));
+                        }
+                    });
+                }
+            });
+        let mut comment = row.comment.clone();
+        let avail = ui.available_width();
+        let comment_w = (avail * 0.55).clamp(120.0, 360.0);
+        let comment_edit = ui.add(
+            egui::TextEdit::singleline(&mut comment)
+                .id_salt((salt, "comment", row.id))
+                .desired_width(comment_w)
+                .hint_text("Comment…"),
+        );
+        if comment_edit.changed() {
+            store.set_comment(row.id, comment);
+        }
+        // Keep a short-lived draft for comma-separated tags so typing a trailing comma isn't
+        // eaten between keystrokes; reset whenever another entry is opened or tags change externally.
+        let draft_id = egui::Id::new((salt, "tags_draft"));
+        let canonical = row.tags.join(", ");
+        let mut draft: (usize, String, String) = ui
+            .data(|d| d.get_temp(draft_id))
+            .unwrap_or((row.id, canonical.clone(), canonical.clone()));
+        if draft.0 != row.id || draft.2 != canonical {
+            draft = (row.id, canonical.clone(), canonical.clone());
+        }
+        let tags_w = ui.available_width().clamp(100.0, 260.0);
+        let tags_edit = ui.add(
+            egui::TextEdit::singleline(&mut draft.1)
+                .id_salt((salt, "tags", row.id))
+                .desired_width(tags_w)
+                .hint_text("Tags (comma-separated)…"),
+        );
+        if tags_edit.changed() {
+            let parsed = crate::http::EntryRow::parse_tags(&draft.1);
+            draft.2 = parsed.join(", ");
+            store.set_tags(row.id, parsed);
+        }
+        if tags_edit.lost_focus() {
+            draft.1 = draft.2.clone();
+        }
+        ui.data_mut(|d| d.insert_temp(draft_id, draft));
+    });
+}
 
 /// Right-click menu for a history row or site map item. The scope and routing choices can't
 /// change the app while it is drawing, so they are returned for `scope_menu_apply` to carry
@@ -784,9 +900,14 @@ pub fn scope_menu_pick_for(
     use crate::actions::SendTo;
     let in_scope = app.target_scope.is_in_scope(&crate::actions::entry_url(e));
     let mut pick = None;
-    let dim = theme::palette(if ui.visuals().dark_mode { theme::ThemeMode::DarkWorkstation } else { theme::ThemeMode::LightWorkstation }).disabled;
+    let pal = theme::palette(if ui.visuals().dark_mode { theme::ThemeMode::DarkWorkstation } else { theme::ThemeMode::LightWorkstation });
+    let dim = pal.disabled;
     ui.set_max_width(320.0);
     ui.add(egui::Label::new(RichText::new(prefix).monospace().size(theme::FONT_CAPTION).color(dim)).truncate());
+    ui.separator();
+    if let Some(hl) = highlight_submenu(ui, &pal, e.highlight) {
+        pick = Some(RowAction::Highlight(hl));
+    }
     ui.separator();
     if ui.button("Add to scope").clicked() { pick = Some(RowAction::AddToScope); }
     if ui.add_enabled(in_scope, egui::Button::new("Remove from scope")).on_disabled_hover_text("Already out of scope").clicked() {
@@ -829,6 +950,9 @@ pub fn scope_menu_apply(app: &mut App, e: &crate::http::EntryRow, prefix: &str, 
     match action {
         RowAction::AddToScope => app.target_scope.add(prefix),
         RowAction::RemoveFromScope => app.target_scope.remove(prefix, &crate::actions::entry_url(e)),
+        RowAction::Highlight(h) => {
+            app.history.set_highlight(e.id, h);
+        }
         RowAction::Send(to) => {
             if let Some(full) = app.history.load(e.id) {
                 crate::actions::send_to(app, &full, to);
@@ -856,6 +980,7 @@ mod filter_tests {
         HttpEntry {
             row: EntryRow { id: 0, tool: "Proxy".into(), method: "GET".into(), host, path, status: status.into(), length: 0,
                 mime: "text/html".into(), url: url.into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
             }, request: Default::default(), response: Default::default(),
         }
     }
@@ -1139,6 +1264,7 @@ mod tests {
                 id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/socket".into(),
                 status: "101 Switching Protocols".into(), length: 0, mime: String::new(),
                 url: "http://shop.test/socket".into(), truncated: false, time: 1000, elapsed_ms: 1, graphql: String::new(),
+                ..Default::default()
             },
             request: "GET /socket HTTP/1.1\nHost: shop.test\n\n".into(), response: Default::default(),
         });
@@ -1261,6 +1387,7 @@ mod tests {
                     host: "shop.test".into(), path: "/graphql".into(), status: "200 OK".into(), length: 0,
                     mime: "application/json".into(),
                     truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: op.into(),
+                    ..Default::default()
                 }, request: Default::default(), response: Default::default(),
             });
         }
@@ -1283,7 +1410,7 @@ mod tests {
             app.history.push(crate::http::HttpEntry {
                 row: crate::http::EntryRow {
                     id, tool: "Proxy".into(), method: "GET".into(), url: format!("http://{host}{path}"), host, path, status: status.into(), length,
-                    mime: "HTML".into(), truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: String::new(),
+                    mime: "HTML".into(), truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: String::new(), ..Default::default()
                 }, request: Default::default(), response: Default::default(),
             });
         }

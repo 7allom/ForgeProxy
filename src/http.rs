@@ -126,6 +126,15 @@ pub struct EntryRow {
     /// saved before this have none, and `project::apply_all` fills them in on load.
     #[serde(default)]
     pub graphql: String,
+    /// Row highlight colour index into `theme::HIGHLIGHTS`, or `None` when unhighlighted.
+    #[serde(default)]
+    pub highlight: Option<usize>,
+    /// User comment attached to this entry, saved with the project.
+    #[serde(default)]
+    pub comment: String,
+    /// User tags attached to this entry (e.g. `["auth", "idor"]`), saved with the project.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// A recorded exchange whole: its row, and the request and response themselves. It reads as
@@ -178,6 +187,42 @@ impl EntryRow {
             return Some(200);
         }
         status_code(s)
+    }
+
+    /// One-line summary of the entry's comment and tags for the Note column and CSV export.
+    pub fn note_summary(&self) -> String {
+        let comment = self.comment.trim();
+        let tags = self.tags.join(", ");
+        match (comment.is_empty(), tags.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => comment.to_string(),
+            (true, false) => format!("[{tags}]"),
+            (false, false) => format!("{comment} [{tags}]"),
+        }
+    }
+
+    /// Whether the entry carries a comment or at least one tag.
+    pub fn has_annotation(&self) -> bool {
+        !self.comment.trim().is_empty() || !self.tags.is_empty()
+    }
+
+    /// Name of the row's highlight colour (or `"None"` when unhighlighted).
+    pub fn highlight_name(&self) -> &'static str {
+        self.highlight
+            .and_then(|h| crate::theme::HIGHLIGHTS.get(h))
+            .map_or("None", |(name, _)| *name)
+    }
+
+    /// Split a comma-separated tag string into trimmed, deduplicated tags (preserving order).
+    pub fn parse_tags(raw: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for part in raw.split(',') {
+            let t = part.trim();
+            if !t.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+        }
+        out
     }
 }
 
@@ -1655,7 +1700,7 @@ mod client_tests {
             row: EntryRow {
                 id, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: path.into(),
                 status: "200 OK".into(), length: 0, mime: String::new(),
-                url: format!("http://shop.test{path}"), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                url: format!("http://shop.test{path}"), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(), ..Default::default()
             }, request: Default::default(), response: Default::default(),
         }
     }
