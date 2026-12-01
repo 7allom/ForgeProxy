@@ -742,17 +742,15 @@ fn response_complete(buf: &[u8], head_request: bool) -> bool {
 /// `STREAM_AFTER` after its head, which is a stream to be passed on as it comes. `ctl` is the
 /// TCP socket underneath `r`, through which the read timeout is set. A read error after some
 /// data (many servers end TLS without close_notify) just ends the response.
-fn read_response(mut r: impl Read + Send + 'static, ctl: TcpStream, at: &Target, idle: Duration, head_request: bool) -> Result<Upstream, String> {
-    let _ = ctl.set_read_timeout(Some(POLL_WAIT));
+/// `r` must already wait at most [`POLL_WAIT`] for each read (see `poll_reads`), so a quiet
+/// moment is noticed and a slow stream is handed on rather than held.
+fn read_response(mut r: impl Read + Send + 'static, at: &Target, idle: Duration, head_request: bool) -> Result<Upstream, String> {
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     let mut head_seen: Option<std::time::Instant> = None;
     let mut last_data = std::time::Instant::now();
-    let into_stream = |buf: Vec<u8>, r| {
-        // a stream may be quiet between events for as long as the read timeout allows
-        let _ = ctl.set_read_timeout(Some(idle));
-        Ok(Upstream::Large(buf, Box::new(r)))
-    };
+    // the reads keep their short wait: `stream_rest` sits out quiet stretches up to `idle`
+    let into_stream = |buf: Vec<u8>, r| Ok(Upstream::Large(buf, Box::new(r)));
     loop {
         match r.read(&mut chunk) {
             Ok(0) => break,
@@ -803,22 +801,32 @@ fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request: bool) -> R
         let mut tcp = crate::upstream::connect_tcp_timeout(&r.host, r.port, idle)
             .map_err(|e| format!("Could not connect to the upstream proxy {proxy}: {e}"))?;
         tcp.write_all(&absolute_form(wire, at)).map_err(|e| format!("Could not send to the upstream proxy {proxy}: {e}"))?;
-        let ctl = tcp.try_clone().map_err(|e| e.to_string())?;
-        return read_response(tcp, ctl, at, idle, head_request);
+        poll_reads(&tcp)?;
+        return read_response(tcp, at, idle, head_request);
     }
     let tcp = sh.connect_target(&at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
-    let ctl = tcp.try_clone().map_err(|e| e.to_string())?;
     if at.https {
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
         let conn = rustls::ClientConnection::new(sh.target_tls(), name).map_err(|e| e.to_string())?;
         let mut tls = rustls::StreamOwned::new(conn, tcp);
+        // the handshake happens here, under the connection's own timeout
         tls.write_all(wire).map_err(|e| format!("TLS connection to {}:{} failed: {e}", at.host, at.port))?;
-        read_response(tls, ctl, at, idle, head_request)
+        poll_reads(&tls.sock)?;
+        read_response(tls, at, idle, head_request)
     } else {
         let mut tcp = tcp;
         tcp.write_all(wire).map_err(|e| format!("Could not send to {}:{}: {e}", at.host, at.port))?;
-        read_response(tcp, ctl, at, idle, head_request)
+        poll_reads(&tcp)?;
+        read_response(tcp, at, idle, head_request)
     }
+}
+
+/// Make each read of the response wait at most [`POLL_WAIT`]. Set on the socket that is read
+/// itself: on Windows a timeout set through a `try_clone` of it does not reach reads on the
+/// original, and a response read that way waited for the server to close before any of a
+/// stream (server-sent events, long polling) reached the browser.
+fn poll_reads(tcp: &TcpStream) -> Result<(), String> {
+    tcp.set_read_timeout(Some(POLL_WAIT)).map_err(|e| e.to_string())
 }
 
 /// The response as history keeps it: the head as sent to the client (with LF line endings) and
@@ -861,18 +869,24 @@ fn recorded_response(final_head: &str, body: &[u8], streamed: bool, streamed_len
 
 /// Copy the rest of a large response to the client in 64 KiB pieces, without keeping it.
 /// Returns how many bytes went through.
-fn stream_rest(mut from: Box<dyn Read + Send>, to: &mut impl Write) -> u64 {
+/// The reads wait a short while each; the stream ends when the server closes it or has been
+/// quiet for `idle` (a stream may be quiet between events for that long).
+fn stream_rest(mut from: Box<dyn Read + Send>, to: &mut impl Write, idle: Duration) -> u64 {
     let mut chunk = vec![0u8; 64 * 1024];
     let mut total = 0u64;
+    let mut last_data = std::time::Instant::now();
     loop {
         match from.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => {
-                if to.write_all(&chunk[..n]).is_err() {
+                if to.write_all(&chunk[..n]).is_err() || to.flush().is_err() {
                     break;
                 }
                 total += n as u64;
+                last_data = std::time::Instant::now();
             }
+            Err(e) if is_timeout(&e) && last_data.elapsed() < idle => continue,
+            Err(_) => break,
         }
     }
     let _ = to.flush();
@@ -1813,7 +1827,7 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     let written = client.write_all(&crate::codec::encode_header_text(&final_head, resp_latin1)).is_ok()
         && client.write_all(&resp_body).is_ok() && client.flush().is_ok();
     let streamed = match remainder {
-        Some(r) if written => stream_rest(r, client),
+        Some(r) if written => stream_rest(r, client, sh.read_timeout()),
         _ => 0,
     };
     let length = resp_body.len() + streamed as usize;

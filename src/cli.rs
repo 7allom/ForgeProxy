@@ -3161,8 +3161,11 @@ mod subcommand_tests {
                 let _ = reader.read_exact(&mut body);
                 let (code, rbody) = handler(&path, &String::from_utf8_lossy(&body));
                 let reason = if code == 200 { "OK" } else { "Not Found" };
+                // it answers one request per connection and says so: a client that kept the
+                // connection for the next request would find it closed, and Windows resets a
+                // request sent on one rather than letting it be retried
                 let resp = format!(
-                    "HTTP/1.1 {code} {reason}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     rbody.len(),
                     rbody
                 );
