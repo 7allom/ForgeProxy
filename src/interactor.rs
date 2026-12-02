@@ -489,6 +489,19 @@ pub fn poll_all(
 /// The relay a new project starts on: empty until the user names one.
 pub const DEFAULT_SERVER: &str = "";
 
+/// Public Interactsh servers offered as opt-in presets in the Interactor tab.
+pub const PUBLIC_SERVERS: [&str; 6] = [
+    "oast.pro",
+    "oast.live",
+    "oast.site",
+    "oast.online",
+    "oast.fun",
+    "oast.me",
+];
+
+/// Comma-separated fallback list for public Interactsh relays.
+pub const PUBLIC_FALLBACK_LIST: &str = "oast.pro,oast.live,oast.site,oast.online,oast.fun,oast.me";
+
 /// The size of the session key pair. The relay protocol fixes this.
 const KEY_BITS: usize = 2048;
 
@@ -527,6 +540,10 @@ pub struct OastSession {
     /// does not is polled in the plain way instead.
     #[serde(default)]
     pub registered: bool,
+    /// Upstream `interactsh-server -token` compares the raw `Authorization` header (without a
+    /// `Bearer ` prefix). Set automatically when registration succeeds on a raw-token retry.
+    #[serde(default)]
+    pub raw_auth: bool,
 }
 
 /// One payload handed out, and what it was labelled with.
@@ -640,6 +657,7 @@ impl OastSession {
             private_key_pem: String::new(),
             payloads: Vec::new(),
             registered: false,
+            raw_auth: false,
         }
     }
 
@@ -707,6 +725,8 @@ pub enum RegisterError {
     /// The relay answered, but not as one that speaks this protocol: an older or simpler
     /// server, which is polled in the plain way instead.
     NotSupported(String),
+    /// The relay rejected the Authorization header (HTTP 401/403).
+    Unauthorized(String),
     /// It could not be reached, or it refused the registration.
     Failed(String),
 }
@@ -714,7 +734,7 @@ pub enum RegisterError {
 impl RegisterError {
     pub fn message(&self) -> &str {
         match self {
-            Self::NotSupported(m) | Self::Failed(m) => m,
+            Self::NotSupported(m) | Self::Unauthorized(m) | Self::Failed(m) => m,
         }
     }
 }
@@ -731,7 +751,7 @@ pub fn register(session: &OastSession, token: &str, opts: &crate::http::SendOpti
     let agent = crate::http::agent(false, &relay_opts(opts)).map_err(RegisterError::Failed)?;
     let url = relay_url(&session.server, "/register");
     let mut req = agent.post(&url).set("Content-Type", "application/json");
-    if let Some(auth) = authorization(token) {
+    if let Some(auth) = authorization_for(token, session.raw_auth) {
         req = req.set("Authorization", &auth);
     }
     let resp = match crate::http::call_ureq(|| req.send_string(&body)) {
@@ -750,7 +770,7 @@ pub fn register(session: &OastSession, token: &str, opts: &crate::http::SendOpti
             "{} does not offer an encrypted session; polling it in the plain way.",
             server_host(&session.server)
         ))),
-        Err(ureq::Error::Status(401 | 403, _)) => Err(RegisterError::Failed(format!(
+        Err(ureq::Error::Status(401 | 403, _)) => Err(RegisterError::Unauthorized(format!(
             "{} refused the session. Check the server token.",
             server_host(&session.server)
         ))),
@@ -766,15 +786,83 @@ pub fn register(session: &OastSession, token: &str, opts: &crate::http::SendOpti
     }
 }
 
+/// Register a session, automatically retrying with a raw `Authorization: <token>` header if a
+/// `Bearer <token>` header gets HTTP 401/403 (matching upstream `interactsh-server -token`).
+pub fn register_negotiating(
+    session: &mut OastSession,
+    token: &str,
+    opts: &crate::http::SendOptions,
+) -> Result<(), RegisterError> {
+    match register(session, token, opts) {
+        Ok(()) => Ok(()),
+        Err(RegisterError::Unauthorized(msg))
+            if !session.raw_auth && !token.trim().is_empty() && !has_auth_scheme(token) =>
+        {
+            session.raw_auth = true;
+            match register(session, token, opts) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    session.raw_auth = false;
+                    let _ = msg;
+                    Err(e)
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Politely deregister a session on an Interactsh relay (`POST /deregister`).
+pub fn deregister(session: &OastSession, token: &str, opts: &crate::http::SendOptions) -> Result<(), String> {
+    if !session.registered || session.server.trim().is_empty() {
+        return Ok(());
+    }
+    let body = serde_json::json!({
+        "correlation-id": session.correlation_id,
+        "secret-key": session.secret_key,
+    })
+    .to_string();
+    let agent = crate::http::agent(false, &relay_opts(opts))?;
+    let url = relay_url(&session.server, "/deregister");
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if let Some(auth) = authorization_for(token, session.raw_auth) {
+        req = req.set("Authorization", &auth);
+    }
+    match crate::http::call_ureq(|| req.send_string(&body)) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(ureq::Error::Status(code, r))) => {
+            Err(format!("{} answered HTTP {code} {} to deregister.", server_host(&session.server), r.status_text()))
+        }
+        Ok(Err(ureq::Error::Transport(e))) => Err(format!("{} could not be reached: {e}", server_host(&session.server))),
+        Err(note) => Err(format!("{} could not be reached: {note}", server_host(&session.server))),
+    }
+}
+
+/// Split a server field that may list comma-separated fallback relays (`oast.pro,oast.live`).
+pub fn candidate_servers(server: &str) -> Vec<String> {
+    server
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when `token` already specifies an HTTP Authorization scheme (`Bearer `, `Basic `, etc.).
+fn has_auth_scheme(token: &str) -> bool {
+    let first = token.trim().split_whitespace().next().unwrap_or("");
+    first.eq_ignore_ascii_case("bearer") || first.eq_ignore_ascii_case("basic") || first.ends_with(':')
+}
+
 /// The Authorization header for a relay that wants one, or none at all. A token already
-/// carrying its scheme is sent as it was written.
-fn authorization(token: &str) -> Option<String> {
+/// carrying its scheme is sent as it was written; when `raw_auth` is true, plain tokens are
+/// sent verbatim (as upstream `interactsh-server -token` expects).
+fn authorization_for(token: &str, raw_auth: bool) -> Option<String> {
     let token = token.trim();
     if token.is_empty() {
         return None;
     }
-    let first = token.split_whitespace().next().unwrap_or("");
-    if first.eq_ignore_ascii_case("bearer") || first.eq_ignore_ascii_case("basic") || first.ends_with(':') {
+    if raw_auth || has_auth_scheme(token) {
         Some(token.to_string())
     } else {
         Some(format!("Bearer {token}"))
@@ -855,42 +943,57 @@ struct SealedInteraction {
     raw_response: String,
 }
 
+fn sealed_to_interaction(session: &OastSession, hit: SealedInteraction) -> InteractorInteraction {
+    let unique = if hit.unique_id.is_empty() { hit.full_id.clone() } else { hit.unique_id.clone() };
+    let mut out = InteractorInteraction {
+        // given one when it is taken in, by `App::apply_interactor_poll`
+        id: 0,
+        interaction_type: if hit.protocol.trim().is_empty() { "DNS".into() } else { hit.protocol.trim().to_ascii_uppercase() },
+        client_ip: hit.remote_address,
+        timestamp: hit.timestamp,
+        protocol_details: String::new(),
+        comment: String::new(),
+        payload: if hit.full_id.is_empty() { unique.clone() } else { hit.full_id.clone() },
+        query_type: hit.q_type,
+        raw_request: hit.raw_request,
+        raw_response: hit.raw_response,
+        unique_id: unique.clone(),
+    };
+    out.protocol_details = out.summary();
+    if let Some(p) = session.label_for(&unique) {
+        if !p.custom_data.is_empty() {
+            out.comment = format!("Custom data: {}", p.custom_data);
+        }
+    }
+    out
+}
+
 /// Read the interactions out of what a relay sent, in the order it sent them.
+/// Covers both AES-CTR sealed `data` entries and unencrypted `extra` entries from Interactsh.
 fn read_sealed(session: &OastSession, body: &str) -> Result<Vec<InteractorInteraction>, String> {
     let sealed: SealedPoll = serde_json::from_str(body.trim()).map_err(|e| format!("The server's answer could not be read: {e}"))?;
-    if sealed.data.is_empty() {
+    if sealed.data.is_empty() && sealed.extra.is_empty() {
         return Ok(Vec::new());
     }
-    let opened = decrypt_interactions(&session.private_key_pem, &sealed.aes_key, &sealed.data)?;
-    let _ = sealed.extra;
-    Ok(opened
-        .iter()
-        .filter_map(|text| serde_json::from_str::<SealedInteraction>(text).ok())
-        .map(|hit| {
-            let unique = if hit.unique_id.is_empty() { hit.full_id.clone() } else { hit.unique_id.clone() };
-            let mut out = InteractorInteraction {
-                // given one when it is taken in, by `App::apply_interactor_poll`
-                id: 0,
-                interaction_type: if hit.protocol.trim().is_empty() { "DNS".into() } else { hit.protocol.trim().to_ascii_uppercase() },
-                client_ip: hit.remote_address,
-                timestamp: hit.timestamp,
-                protocol_details: String::new(),
-                comment: String::new(),
-                payload: if hit.full_id.is_empty() { unique.clone() } else { hit.full_id.clone() },
-                query_type: hit.q_type,
-                raw_request: hit.raw_request,
-                raw_response: hit.raw_response,
-                unique_id: unique.clone(),
-            };
-            out.protocol_details = out.summary();
-            if let Some(p) = session.label_for(&unique) {
-                if !p.custom_data.is_empty() {
-                    out.comment = format!("Custom data: {}", p.custom_data);
-                }
+    let mut out = Vec::new();
+    if !sealed.data.is_empty() {
+        let opened = decrypt_interactions(&session.private_key_pem, &sealed.aes_key, &sealed.data)?;
+        for text in &opened {
+            if let Ok(hit) = serde_json::from_str::<SealedInteraction>(text) {
+                out.push(sealed_to_interaction(session, hit));
             }
-            out
-        })
-        .collect())
+        }
+    }
+    for entry in sealed.extra {
+        let parsed = match entry {
+            serde_json::Value::String(s) => serde_json::from_str::<SealedInteraction>(&s).ok(),
+            other => serde_json::from_value::<SealedInteraction>(other).ok(),
+        };
+        if let Some(hit) = parsed {
+            out.push(sealed_to_interaction(session, hit));
+        }
+    }
+    Ok(out)
 }
 
 /// Ask a relay what has come in for this session.
@@ -903,7 +1006,7 @@ pub fn poll_session(session: &OastSession, token: &str, opts: &crate::http::Send
         session.secret_key
     );
     let mut req = agent.get(&url).set("Accept", "application/json");
-    if let Some(auth) = authorization(token) {
+    if let Some(auth) = authorization_for(token, session.raw_auth) {
         req = req.set("Authorization", &auth);
     }
     let resp = match crate::http::call_ureq(|| req.call()) {
@@ -951,9 +1054,52 @@ pub struct PollRun {
     pub note: String,
 }
 
+/// Try registering a session across one or more comma-separated Interactsh servers in order.
+pub fn register_first_available(
+    existing: Option<OastSession>,
+    server_list: &str,
+    token: &str,
+    opts: &crate::http::SendOptions,
+) -> Result<(OastSession, String), String> {
+    let candidates = candidate_servers(server_list);
+    if candidates.is_empty() {
+        return Err("No Interactor server set.".into());
+    }
+    let mut last_err = String::new();
+    for (idx, srv) in candidates.iter().enumerate() {
+        let mut session = if idx == 0 {
+            existing
+                .clone()
+                .filter(|s| server_host(&s.server) == server_host(srv))
+                .unwrap_or_else(|| OastSession::begin(srv))
+        } else {
+            OastSession::begin(srv)
+        };
+        session.prepare()?;
+        match register_negotiating(&mut session, token, opts) {
+            Ok(()) => {
+                session.registered = true;
+                let note = if idx > 0 {
+                    format!("Connected to fallback relay {}.", server_host(srv))
+                } else {
+                    String::new()
+                };
+                return Ok((session, note));
+            }
+            Err(RegisterError::NotSupported(m)) if candidates.len() == 1 => {
+                return Ok((session, m));
+            }
+            Err(e) => {
+                last_err = e.message().to_string();
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Collect what has come in: register a session if there is none for this relay, poll it,
 /// and register again if the relay has forgotten it. A relay that does not offer sessions at
-/// all is polled the plain way, one payload at a time.
+/// all is polled the plain way, one payload at a time. Supports comma-separated fallback relays.
 pub fn run_poll(
     session: Option<OastSession>,
     server: &str,
@@ -961,28 +1107,22 @@ pub fn run_poll(
     payloads: &[String],
     opts: &crate::http::SendOptions,
 ) -> Result<PollRun, String> {
-    if server.trim().is_empty() {
+    let candidates = candidate_servers(server);
+    if candidates.is_empty() {
         return Err("No Interactor server set.".into());
     }
-    // a session belongs to the relay it was registered with
-    let current = session.filter(|s| server_host(&s.server) == server_host(server));
-    let (mut session, fresh) = match current {
-        Some(s) if s.registered => (s, false),
-        Some(s) if !s.private_key_pem.is_empty() => (s, true),
-        _ => (OastSession::begin(server), true),
+    // a session belongs to one of the configured relays
+    let current = session.filter(|s| {
+        let sh = server_host(&s.server);
+        candidates.iter().any(|c| server_host(c) == sh)
+    });
+    let (session, note) = match current {
+        Some(s) if s.registered => (s, String::new()),
+        other => register_first_available(other, server, token, opts)?,
     };
-    let mut note = String::new();
-    if fresh {
-        session.prepare()?;
-        match register(&session, token, opts) {
-            Ok(()) => session.registered = true,
-            Err(RegisterError::NotSupported(m)) => note = m,
-            Err(RegisterError::Failed(m)) => return Err(m),
-        }
-    }
     if !session.registered {
         // a plain relay: the old way, which has no session to keep
-        let hits = poll_all(server, payloads, opts)?;
+        let hits = poll_all(&session.server, payloads, opts)?;
         return Ok(PollRun { session: Some(session), hits, note });
     }
     match poll_session(&session, token, opts) {
@@ -991,10 +1131,7 @@ pub fn run_poll(
         Err(PollError::Expired) => {
             // registered again, under a new correlation id: payloads handed out under the
             // old one are no longer collected, which is what expiry means
-            let mut next = OastSession::begin(server);
-            next.prepare()?;
-            register(&next, token, opts).map_err(|e| e.message().to_string())?;
-            next.registered = true;
+            let (next, _) = register_first_available(None, server, token, opts)?;
             let hits = poll_session(&next, token, opts).map_err(|e| match e {
                 PollError::Failed(m) => m,
                 PollError::Expired => "The server would not keep a session.".to_string(),
@@ -1006,6 +1143,51 @@ pub fn run_poll(
             })
         }
     }
+}
+
+// ---- Self-hosted interactsh-server helpers ------------------------------
+
+/// Generate a URL-safe random token suitable for `interactsh-server -token`.
+pub fn generate_server_token() -> String {
+    random_label(32)
+}
+
+/// Ready-to-run `(binary_command, docker_command)` for self-hosting upstream `interactsh-server`.
+pub fn self_host_commands(domain: &str, token: &str) -> (String, String) {
+    let d = if domain.trim().is_empty() { "oast.example.com" } else { server_host(domain) };
+    let tok = token.trim();
+    let token_flag = if tok.is_empty() { String::new() } else { format!(" -token {tok}") };
+    let bin_cmd = format!("interactsh-server -domain {d}{token_flag}");
+    let docker_cmd = format!(
+        "docker run --rm -p 53:53/udp -p 53:53/tcp -p 80:80 -p 443:443 -p 25:25 -p 587:587 \
+         projectdiscovery/interactsh-server -domain {d}{token_flag}"
+    );
+    (bin_cmd, docker_cmd)
+}
+
+/// Locate an installed `interactsh-server` binary on `PATH` or common Go/Homebrew bin directories.
+pub fn find_interactsh_server() -> Option<std::path::PathBuf> {
+    let exe = if cfg!(windows) { "interactsh-server.exe" } else { "interactsh-server" };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut extras = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        extras.push(home.join("go").join("bin").join(exe));
+        extras.push(home.join(".local").join("bin").join(exe));
+    }
+    if cfg!(target_os = "macos") {
+        extras.push(std::path::PathBuf::from("/opt/homebrew/bin").join(exe));
+    }
+    if !cfg!(windows) {
+        extras.push(std::path::PathBuf::from("/usr/local/bin").join(exe));
+    }
+    extras.into_iter().find(|p| p.is_file())
 }
 
 #[cfg(test)]
@@ -2033,5 +2215,110 @@ mod tests {
             recorded.iter().map(|e| format!("{} {}{}", e.tool, e.host, e.path)).collect::<Vec<_>>()
         );
         assert_eq!(*app.next_id.lock().unwrap_or_else(|e| e.into_inner()), 0, "and no entry id was handed out");
+    }
+
+    /// Upstream `interactsh-server -token` compares the raw Authorization header without a
+    /// `Bearer ` prefix: registration negotiates raw-token mode on HTTP 401, polls extra
+    /// unencrypted interactions cleanly, and sends `POST /deregister` with the raw header.
+    #[test]
+    fn interactsh_raw_token_negotiation_extra_parsing_and_deregister() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = format!("127.0.0.1:{}", addr.port());
+        let expected_token = "raw-interactsh-tok";
+        let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_srv = Arc::clone(&events);
+
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut len = 0usize;
+                let mut auth = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_string();
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let target = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                events_srv.lock().unwrap().push((target.clone(), auth.clone()));
+
+                let (status, resp_body) = if auth != expected_token {
+                    ("401 Unauthorized", "unauthorized".to_string())
+                } else if target.starts_with("/register") || target.starts_with("/deregister") {
+                    ("200 OK", r#"{"message":"ok"}"#.to_string())
+                } else {
+                    let extra_item = serde_json::json!({
+                        "protocol": "http",
+                        "unique-id": "cid12345678901234567nonce00000001",
+                        "full-id": "cid12345678901234567nonce00000001.oast.local",
+                        "remote-address": "198.51.100.7",
+                        "timestamp": "2026-12-03T00:00:00Z",
+                        "raw-request": "GET /extra HTTP/1.1\r\nHost: oast.local\r\n\r\n"
+                    })
+                    .to_string();
+                    (
+                        "200 OK",
+                        serde_json::json!({"data": [], "extra": [extra_item], "aes_key": ""}).to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let mut drain = [0u8; 16];
+                let _ = stream.read(&mut drain);
+            }
+        });
+
+        let mut session = OastSession::begin(&server);
+        session.prepare().unwrap();
+        register_negotiating(&mut session, expected_token, &opts()).expect("negotiates raw token");
+        assert!(session.raw_auth, "raw_auth enabled after Bearer 401 retry");
+        session.registered = true;
+
+        let hits = poll_session(&session, expected_token, &opts()).expect("poll succeeds with raw auth");
+        assert_eq!(hits.len(), 1, "extra interaction parsed even when data is empty");
+        assert_eq!(hits[0].interaction_type, "HTTP");
+        assert_eq!(hits[0].client_ip, "198.51.100.7");
+
+        deregister(&session, expected_token, &opts()).expect("deregister succeeds");
+        let log = events.lock().unwrap();
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[0].1, format!("Bearer {expected_token}"));
+        assert_eq!(log[1].1, expected_token);
+        assert_eq!(log[2].1, expected_token);
+        assert!(log[3].0.starts_with("/deregister") && log[3].1 == expected_token);
+    }
+
+    #[test]
+    fn self_host_helpers_and_candidate_server_list() {
+        assert_eq!(candidate_servers(" oast.pro , oast.live , "), vec!["oast.pro", "oast.live"]);
+        let tok = generate_server_token();
+        assert_eq!(tok.len(), 32);
+        let (bin, docker) = self_host_commands("https://oast.corp.test/", &tok);
+        assert_eq!(bin, format!("interactsh-server -domain oast.corp.test -token {tok}"));
+        assert!(docker.contains("projectdiscovery/interactsh-server") && docker.contains(&tok));
     }
 }

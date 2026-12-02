@@ -1901,20 +1901,33 @@ pub fn start_sequencer(app: &mut App) {
 /// because that is not.
 pub fn interactor_session(app: &mut App) -> &mut crate::interactor::OastSession {
     let server = app.interactor_server.trim().to_string();
-    let matches = app
-        .interactor_session
-        .as_ref()
-        .is_some_and(|s| crate::interactor::server_host(&s.server) == crate::interactor::server_host(&server));
+    let candidates = crate::interactor::candidate_servers(&server);
+    let matches = app.interactor_session.as_ref().is_some_and(|s| {
+        let sh = crate::interactor::server_host(&s.server);
+        candidates.iter().any(|c| crate::interactor::server_host(c) == sh)
+    });
     if !matches {
-        app.interactor_session = Some(crate::interactor::OastSession::begin(&server));
+        let first = candidates.into_iter().next().unwrap_or(server);
+        app.interactor_session = Some(crate::interactor::OastSession::begin(&first));
         app.interactor_registering = false;
     }
     app.interactor_session.as_mut().expect("a session was just put there")
 }
 
-/// Register the current session with its relay, off the drawing thread: the key pair takes a
-/// moment to make, and the relay takes another to answer. Does nothing for a session that is
-/// already registered, or while one is being registered.
+/// Politely deregister a previously registered Interactsh session in the background.
+pub fn deregister_interactor_bg(app: &App, session: Option<crate::interactor::OastSession>) {
+    let Some(session) = session.filter(|s| s.registered) else {
+        return;
+    };
+    let (token, opts) = (app.interactor_token.clone(), app.send_options());
+    std::thread::spawn(move || {
+        let _ = crate::interactor::deregister(&session, &token, &opts);
+    });
+}
+
+/// Register the current session with its relay (or the first reachable fallback relay),
+/// off the drawing thread. Does nothing for a session that is already registered, or while
+/// one is being registered.
 pub fn register_interactor(app: &mut App) {
     if app.interactor_registering || app.interactor_server.trim().is_empty() {
         return;
@@ -1924,19 +1937,14 @@ pub fn register_interactor(app: &mut App) {
         return;
     }
     app.interactor_registering = true;
-    let (tx, token, opts) = (app.tx.clone(), app.interactor_token.clone(), app.send_options());
+    let (tx, server_list, token, opts) = (
+        app.tx.clone(),
+        app.interactor_server.trim().to_string(),
+        app.interactor_token.clone(),
+        app.send_options(),
+    );
     std::thread::spawn(move || {
-        let mut session = session;
-        let res = session.prepare().and_then(|()| match crate::interactor::register(&session, &token, &opts) {
-            Ok(()) => {
-                session.registered = true;
-                Ok(session)
-            }
-            // a relay with no registration to offer is polled the plain way, and that is not
-            // a failure worth reporting: the session stands, unregistered
-            Err(crate::interactor::RegisterError::NotSupported(_)) => Ok(session),
-            Err(crate::interactor::RegisterError::Failed(m)) => Err(m),
-        });
+        let res = crate::interactor::register_first_available(Some(session), &server_list, &token, &opts).map(|(s, _)| s);
         let _ = tx.send(Job::InteractorSession(res));
     });
 }

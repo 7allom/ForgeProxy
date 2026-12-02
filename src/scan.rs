@@ -1185,22 +1185,23 @@ impl ScanInteractor {
         if server.is_empty() {
             return None;
         }
-        let mut session = crate::interactor::OastSession::begin(server);
-        if session.prepare().is_err() {
-            return None;
-        }
         let token = token.trim().to_string();
-        let note = match crate::interactor::register(&session, &token, opts) {
-            Ok(()) => {
-                session.registered = true;
-                None
+        let (session, note) = match crate::interactor::register_first_available(None, server, &token, opts) {
+            Ok((s, note)) => (s, (!note.is_empty()).then_some(note)),
+            Err(m) => {
+                let first = crate::interactor::candidate_servers(server).into_iter().next().unwrap_or_else(|| server.to_string());
+                let mut fallback = crate::interactor::OastSession::begin(&first);
+                let _ = fallback.prepare();
+                (
+                    fallback,
+                    Some(format!(
+                        "The Interactor relay did not accept a session ({m}); out-of-band callbacks may not be collected."
+                    )),
+                )
             }
-            Err(crate::interactor::RegisterError::NotSupported(_)) => None,
-            Err(crate::interactor::RegisterError::Failed(m)) => Some(format!(
-                "The Interactor relay did not accept a session ({m}); out-of-band callbacks may not be collected."
-            )),
         };
-        Some(Self { server: server.to_string(), token, session, probes: Vec::new(), note })
+        let active_server = session.server.clone();
+        Some(Self { server: active_server, token, session, probes: Vec::new(), note })
     }
 
     /// Mint a fresh canary payload and the correlation id it will be reported under.
@@ -1386,6 +1387,9 @@ impl ScanInteractor {
             f.request = probe.request.clone();
             f.response = if hit.raw_request.trim().is_empty() { hit.summary() } else { hit.raw_request.clone() };
             findings.push(f);
+        }
+        if let Some(active) = session.as_ref() {
+            let _ = crate::interactor::deregister(active, &self.token, opts);
         }
         consolidate(findings)
     }
