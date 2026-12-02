@@ -68,7 +68,7 @@ pub struct ProjectFile {
     pub intruder_grep_match: Vec<crate::intruder::GrepMatchRule>,
     #[serde(default)]
     pub intruder_grep_extract: Vec<crate::intruder::GrepExtractRule>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub intruder_compare_baseline: bool,
     #[serde(default)]
     pub intruder_attack: crate::intruder::AttackType,
@@ -132,10 +132,6 @@ pub struct ProjectFile {
     /// captured, which open with none. Kept in a table of their own in a format-2 file.
     #[serde(default, skip_serializing)]
     pub websocket_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// The format a project is written in: a SQLite database with the project's JSON in it.
@@ -607,7 +603,7 @@ pub fn reset(app: &mut App) {
     app.int_active_set = 0;
     app.int_grep_match.clear();
     app.int_grep_extract.clear();
-    app.int_compare_baseline = true;
+    app.int_compare_baseline = false;
     app.int_result_extract_names.clear();
     app.int_filter = Default::default();
     app.int_results.clear();

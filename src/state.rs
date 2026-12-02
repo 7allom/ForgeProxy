@@ -1252,7 +1252,7 @@ impl App {
             int_grep_extract: Vec::new(),
             int_new_extract_name: String::new(),
             int_new_extract_pattern: String::new(),
-            int_compare_baseline: true,
+            int_compare_baseline: false,
             int_result_extract_names: Vec::new(),
             int_filter: Default::default(),
             int_attack: AttackType::Sniper,
