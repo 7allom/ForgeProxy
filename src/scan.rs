@@ -1569,6 +1569,8 @@ pub struct ScanContext<'a> {
     /// its method, headers and body are what is sent first and what the active checks probe,
     /// so a POST or a JSON API call is audited as the application really receives it.
     pub base: Option<crate::insertion::BaseRequest>,
+    /// Optional project session manager (cookie jar, login macros, session rules, user identities).
+    pub session: Option<crate::session::SharedSession>,
 }
 
 // The scan engine's inputs are distinct runtime concerns -- where to start, how far to go, the
@@ -1702,7 +1704,7 @@ pub fn run_scan(
         requests += 1;
         // the start is the captured request itself when there is one: its method and body,
         // with its own headers before what every request carries
-        let (method, headers, body) = match ctx.base.as_ref().filter(|_| page == start) {
+        let (method, mut headers, body) = match ctx.base.as_ref().filter(|_| page == start) {
             Some(b) => {
                 let mut h = b.headers.clone();
                 for (k, v) in carried(&cookie_header) {
@@ -1714,7 +1716,31 @@ pub fn run_scan(
             }
             None => ("GET".to_string(), carried(&cookie_header), String::new()),
         };
-        let r = pool.send(stop, || scan_send(&agent, &method, &page, &headers, &body, opts));
+        let session_active = ctx.session.as_ref().is_some_and(|s| {
+            let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.has_active_rule(crate::session::SessionTool::Scanner, &page) {
+                mgr.prepare_request(crate::session::SessionTool::Scanner, &page, &mut headers);
+                true
+            } else {
+                false
+            }
+        });
+        let mut r = pool.send(stop, || scan_send(&agent, &method, &page, &headers, &body, opts));
+        if session_active && !stop.load(Ordering::Relaxed) {
+            if let Some(sess) = ctx.session.as_ref() {
+                let retry = sess
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_response(crate::session::SessionTool::Scanner, &page, &r, opts)
+                    .unwrap_or(false);
+                if retry {
+                    sess.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .prepare_request(crate::session::SessionTool::Scanner, &page, &mut headers);
+                    r = pool.send(stop, || scan_send(&agent, &method, &page, &headers, &body, opts));
+                }
+            }
+        }
         let elapsed = r.elapsed;
         let raw = crate::insertion::PreparedRequest { method: method.clone(), url: page.clone(), headers, body }.to_raw();
         record_exchange(&mut history, &mut next_id, &method, &page, &raw, elapsed, &r);
@@ -1856,11 +1882,38 @@ pub fn run_scan(
                     hdrs.push((k.clone(), v.clone()));
                 }
             }
+            let session_active = ctx.session.as_ref().is_some_and(|s| {
+                let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+                if mgr.has_active_rule(crate::session::SessionTool::Scanner, &p.url) {
+                    mgr.prepare_request(crate::session::SessionTool::Scanner, &p.url, &mut hdrs);
+                    true
+                } else {
+                    false
+                }
+            });
             let client = if follow { &agent } else { &agent_nf };
-            let r = pool.send(stop, || match client {
+            let mut r = pool.send(stop, || match client {
                 Some(a) => crate::http::send_with_limit(a, &p.method, &p.url, &hdrs, &p.body, true, opts.max_body),
                 None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
             });
+            if session_active && !stop.load(Ordering::Relaxed) {
+                if let Some(sess) = ctx.session.as_ref() {
+                    let retry = sess
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_response(crate::session::SessionTool::Scanner, &p.url, &r, opts)
+                        .unwrap_or(false);
+                    if retry {
+                        sess.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .prepare_request(crate::session::SessionTool::Scanner, &p.url, &mut hdrs);
+                        r = pool.send(stop, || match client {
+                            Some(a) => crate::http::send_with_limit(a, &p.method, &p.url, &hdrs, &p.body, true, opts.max_body),
+                            None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
+                        });
+                    }
+                }
+            }
             let elapsed = r.elapsed;
             let raw = crate::insertion::PreparedRequest { headers: hdrs, ..p.clone() }.to_raw();
             record_exchange(&mut history, &mut next_id, &p.method, &p.url, &raw, elapsed, &r);

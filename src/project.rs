@@ -107,6 +107,9 @@ pub struct ProjectFile {
     /// Named scan profiles saved in this project (intensity, crawl limits, per-check toggles).
     #[serde(default = "crate::scan::ScanProfile::builtins")]
     pub scan_profiles: Vec<crate::scan::ScanProfile>,
+    /// Project-scoped session handling (cookie jar, login macros, session rules, user identities).
+    #[serde(default)]
+    pub session: crate::session::SessionManager,
     /// WebSocket messages captured by the proxy. Absent from projects saved before they were
     /// captured, which open with none. Kept in a table of their own in a format-2 file.
     #[serde(default, skip_serializing)]
@@ -157,6 +160,7 @@ pub fn snapshot(app: &App) -> ProjectFile {
         overrides: app.overrides.clone(),
         imported_findings: app.findings.clone(),
         scan_profiles: app.scan_profiles.clone(),
+        session: app.session.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     }
 }
 
@@ -527,6 +531,9 @@ pub fn reset(app: &mut App) {
     app.finding_sel = 0;
     app.scan_profiles = crate::scan::ScanProfile::builtins();
     app.active_scan_profile = 0;
+    *app.session.lock().unwrap_or_else(|e| e.into_inner()) = crate::session::SessionManager::default();
+    app.sess_macro_sel = 0;
+    app.sess_msg.clear();
     app.show_new_scan = false;
     app.new_scan_urls.clear();
     app.new_scan_crawl = true;
@@ -609,6 +616,9 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
         f.scan_profiles
     };
     app.active_scan_profile = 0;
+    *app.session.lock().unwrap_or_else(|e| e.into_inner()) = f.session;
+    app.sess_macro_sel = 0;
+    app.sess_msg.clear();
     // the collections first, then the items, then the mending of anything the file was
     // saved too early to hold: ids of their own for the items, and a collection that is
     // really there for each of them

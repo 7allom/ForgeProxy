@@ -1195,6 +1195,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         login: login.is_set().then_some(login),
         headers,
         base: req_raw.as_deref().map(|raw| crate::insertion::BaseRequest::from_raw(url, raw)),
+        session: None,
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");

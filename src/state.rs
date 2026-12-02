@@ -885,6 +885,12 @@ pub struct App {
     pub new_profile_name: String,
     /// Check filter query in Settings > Scanner > Check toggles.
     pub scan_check_filter: String,
+    /// Project-scoped session handling (cookie jar, login macros, session rules, user identities).
+    pub session: crate::session::SharedSession,
+    /// UI draft state for Settings > Network > Sessions.
+    pub sess_macro_sel: usize,
+    pub sess_new_macro_name: String,
+    pub sess_msg: String,
 
     // interactor
     pub interactor_server: String,
@@ -1182,6 +1188,10 @@ impl App {
             active_scan_profile: 0,
             new_profile_name: String::new(),
             scan_check_filter: String::new(),
+            session: Arc::new(Mutex::new(crate::session::SessionManager::default())),
+            sess_macro_sel: 0,
+            sess_new_macro_name: String::new(),
+            sess_msg: String::new(),
             interactor_server: crate::interactor::DEFAULT_SERVER.into(),
             interactor_token: String::new(),
             scan_login_user: String::new(),
