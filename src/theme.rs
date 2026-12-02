@@ -135,6 +135,8 @@ pub struct Palette {
     pub jwt_header: Color32,
     pub jwt_payload: Color32,
     pub jwt_sig: Color32,
+    /// Backdrop scrim behind modal drawers and overlays.
+    pub scrim: Color32,
 }
 
 /// Dark Workstation: cool dark slate with steel-blue and cyan accents, a touch of rounding,
@@ -201,6 +203,7 @@ pub const DARK_WORKSTATION: Palette = Palette {
     jwt_header: c(0xE8556A),
     jwt_payload: c(0xB589F5),
     jwt_sig: c(0x38BDF8),
+    scrim: Color32::from_black_alpha(120),
 };
 
 /// Light Workstation: the dark theme read in daylight. The same cool slate family and the
@@ -271,7 +274,27 @@ pub const LIGHT_WORKSTATION: Palette = Palette {
     jwt_header: c(0xAE2531),
     jwt_payload: c(0x5347B8),
     jwt_sig: c(0x0A6C9B),
+    scrim: Color32::from_black_alpha(64),
 };
+
+impl Palette {
+    /// Severity colour token from this palette.
+    pub fn severity_color(&self, s: crate::scan::Severity) -> Color32 {
+        match s {
+            crate::scan::Severity::High => self.high,
+            crate::scan::Severity::Medium => self.medium,
+            crate::scan::Severity::Low => self.low,
+            crate::scan::Severity::Info => self.info,
+            crate::scan::Severity::FalsePositive => self.disabled,
+        }
+    }
+}
+
+/// RGB tuple for printable/HTML reports, sourced directly from `LIGHT_WORKSTATION` tokens.
+pub fn severity_rgb(s: crate::scan::Severity) -> (u8, u8, u8) {
+    let col = LIGHT_WORKSTATION.severity_color(s);
+    (col.r(), col.g(), col.b())
+}
 
 /// Highlight colours (ui.highlight.0..8, same in both themes).
 pub const HIGHLIGHTS: [(&str, Color32); 9] = [

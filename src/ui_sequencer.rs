@@ -337,7 +337,26 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
                             Some("FIPS bitstream tests require decoded binary or hex tokens; rely on Shannon entropy for ASCII text."),
                         );
                     }
+                    let comp_col = if a.compression_ratio >= 0.45 {
+                        p.st_done
+                    } else if a.compression_ratio >= 0.28 {
+                        p.medium
+                    } else {
+                        p.high
+                    };
+                    scorecard(
+                        ui,
+                        p,
+                        "Compression",
+                        &format!("{:.0}%", a.compression_ratio * 100.0),
+                        comp_col,
+                        Some("Deflate compressed size relative to raw bytes. Lower values indicate predictable structure."),
+                    );
                 });
+                if let Some(warn) = &a.correlation_warning {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(warn).size(theme::FONT_CAPTION).color(p.high)).wrap());
+                }
             });
 
         ui.add_space(10.0);
@@ -448,4 +467,28 @@ fn scorecard(ui: &mut Ui, p: &Palette, label: &str, value: &str, value_col: egui
         resp.on_hover_text(tip);
     }
     ui.add_space(18.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequencer_tab_renders_analysis_and_manual_load() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some("/dev/null".into()), Some(crate::state::Tab::Sequencer), false);
+        app.force_exit = false;
+        app.seq_samples = (0..120).map(|i| format!("{:016x}", (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
+        app.seq_analysis = sequencer::analyze_tokens_with_format(&app.seq_samples, app.seq_format);
+        app.seq_sub = TAB_ANALYSIS;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| crate::ui_core::frame(&mut app, ctx));
+        let analysis = app.seq_analysis.as_ref().expect("analysis populated");
+        assert_eq!(analysis.sample_count, 120);
+        assert!(analysis.compression_ratio > 0.35, "pseudo-random hex should not compress heavily: {}", analysis.compression_ratio);
+    }
 }

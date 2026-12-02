@@ -677,12 +677,76 @@ impl WordJob {
 }
 
 /// An open comparison: the two items, the mode shown, and each mode's result (computed the
+/// Dynamic HTTP headers whose values naturally change across identical requests/responses.
+const DYNAMIC_HEADERS: &[&str] = &[
+    "date",
+    "expires",
+    "etag",
+    "last-modified",
+    "age",
+    "x-request-id",
+    "x-correlation-id",
+    "x-trace-id",
+    "x-amzn-requestid",
+    "x-amzn-trace-id",
+    "cf-ray",
+    "x-runtime",
+    "server-timing",
+    "report-to",
+    "nel",
+];
+
+/// Normalize volatile per-response values (timestamps, UUIDs, request IDs, dynamic HTTP headers,
+/// JWTs, and long hex nonces/CSRF tokens) so Comparer highlights only substantive differences.
+pub fn normalize_dynamic_content(text: &str) -> String {
+    let mut out_lines = Vec::new();
+    let mut in_head = text.starts_with("HTTP/") || text.lines().next().is_some_and(|l| l.contains(" HTTP/"));
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[trimmed.len()..];
+        if in_head {
+            if trimmed.is_empty() {
+                in_head = false;
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if let Some((name, _)) = trimmed.split_once(':') {
+                let lname = name.trim().to_ascii_lowercase();
+                if DYNAMIC_HEADERS.contains(&lname.as_str()) {
+                    out_lines.push(format!("{name}: <dynamic>{ending}"));
+                    continue;
+                }
+            }
+        }
+        let mut s = trimmed.to_string();
+        if let Some(re) = crate::regex_cache::get(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b") {
+            s = re.replace_all(&s, "<timestamp>").into_owned();
+        }
+        if let Some(re) = crate::regex_cache::get(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b") {
+            s = re.replace_all(&s, "<uuid>").into_owned();
+        }
+        if let Some(re) = crate::regex_cache::get(r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*\b") {
+            s = re.replace_all(&s, "<jwt>").into_owned();
+        }
+        if let Some(re) = crate::regex_cache::get(r"(?i)\b[0-9a-f]{32,}\b") {
+            s = re.replace_all(&s, "<hex-token>").into_owned();
+        }
+        if let Some(re) = crate::regex_cache::get(r#"(?i)((?:csrf|nonce|state|token)["']?\s*[:=]\s*["'])[A-Za-z0-9+/=_-]{12,}(["'])"#) {
+            s = re.replace_all(&s, "${1}<dynamic>${2}").into_owned();
+        }
+        out_lines.push(format!("{s}{ending}"));
+    }
+    out_lines.concat()
+}
+
 /// first time that mode is shown; words in the background, see `poll`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiffView {
     pub mode: DiffMode,
     pub a: ComparerItem,
     pub b: ComparerItem,
+    /// Normalize timestamps, UUIDs, nonces and volatile HTTP headers before word diffing.
+    pub ignore_dynamic: bool,
     /// Err: too large for a word comparison.
     pub words: Option<WordResult>,
     /// The word comparison still running, if any.
@@ -701,6 +765,7 @@ impl DiffView {
             mode,
             a,
             b,
+            ignore_dynamic: false,
             words: None,
             words_job: None,
             bytes: None,
@@ -709,6 +774,20 @@ impl DiffView {
         };
         v.set_mode(mode);
         v
+    }
+
+    /// Toggle dynamic-content normalization and recompute the word diff.
+    pub fn set_ignore_dynamic(&mut self, ignore: bool) {
+        if self.ignore_dynamic == ignore {
+            return;
+        }
+        self.ignore_dynamic = ignore;
+        self.words = None;
+        self.words_job = None;
+        self.active_diff_index = None;
+        if self.mode == DiffMode::Words {
+            self.set_mode(DiffMode::Words);
+        }
     }
 
     pub fn set_mode(&mut self, mode: DiffMode) {
@@ -731,7 +810,15 @@ impl DiffView {
                         self.bytes = Some(diff_bytes(&self.a.data, &self.b.data));
                     }
                 } else if self.words.is_none() && self.words_job.is_none() {
-                    self.words_job = Some(WordJob::start(self.a.data.clone(), self.b.data.clone()));
+                    let (a_bytes, b_bytes) = if self.ignore_dynamic {
+                        (
+                            normalize_dynamic_content(&String::from_utf8_lossy(&self.a.data)).into_bytes(),
+                            normalize_dynamic_content(&String::from_utf8_lossy(&self.b.data)).into_bytes(),
+                        )
+                    } else {
+                        (self.a.data.clone(), self.b.data.clone())
+                    };
+                    self.words_job = Some(WordJob::start(a_bytes, b_bytes));
                     self.poll();
                 }
             }
@@ -1659,6 +1746,28 @@ mod tests {
         v.set_mode(DiffMode::Bytes);
         assert!(v.active_diff_index.is_none(), "the active difference does not survive the mode switch");
         assert_eq!(v.jump_targets().len(), v.bytes.as_ref().unwrap().diff_rows.len());
+    }
+
+    #[test]
+    fn ignore_dynamic_normalizes_headers_timestamps_uuids_and_tokens() {
+        let a = "HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2026 00:00:01 GMT\r\nX-Request-Id: aaa-111\r\n\r\n\
+                 {\"ts\":\"2026-01-01T10:00:00Z\",\"id\":\"550e8400-e29b-41d4-a716-446655440000\",\"csrf\":\"abcdef0123456789\",\"role\":\"user\"}";
+        let b = "HTTP/1.1 200 OK\r\nDate: Tue, 02 Jan 2026 01:02:03 GMT\r\nX-Request-Id: bbb-222\r\n\r\n\
+                 {\"ts\":\"2026-01-02T11:22:33Z\",\"id\":\"123e4567-e89b-12d3-a456-426614174000\",\"csrf\":\"fedcba9876543210\",\"role\":\"user\"}";
+        let mut v = DiffView::new(ComparerItem::from_text(1, "A", a), ComparerItem::from_text(2, "B", b), DiffMode::Words);
+        wait(&mut v);
+        assert!(v.difference_count() >= 3, "raw diff should see dynamic headers and tokens");
+
+        v.set_ignore_dynamic(true);
+        wait(&mut v);
+        assert_eq!(v.difference_count(), 0, "dynamic-only differences should vanish when ignore_dynamic is enabled");
+
+        // Real semantic differences still stand out when ignore_dynamic is enabled
+        let c = b.replace("\"user\"", "\"admin\"");
+        let mut v2 = DiffView::new(ComparerItem::from_text(1, "A", a), ComparerItem::from_text(3, "C", &c), DiffMode::Words);
+        v2.set_ignore_dynamic(true);
+        wait(&mut v2);
+        assert_eq!(v2.difference_count(), 1, "substantive role change must still be reported");
     }
 
     fn wait(v: &mut DiffView) {

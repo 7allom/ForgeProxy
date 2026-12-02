@@ -2109,6 +2109,26 @@ fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
         if theme::plain_button(ui, p, label, true).clicked() {
             app.ca_confirm_regenerate = true;
         }
+        if theme::plain_button(ui, p, "Import CA…", true)
+            .on_hover_text("Import an existing CA certificate (PEM) and matching private key (PEM)")
+            .clicked()
+        {
+            if let Some(cert_path) = rfd::FileDialog::new()
+                .set_title("Select CA certificate (PEM)")
+                .add_filter("PEM certificate", &["pem", "crt", "cer"])
+                .add_filter("All files", &["*"])
+                .pick_file()
+            {
+                if let Some(key_path) = rfd::FileDialog::new()
+                    .set_title("Select matching CA private key (PEM)")
+                    .add_filter("PEM private key", &["key", "pem"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+                {
+                    app.import_ca(&cert_path, &key_path);
+                }
+            }
+        }
         if !app.ca_msg.is_empty() {
             let col = if app.ca_msg.starts_with("Couldn't") { p.error } else { p.text };
             ui.add(egui::Label::new(RichText::new(&app.ca_msg).size(theme::FONT_CAPTION).color(col)).wrap());

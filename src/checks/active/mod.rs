@@ -8,6 +8,7 @@ pub mod injection;
 pub mod files;
 pub mod routing;
 pub mod apis;
+pub mod tls;
 
 use crate::insertion::{BaseRequest, PreparedRequest};
 use crate::scan::Finding;

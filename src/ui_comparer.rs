@@ -181,6 +181,17 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     view.set_mode(if mode_idx == 1 { DiffMode::Bytes } else { DiffMode::Words });
                     jump_to = Some(0.0);
                 }
+                if view.mode == DiffMode::Words {
+                    let mut ignore_dyn = view.ignore_dynamic;
+                    if ui
+                        .checkbox(&mut ignore_dyn, "Ignore dynamic")
+                        .on_hover_text("Normalize timestamps, UUIDs, nonces and volatile headers (Date, ETag, X-Request-Id) before diffing")
+                        .changed()
+                    {
+                        view.set_ignore_dynamic(ignore_dyn);
+                        jump_to = Some(0.0);
+                    }
+                }
                 theme::chrome_divider(ui, p);
                 let targets = view.jump_targets();
                 let any = !targets.is_empty();
@@ -548,5 +559,32 @@ mod tests {
                 assert!((step - row_h).abs() < 0.01, "case #{idx} ({name}) row {r} is {step} tall, not {row_h}");
             });
         });
+    }
+
+    #[test]
+    fn comparer_tab_and_diff_window_render_without_panic() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some("/dev/null".into()), Some(crate::state::Tab::Comparer), false);
+        app.force_exit = false;
+        comparer::add_text(&mut app, "Resp A", "HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2026 00:00:00 GMT\r\n\r\n{\"role\":\"user\",\"ok\":true}\n");
+        comparer::add_text(&mut app, "Resp B", "HTTP/1.1 200 OK\r\nDate: Tue, 02 Jan 2026 00:00:00 GMT\r\n\r\n{\"role\":\"admin\",\"ok\":true}\n");
+        assert!(comparer::compare_selected(&mut app, DiffMode::Words));
+        if let Some(view) = app.comparer_active_diff.as_mut() {
+            view.set_ignore_dynamic(true);
+            for _ in 0..200 {
+                if !view.poll() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| crate::ui_core::frame(&mut app, ctx));
+        assert!(app.comparer_active_diff.is_some());
+        assert_eq!(app.comparer_active_diff.as_ref().unwrap().difference_count(), 1);
     }
 }

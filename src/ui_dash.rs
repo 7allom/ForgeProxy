@@ -338,21 +338,81 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
             list.push((IssueHome::Imported, fi, f.clone()));
         }
     }
+    let matched_count = list.iter().filter(|x| app.report_filter.matches(&x.2)).count();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(RichText::new("Export:").size(theme::FONT_CAPTION).color(p.disabled));
-        for (label, fmt) in [("HTML", crate::export::ReportFormat::Html), ("XML", crate::export::ReportFormat::Xml), ("JSON", crate::export::ReportFormat::Json)] {
-            if theme::plain_button(ui, p, label, !list.is_empty())
-                .on_hover_text(format!("Export report as {label}"))
+        for fmt in [
+            crate::export::ReportFormat::Html,
+            crate::export::ReportFormat::Markdown,
+            crate::export::ReportFormat::Sarif,
+            crate::export::ReportFormat::Json,
+            crate::export::ReportFormat::Xml,
+        ] {
+            let label = fmt.label();
+            if theme::plain_button(ui, p, label, matched_count > 0)
+                .on_hover_text(format!("Export {matched_count} matching issue(s) as {label}"))
                 .clicked()
             {
                 let findings: Vec<Finding> = list.iter().map(|x| x.2.clone()).collect();
-                // a dismissed dialog changes nothing, message included
-                if let Some(msg) = export_report(&findings, fmt) {
+                let meta = report_meta_for(app, task);
+                if let Some(msg) = export_report(&findings, fmt, &app.report_filter, &meta) {
                     app.report_msg = msg;
                 }
             }
         }
+        ui.separator();
+        ui.label(RichText::new("Min severity:").size(theme::FONT_CAPTION).color(p.disabled));
+        egui::ComboBox::from_id_salt(("rep_min_sev", task))
+            .width(88.0)
+            .selected_text(app.report_filter.min_severity.label())
+            .show_ui(ui, |ui| {
+                for sev in [Severity::Info, Severity::Low, Severity::Medium, Severity::High] {
+                    ui.selectable_value(&mut app.report_filter.min_severity, sev, sev.label());
+                }
+            });
+        ui.label(RichText::new("Min confidence:").size(theme::FONT_CAPTION).color(p.disabled));
+        egui::ComboBox::from_id_salt(("rep_min_conf", task))
+            .width(88.0)
+            .selected_text(app.report_filter.min_confidence.label())
+            .show_ui(ui, |ui| {
+            for conf in [
+                crate::scan::Confidence::Tentative,
+                crate::scan::Confidence::Firm,
+                crate::scan::Confidence::Certain,
+            ] {
+                    ui.selectable_value(&mut app.report_filter.min_confidence, conf, conf.label());
+                }
+            });
+        let status_label = match app.report_filter.statuses.as_slice() {
+            [] => "All statuses",
+            [one] => one.label(),
+            _ => "Custom",
+        };
+        egui::ComboBox::from_id_salt(("rep_status", task))
+            .width(98.0)
+            .selected_text(status_label)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(app.report_filter.statuses.is_empty(), "All statuses").clicked() {
+                    app.report_filter.statuses.clear();
+                }
+                for st in crate::scan::FindingStatus::ALL {
+                    let selected = app.report_filter.statuses == [st];
+                    if ui.selectable_label(selected, st.label()).clicked() {
+                        app.report_filter.statuses = vec![st];
+                        if st == crate::scan::FindingStatus::FalsePositive {
+                            app.report_filter.include_false_positives = true;
+                        }
+                    }
+                }
+            });
+        ui.checkbox(&mut app.report_filter.include_false_positives, "Include FP")
+            .on_hover_text("Include findings marked as False positive");
+        ui.label(
+            RichText::new(format!("({matched_count}/{})", list.len()))
+                .size(theme::FONT_CAPTION)
+                .color(p.disabled),
+        );
         if !app.report_msg.is_empty() {
             ui.add(egui::Label::new(RichText::new(&app.report_msg).size(theme::FONT_CAPTION).color(p.disabled)).truncate())
                 .on_hover_text(&app.report_msg);
@@ -653,35 +713,80 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
     }
 }
 
-/// The Dashboard's "Export report" buttons: write the issues on screen to the usual place,
-/// and say where they went. The document itself is [`crate::export::report`], which is what
-/// the command line's `--report` writes too.
-/// Write the issues to `path` and say what happened, for the status line beside the buttons.
-/// The path's extension chooses the format, so a name typed in the dialog decides it.
+/// Build executive report metadata for the selected task or whole project.
+fn report_meta_for(app: &App, task: Option<usize>) -> crate::export::ReportMeta {
+    let target = task
+        .and_then(|ti| app.tasks.get(ti))
+        .map(|t| t.title())
+        .unwrap_or_else(|| app.project_name.clone());
+    let scope_summary = {
+        let sc = app.proxy.scope.lock().unwrap_or_else(|e| e.into_inner());
+        if sc.include.is_empty() {
+            "Default (same-origin)".into()
+        } else {
+            sc.include
+                .iter()
+                .filter(|r| r.enabled)
+                .map(|r| r.prefix.as_str())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    crate::export::ReportMeta {
+        title: if task.is_some() {
+            format!("Scan report — {target}")
+        } else {
+            format!("{} — Issue report", app.project_name)
+        },
+        target,
+        intensity: String::new(),
+        scope_summary,
+        generated_at: String::new(),
+    }
+}
+
+/// The Dashboard's "Export report" buttons: write the filtered issues to `path` and return a
+/// status message. The path's extension chooses the format.
+#[cfg_attr(not(test), allow(dead_code))]
 fn export_report_to(findings: &[Finding], path: &std::path::Path) -> String {
-    match crate::export::write_report(findings, path) {
-        Ok(_) => format!("Saved {} issues to {}", findings.len(), path.display()),
+    export_report_to_with_options(
+        findings,
+        path,
+        &crate::export::ReportFilter::all(),
+        &crate::export::ReportMeta::default(),
+    )
+}
+
+fn export_report_to_with_options(
+    findings: &[Finding],
+    path: &std::path::Path,
+    filter: &crate::export::ReportFilter,
+    meta: &crate::export::ReportMeta,
+) -> String {
+    match crate::export::write_report_with_options(findings, path, filter, meta) {
+        Ok((_, n)) => format!("Saved {n} issues to {}", path.display()),
         Err(e) => format!("Couldn't save the report: {e}"),
     }
 }
 
 /// The Dashboard's "Export report" buttons: ask where the report goes, then write it there.
 /// `None` when the dialog is dismissed, which leaves the status line as it was.
-///
-/// This used to write one fixed name in the documents folder without asking, so exporting a
-/// second scan silently destroyed the first report -- and a report is usually the deliverable.
-/// The suggested name still carries the chosen format's extension, so pressing straight through
-/// the dialog gives the same file it always did, in a folder the operator picked.
-fn export_report(findings: &[Finding], fmt: crate::export::ReportFormat) -> Option<String> {
+fn export_report(
+    findings: &[Finding],
+    fmt: crate::export::ReportFormat,
+    filter: &crate::export::ReportFilter,
+    meta: &crate::export::ReportMeta,
+) -> Option<String> {
     let ext = fmt.extension();
     let path = rfd::FileDialog::new()
         .set_title("Save the issue report")
-        .add_filter(&ext.to_uppercase(), &[ext])
+        .add_filter(fmt.label(), &[ext])
         .add_filter("All files", &["*"])
         .set_directory(crate::paths::documents_dir())
         .set_file_name(format!("forgeproxy-report.{ext}"))
         .save_file()?;
-    Some(export_report_to(findings, &path))
+    Some(export_report_to_with_options(findings, &path, filter, meta))
 }
 
 #[cfg(test)]

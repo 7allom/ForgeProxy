@@ -872,9 +872,19 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
         serve_requests(&sh, &mut reader, &at);
         return;
     }
-    let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
-    // the browser may have sent its ClientHello along with the CONNECT
+    // If the ClientHello carries a TLS SNI hostname that differs from the CONNECT authority
+    // (for instance, CONNECT to a bare IP address with a virtual-host SNI), mint a leaf cert
+    // for the SNI hostname so certificate verification succeeds cleanly.
     let early = reader.buffer().to_vec();
+    let mut cfg = cfg;
+    if let Some(sni) = extract_tls_sni(&early) {
+        if !sni.eq_ignore_ascii_case(&host) {
+            if let Ok(sni_cfg) = cache.get_server_config(&sni) {
+                cfg = sni_cfg;
+            }
+        }
+    }
+    let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
     let mut sock = reader.into_inner();
     if !early.is_empty() && (conn.read_tls(&mut early.as_slice()).is_err() || conn.process_new_packets().is_err()) {
         return;
@@ -2282,7 +2292,10 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     }
     lines.push("Connection: close".into());
     let headers_text = lines.join("\n");
-    let rules_now = sh.rules.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let req_url_for_scope = at.url(&path);
+    let in_scope = sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(&req_url_for_scope);
+    let rules_all = sh.rules.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rules_now = rewrite::filter_for_target(&rules_all, &at.host, in_scope);
     let (headers_text, body_text, req_warnings) = match &text_body {
         Some(t) => rewrite::apply_collecting(&rules_now, true, &headers_text, t),
         None => {
