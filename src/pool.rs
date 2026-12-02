@@ -323,15 +323,17 @@ mod tests {
     /// A backoff hold pushed while another worker is waiting for its turn delays that worker too.
     #[test]
     fn hold_pauses_workers_already_waiting() {
-        let p = pool(PoolSettings { concurrency: 2, delay_ms: 80, ..Default::default() });
+        let p = pool(PoolSettings { concurrency: 2, delay_ms: 250, ..Default::default() });
         let stop = Arc::new(AtomicBool::new(false));
-        let started = Instant::now();
-        // First request takes the immediate turn and sets next_start = now + 80ms.
+        let entered = Arc::new(AtomicBool::new(false));
+        // First request takes the immediate turn and sets next_start = now + 250ms.
         p.send(&stop, || answer("200 OK", ""));
-        // Second worker starts waiting for the 80ms delay; meanwhile a hold extends the pause.
+        // Second worker starts waiting for the 250ms delay; meanwhile a hold extends the pause.
         let p2 = p.clone();
         let s2 = stop.clone();
+        let e2 = entered.clone();
         let w = std::thread::spawn(move || {
+            e2.store(true, Ordering::SeqCst);
             let mut at = None;
             p2.send(&s2, || {
                 at = Some(Instant::now());
@@ -339,9 +341,17 @@ mod tests {
             });
             at.unwrap()
         });
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
         std::thread::sleep(Duration::from_millis(20));
-        p.hold(Duration::from_millis(160));
+        let held_at = Instant::now();
+        p.hold(Duration::from_millis(350));
         let sent_at = w.join().unwrap();
-        assert!(sent_at - started >= Duration::from_millis(170), "waiting worker respected hold: {:?}", sent_at - started);
+        assert!(
+            sent_at >= held_at + Duration::from_millis(300),
+            "waiting worker respected hold: {:?} after hold",
+            sent_at.saturating_duration_since(held_at)
+        );
     }
 }

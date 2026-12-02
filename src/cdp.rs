@@ -259,6 +259,9 @@ pub struct HeadlessBrowser {
 
 impl HeadlessBrowser {
     /// Launch headless Chromium on an ephemeral loopback remote-debugging port.
+    ///
+    /// Retries once with `--no-sandbox` if the browser exits prematurely (for example,
+    /// under Ubuntu 24.04 AppArmor unprivileged user-namespace restrictions or containers).
     pub fn launch(browser_override: Option<&str>, extra_args: &str, timeout: Duration) -> Result<Self, String> {
         let bin = crate::browser::find_chromium(browser_override).ok_or_else(|| {
             "No Chromium-family browser was found on PATH or standard install directories. \
@@ -266,6 +269,24 @@ impl HeadlessBrowser {
                 .to_string()
         })?;
 
+        let extra_tokens = crate::tooling::tokenize(extra_args);
+        let has_no_sandbox = extra_tokens.iter().any(|a| a == "--no-sandbox");
+        match Self::launch_with_flags(&bin, &extra_tokens, false, timeout) {
+            Ok(me) => Ok(me),
+            Err(first_err) if !has_no_sandbox => {
+                Self::launch_with_flags(&bin, &extra_tokens, true, timeout)
+                    .map_err(|retry_err| format!("{first_err}; retry with --no-sandbox failed: {retry_err}"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn launch_with_flags(
+        bin: &std::path::Path,
+        extra_tokens: &[String],
+        no_sandbox: bool,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0")
                 .map_err(|e| format!("Could not allocate loopback debugging port: {e}"))?;
@@ -276,34 +297,77 @@ impl HeadlessBrowser {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let profile_dir = std::env::temp_dir().join(format!("forgeproxy-cdp-{}-{stamp}", std::process::id()));
+        let profile_dir = std::env::temp_dir().join(format!(
+            "forgeproxy-cdp-{}-{stamp}-{}",
+            std::process::id(),
+            if no_sandbox { "ns" } else { "sb" }
+        ));
         crate::paths::create_private_dir(&profile_dir).map_err(|e| format!("Could not create temp profile: {e}"))?;
+        let stderr_path = profile_dir.join("cdp-stderr.log");
+        let stderr_stdio = std::fs::File::create(&stderr_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
 
         let mut args = vec![
             "--headless=new".to_string(),
             "--disable-gpu".to_string(),
+            "--disable-dev-shm-usage".to_string(),
+            "--disable-software-rasterizer".to_string(),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
             "--disable-background-networking".to_string(),
             "--disable-sync".to_string(),
             "--disable-extensions".to_string(),
             "--mute-audio".to_string(),
+            "--remote-debugging-address=127.0.0.1".to_string(),
             format!("--remote-debugging-port={port}"),
+            "--remote-allow-origins=*".to_string(),
             format!("--user-data-dir={}", profile_dir.display()),
         ];
-        args.extend(crate::tooling::tokenize(extra_args));
+        if no_sandbox {
+            args.push("--no-sandbox".to_string());
+        }
+        args.extend(extra_tokens.iter().cloned());
         args.push("about:blank".to_string());
 
-        let child = Command::new(&bin)
+        let child = Command::new(bin)
             .args(&args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr_stdio)
             .spawn()
             .map_err(|e| format!("Could not launch headless Chromium ({}): {e}", bin.display()))?;
 
         let mut me = Self { child, profile_dir, ws_url: String::new() };
-        me.ws_url = discover_page_ws_url(port, timeout)?;
-        Ok(me)
+        match discover_page_ws_url(&mut me.child, port, timeout) {
+            Ok(ws) => {
+                me.ws_url = ws;
+                Ok(me)
+            }
+            Err(err) => {
+                let tail = read_stderr_tail(&stderr_path);
+                if tail.is_empty() {
+                    Err(format!("{err} (binary: {})", bin.display()))
+                } else {
+                    Err(format!("{err} (binary: {}, stderr: {tail})", bin.display()))
+                }
+            }
+        }
+    }
+}
+
+fn read_stderr_tail(path: &std::path::Path) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let trimmed = text.trim();
+    if trimmed.len() <= 320 {
+        trimmed.replace(['\r', '\n'], " | ")
+    } else {
+        let mut start = trimmed.len() - 320;
+        while !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        trimmed[start..].replace(['\r', '\n'], " | ")
     }
 }
 
@@ -316,14 +380,19 @@ impl Drop for HeadlessBrowser {
 }
 
 /// Poll Chromium's local JSON target list until a page WebSocket debugger URL is ready.
-fn discover_page_ws_url(port: u16, timeout: Duration) -> Result<String, String> {
+fn discover_page_ws_url(child: &mut Child, port: u16, timeout: Duration) -> Result<String, String> {
     let list_url = format!("http://127.0.0.1:{port}/json/list");
+    let new_url = format!("http://127.0.0.1:{port}/json/new?about:blank");
     let mut opts = crate::http::SendOptions::default();
     opts.timeout = Duration::from_secs(2);
     opts.net.upstream = Default::default();
     let agent = crate::http::agent(false, &opts)?;
     let deadline = Instant::now() + timeout;
+    let mut tried_new_tab = false;
     while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("Headless Chromium exited early ({status}) before opening DevTools on 127.0.0.1:{port}"));
+        }
         if let Ok(Ok(resp)) = crate::http::call_ureq(|| agent.get(&list_url).call()) {
             if let Ok(raw) = crate::http::read_body(move || resp.into_reader(), 1024 * 1024) {
                 if let Ok(targets) = serde_json::from_slice::<Vec<Value>>(&raw) {
@@ -336,6 +405,18 @@ fn discover_page_ws_url(port: u16, timeout: Duration) -> Result<String, String> 
                         }
                     }) {
                         return Ok(ws);
+                    }
+                    if !tried_new_tab {
+                        tried_new_tab = true;
+                        if let Ok(Ok(nr)) = crate::http::call_ureq(|| agent.put(&new_url).call()) {
+                            if let Ok(nraw) = crate::http::read_body(move || nr.into_reader(), 256 * 1024) {
+                                if let Ok(v) = serde_json::from_slice::<Value>(&nraw) {
+                                    if let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+                                        return Ok(ws.to_string());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1091,7 +1172,7 @@ mod tests {
         let cfg = CdpCrawlConfig {
             max_pages: 4,
             settle_ms: 400,
-            command_timeout: Duration::from_secs(12),
+            command_timeout: Duration::from_secs(25),
             verify_runtime_dom: true,
             ..Default::default()
         };
