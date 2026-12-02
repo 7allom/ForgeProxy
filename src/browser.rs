@@ -92,6 +92,8 @@ fn installed() -> Vec<(String, PathBuf, bool)> {
 }
 
 /// Return the first installed Chromium-family executable, or the caller's override path if set.
+/// Prefers native Chrome builds (`google-chrome-stable` / `google-chrome`) ahead of `chromium`
+/// wrappers (e.g. confined Snap packages on Ubuntu) when both are installed.
 pub fn find_chromium(override_path: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(p);
@@ -100,10 +102,18 @@ pub fn find_chromium(override_path: Option<&str>) -> Option<PathBuf> {
         }
         return None;
     }
-    installed()
+    let candidates: Vec<(String, PathBuf)> = installed()
         .into_iter()
-        .find(|(_, _, is_chromium)| *is_chromium)
-        .map(|(_, path, _)| path)
+        .filter(|(_, _, is_chromium)| *is_chromium)
+        .map(|(name, path, _)| (name, path))
+        .collect();
+    if let Some((_, path)) = candidates
+        .iter()
+        .find(|(name, _)| name.starts_with("google-chrome") || name == "chrome")
+    {
+        return Some(path.clone());
+    }
+    candidates.into_iter().next().map(|(_, path)| path)
 }
 
 /// Where the browser lands when Settings names no page of its own.

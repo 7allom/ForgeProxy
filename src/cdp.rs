@@ -338,7 +338,7 @@ impl HeadlessBrowser {
             .map_err(|e| format!("Could not launch headless Chromium ({}): {e}", bin.display()))?;
 
         let mut me = Self { child, profile_dir, ws_url: String::new() };
-        match discover_page_ws_url(&mut me.child, port, timeout) {
+        match discover_page_ws_url(&mut me.child, port, &stderr_path, !no_sandbox, timeout) {
             Ok(ws) => {
                 me.ws_url = ws;
                 Ok(me)
@@ -380,7 +380,13 @@ impl Drop for HeadlessBrowser {
 }
 
 /// Poll Chromium's local JSON target list until a page WebSocket debugger URL is ready.
-fn discover_page_ws_url(child: &mut Child, port: u16, timeout: Duration) -> Result<String, String> {
+fn discover_page_ws_url(
+    child: &mut Child,
+    port: u16,
+    stderr_path: &std::path::Path,
+    fail_fast_on_crash: bool,
+    timeout: Duration,
+) -> Result<String, String> {
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let new_url = format!("http://127.0.0.1:{port}/json/new?about:blank");
     let mut opts = crate::http::SendOptions::default();
@@ -388,10 +394,17 @@ fn discover_page_ws_url(child: &mut Child, port: u16, timeout: Duration) -> Resu
     opts.net.upstream = Default::default();
     let agent = crate::http::agent(false, &opts)?;
     let deadline = Instant::now() + timeout;
-    let mut tried_new_tab = false;
+    let mut new_tab_attempts = 0u8;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("Headless Chromium exited early ({status}) before opening DevTools on 127.0.0.1:{port}"));
+        }
+        if fail_fast_on_crash {
+            if let Ok(log) = std::fs::read_to_string(stderr_path) {
+                if log.contains("stack trace") || log.contains("--no-sandbox") || log.contains("FATAL:") {
+                    return Err(format!("Headless Chromium reported a startup crash before opening DevTools on 127.0.0.1:{port}"));
+                }
+            }
         }
         if let Ok(Ok(resp)) = crate::http::call_ureq(|| agent.get(&list_url).call()) {
             if let Ok(raw) = crate::http::read_body(move || resp.into_reader(), 1024 * 1024) {
@@ -406,9 +419,11 @@ fn discover_page_ws_url(child: &mut Child, port: u16, timeout: Duration) -> Resu
                     }) {
                         return Ok(ws);
                     }
-                    if !tried_new_tab {
-                        tried_new_tab = true;
-                        if let Ok(Ok(nr)) = crate::http::call_ureq(|| agent.put(&new_url).call()) {
+                    if new_tab_attempts < 3 {
+                        new_tab_attempts += 1;
+                        if let Ok(Ok(nr)) = crate::http::call_ureq(|| {
+                            agent.put(&new_url).set("Content-Length", "0").send_bytes(&[])
+                        }) {
                             if let Ok(nraw) = crate::http::read_body(move || nr.into_reader(), 256 * 1024) {
                                 if let Ok(v) = serde_json::from_slice::<Value>(&nraw) {
                                     if let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str) {
