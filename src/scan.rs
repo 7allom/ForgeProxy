@@ -136,6 +136,11 @@ pub const PROTOTYPE_POLLUTION: IssueDef = (1321, "Prototype pollution", Severity
 pub const EXPOSED_FILE: IssueDef = (538, "Sensitive file exposed", Severity::Medium);
 pub const GRAPHQL_INTROSPECTION: IssueDef = (200, "GraphQL introspection enabled", Severity::Low);
 pub const GRAPHQL_BATCHING: IssueDef = (400, "GraphQL query batching not limited", Severity::Medium);
+pub const GRAPHQL_FIELD_SUGGESTIONS: IssueDef = (200, "GraphQL field suggestions enabled", Severity::Info);
+pub const GRAPHQL_ALIAS_LIMIT: IssueDef = (400, "GraphQL alias or depth limit not enforced", Severity::Medium);
+pub const GRAPHQL_CSRF: IssueDef = (352, "GraphQL accepts GET or form-encoded requests", Severity::Medium);
+pub const JWT_SIG_NOT_VERIFIED: IssueDef = (347, "Web token signature not verified by endpoint", Severity::High);
+pub const JWT_WEAK_SECRET: IssueDef = (347, "Web token verified with candidate HMAC key", Severity::High);
 pub const CORS_ORIGIN_REFLECTED: IssueDef = (942, "Cross-origin resource sharing: arbitrary origin reflected", Severity::High);
 pub const HTTP_VERB_TAMPERING: IssueDef = (16, "HTTP method override or unexpected verb accepted", Severity::Medium);
 // Time-based variants (Thorough intensity only): confirmed by a response delay the probe caused.
@@ -169,6 +174,11 @@ pub const ALL_CHECKS: &[IssueDef] = &[
     EXPOSED_FILE,
     GRAPHQL_INTROSPECTION,
     GRAPHQL_BATCHING,
+    GRAPHQL_FIELD_SUGGESTIONS,
+    GRAPHQL_ALIAS_LIMIT,
+    GRAPHQL_CSRF,
+    JWT_SIG_NOT_VERIFIED,
+    JWT_WEAK_SECRET,
     CORS_ORIGIN_REFLECTED,
     HTTP_VERB_TAMPERING,
     TIMED_SQL_INJECTION,
@@ -1575,6 +1585,10 @@ pub struct ScanContext<'a> {
     pub base: Option<crate::insertion::BaseRequest>,
     /// Optional project session manager (cookie jar, login macros, session rules, user identities).
     pub session: Option<crate::session::SharedSession>,
+    /// Additional imported or discovered seed requests (OpenAPI, Postman, HAR, GraphQL schema, CDP).
+    pub seeds: Vec<crate::insertion::BaseRequest>,
+    /// Optional user-supplied candidate keys for offline HMAC JWT signature verification.
+    pub jwt_keys: Vec<String>,
 }
 
 // The scan engine's inputs are distinct runtime concerns -- where to start, how far to go, the
@@ -1978,6 +1992,7 @@ pub fn run_scan(
         };
         let mut host_wide_done = std::collections::HashSet::new();
         findings.extend(crate::checks::active::audit_in_band_with_stop(&base, &host, &path, limits.intensity, stop, &mut host_wide_done, &mut send));
+        findings.extend(crate::checks::active::apis::jwt_active(&base, &extra, &ctx.jwt_keys, &mut send));
         findings.extend(crate::checks::active::audit_endpoint_scoped(start, &host, &path, limits.intensity, &in_scope, stop, &mut send));
         // the other origins the scope let the crawl reach get the same exposed-file check
         for root in &other_origins {
@@ -1986,20 +2001,38 @@ pub fn run_scan(
             }
             findings.extend(crate::checks::active::files::exposed_files_scoped(root, &in_scope, &mut send));
         }
+        // Seed requests from API importers (OpenAPI, Postman, HAR, GraphQL) and browser crawls
+        let mut seed_targets: Vec<crate::insertion::BaseRequest> = Vec::new();
+        let mut seed_sigs = std::collections::HashSet::new();
+        for s in &ctx.seeds {
+            if !in_scope(&s.url) {
+                continue;
+            }
+            let raw = s.to_raw();
+            if (s.url.to_ascii_lowercase().contains("graphql") || !crate::graphql::operation_label(&raw).is_empty())
+                && !graphql_urls.contains(&s.url)
+            {
+                graphql_urls.push(s.url.clone());
+            }
+            if seed_sigs.insert(s.signature()) {
+                seed_targets.push(s.clone());
+            }
+        }
         for gql in &graphql_urls {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
             findings.extend(crate::checks::active::apis::graphql(gql, &mut send));
         }
-        // Each form discovered during the crawl is submitted and audited like any other request,
+        // Each form, page, and imported API seed is submitted and audited like any other request,
         // so its fields become insertion points. The list is already deduplicated by signature.
-        for ft in form_targets.iter().chain(page_targets.iter()) {
+        for ft in form_targets.iter().chain(page_targets.iter()).chain(seed_targets.iter()) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
             let (fh, fp) = crate::http::split_url(&ft.url);
             findings.extend(crate::checks::active::audit_in_band_with_stop(ft, &fh, &fp, limits.intensity, stop, &mut host_wide_done, &mut send));
+            findings.extend(crate::checks::active::apis::jwt_active(ft, &extra, &ctx.jwt_keys, &mut send));
         }
         drop(send);
         for w in session_warnings {

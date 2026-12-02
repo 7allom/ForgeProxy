@@ -250,6 +250,22 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 {
                     app.site_map_global_search.clear();
                 }
+                theme::chrome_divider(ui, p);
+                if theme::plain_button(ui, p, "Import API…", true)
+                    .on_hover_text("Import OpenAPI/Swagger, Postman, HAR, or GraphQL schema JSON into the site map")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("API / Traffic (JSON, HAR)", &["json", "har"])
+                        .add_filter("All files", &["*"])
+                        .pick_file()
+                    {
+                        let base_hint = app.target_selected_node.clone();
+                        if let Err(e) = actions::import_api_into_history(app, &path, base_hint.as_deref()) {
+                            crate::proxy::log_error(&app.proxy.events, format!("API import failed: {e}"));
+                        }
+                    }
+                }
             });
         });
     ui.add_space(4.0);

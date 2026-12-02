@@ -1075,6 +1075,11 @@ Options:
   --delay-ms <n>         Wait at least this long between requests (default from settings, 0).
   --retries <n>          Try a request that got no response this many more times (default 2).
   --no-backoff           Don't pause and retry when the target answers 429 or 503.
+  --from-openapi <path>  Import OpenAPI/Swagger JSON endpoints to seed the scan.
+  --from-postman <path>  Import Postman Collection JSON requests to seed the scan.
+  --from-har <path>      Import HAR 1.2 archive requests to seed the scan.
+  --from-graphql <path>  Import GraphQL introspection schema JSON to seed the scan.
+  --jwt-keys <path>      Candidate HMAC keys (one per line) for offline JWT key verification.
   --config <dir>         Read settings.json from here.
 ";
 
@@ -1102,6 +1107,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user",
             "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries", "--req",
             "--session-file", "--compare-cookie", "--compare-auth",
+            "--from-openapi", "--from-postman", "--from-har", "--from-graphql", "--jwt-keys",
         ],
         &["--crawl", "--fail-on-findings", "--json", "--no-backoff", "--compare-anonymous"],
         &["--header"],
@@ -1122,16 +1128,45 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         },
         None => None,
     };
+    // Import any API/traffic seed files (--from-openapi, --from-postman, --from-har, --from-graphql)
+    let mut seeds: Vec<crate::insertion::BaseRequest> = Vec::new();
+    let base_hint = parsed.positionals.first().map(String::as_str);
+    for (flag, fmt) in [
+        ("--from-openapi", crate::api_import::ImportFormat::OpenApi),
+        ("--from-postman", crate::api_import::ImportFormat::Postman),
+        ("--from-har", crate::api_import::ImportFormat::Har),
+        ("--from-graphql", crate::api_import::ImportFormat::GraphQlSchema),
+    ] {
+        if let Some(p) = parsed.value(flag) {
+            match crate::api_import::import_file(Path::new(p), fmt, base_hint) {
+                Ok(out_imp) => {
+                    let _ = writeln!(err, "Imported {} seed request(s) from {p} ({}).", out_imp.requests.len(), out_imp.format.label());
+                    seeds.extend(out_imp.requests.into_iter().map(|r| r.base));
+                }
+                Err(e) => return refuse(err, &format!("{flag} {p}: {e}")),
+            }
+        }
+    }
+    let jwt_keys: Vec<String> = match parsed.value("--jwt-keys") {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(text) => text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
+            Err(e) => return refuse(err, &format!("Couldn't read --jwt-keys {p}: {e}")),
+        },
+        None => Vec::new(),
+    };
     let url: String = match (&req_raw, parsed.positionals.first()) {
         (Some(raw), target) => match request_url(raw, target.map(String::as_str)) {
             Ok(u) => u,
             Err(e) => return refuse(err, &e),
         },
         (None, Some(u)) => u.clone(),
-        (None, None) => {
-            let _ = writeln!(err, "scan needs a URL: forgeproxy scan <url>, or a request: forgeproxy scan --req <file>.");
-            return EXIT_FAILED;
-        }
+        (None, None) => match seeds.first() {
+            Some(first) => first.url.clone(),
+            None => {
+                let _ = writeln!(err, "scan needs a URL: forgeproxy scan <url>, --req <file>, or --from-openapi/--from-postman/--from-har.");
+                return EXIT_FAILED;
+            }
+        },
     };
     let url = &url;
     let intensity = match parsed.value("--intensity") {
@@ -1245,6 +1280,8 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         headers,
         base: req_raw.as_deref().map(|raw| crate::insertion::BaseRequest::from_raw(url, raw)),
         session: shared_session.clone(),
+        seeds,
+        jwt_keys,
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");

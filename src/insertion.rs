@@ -172,7 +172,7 @@ impl PreparedRequest {
 }
 
 /// A captured request an active check probes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaseRequest {
     pub method: String,
     pub url: String,
@@ -186,6 +186,17 @@ impl BaseRequest {
     /// A simple GET of a URL, the shape the start-page audit uses.
     pub fn get(url: &str) -> Self {
         BaseRequest { method: "GET".into(), url: url.to_string(), headers: Vec::new(), body: String::new(), custom_points: Vec::new() }
+    }
+
+    /// Format as an HTTP/1.1 message (request line, Host, headers, blank line, body).
+    pub fn to_raw(&self) -> String {
+        PreparedRequest {
+            method: self.method.clone(),
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+            body: self.body.clone(),
+        }
+        .to_raw()
     }
 
     /// A captured request (raw text, as history or Repeater holds it) to audit as it is, sent to

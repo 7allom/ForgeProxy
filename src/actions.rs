@@ -859,11 +859,52 @@ pub fn scan_branch(app: &mut App, branch_url: &str) {
     app.tab = crate::state::Tab::Dashboard;
 }
 
-/// Open Target > Discovery pre-filled with `branch_url` (C7 + C8).
+/// Open Target > Discovery pre-filled with `branch_url`.
 pub fn discover_branch(app: &mut App, branch_url: &str) {
     app.disc_base_url = branch_url.to_string();
     app.tab = crate::state::Tab::Target;
     app.target_sub = 3;
+}
+
+/// Import an OpenAPI/Swagger, Postman, HAR, or GraphQL schema JSON file into the project
+/// history & site map, returning a human-readable summary.
+pub fn import_api_into_history(app: &mut App, path: &std::path::Path, base_override: Option<&str>) -> Result<String, String> {
+    let outcome = crate::api_import::import_file(path, crate::api_import::ImportFormat::Auto, base_override)?;
+    let count = outcome.requests.len();
+    let rec = app.recorder();
+    for item in outcome.requests {
+        let raw_req = item.base.to_raw();
+        let (host, rpath) = http::split_url(&item.base.url);
+        let graphql = crate::graphql::operation_label(&raw_req);
+        let resp_str = item.response_raw.unwrap_or_default();
+        let resp_len = resp_str.len();
+        let status = item.response_status.unwrap_or_default();
+        let mime = item.response_mime.unwrap_or_default();
+        let _ = rec.record(|id| HttpEntry {
+            row: EntryRow {
+                id,
+                tool: "Import".into(),
+                method: item.base.method.clone(),
+                host,
+                path: rpath,
+                status,
+                length: resp_len,
+                mime,
+                url: item.base.url.clone(),
+                truncated: false,
+                time: http::now_ms(),
+                elapsed_ms: 0,
+                graphql,
+                ..Default::default()
+            },
+            request: raw_req.into(),
+            response: resp_str.into(),
+        });
+    }
+    sync_site_map(app);
+    let msg = format!("Imported {count} endpoint(s) from {} ({})", path.display(), outcome.format.label());
+    crate::proxy::log(&app.proxy.events, msg.clone());
+    Ok(msg)
 }
 
 fn start_scan_of(

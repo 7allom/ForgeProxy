@@ -3,6 +3,7 @@
 //! Layout and colours follow the reference screenshots; see MECHANICS.md for sources.
 
 mod actions;
+mod api_import;
 mod auth;
 mod autodecode;
 mod cli;
