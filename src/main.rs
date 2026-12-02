@@ -40,6 +40,7 @@ mod rules;
 mod scan;
 mod scope;
 mod sequencer;
+mod session;
 mod state;
 mod target;
 mod theme;

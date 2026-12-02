@@ -1051,6 +1051,13 @@ Options:
                          keeps it out of the process list and the shell history.
   --header \"Name: value\" Send this header with every request (repeatable), e.g. an API token.
   --cookie <cookies>     Start the scan with these cookies (\"a=1; b=2\"), e.g. a session.
+  --session-file <path>  Load a JSON SessionManager (cookie jar, login macros, session rules,
+                         and user identities) for automatic session refresh and access checks.
+  --compare-cookie <c>   Replay authenticated endpoints with this secondary Cookie header to
+                         detect horizontal/vertical access-control flaws.
+  --compare-auth <hdr>   Replay authenticated endpoints with this secondary Authorization value.
+  --compare-anonymous    Replay authenticated endpoints with credentials stripped to detect
+                         missing authorization.
   --depth <n>            How far to follow links when crawling (default 4).
   --max-pages <n>        Stop after this many pages (default 1500).
   --project <path>       Keep the findings and the traffic in this .forge file.
@@ -1088,8 +1095,13 @@ fn pool_options(parsed: &SubArgs, settings: &crate::state::UserSettings, concurr
 fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--depth", "--max-pages", "--project", "--report", "--config", "--interactor", "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user", "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries", "--req"],
-        &["--crawl", "--fail-on-findings", "--json", "--no-backoff"],
+        &[
+            "--depth", "--max-pages", "--project", "--report", "--config", "--interactor",
+            "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user",
+            "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries", "--req",
+            "--session-file", "--compare-cookie", "--compare-auth",
+        ],
+        &["--crawl", "--fail-on-findings", "--json", "--no-backoff", "--compare-anonymous"],
         &["--header"],
     ) {
         Ok(p) => p,
@@ -1190,11 +1202,47 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let Some(c) = parsed.value("--cookie") {
         headers.push(("Cookie".to_string(), c.trim().to_string()));
     }
+    let mut sess_mgr = project.as_ref().map(|(_, f)| f.session.clone()).unwrap_or_default();
+    let mut use_session = project.is_some();
+    if let Some(sf) = parsed.value("--session-file") {
+        let raw = match std::fs::read_to_string(sf) {
+            Ok(t) => t,
+            Err(e) => return refuse(err, &format!("Couldn't read --session-file {sf}: {e}")),
+        };
+        let loaded: crate::session::SessionManager = match serde_json::from_str(&raw) {
+            Ok(m) => m,
+            Err(e) => return refuse(err, &format!("Couldn't parse --session-file {sf}: {e}")),
+        };
+        sess_mgr = loaded;
+        use_session = true;
+    }
+    if parsed.value("--compare-cookie").is_some() || parsed.value("--compare-auth").is_some() {
+        sess_mgr.identities.push(crate::session::UserIdentity {
+            name: "Secondary".into(),
+            enabled: true,
+            role: "secondary".into(),
+            cookie_header: parsed.value("--compare-cookie").unwrap_or("").trim().to_string(),
+            auth_header: parsed.value("--compare-auth").unwrap_or("").trim().to_string(),
+            macro_name: String::new(),
+        });
+        use_session = true;
+    }
+    if parsed.has("--compare-anonymous") {
+        sess_mgr.identities.push(crate::session::UserIdentity {
+            name: "Anonymous".into(),
+            enabled: true,
+            role: "anonymous".into(),
+            ..Default::default()
+        });
+        use_session = true;
+    }
+    let shared_session = use_session.then(|| std::sync::Arc::new(std::sync::Mutex::new(sess_mgr)));
     let ctx = crate::scan::ScanContext {
         scope: project_scope.as_ref(),
         login: login.is_set().then_some(login),
         headers,
         base: req_raw.as_deref().map(|raw| crate::insertion::BaseRequest::from_raw(url, raw)),
+        session: shared_session.clone(),
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
@@ -1220,6 +1268,9 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 
     if let Some((path, file)) = project.as_mut() {
+        if let Some(sess) = shared_session.as_ref() {
+            file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
         let mut all = file.imported_findings.clone();
         all.extend(outcome.findings.iter().cloned());
         file.imported_findings = crate::scan::consolidate(all);
@@ -1355,7 +1406,7 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     let (method, _, headers, body) = crate::actions::parse_raw_request(&sent);
     let htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
     let (htext, body) = crate::rewrite::apply(&rules, true, &htext, &body);
-    let hv: Vec<(String, String)> = htext
+    let mut hv: Vec<(String, String)> = htext
         .lines()
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
@@ -1365,9 +1416,31 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
         Err(e) => return refuse(err, &e),
     };
 
+    let send_opts = settings.send_options();
+    let (session_active, sent_gen) = project.as_ref().map_or((false, 0u64), |(_, f)| {
+        if f.session.has_active_rule(crate::session::SessionTool::Repeater, &url) {
+            (true, f.session.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))
+        } else {
+            (false, 0)
+        }
+    });
     let _ = writeln!(err, "{method} {url}");
     let started = std::time::Instant::now();
-    let mut r = crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &settings.send_options());
+    let mut r = crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &send_opts);
+    if session_active {
+        if let Some((_, f)) = project.as_mut() {
+            match f.session.on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &send_opts) {
+                Ok(true) => {
+                    f.session.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
+                    r = crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &send_opts);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = writeln!(err, "Warning: {e}");
+                }
+            }
+        }
+    }
     let elapsed_ms = started.elapsed().as_millis();
     if !rules.is_empty() {
         let (rh, rb) = crate::rewrite::apply(&rules, false, &r.headers, &r.body);
@@ -1393,10 +1466,11 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
 
     if let Some((path, file)) = project.as_mut() {
         let first_line = sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
-        let recorded_req = if htext.trim().is_empty() {
+        let hlines: String = hv.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+        let recorded_req = if hlines.trim().is_empty() {
             format!("{first_line}\n\n{body}")
         } else {
-            format!("{first_line}\n{htext}\n\n{body}")
+            format!("{first_line}\n{hlines}\n\n{body}")
         };
         append_history(file, vec![entry_of("Repeater", &method, &url, recorded_req, &r, elapsed_ms as u64)]);
         if let Err(e) = crate::project::write(file, path) {
@@ -1565,12 +1639,23 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     }
     let _ = writeln!(err, "{} requests against {origin}...", total);
 
+    // Open `--project` up front so its SessionManager applies to every Intruder worker.
+    let mut project = match parsed.value("--project") {
+        Some(path) => match open_or_new_project(path, "Intruder run") {
+            Ok(f) => Some((path.to_string(), f)),
+            Err(e) => return refuse(err, &e),
+        },
+        None => None,
+    };
+    let shared_session = project
+        .as_ref()
+        .map(|(_, f)| std::sync::Arc::new(std::sync::Mutex::new(f.session.clone())));
     // one row per request, gathered off the worker threads and then put back in order
     let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<IntruderRow>::new()));
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opts = settings.send_options();
     let update_host = settings.int_update_host;
-    let keep_bodies = parsed.value("--project").is_some();
+    let keep_bodies = project.is_some();
     let workers = threads.min(total);
     let pool = match pool_options(&parsed, &settings, workers, settings.int_delay_ms) {
         Ok(p) => crate::pool::ResourcePool::new(p),
@@ -1580,7 +1665,16 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles = Vec::new();
     for _ in 0..workers {
-        let (plan, rows, next, origin, opts, pool, never) = (plan.clone(), rows.clone(), next.clone(), origin.clone(), opts.clone(), pool.clone(), never.clone());
+        let (plan, rows, next, origin, opts, pool, never, session) = (
+            plan.clone(),
+            rows.clone(),
+            next.clone(),
+            origin.clone(),
+            opts.clone(),
+            pool.clone(),
+            never.clone(),
+            shared_session.clone(),
+        );
         handles.push(std::thread::spawn(move || {
             let agent = crate::http::agent(false, &opts).ok();
             loop {
@@ -1590,15 +1684,49 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
                 }
                 let (payload, raw) = plan.request(i);
                 let (method, path, _, body) = crate::actions::parse_raw_request(&raw);
-                let headers = crate::intruder::dispatch_headers(&raw, update_host);
+                let mut headers = crate::intruder::dispatch_headers(&raw, update_host);
                 let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 let full = format!("{origin}{path}");
+                let (session_active, sent_gen) = session.as_ref().map_or((false, 0u64), |s| {
+                    let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+                    if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
+                        (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
+                    } else {
+                        (false, 0)
+                    }
+                });
                 let mut r = pool.send(&never, || match &agent {
                     Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
                     None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
                 });
+                if session_active {
+                    if let Some(sess) = session.as_ref() {
+                        let should_retry = sess
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
+                            .unwrap_or(false);
+                        if should_retry {
+                            sess.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
+                            r = pool.send(&never, || match &agent {
+                                Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                                None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
+                            });
+                        }
+                    }
+                }
                 let elapsed_ms = r.elapsed.as_millis();
-                let req_kept = if keep_bodies { raw } else { String::new() };
+                let req_kept = if keep_bodies {
+                    if session_active {
+                        crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
+                    } else {
+                        raw
+                    }
+                } else {
+                    String::new()
+                };
                 if !keep_bodies {
                     r.body.clear();
                     r.headers.clear();
@@ -1654,17 +1782,16 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         let _ = writeln!(err, "{} of {} results shown.", shown.len(), rows.len());
     }
 
-    if let Some(path) = parsed.value("--project") {
-        let mut file = match open_or_new_project(path, "Intruder run") {
-            Ok(f) => f,
-            Err(e) => return refuse(err, &e),
-        };
+    if let Some((path, file)) = project.as_mut() {
+        if let Some(sess) = shared_session.as_ref() {
+            file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
         let entries = rows
             .iter()
             .map(|r| entry_of("Intruder", &r.method, &r.url, r.request.clone(), &r.result, r.elapsed_ms as u64))
             .collect();
-        append_history(&mut file, entries);
-        if let Err(e) = crate::project::write(&file, path) {
+        append_history(file, entries);
+        if let Err(e) = crate::project::write(file, path) {
             return refuse(err, &format!("Couldn't save {path}: {e}"));
         }
         let _ = writeln!(err, "Saved {path}.");
@@ -2086,19 +2213,33 @@ forgeproxy decode <transforms> [options]
 
 Run text through a comma-separated chain of transforms, left to right.
 
-Transforms: for each of url, html, base64, base64url, ascii-hex, hex, octal, binary, gzip
-there is a <name>-encode and a <name>-decode; and jwt-decode reads a JWT as JSON. For example:
+Transforms:
+  Codecs (<name>-encode / <name>-decode):
+    url, html, base64, base64url, base32, ascii-hex, hex, octal, binary,
+    unicode, js, css, quoted-printable, gzip, deflate, zlib, brotli
+  Hashes (<name>):
+    md5, sha1, sha224, sha256, sha384, sha512,
+    sha3-224, sha3-256, sha3-384, sha3-512
+  HMAC (hmac-<hash>, requires --key or --key-hex):
+    hmac-md5, hmac-sha1, hmac-sha256, hmac-sha3-256, ...
+  JWT:
+    jwt-decode
+
+For example:
   url-decode,base64-decode,jwt-decode
   gzip-encode,base64-encode,url-encode
+  base64-decode,hmac-sha256 --key secret
 
 Options:
   --input <text>         The text to transform. Without --input or --file, reads stdin.
   --file <path>          Read the input from this file instead.
+  --key <text>           Secret key for hmac-<hash> transforms.
+  --key-hex <hex>        Secret key as hexadecimal bytes for hmac-<hash> transforms.
   --json                 Wrap the result in a JSON envelope.
 ";
 
 fn sub_decode(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let parsed = match SubArgs::parse(argv, &["--input", "--file"], &["--json"], &[]) {
+    let parsed = match SubArgs::parse(argv, &["--input", "--file", "--key", "--key-hex"], &["--json"], &[]) {
         Ok(p) => p,
         Err(e) => return refuse(err, &e),
     };
@@ -2113,6 +2254,15 @@ fn sub_decode(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     let transforms = match parse_transforms(chain) {
         Ok(t) => t,
         Err(e) => return refuse(err, &e),
+    };
+    let key: Option<Vec<u8>> = match (parsed.value("--key"), parsed.value("--key-hex")) {
+        (Some(_), Some(_)) => return refuse(err, "pass either --key or --key-hex, not both."),
+        (Some(k), None) => Some(k.as_bytes().to_vec()),
+        (None, Some(hex)) => match crate::decoder_ops::decode(crate::decoder_ops::Codec::AsciiHex, hex.as_bytes()) {
+            Some(bytes) => Some(bytes),
+            None => return refuse(err, "--key-hex must be even-length hexadecimal."),
+        },
+        (None, None) => None,
     };
     let input: Vec<u8> = if let Some(text) = parsed.value("--input") {
         text.as_bytes().to_vec()
@@ -2129,7 +2279,7 @@ fn sub_decode(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
         buf
     };
 
-    let data = match run_chain(&transforms, input) {
+    let data = match run_chain(&transforms, input, key.as_deref()) {
         Ok(d) => d,
         Err(e) => return refuse(err, &e),
     };
@@ -2152,6 +2302,10 @@ fn sub_decode(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
 enum Transform {
     /// A codec, run forwards (encode) or backwards (decode).
     Codec(crate::decoder_ops::Codec, bool),
+    /// A cryptographic digest formatted as lowercase hex.
+    Hash(crate::decoder_ops::Hash),
+    /// An RFC 2104 HMAC formatted as lowercase hex.
+    Hmac(crate::decoder_ops::Hash),
     /// A JWT read into its header and payload JSON.
     JwtDecode,
 }
@@ -2160,6 +2314,8 @@ impl Transform {
     fn name(self) -> String {
         match self {
             Transform::Codec(c, encode) => format!("{}-{}", codec_slug(c), if encode { "encode" } else { "decode" }),
+            Transform::Hash(h) => hash_slug(h).to_string(),
+            Transform::Hmac(h) => format!("hmac-{}", hash_slug(h)),
             Transform::JwtDecode => "jwt-decode".to_string(),
         }
     }
@@ -2173,12 +2329,51 @@ fn codec_slug(c: crate::decoder_ops::Codec) -> &'static str {
         Codec::Html => "html",
         Codec::Base64 => "base64",
         Codec::Base64Url => "base64url",
+        Codec::Base32 => "base32",
         Codec::AsciiHex => "ascii-hex",
         Codec::Hex => "hex",
         Codec::Octal => "octal",
         Codec::Binary => "binary",
+        Codec::Unicode => "unicode",
+        Codec::Js => "js",
+        Codec::Css => "css",
+        Codec::QuotedPrintable => "quoted-printable",
         Codec::Gzip => "gzip",
+        Codec::Deflate => "deflate",
+        Codec::Zlib => "zlib",
+        Codec::Brotli => "brotli",
     }
+}
+
+fn codec_of_slug(slug: &str) -> Option<crate::decoder_ops::Codec> {
+    use crate::decoder_ops::Codec;
+    match slug {
+        "javascript" => Some(Codec::Js),
+        "qp" => Some(Codec::QuotedPrintable),
+        "raw-deflate" => Some(Codec::Deflate),
+        "br" => Some(Codec::Brotli),
+        _ => Codec::ALL.into_iter().find(|c| codec_slug(*c) == slug),
+    }
+}
+
+fn hash_slug(h: crate::decoder_ops::Hash) -> &'static str {
+    use crate::decoder_ops::Hash;
+    match h {
+        Hash::Md5 => "md5",
+        Hash::Sha1 => "sha1",
+        Hash::Sha224 => "sha224",
+        Hash::Sha256 => "sha256",
+        Hash::Sha384 => "sha384",
+        Hash::Sha512 => "sha512",
+        Hash::Sha3_224 => "sha3-224",
+        Hash::Sha3_256 => "sha3-256",
+        Hash::Sha3_384 => "sha3-384",
+        Hash::Sha3_512 => "sha3-512",
+    }
+}
+
+fn hash_of_slug(slug: &str) -> Option<crate::decoder_ops::Hash> {
+    crate::decoder_ops::Hash::ALL.into_iter().find(|h| hash_slug(*h) == slug)
 }
 
 /// Read a comma-separated chain into transforms, naming the first one that is not a transform.
@@ -2186,7 +2381,9 @@ fn parse_transforms(chain: &str) -> Result<Vec<Transform>, String> {
     let mut out = Vec::new();
     for raw in chain.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         out.push(transform_of(raw).ok_or_else(|| {
-            format!("{raw:?} is not a transform. Each is a <codec>-encode or <codec>-decode, or jwt-decode.")
+            format!(
+                "{raw:?} is not a transform. Each is a <codec>-encode or <codec>-decode, a hash, hmac-<hash>, or jwt-decode."
+            )
         })?);
     }
     if out.is_empty() {
@@ -2196,32 +2393,45 @@ fn parse_transforms(chain: &str) -> Result<Vec<Transform>, String> {
 }
 
 /// Run `input` through a chain of transforms, naming the step that could not be done.
-fn run_chain(transforms: &[Transform], input: Vec<u8>) -> Result<Vec<u8>, String> {
+fn run_chain(transforms: &[Transform], input: Vec<u8>, key: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut data = input;
     for (n, t) in transforms.iter().enumerate() {
-        data = apply_transform(*t, &data).map_err(|e| format!("step {} ({}): {e}", n + 1, t.name()))?;
+        data = apply_transform(*t, &data, key).map_err(|e| format!("step {} ({}): {e}", n + 1, t.name()))?;
     }
     Ok(data)
 }
 
 fn transform_of(name: &str) -> Option<Transform> {
+    let lowered = name.to_ascii_lowercase();
+    let name = lowered.as_str();
     if name == "jwt-decode" {
         return Some(Transform::JwtDecode);
+    }
+    if let Some(rest) = name.strip_prefix("hmac-") {
+        return hash_of_slug(rest).map(Transform::Hmac);
+    }
+    if let Some(h) = hash_of_slug(name.strip_suffix("-hash").unwrap_or(name)) {
+        return Some(Transform::Hash(h));
     }
     let (slug, encode) = if let Some(s) = name.strip_suffix("-encode") {
         (s, true)
     } else {
         (name.strip_suffix("-decode")?, false)
     };
-    let codec = crate::decoder_ops::Codec::ALL.into_iter().find(|c| codec_slug(*c) == slug)?;
+    let codec = codec_of_slug(slug)?;
     Some(Transform::Codec(codec, encode))
 }
 
-fn apply_transform(t: Transform, data: &[u8]) -> Result<Vec<u8>, String> {
+fn apply_transform(t: Transform, data: &[u8], key: Option<&[u8]>) -> Result<Vec<u8>, String> {
     match t {
         Transform::Codec(c, true) => Ok(crate::decoder_ops::encode(c, data)),
         Transform::Codec(c, false) => {
             crate::decoder_ops::decode(c, data).ok_or_else(|| format!("the input is not valid {}", c.label()))
+        }
+        Transform::Hash(h) => Ok(crate::decoder_ops::hash(h, data)),
+        Transform::Hmac(h) => {
+            let k = key.ok_or_else(|| "requires a key (pass --key <text> or --key-hex <hex>)".to_string())?;
+            Ok(crate::decoder_ops::hmac(h, k, data))
         }
         Transform::JwtDecode => {
             let token = String::from_utf8_lossy(data);
@@ -3298,7 +3508,7 @@ mod subcommand_tests {
     fn decode_runs_transform_chains_matrix() {
         let chain = |c: &str, input: &str| -> Result<String, String> {
             let ts = parse_transforms(c)?;
-            run_chain(&ts, input.as_bytes().to_vec()).map(|b| String::from_utf8_lossy(&b).into_owned())
+            run_chain(&ts, input.as_bytes().to_vec(), None).map(|b| String::from_utf8_lossy(&b).into_owned())
         };
         // base64 of "hello" is "aGVsbG8="; url-decode first turns %3D into =
         assert_eq!(chain("url-decode,base64-decode", "aGVsbG8%3D").unwrap(), "hello");
@@ -3308,6 +3518,19 @@ mod subcommand_tests {
         // gzip-encode then base64-encode is a pipeline that reverses cleanly
         let packed = chain("gzip-encode,base64-encode", "compress me").unwrap();
         assert_eq!(chain("base64-decode,gzip-decode", &packed).unwrap(), "compress me");
+        // A18 codecs and aliases round-trip cleanly through CLI chains
+        for slug in ["unicode", "js", "javascript", "css", "base32", "quoted-printable", "qp", "deflate", "raw-deflate", "zlib", "brotli", "br"] {
+            let spec = format!("{slug}-encode,{slug}-decode");
+            assert_eq!(chain(&spec, "Hi <ü> ✓ 🚀").unwrap(), "Hi <ü> ✓ 🚀", "CLI round-trip {spec}");
+        }
+        // hashes (including SHA-3) can be chained directly
+        assert_eq!(
+            chain("base64-decode,sha3-256", "YWJj").unwrap(),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+        // HMAC requires a key when omitted
+        let e = chain("hmac-sha256", "msg").unwrap_err();
+        assert!(e.contains("step 1 (hmac-sha256)") && e.contains("--key"), "{e}");
         // an unknown transform is refused, naming it
         let e = chain("url-decode,frobnicate", "x").unwrap_err();
         assert!(e.contains("\"frobnicate\" is not a transform"), "{e}");
@@ -3337,6 +3560,29 @@ mod subcommand_tests {
         let v: serde_json::Value = serde_json::from_str(&out).expect("json");
         assert_eq!(v["output"], "hello");
         assert_eq!(v["transforms"][0], "base64-decode");
+
+        // HMAC with --key and --key-hex
+        let (code, out, err) = run(
+            sub_decode,
+            &["hmac-sha256", "--key", "key", "--input", "The quick brown fox jumps over the lazy dog"],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(out, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+
+        let (code, out, err) = run(
+            sub_decode,
+            &["hmac-sha3-256", "--key-hex", "6b6579", "--input", "The quick brown fox jumps over the lazy dog"],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(out, "8c6e0683409427f8931711b10ca92a506eb1fafa48fadd66d76126f47ac2c333");
+
+        // Conflicting or invalid key flags are rejected
+        let (code, _, err) = run(sub_decode, &["hmac-sha256", "--key", "a", "--key-hex", "61", "--input", "x"]);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("not both"), "{err}");
+        let (code, _, err) = run(sub_decode, &["hmac-sha256", "--key-hex", "zz", "--input", "x"]);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("--key-hex"), "{err}");
 
         // a JWT is read into its header and payload
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMiLCJuYW1lIjoiQSJ9.sig";

@@ -222,6 +222,8 @@ pub enum Job {
     InteractorPoll(Result<crate::interactor::PollRun, String>),
     /// A session registered in the background, ready for the interactions to come back to.
     InteractorSession(Result<crate::interactor::OastSession, String>),
+    /// Result message from running a login macro asynchronously in Settings > Network.
+    SessionMacroDone(String),
 }
 
 /// Tabs of the bottom drawer.
@@ -753,6 +755,8 @@ pub struct App {
     pub dec_view: u8,
     /// Stage index awaiting confirmation in the Decoder delete/reset modal.
     pub decoder_pending_delete: Option<usize>,
+    /// Secret key used by HMAC stages in the Decoder.
+    pub dec_hmac_key: String,
     /// Inspector panel (Repeater, Intercept, HTTP history): shown, and how wide.
     pub inspector: crate::ui_inspector::InspectorState,
     /// Root CA (loaded or created at startup); None if that failed (see `ca_error`).
@@ -885,6 +889,13 @@ pub struct App {
     pub new_profile_name: String,
     /// Check filter query in Settings > Scanner > Check toggles.
     pub scan_check_filter: String,
+    /// Project-scoped session handling (cookie jar, login macros, session rules, user identities).
+    pub session: crate::session::SharedSession,
+    /// UI draft state for Settings > Network > Sessions.
+    pub sess_macro_sel: usize,
+    pub sess_new_macro_name: String,
+    pub sess_msg: String,
+    pub sess_macro_running: bool,
 
     // interactor
     pub interactor_server: String,
@@ -1114,6 +1125,7 @@ impl App {
             dec_hex_error: None,
             dec_view: 0,
             decoder_pending_delete: None,
+            dec_hmac_key: String::new(),
             inspector: crate::ui_inspector::InspectorState::default(),
             ca: None,
             ca_error: None,
@@ -1182,6 +1194,11 @@ impl App {
             active_scan_profile: 0,
             new_profile_name: String::new(),
             scan_check_filter: String::new(),
+            session: Arc::new(Mutex::new(crate::session::SessionManager::default())),
+            sess_macro_sel: 0,
+            sess_new_macro_name: String::new(),
+            sess_msg: String::new(),
+            sess_macro_running: false,
             interactor_server: crate::interactor::DEFAULT_SERVER.into(),
             interactor_token: String::new(),
             scan_login_user: String::new(),
@@ -1732,6 +1749,10 @@ impl eframe::App for App {
                 }
                 Job::InteractorSession(res) => {
                     self.apply_interactor_session(res);
+                }
+                Job::SessionMacroDone(msg) => {
+                    self.sess_msg = msg;
+                    self.sess_macro_running = false;
                 }
             }
         }

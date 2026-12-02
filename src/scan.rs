@@ -142,10 +142,12 @@ pub const HTTP_VERB_TAMPERING: IssueDef = (16, "HTTP method override or unexpect
 pub const TIMED_SQL_INJECTION: IssueDef = (89, "SQL injection (time-based)", Severity::High);
 pub const TIMED_COMMAND_INJECTION: IssueDef = (78, "OS command injection (time-based)", Severity::High);
 
-// --- Crawler-driven checks (forms, login, upgraded connections) -----------------------------
+// --- Crawler-driven & session-driven checks (forms, login, upgraded connections, access control) ---
 pub const CSRF_MISSING: IssueDef = (352, "Anti-CSRF token missing on a state-changing form", Severity::Medium);
 pub const SESSION_NOT_ROTATED: IssueDef = (384, "Session identifier not rotated after login", Severity::Medium);
 pub const CSWSH: IssueDef = (1385, "Cross-site WebSocket hijacking", Severity::Medium);
+pub const BROKEN_ACCESS_CONTROL: IssueDef = (639, "Broken access control (horizontal/vertical authorization bypass)", Severity::High);
+pub const MISSING_AUTHORIZATION: IssueDef = (862, "Missing authorization (endpoint accessible without credentials)", Severity::High);
 
 /// Out-of-band findings confirmed by an Interactor relay callback.
 pub const BLIND_SSRF: IssueDef = (918, "Out-of-band resource load (potential SSRF)", Severity::High);
@@ -174,6 +176,8 @@ pub const ALL_CHECKS: &[IssueDef] = &[
     CSRF_MISSING,
     SESSION_NOT_ROTATED,
     CSWSH,
+    BROKEN_ACCESS_CONTROL,
+    MISSING_AUTHORIZATION,
     OOB_COMMAND_INJECTION,
     BLIND_SSRF,
     BLIND_XXE,
@@ -1569,6 +1573,8 @@ pub struct ScanContext<'a> {
     /// its method, headers and body are what is sent first and what the active checks probe,
     /// so a POST or a JSON API call is audited as the application really receives it.
     pub base: Option<crate::insertion::BaseRequest>,
+    /// Optional project session manager (cookie jar, login macros, session rules, user identities).
+    pub session: Option<crate::session::SharedSession>,
 }
 
 // The scan engine's inputs are distinct runtime concerns -- where to start, how far to go, the
@@ -1593,6 +1599,16 @@ pub fn run_scan(
     // One client for the whole crawl and the marker probe; falls back to a per-request client
     // only if it cannot be built, so a scan never fails for want of connection pooling.
     let agent = crate::http::agent(crate::rules::AUDIT_FOLLOW_REDIRECTS, opts).ok();
+    // A second client that does not follow redirects, used for location-based session expiry
+    // detection, active header/redirect probes, and multi-identity access-control replay.
+    let agent_nf = crate::http::agent(false, opts).ok();
+    let mut push_warning = |msg: String| {
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    };
+    let mut auth_candidates: Vec<crate::session::AccessCheckCandidate> = Vec::new();
+    let mut auth_candidate_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // every request the scan makes goes through one pool: paced, retried, and held back when
     // the target says it is overloaded
     let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings { concurrency: 1, ..limits.pool.clone() });
@@ -1702,7 +1718,7 @@ pub fn run_scan(
         requests += 1;
         // the start is the captured request itself when there is one: its method and body,
         // with its own headers before what every request carries
-        let (method, headers, body) = match ctx.base.as_ref().filter(|_| page == start) {
+        let (method, mut headers, body) = match ctx.base.as_ref().filter(|_| page == start) {
             Some(b) => {
                 let mut h = b.headers.clone();
                 for (k, v) in carried(&cookie_header) {
@@ -1714,13 +1730,74 @@ pub fn run_scan(
             }
             None => ("GET".to_string(), carried(&cookie_header), String::new()),
         };
-        let r = pool.send(stop, || scan_send(&agent, &method, &page, &headers, &body, opts));
+        let (session_active, sent_gen, inspect_redirects) = ctx.session.as_ref().map_or((false, 0u64, false), |s| {
+            let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.has_active_rule(crate::session::SessionTool::Scanner, &page) {
+                let g = mgr.prepare_request(crate::session::SessionTool::Scanner, &page, &mut headers);
+                let loc = mgr.has_location_rule(crate::session::SessionTool::Scanner, &page);
+                (true, g, loc)
+            } else {
+                (false, 0, false)
+            }
+        });
+        let send_crawl = |follow_redirects: bool, hdrs: &[(String, String)]| {
+            let client = if follow_redirects { &agent } else { &agent_nf };
+            pool.send(stop, || match client {
+                Some(a) => crate::http::send_with_limit(a, &method, &page, hdrs, &body, true, opts.max_body),
+                None => crate::http::send(&method, &page, hdrs, &body, follow_redirects, true, opts),
+            })
+        };
+        let mut r = send_crawl(!inspect_redirects, &headers);
+        if session_active && !stop.load(Ordering::Relaxed) {
+            if let Some(sess) = ctx.session.as_ref() {
+                let retry = match sess
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_response(crate::session::SessionTool::Scanner, &page, &r, sent_gen, opts)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        push_warning(e);
+                        false
+                    }
+                };
+                if retry {
+                    sess.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .prepare_request(crate::session::SessionTool::Scanner, &page, &mut headers);
+                    r = send_crawl(crate::rules::AUDIT_FOLLOW_REDIRECTS, &headers);
+                } else if inspect_redirects
+                    && crate::rules::AUDIT_FOLLOW_REDIRECTS
+                    && matches!(crate::http::status_code(&r.status), Some(301 | 302 | 303 | 307 | 308))
+                {
+                    // Not a login redirect; follow redirects as normal so the crawl reads the page.
+                    r = send_crawl(true, &headers);
+                }
+            }
+        }
         let elapsed = r.elapsed;
-        let raw = crate::insertion::PreparedRequest { method: method.clone(), url: page.clone(), headers, body }.to_raw();
+        let prepared = crate::insertion::PreparedRequest { method: method.clone(), url: page.clone(), headers, body };
+        let raw = prepared.to_raw();
         record_exchange(&mut history, &mut next_id, &method, &page, &raw, elapsed, &r);
         let (host, path) = crate::http::split_url(&page);
         findings.extend(passive_checks_filtered(&host, &path, page.starts_with("https"), &r.headers, &r.body, &limits.disabled_checks));
         sink(&method, &page, &raw, elapsed, &r);
+        if active
+            && r.error.is_none()
+            && matches!(crate::http::status_code(&r.status), Some(200..=299))
+            && crate::session::has_primary_auth(&prepared.headers)
+            && !is_logout_link(&page)
+            && auth_candidates.len() < limits.max_pages
+        {
+            let key = (prepared.method.clone(), prepared.url.split('#').next().unwrap_or(&prepared.url).to_string());
+            if auth_candidate_keys.insert(key) {
+                auth_candidates.push(crate::session::AccessCheckCandidate {
+                    req: prepared,
+                    primary_resp: r.clone(),
+                    explicit_target: ctx.base.is_some() && page == start,
+                });
+            }
+        }
         // a session the site refreshes, or a cookie it sets on the way, rides on what follows
         merge_cookies(&mut cookie_header, &r.headers);
         // Follow any explicit Location header into the crawl queue when in scope.
@@ -1825,7 +1902,7 @@ pub fn run_scan(
     // everything behind the login is missing from what it reports. Said plainly, because the
     // alternative is a clean-looking report of half a site.
     if wants_login && !logged_in {
-        warnings.push(
+        push_warning(
             "Login credentials were set but never submitted: no login form was found on the start \
              page or on any page the crawl reached. The scan ran without signing in, so nothing \
              behind the login was crawled or audited."
@@ -1839,9 +1916,7 @@ pub fn run_scan(
     if limits.intensity > crate::checks::Intensity::PassiveOnly && !stop.load(Ordering::Relaxed) {
         let (host, path) = crate::http::split_url(start);
         let base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
-        // a second client that does not follow redirects, so a check can read a Location or the
-        // raw response headers (open redirect, CRLF, host-header, exposed files)
-        let agent_nf = crate::http::agent(false, opts).ok();
+        let mut session_warnings: Vec<String> = Vec::new();
         let mut send = |p: &crate::insertion::PreparedRequest, follow: bool| -> crate::http::SendResult {
             wait_if_paused(limits.pause.as_ref(), stop);
             // Carry the authenticated session cookie on every active probe unless the probe
@@ -1856,11 +1931,45 @@ pub fn run_scan(
                     hdrs.push((k.clone(), v.clone()));
                 }
             }
+            let (session_active, sent_gen) = ctx.session.as_ref().map_or((false, 0u64), |s| {
+                let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+                if mgr.has_active_rule(crate::session::SessionTool::Scanner, &p.url) {
+                    (true, mgr.prepare_request(crate::session::SessionTool::Scanner, &p.url, &mut hdrs))
+                } else {
+                    (false, 0)
+                }
+            });
             let client = if follow { &agent } else { &agent_nf };
-            let r = pool.send(stop, || match client {
+            let mut r = pool.send(stop, || match client {
                 Some(a) => crate::http::send_with_limit(a, &p.method, &p.url, &hdrs, &p.body, true, opts.max_body),
                 None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
             });
+            if session_active && !stop.load(Ordering::Relaxed) {
+                if let Some(sess) = ctx.session.as_ref() {
+                    let retry = match sess
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_response(crate::session::SessionTool::Scanner, &p.url, &r, sent_gen, opts)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if !session_warnings.contains(&e) {
+                                session_warnings.push(e);
+                            }
+                            false
+                        }
+                    };
+                    if retry {
+                        sess.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .prepare_request(crate::session::SessionTool::Scanner, &p.url, &mut hdrs);
+                        r = pool.send(stop, || match client {
+                            Some(a) => crate::http::send_with_limit(a, &p.method, &p.url, &hdrs, &p.body, true, opts.max_body),
+                            None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
+                        });
+                    }
+                }
+            }
             let elapsed = r.elapsed;
             let raw = crate::insertion::PreparedRequest { headers: hdrs, ..p.clone() }.to_raw();
             record_exchange(&mut history, &mut next_id, &p.method, &p.url, &raw, elapsed, &r);
@@ -1892,6 +2001,87 @@ pub fn run_scan(
             let (fh, fp) = crate::http::split_url(&ft.url);
             findings.extend(crate::checks::active::audit_in_band_with_stop(ft, &fh, &fp, limits.intensity, stop, &mut host_wide_done, &mut send));
         }
+        drop(send);
+        for w in session_warnings {
+            push_warning(w);
+        }
+
+        // Multi-identity request replay & response comparison (roadmap B3 / C3):
+        // replay authenticated endpoints as each configured secondary or anonymous identity and
+        // compare status + body similarity against the primary response.
+        if !stop.load(Ordering::Relaxed) && !auth_candidates.is_empty() {
+            if let Some(sess) = ctx.session.as_ref() {
+                let snapshot = {
+                    let mgr = sess.lock().unwrap_or_else(|e| e.into_inner());
+                    mgr.has_enabled_identities().then(|| mgr.clone())
+                };
+                if let Some(mgr_snap) = snapshot {
+                    let (resolved, id_warnings) = mgr_snap.resolve_identities(opts);
+                    for w in id_warnings {
+                        push_warning(w);
+                    }
+                    if !resolved.is_empty() {
+                        let anon_identity = crate::session::UserIdentity {
+                            name: "Anonymous".into(),
+                            enabled: true,
+                            role: "anonymous".into(),
+                            ..Default::default()
+                        };
+                        let send_nf = |req: &crate::insertion::PreparedRequest| -> crate::http::SendResult {
+                            pool.send(stop, || match &agent_nf {
+                                Some(a) => crate::http::send_with_limit(a, &req.method, &req.url, &req.headers, &req.body, true, opts.max_body),
+                                None => crate::http::send(&req.method, &req.url, &req.headers, &req.body, false, true, opts),
+                            })
+                        };
+                        for candidate in &auth_candidates {
+                            wait_if_paused(limits.pause.as_ref(), stop);
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // Establish whether unauthenticated access is denied so cross-user
+                            // comparison distinguishes protected resources from public pages.
+                            let anon_req = anon_identity.apply_to(&candidate.req, None, &std::collections::HashMap::new());
+                            let anon_resp = send_nf(&anon_req);
+                            let anon_rejected = if anon_resp.error.is_some() {
+                                None
+                            } else {
+                                let code_ok = matches!(crate::http::status_code(&anon_resp.status), Some(200..=299));
+                                let sim_ok = code_ok
+                                    && crate::checks::active::body_similarity(&candidate.primary_resp.body, &anon_resp.body) >= 0.85;
+                                Some(!sim_ok)
+                            };
+                            let mut recorded_anon = false;
+                            for id in &resolved {
+                                wait_if_paused(limits.pause.as_ref(), stop);
+                                if stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let (replay_req, replay_resp) = if id.identity.is_anonymous() && !recorded_anon {
+                                    recorded_anon = true;
+                                    (anon_req.clone(), anon_resp.clone())
+                                } else {
+                                    let req = id.apply_to(&candidate.req);
+                                    let resp = send_nf(&req);
+                                    (req, resp)
+                                };
+                                let raw = replay_req.to_raw();
+                                record_exchange(&mut history, &mut next_id, &replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
+                                sink(&replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
+                                if let Some(f) = crate::session::compare_identity_replay(
+                                    candidate,
+                                    &id.identity,
+                                    &replay_req,
+                                    &replay_resp,
+                                    anon_rejected,
+                                ) {
+                                    findings.push(f);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Out-of-band audit: plant the canaries, record each probe exchange, settle, and poll the
@@ -1899,12 +2089,19 @@ pub fn run_scan(
     if let Some(mut oast) = oast {
         if !stop.load(Ordering::Relaxed) {
             if let Some(note) = oast.note.take() {
-                warnings.push(note);
+                push_warning(note);
             }
             let start_base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
             let targets: Vec<&crate::insertion::BaseRequest> =
                 std::iter::once(&start_base).chain(form_targets.iter()).chain(page_targets.iter()).collect();
-            for ex in oast.plant(start, &targets, &carried(&cookie_header), &net) {
+            let mut oast_headers = carried(&cookie_header);
+            if let Some(sess) = ctx.session.as_ref() {
+                let mgr = sess.lock().unwrap_or_else(|e| e.into_inner());
+                if mgr.has_active_rule(crate::session::SessionTool::Scanner, start) {
+                    mgr.prepare_request(crate::session::SessionTool::Scanner, start, &mut oast_headers);
+                }
+            }
+            for ex in oast.plant(start, &targets, &oast_headers, &net) {
                 record_exchange(&mut history, &mut next_id, &ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
                 sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
             }
@@ -1916,11 +2113,12 @@ pub fn run_scan(
     // scanned at the pace that was set
     let stats = pool.stats();
     if stats.throttled > 0 {
-        warnings.push(format!("The target answered 429 or 503 {} time(s); the scan paused and tried again each time.", stats.throttled));
+        push_warning(format!("The target answered 429 or 503 {} time(s); the scan paused and tried again each time.", stats.throttled));
     }
     if stats.retried > 0 {
-        warnings.push(format!("{} request(s) got no response and were tried again.", stats.retried));
+        push_warning(format!("{} request(s) got no response and were tried again.", stats.retried));
     }
+    drop(push_warning);
     if !limits.disabled_checks.is_empty() {
         findings.retain(|f| !limits.disabled_checks.contains(&f.name));
     }

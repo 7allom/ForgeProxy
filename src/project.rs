@@ -107,6 +107,9 @@ pub struct ProjectFile {
     /// Named scan profiles saved in this project (intensity, crawl limits, per-check toggles).
     #[serde(default = "crate::scan::ScanProfile::builtins")]
     pub scan_profiles: Vec<crate::scan::ScanProfile>,
+    /// Project-scoped session handling (cookie jar, login macros, session rules, user identities).
+    #[serde(default)]
+    pub session: crate::session::SessionManager,
     /// WebSocket messages captured by the proxy. Absent from projects saved before they were
     /// captured, which open with none. Kept in a table of their own in a format-2 file.
     #[serde(default, skip_serializing)]
@@ -157,6 +160,7 @@ pub fn snapshot(app: &App) -> ProjectFile {
         overrides: app.overrides.clone(),
         imported_findings: app.findings.clone(),
         scan_profiles: app.scan_profiles.clone(),
+        session: app.session.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     }
 }
 
@@ -527,6 +531,10 @@ pub fn reset(app: &mut App) {
     app.finding_sel = 0;
     app.scan_profiles = crate::scan::ScanProfile::builtins();
     app.active_scan_profile = 0;
+    *app.session.lock().unwrap_or_else(|e| e.into_inner()) = crate::session::SessionManager::default();
+    app.sess_macro_sel = 0;
+    app.sess_msg.clear();
+    app.sess_macro_running = false;
     app.show_new_scan = false;
     app.new_scan_urls.clear();
     app.new_scan_crawl = true;
@@ -609,6 +617,10 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
         f.scan_profiles
     };
     app.active_scan_profile = 0;
+    *app.session.lock().unwrap_or_else(|e| e.into_inner()) = f.session;
+    app.sess_macro_sel = 0;
+    app.sess_msg.clear();
+    app.sess_macro_running = false;
     // the collections first, then the items, then the mending of anything the file was
     // saved too early to hold: ids of their own for the items, and a collection that is
     // really there for each of them
@@ -1534,5 +1546,58 @@ mod tests {
         assert!(scan_stop.load(std::sync::atomic::Ordering::SeqCst), "the scan was told to stop");
         assert!(attack.load(std::sync::atomic::Ordering::SeqCst) && capture.load(std::sync::atomic::Ordering::SeqCst));
         assert!(app.tasks.iter().all(|t| !old_ids.contains(&t.id)), "the new project's tasks answer to new ids");
+    }
+
+    #[test]
+    fn session_manager_round_trips_through_project_file() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        {
+            let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+            mgr.cookie_jar.ingest_set_cookie("https://app.test/login", "Set-Cookie: sid=tok123; Path=/; HttpOnly; Secure\n");
+            mgr.macros.push(crate::session::LoginMacro {
+                name: "PrimaryLogin".into(),
+                steps: vec![crate::session::MacroStep {
+                    method: "POST".into(),
+                    url: "https://app.test/login".into(),
+                    headers: vec![("Content-Type".into(), "application/json".into())],
+                    body: r#"{"user":"alice"}"#.into(),
+                    extractors: vec![crate::session::MacroExtractor {
+                        var_name: "jwt".into(),
+                        target: crate::session::ExtractorTarget::JsonPointer,
+                        pattern: "/token".into(),
+                    }],
+                }],
+            });
+            mgr.rules.push(crate::session::SessionRule {
+                name: "KeepAlive".into(),
+                macro_name: "PrimaryLogin".into(),
+                inject_header_name: "Authorization".into(),
+                inject_header_template: "Bearer {{jwt}}".into(),
+                ..Default::default()
+            });
+            mgr.identities.push(crate::session::UserIdentity {
+                name: "Bob".into(),
+                enabled: true,
+                role: "peer".into(),
+                cookie_header: "sid=bob456".into(),
+                ..Default::default()
+            });
+            mgr.vars.insert("jwt".into(), "eyJ.test".into());
+        }
+        let expected = app.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let file = snapshot(&app);
+        let dir = std::env::temp_dir().join(format!("forge-sess-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sess.forge");
+        let path_str = path.to_string_lossy().to_string();
+        write(&file, &path_str).unwrap();
+        let loaded = read(&path_str).unwrap();
+        assert_eq!(loaded.session, expected);
+        reset(&mut app);
+        assert!(app.session.lock().unwrap_or_else(|e| e.into_inner()).macros.is_empty());
+        apply_all(&mut app, loaded);
+        assert_eq!(*app.session.lock().unwrap_or_else(|e| e.into_inner()), expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -32,6 +32,8 @@ pub fn send_repeater(app: &mut App) {
     let opts = app.send_options();
     let tx = app.tx.clone();
     let rec = app.recorder();
+    let session = app.session.clone();
+    let events = app.proxy.events.clone();
     std::thread::spawn(move || {
         let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
         let (method, _, mut headers, body) = parse_raw_request(&req_sent);
@@ -44,8 +46,41 @@ pub fn send_repeater(app: &mut App) {
         }
         let orig_htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
         let (htext, body2) = rewrite::apply(&rules, true, &orig_htext, &body);
-        let hv = parse_headers(&htext);
-        let logged_req = if htext == orig_htext && body2 == body {
+        let mut hv = parse_headers(&htext);
+        let hv_before_session = hv.clone();
+        let (session_active, sent_gen) = {
+            let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
+                (true, mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))
+            } else {
+                (false, 0)
+            }
+        };
+        let started = std::time::Instant::now();
+        // Repeater reads the socket itself, so the response keeps the header names the
+        // server wrote them in -- the pane is labelled Raw and has to earn it.
+        let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+        if session_active {
+            let should_retry = match session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &opts)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::proxy::log_error(&events, format!("Session rule: {e}"));
+                    false
+                }
+            };
+            if should_retry {
+                session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
+                r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+            }
+        }
+        let logged_req = if htext == orig_htext && body2 == body && hv == hv_before_session {
             req_sent
         } else {
             let first_line = req_sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
@@ -56,18 +91,16 @@ pub fn send_repeater(app: &mut App) {
                     wire.push_str(&host);
                 }
             }
-            if !htext.trim().is_empty() {
+            for (k, v) in &hv {
                 wire.push('\n');
-                wire.push_str(htext.trim_end_matches(['\r', '\n']));
+                wire.push_str(k);
+                wire.push_str(": ");
+                wire.push_str(v);
             }
             wire.push_str("\n\n");
             wire.push_str(&body2);
             wire
         };
-        let started = std::time::Instant::now();
-        // Repeater reads the socket itself, so the response keeps the header names the
-        // server wrote them in -- the pane is labelled Raw and has to earn it.
-        let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
         let elapsed = started.elapsed();
         let elapsed_ms = elapsed.as_millis();
         let (rh, rb) = rewrite::apply(&rules, false, &r.headers, &r.body);
@@ -185,7 +218,7 @@ pub fn start_attack(app: &mut App) {
     let pool = crate::pool::ResourcePool::new(app.settings.pool(workers, app.int_delay_ms));
     for _ in 0..workers {
         let (plan, next, done, origin, stop, pool) = (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pool.clone());
-        let (tx, rec) = (app.tx.clone(), app.recorder());
+        let (tx, rec, session, events) = (app.tx.clone(), app.recorder(), app.session.clone(), app.proxy.events.clone());
         let opts = opts.clone();
         std::thread::spawn(move || {
             let agent = http::agent(false, &opts);
@@ -198,19 +231,55 @@ pub fn start_attack(app: &mut App) {
                 // the target supplies scheme and host to connect to; the filled-in request supplies
                 // method, path, headers and body (and the Host header when update_host is off)
                 let (method, path, _, body) = parse_raw_request(&raw);
-                let headers = intruder::dispatch_headers(&raw, update_host);
+                let mut headers = intruder::dispatch_headers(&raw, update_host);
                 let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 let full = format!("{origin}{path}");
-                let r = pool.send(&stop, || match &agent {
+                let (session_active, sent_gen) = {
+                    let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                    if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
+                        (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
+                    } else {
+                        (false, 0)
+                    }
+                };
+                let mut r = pool.send(&stop, || match &agent {
                     Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
                     Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
                 });
+                if session_active && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let should_retry = match session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            crate::proxy::log_error(&events, format!("Session rule: {e}"));
+                            false
+                        }
+                    };
+                    if should_retry {
+                        session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
+                        r = pool.send(&stop, || match &agent {
+                            Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                            Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
+                        });
+                    }
+                }
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
+                let logged_raw = if session_active {
+                    crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
+                } else {
+                    raw
+                };
                 // keep the full substituted request (line, headers, body) so the results
                 // inspector and "Copy as cURL" show exactly what was generated for this payload
-                let history_id = record_bg_full(&rec, "Intruder", &method, &full, raw, r.elapsed, &r);
+                let history_id = record_bg_full(&rec, "Intruder", &method, &full, logged_raw, r.elapsed, &r);
                 let result = IntResult {
                     request: i + 1,
                     payload: label,
@@ -226,6 +295,36 @@ pub fn start_attack(app: &mut App) {
             }
         });
     }
+}
+
+/// Run a [`crate::session::LoginMacro`] on a background worker thread so testing a macro in
+/// Settings never stalls the UI loop; updates the project cookie jar and extracted variables.
+pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
+    if app.sess_macro_running {
+        return;
+    }
+    app.sess_macro_running = true;
+    app.sess_msg = format!("Running macro '{}'...", macro_def.name);
+    let opts = app.send_options();
+    let session = app.session.clone();
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let mut jar = session.lock().unwrap_or_else(|e| e.into_inner()).cookie_jar.clone();
+        let msg = match macro_def.run(&mut jar, &opts) {
+            Ok(vars) => {
+                let extracted = vars.len();
+                let cookies = {
+                    let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                    mgr.cookie_jar = jar;
+                    mgr.vars.extend(vars);
+                    mgr.cookie_jar.entries.len()
+                };
+                format!("Macro '{}' succeeded ({cookies} jar cookies, {extracted} vars extracted).", macro_def.name)
+            }
+            Err(e) => e,
+        };
+        let _ = tx.send(Job::SessionMacroDone(msg));
+    });
 }
 
 /// Audit the traffic already captured in the proxy history with the passive checks, making no
@@ -324,6 +423,7 @@ fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::in
     let scope = (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone());
     let login = scan::Login { username: app.scan_login_user.clone(), password: app.scan_login_password.clone() };
     let login = login.is_set().then_some(login);
+    let session = app.session.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         // Out-of-band wiring: built here on the worker so the relay key pair is made off the
@@ -345,7 +445,7 @@ fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::in
         let limit = std::time::Duration::from_secs(rules::CRAWL_MAX_TIME_MIN * 60);
         let stop_clock = stop.clone();
         let mut requests = 0usize;
-        let ctx = scan::ScanContext { scope: scope.as_ref(), login, base, ..Default::default() };
+        let ctx = scan::ScanContext { scope: scope.as_ref(), login, base, session: Some(session), ..Default::default() };
         let outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
             let _ = record_bg_full(&rec, "Scanner", method, u, request.to_string(), elapsed, r);
             requests += 1;
@@ -1505,9 +1605,27 @@ mod tests {
                     while !buf.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap_or(0) == 1 {
                         buf.push(byte[0]);
                     }
-                    let first = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
+                    let head = String::from_utf8_lossy(&buf);
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    if content_len > 0 {
+                        let mut sink = vec![0u8; content_len.min(65536)];
+                        let _ = s.read_exact(&mut sink);
+                    }
+                    let first = head.lines().next().unwrap_or("").to_string();
                     log.lock().unwrap().push(first);
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    let _ = s.flush();
+                    // Let the client finish reading and close its end before tearing down the socket:
+                    // closing immediately races with ureq 2's macOS setsockopt timeout reset (EINVAL).
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                    let mut drain = [0u8; 64];
+                    while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
                 });
             }
         });

@@ -129,6 +129,20 @@ pub fn standards(cwe: u32, severity: Severity) -> IssueStandards {
             asvs: "V4.2.2",
             root_cause: "Cross-Origin & Request Origin Verification",
         },
+        639 => IssueStandards {
+            cvss_score: if severity == Severity::High { 8.1 } else { 5.3 },
+            cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
+            owasp_top10: "A01:2021 Broken Access Control",
+            asvs: "V4.1.3",
+            root_cause: "Access Control & Authorization Enforcement",
+        },
+        862 => IssueStandards {
+            cvss_score: if severity == Severity::High { 8.2 } else { 5.3 },
+            cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+            owasp_top10: "A01:2021 Broken Access Control",
+            asvs: "V4.2.1",
+            root_cause: "Access Control & Authorization Enforcement",
+        },
         346 | 942 | 345 => IssueStandards {
             cvss_score: if severity == Severity::High { 7.5 } else if severity == Severity::Medium { 5.3 } else { 3.1 },
             cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:N/A:N",

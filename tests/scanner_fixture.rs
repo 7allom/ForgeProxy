@@ -4,7 +4,7 @@
 //! enriched JSON report (CVSS 3.1, OWASP Top 10, ASVS, and root-cause grouped remediation).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener};
+use std::net::TcpListener;
 use std::process::{Command, Stdio};
 
 struct FixtureGuard {
@@ -107,7 +107,9 @@ fn start_fixture_server() -> String {
             let mut stream = stream;
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
-            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut drain = [0u8; 64];
+            while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
         }
     });
     addr
