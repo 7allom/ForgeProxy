@@ -1813,6 +1813,11 @@ pub fn recompute_decoder_pipeline_from(app: &mut App, start: usize) {
                 .iter()
                 .find(|h| h.label() == name)
                 .map(|&h| decoder_ops::hash(h, &prev))
+        } else if let Some(name) = lbl.strip_prefix("HMAC-") {
+            decoder_ops::Hash::ALL
+                .iter()
+                .find(|h| h.label() == name)
+                .map(|&h| decoder_ops::hmac(h, app.dec_hmac_key.as_bytes(), &prev))
         } else if let Some(name) = lbl.strip_prefix("Smart decode: ") {
             decoder_ops::Codec::ALL
                 .iter()
@@ -1902,6 +1907,25 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
     if app.dec_raw.len() < app.dec_blocks.len() {
         app.dec_raw.resize(app.dec_blocks.len(), Vec::new());
     }
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("HMAC key").size(theme::FONT_CAPTION).color(p.disabled));
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut app.dec_hmac_key)
+                    .desired_width(240.0)
+                    .font(FontId::monospace(theme::FONT_CODE))
+                    .hint_text("Secret key for HMAC stages"),
+            )
+            .changed()
+        {
+            recompute_decoder_pipeline(app);
+            raw.bytes.resize(app.dec_blocks.len(), None);
+            for (idx, b) in app.dec_raw.iter().enumerate().take(app.dec_blocks.len()) {
+                raw.bytes[idx] = Some(b.clone());
+            }
+        }
+    });
+    ui.add_space(4.0);
     let mut action: Option<(usize, Result<Vec<(DecBlock, Vec<u8>)>, String>)> = None;
     let mut open_jwt: Option<String> = None;
     let n = app.dec_blocks.len();
@@ -2029,7 +2053,16 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 if ui.selectable_label(false, cc.label()).clicked() {
                                     let result = match decoder_ops::decode(cc, &data) {
                                         Some(out) => Ok(vec![dec_output(out, format!("Decoded as {}", cc.label()), p.ed_param_value)]),
-                                        None if cc == decoder_ops::Codec::Gzip => Err("Not valid GZIP input, or it decompresses to more than 32 MiB.".to_string()),
+                                        None if matches!(
+                                            cc,
+                                            decoder_ops::Codec::Gzip
+                                                | decoder_ops::Codec::Deflate
+                                                | decoder_ops::Codec::Zlib
+                                                | decoder_ops::Codec::Brotli
+                                        ) =>
+                                        {
+                                            Err(format!("Not valid {} input, or it decompresses to more than 32 MiB.", cc.label()))
+                                        }
                                         None => Err(format!("Not valid {} input.", cc.label())),
                                     };
                                     action = Some((i, result));
@@ -2057,6 +2090,14 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 if ui.selectable_label(false, h.label()).clicked() {
                                     let out = decoder_ops::hash(h, &data);
                                     action = Some((i, Ok(vec![dec_output(out, format!("{} hash", h.label()), p.ed_param_name)])));
+                                }
+                            }
+                        });
+                        egui::ComboBox::from_id_salt(("hmac", i)).width(190.0).height(f32::INFINITY).selected_text("HMAC …").show_ui(ui, |ui| {
+                            for h in decoder_ops::Hash::ALL {
+                                if ui.selectable_label(false, format!("HMAC-{}", h.label())).clicked() {
+                                    let out = decoder_ops::hmac(h, app.dec_hmac_key.as_bytes(), &data);
+                                    action = Some((i, Ok(vec![dec_output(out, format!("HMAC-{}", h.label()), p.ed_param_name)])));
                                 }
                             }
                         });

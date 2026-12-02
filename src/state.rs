@@ -755,6 +755,8 @@ pub struct App {
     pub dec_view: u8,
     /// Stage index awaiting confirmation in the Decoder delete/reset modal.
     pub decoder_pending_delete: Option<usize>,
+    /// Secret key used by HMAC stages in the Decoder.
+    pub dec_hmac_key: String,
     /// Inspector panel (Repeater, Intercept, HTTP history): shown, and how wide.
     pub inspector: crate::ui_inspector::InspectorState,
     /// Root CA (loaded or created at startup); None if that failed (see `ca_error`).
@@ -1123,6 +1125,7 @@ impl App {
             dec_hex_error: None,
             dec_view: 0,
             decoder_pending_delete: None,
+            dec_hmac_key: String::new(),
             inspector: crate::ui_inspector::InspectorState::default(),
             ca: None,
             ca_error: None,
