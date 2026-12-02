@@ -33,6 +33,7 @@ pub fn send_repeater(app: &mut App) {
     let tx = app.tx.clone();
     let rec = app.recorder();
     let session = app.session.clone();
+    let events = app.proxy.events.clone();
     std::thread::spawn(move || {
         let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
         let (method, _, mut headers, body) = parse_raw_request(&req_sent);
@@ -46,16 +47,40 @@ pub fn send_repeater(app: &mut App) {
         let orig_htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
         let (htext, body2) = rewrite::apply(&rules, true, &orig_htext, &body);
         let mut hv = parse_headers(&htext);
-        let session_active = {
+        let hv_before_session = hv.clone();
+        let (session_active, sent_gen) = {
             let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
             if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
-                mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
-                true
+                (true, mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))
             } else {
-                false
+                (false, 0)
             }
         };
-        let logged_req = if htext == orig_htext && body2 == body {
+        let started = std::time::Instant::now();
+        // Repeater reads the socket itself, so the response keeps the header names the
+        // server wrote them in -- the pane is labelled Raw and has to earn it.
+        let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+        if session_active {
+            let should_retry = match session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &opts)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::proxy::log_error(&events, format!("Session rule: {e}"));
+                    false
+                }
+            };
+            if should_retry {
+                session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
+                r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+            }
+        }
+        let logged_req = if htext == orig_htext && body2 == body && hv == hv_before_session {
             req_sent
         } else {
             let first_line = req_sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
@@ -66,32 +91,16 @@ pub fn send_repeater(app: &mut App) {
                     wire.push_str(&host);
                 }
             }
-            if !htext.trim().is_empty() {
+            for (k, v) in &hv {
                 wire.push('\n');
-                wire.push_str(htext.trim_end_matches(['\r', '\n']));
+                wire.push_str(k);
+                wire.push_str(": ");
+                wire.push_str(v);
             }
             wire.push_str("\n\n");
             wire.push_str(&body2);
             wire
         };
-        let started = std::time::Instant::now();
-        // Repeater reads the socket itself, so the response keeps the header names the
-        // server wrote them in -- the pane is labelled Raw and has to earn it.
-        let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
-        if session_active {
-            let should_retry = session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_response(crate::session::SessionTool::Repeater, &url, &r, &opts)
-                .unwrap_or(false);
-            if should_retry {
-                session
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
-                r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
-            }
-        }
         let elapsed = started.elapsed();
         let elapsed_ms = elapsed.as_millis();
         let (rh, rb) = rewrite::apply(&rules, false, &r.headers, &r.body);
@@ -209,7 +218,7 @@ pub fn start_attack(app: &mut App) {
     let pool = crate::pool::ResourcePool::new(app.settings.pool(workers, app.int_delay_ms));
     for _ in 0..workers {
         let (plan, next, done, origin, stop, pool) = (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pool.clone());
-        let (tx, rec, session) = (app.tx.clone(), app.recorder(), app.session.clone());
+        let (tx, rec, session, events) = (app.tx.clone(), app.recorder(), app.session.clone(), app.proxy.events.clone());
         let opts = opts.clone();
         std::thread::spawn(move || {
             let agent = http::agent(false, &opts);
@@ -225,13 +234,12 @@ pub fn start_attack(app: &mut App) {
                 let mut headers = intruder::dispatch_headers(&raw, update_host);
                 let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 let full = format!("{origin}{path}");
-                let session_active = {
+                let (session_active, sent_gen) = {
                     let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
                     if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
-                        mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
-                        true
+                        (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
                     } else {
-                        false
+                        (false, 0)
                     }
                 };
                 let mut r = pool.send(&stop, || match &agent {
@@ -239,11 +247,17 @@ pub fn start_attack(app: &mut App) {
                     Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
                 });
                 if session_active && !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    let should_retry = session
+                    let should_retry = match session
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .on_response(crate::session::SessionTool::Intruder, &full, &r, &opts)
-                        .unwrap_or(false);
+                        .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            crate::proxy::log_error(&events, format!("Session rule: {e}"));
+                            false
+                        }
+                    };
                     if should_retry {
                         session
                             .lock()
@@ -258,9 +272,14 @@ pub fn start_attack(app: &mut App) {
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
+                let logged_raw = if session_active {
+                    crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
+                } else {
+                    raw
+                };
                 // keep the full substituted request (line, headers, body) so the results
                 // inspector and "Copy as cURL" show exactly what was generated for this payload
-                let history_id = record_bg_full(&rec, "Intruder", &method, &full, raw, r.elapsed, &r);
+                let history_id = record_bg_full(&rec, "Intruder", &method, &full, logged_raw, r.elapsed, &r);
                 let result = IntResult {
                     request: i + 1,
                     payload: label,
@@ -276,6 +295,36 @@ pub fn start_attack(app: &mut App) {
             }
         });
     }
+}
+
+/// Run a [`crate::session::LoginMacro`] on a background worker thread so testing a macro in
+/// Settings never stalls the UI loop; updates the project cookie jar and extracted variables.
+pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
+    if app.sess_macro_running {
+        return;
+    }
+    app.sess_macro_running = true;
+    app.sess_msg = format!("Running macro '{}'...", macro_def.name);
+    let opts = app.send_options();
+    let session = app.session.clone();
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let mut jar = session.lock().unwrap_or_else(|e| e.into_inner()).cookie_jar.clone();
+        let msg = match macro_def.run(&mut jar, &opts) {
+            Ok(vars) => {
+                let extracted = vars.len();
+                let cookies = {
+                    let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                    mgr.cookie_jar = jar;
+                    mgr.vars.extend(vars);
+                    mgr.cookie_jar.entries.len()
+                };
+                format!("Macro '{}' succeeded ({cookies} jar cookies, {extracted} vars extracted).", macro_def.name)
+            }
+            Err(e) => e,
+        };
+        let _ = tx.send(Job::SessionMacroDone(msg));
+    });
 }
 
 /// Audit the traffic already captured in the proxy history with the passive checks, making no

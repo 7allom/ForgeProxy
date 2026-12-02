@@ -1051,6 +1051,13 @@ Options:
                          keeps it out of the process list and the shell history.
   --header \"Name: value\" Send this header with every request (repeatable), e.g. an API token.
   --cookie <cookies>     Start the scan with these cookies (\"a=1; b=2\"), e.g. a session.
+  --session-file <path>  Load a JSON SessionManager (cookie jar, login macros, session rules,
+                         and user identities) for automatic session refresh and access checks.
+  --compare-cookie <c>   Replay authenticated endpoints with this secondary Cookie header to
+                         detect horizontal/vertical access-control flaws.
+  --compare-auth <hdr>   Replay authenticated endpoints with this secondary Authorization value.
+  --compare-anonymous    Replay authenticated endpoints with credentials stripped to detect
+                         missing authorization.
   --depth <n>            How far to follow links when crawling (default 4).
   --max-pages <n>        Stop after this many pages (default 1500).
   --project <path>       Keep the findings and the traffic in this .forge file.
@@ -1088,8 +1095,13 @@ fn pool_options(parsed: &SubArgs, settings: &crate::state::UserSettings, concurr
 fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--depth", "--max-pages", "--project", "--report", "--config", "--interactor", "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user", "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries", "--req"],
-        &["--crawl", "--fail-on-findings", "--json", "--no-backoff"],
+        &[
+            "--depth", "--max-pages", "--project", "--report", "--config", "--interactor",
+            "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user",
+            "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries", "--req",
+            "--session-file", "--compare-cookie", "--compare-auth",
+        ],
+        &["--crawl", "--fail-on-findings", "--json", "--no-backoff", "--compare-anonymous"],
         &["--header"],
     ) {
         Ok(p) => p,
@@ -1190,12 +1202,47 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if let Some(c) = parsed.value("--cookie") {
         headers.push(("Cookie".to_string(), c.trim().to_string()));
     }
+    let mut sess_mgr = project.as_ref().map(|(_, f)| f.session.clone()).unwrap_or_default();
+    let mut use_session = project.is_some();
+    if let Some(sf) = parsed.value("--session-file") {
+        let raw = match std::fs::read_to_string(sf) {
+            Ok(t) => t,
+            Err(e) => return refuse(err, &format!("Couldn't read --session-file {sf}: {e}")),
+        };
+        let loaded: crate::session::SessionManager = match serde_json::from_str(&raw) {
+            Ok(m) => m,
+            Err(e) => return refuse(err, &format!("Couldn't parse --session-file {sf}: {e}")),
+        };
+        sess_mgr = loaded;
+        use_session = true;
+    }
+    if parsed.value("--compare-cookie").is_some() || parsed.value("--compare-auth").is_some() {
+        sess_mgr.identities.push(crate::session::UserIdentity {
+            name: "Secondary".into(),
+            enabled: true,
+            role: "secondary".into(),
+            cookie_header: parsed.value("--compare-cookie").unwrap_or("").trim().to_string(),
+            auth_header: parsed.value("--compare-auth").unwrap_or("").trim().to_string(),
+            macro_name: String::new(),
+        });
+        use_session = true;
+    }
+    if parsed.has("--compare-anonymous") {
+        sess_mgr.identities.push(crate::session::UserIdentity {
+            name: "Anonymous".into(),
+            enabled: true,
+            role: "anonymous".into(),
+            ..Default::default()
+        });
+        use_session = true;
+    }
+    let shared_session = use_session.then(|| std::sync::Arc::new(std::sync::Mutex::new(sess_mgr)));
     let ctx = crate::scan::ScanContext {
         scope: project_scope.as_ref(),
         login: login.is_set().then_some(login),
         headers,
         base: req_raw.as_deref().map(|raw| crate::insertion::BaseRequest::from_raw(url, raw)),
-        session: None,
+        session: shared_session.clone(),
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
@@ -1221,6 +1268,9 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 
     if let Some((path, file)) = project.as_mut() {
+        if let Some(sess) = shared_session.as_ref() {
+            file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
         let mut all = file.imported_findings.clone();
         all.extend(outcome.findings.iter().cloned());
         file.imported_findings = crate::scan::consolidate(all);
@@ -1356,7 +1406,7 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     let (method, _, headers, body) = crate::actions::parse_raw_request(&sent);
     let htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
     let (htext, body) = crate::rewrite::apply(&rules, true, &htext, &body);
-    let hv: Vec<(String, String)> = htext
+    let mut hv: Vec<(String, String)> = htext
         .lines()
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
@@ -1366,9 +1416,31 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
         Err(e) => return refuse(err, &e),
     };
 
+    let send_opts = settings.send_options();
+    let (session_active, sent_gen) = project.as_ref().map_or((false, 0u64), |(_, f)| {
+        if f.session.has_active_rule(crate::session::SessionTool::Repeater, &url) {
+            (true, f.session.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))
+        } else {
+            (false, 0)
+        }
+    });
     let _ = writeln!(err, "{method} {url}");
     let started = std::time::Instant::now();
-    let mut r = crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &settings.send_options());
+    let mut r = crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &send_opts);
+    if session_active {
+        if let Some((_, f)) = project.as_mut() {
+            match f.session.on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &send_opts) {
+                Ok(true) => {
+                    f.session.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
+                    r = crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &send_opts);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let _ = writeln!(err, "Warning: {e}");
+                }
+            }
+        }
+    }
     let elapsed_ms = started.elapsed().as_millis();
     if !rules.is_empty() {
         let (rh, rb) = crate::rewrite::apply(&rules, false, &r.headers, &r.body);
@@ -1394,10 +1466,11 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
 
     if let Some((path, file)) = project.as_mut() {
         let first_line = sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
-        let recorded_req = if htext.trim().is_empty() {
+        let hlines: String = hv.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+        let recorded_req = if hlines.trim().is_empty() {
             format!("{first_line}\n\n{body}")
         } else {
-            format!("{first_line}\n{htext}\n\n{body}")
+            format!("{first_line}\n{hlines}\n\n{body}")
         };
         append_history(file, vec![entry_of("Repeater", &method, &url, recorded_req, &r, elapsed_ms as u64)]);
         if let Err(e) = crate::project::write(file, path) {
@@ -1566,12 +1639,23 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     }
     let _ = writeln!(err, "{} requests against {origin}...", total);
 
+    // Open `--project` up front so its SessionManager applies to every Intruder worker.
+    let mut project = match parsed.value("--project") {
+        Some(path) => match open_or_new_project(path, "Intruder run") {
+            Ok(f) => Some((path.to_string(), f)),
+            Err(e) => return refuse(err, &e),
+        },
+        None => None,
+    };
+    let shared_session = project
+        .as_ref()
+        .map(|(_, f)| std::sync::Arc::new(std::sync::Mutex::new(f.session.clone())));
     // one row per request, gathered off the worker threads and then put back in order
     let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<IntruderRow>::new()));
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opts = settings.send_options();
     let update_host = settings.int_update_host;
-    let keep_bodies = parsed.value("--project").is_some();
+    let keep_bodies = project.is_some();
     let workers = threads.min(total);
     let pool = match pool_options(&parsed, &settings, workers, settings.int_delay_ms) {
         Ok(p) => crate::pool::ResourcePool::new(p),
@@ -1581,7 +1665,16 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles = Vec::new();
     for _ in 0..workers {
-        let (plan, rows, next, origin, opts, pool, never) = (plan.clone(), rows.clone(), next.clone(), origin.clone(), opts.clone(), pool.clone(), never.clone());
+        let (plan, rows, next, origin, opts, pool, never, session) = (
+            plan.clone(),
+            rows.clone(),
+            next.clone(),
+            origin.clone(),
+            opts.clone(),
+            pool.clone(),
+            never.clone(),
+            shared_session.clone(),
+        );
         handles.push(std::thread::spawn(move || {
             let agent = crate::http::agent(false, &opts).ok();
             loop {
@@ -1591,15 +1684,49 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
                 }
                 let (payload, raw) = plan.request(i);
                 let (method, path, _, body) = crate::actions::parse_raw_request(&raw);
-                let headers = crate::intruder::dispatch_headers(&raw, update_host);
+                let mut headers = crate::intruder::dispatch_headers(&raw, update_host);
                 let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 let full = format!("{origin}{path}");
+                let (session_active, sent_gen) = session.as_ref().map_or((false, 0u64), |s| {
+                    let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+                    if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
+                        (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
+                    } else {
+                        (false, 0)
+                    }
+                });
                 let mut r = pool.send(&never, || match &agent {
                     Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
                     None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
                 });
+                if session_active {
+                    if let Some(sess) = session.as_ref() {
+                        let should_retry = sess
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
+                            .unwrap_or(false);
+                        if should_retry {
+                            sess.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
+                            r = pool.send(&never, || match &agent {
+                                Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                                None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
+                            });
+                        }
+                    }
+                }
                 let elapsed_ms = r.elapsed.as_millis();
-                let req_kept = if keep_bodies { raw } else { String::new() };
+                let req_kept = if keep_bodies {
+                    if session_active {
+                        crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
+                    } else {
+                        raw
+                    }
+                } else {
+                    String::new()
+                };
                 if !keep_bodies {
                     r.body.clear();
                     r.headers.clear();
@@ -1655,17 +1782,16 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         let _ = writeln!(err, "{} of {} results shown.", shown.len(), rows.len());
     }
 
-    if let Some(path) = parsed.value("--project") {
-        let mut file = match open_or_new_project(path, "Intruder run") {
-            Ok(f) => f,
-            Err(e) => return refuse(err, &e),
-        };
+    if let Some((path, file)) = project.as_mut() {
+        if let Some(sess) = shared_session.as_ref() {
+            file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
         let entries = rows
             .iter()
             .map(|r| entry_of("Intruder", &r.method, &r.url, r.request.clone(), &r.result, r.elapsed_ms as u64))
             .collect();
-        append_history(&mut file, entries);
-        if let Err(e) = crate::project::write(&file, path) {
+        append_history(file, entries);
+        if let Err(e) = crate::project::write(file, path) {
             return refuse(err, &format!("Couldn't save {path}: {e}"));
         }
         let _ = writeln!(err, "Saved {path}.");

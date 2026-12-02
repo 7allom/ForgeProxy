@@ -1091,6 +1091,28 @@ fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
     }
+    if !mgr.vars.is_empty() {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(bold(format!("Extracted variables ({})", mgr.vars.len()), theme::FONT_UI).color(p.strong));
+            if theme::plain_button(ui, p, "Clear vars", true).clicked() {
+                mgr.vars.clear();
+            }
+        });
+        let mut pairs: Vec<(&String, &String)> = mgr.vars.iter().collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        for (k, v) in pairs {
+            ui.label(
+                RichText::new(format!(
+                    "{{{{{k}}}}} = {}",
+                    if v.len() > 36 { format!("{}…", &v[..v.floor_char_boundary(36)]) } else { v.clone() },
+                ))
+                .size(theme::FONT_CAPTION)
+                .monospace()
+                .color(p.text),
+            );
+        }
+    }
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.label(bold("Session rules", theme::FONT_UI).color(p.strong));
@@ -1133,7 +1155,12 @@ fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.checkbox(&mut rule.apply_intruder, "Intruder");
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Logged-out Location:").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.label(RichText::new("Status codes:").size(theme::FONT_CAPTION).color(p.disabled));
+                    let mut codes_buf = crate::session::format_status_codes(&rule.invalid_status_codes);
+                    if ui.add(egui::TextEdit::singleline(&mut codes_buf).desired_width(80.0).hint_text("401, 403")).changed() {
+                        rule.invalid_status_codes = crate::session::parse_status_codes(&codes_buf);
+                    }
+                    ui.label(RichText::new("Location:").size(theme::FONT_CAPTION).color(p.disabled));
                     ui.add(egui::TextEdit::singleline(&mut rule.invalid_location_contains).desired_width(90.0).hint_text("/login"));
                     ui.label(RichText::new("Body:").size(theme::FONT_CAPTION).color(p.disabled));
                     ui.add(egui::TextEdit::singleline(&mut rule.invalid_body_contains).desired_width(100.0).hint_text("Sign in"));
@@ -1183,7 +1210,15 @@ fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
             if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Add last Proxy req", true).clicked() {
                 record_from_history = true;
             }
-            if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Test macro", !mgr.macros[app.sess_macro_sel].steps.is_empty()).clicked() {
+            if !mgr.macros.is_empty()
+                && theme::plain_button(
+                    ui,
+                    p,
+                    if app.sess_macro_running { "Running..." } else { "Test macro" },
+                    !app.sess_macro_running && !mgr.macros[app.sess_macro_sel].steps.is_empty(),
+                )
+                .clicked()
+            {
                 run_macro = Some(mgr.macros[app.sess_macro_sel].clone());
             }
         });
@@ -1212,6 +1247,18 @@ fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 rem_step = Some(si);
                             }
                         });
+                        let mut hdr_buf = crate::session::format_header_lines(&step.headers);
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut hdr_buf)
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Headers (one Name: value per line, e.g. Content-Type: application/json)"),
+                            )
+                            .changed()
+                        {
+                            step.headers = crate::session::parse_header_lines(&hdr_buf);
+                        }
                         ui.add(egui::TextEdit::singleline(&mut step.body).desired_width(f32::INFINITY).hint_text("Body (may use {{var}} from earlier steps)"));
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Extractors:").size(theme::FONT_CAPTION).color(p.disabled));
@@ -1273,18 +1320,7 @@ fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     }
     if let Some(m) = run_macro {
-        let opts = app.send_options();
-        let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
-        match m.run(&mut mgr.cookie_jar, &opts) {
-            Ok(vars) => {
-                let count = vars.len();
-                mgr.vars.extend(vars);
-                app.sess_msg = format!("Macro '{}' succeeded ({} jar cookies, {} vars extracted).", m.name, mgr.cookie_jar.entries.len(), count);
-            }
-            Err(e) => {
-                app.sess_msg = e;
-            }
-        }
+        crate::actions::test_login_macro(app, m);
     }
 }
 

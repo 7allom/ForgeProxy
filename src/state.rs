@@ -222,6 +222,8 @@ pub enum Job {
     InteractorPoll(Result<crate::interactor::PollRun, String>),
     /// A session registered in the background, ready for the interactions to come back to.
     InteractorSession(Result<crate::interactor::OastSession, String>),
+    /// Result message from running a login macro asynchronously in Settings > Network.
+    SessionMacroDone(String),
 }
 
 /// Tabs of the bottom drawer.
@@ -891,6 +893,7 @@ pub struct App {
     pub sess_macro_sel: usize,
     pub sess_new_macro_name: String,
     pub sess_msg: String,
+    pub sess_macro_running: bool,
 
     // interactor
     pub interactor_server: String,
@@ -1192,6 +1195,7 @@ impl App {
             sess_macro_sel: 0,
             sess_new_macro_name: String::new(),
             sess_msg: String::new(),
+            sess_macro_running: false,
             interactor_server: crate::interactor::DEFAULT_SERVER.into(),
             interactor_token: String::new(),
             scan_login_user: String::new(),
@@ -1742,6 +1746,10 @@ impl eframe::App for App {
                 }
                 Job::InteractorSession(res) => {
                     self.apply_interactor_session(res);
+                }
+                Job::SessionMacroDone(msg) => {
+                    self.sess_msg = msg;
+                    self.sess_macro_running = false;
                 }
             }
         }

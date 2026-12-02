@@ -409,6 +409,7 @@ impl Recorder {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct SendResult {
     /// The status line without its version -- "404 Not Found" -- which is the form the
     /// history table, the result rows and [`status_code`] all read.

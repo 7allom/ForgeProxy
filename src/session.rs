@@ -438,9 +438,15 @@ pub struct UserIdentity {
 }
 
 impl UserIdentity {
+    /// True when this identity carries no static credentials and no login macro (unauthenticated).
+    pub fn is_anonymous(&self) -> bool {
+        self.cookie_header.trim().is_empty()
+            && self.auth_header.trim().is_empty()
+            && self.macro_name.trim().is_empty()
+    }
+
     /// Build a copy of `req` with the primary session's `Cookie` and `Authorization` headers
     /// replaced by this identity's credentials (or stripped completely for an anonymous identity).
-    #[allow(dead_code)] // wired up next by multi-user authorization differential checks
     pub fn apply_to(
         &self,
         req: &PreparedRequest,
@@ -464,11 +470,233 @@ impl UserIdentity {
     }
 }
 
+/// A [`UserIdentity`] whose optional login macro has been executed into an isolated cookie jar
+/// and variable map, ready to replay primary authenticated requests without mutating the primary
+/// session.
+#[derive(Clone, Debug)]
+pub struct ResolvedIdentity {
+    pub identity: UserIdentity,
+    pub cookie_jar: CookieJar,
+    pub vars: HashMap<String, String>,
+}
+
+impl ResolvedIdentity {
+    pub fn apply_to(&self, req: &PreparedRequest) -> PreparedRequest {
+        let resolved_cookies = self.cookie_jar.cookie_header_for(&req.url);
+        self.identity.apply_to(req, resolved_cookies.as_deref(), &self.vars)
+    }
+}
+
+/// Primary authenticated request/response pair collected during a scan for multi-identity replay.
+#[derive(Clone, Debug)]
+pub struct AccessCheckCandidate {
+    pub req: PreparedRequest,
+    pub primary_resp: SendResult,
+    /// True when the user explicitly targeted this single request (e.g. "Scan this request" / `--req`).
+    pub explicit_target: bool,
+}
+
+/// True when `headers` carries primary authentication (`Cookie` or `Authorization`).
+pub fn has_primary_auth(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        (k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization")) && !v.trim().is_empty()
+    })
+}
+
+/// Heuristic for endpoints that represent non-public / protected functionality or object resources
+/// (API paths, auth/account/admin segments, object IDs, JSON payloads, or state-changing methods).
+fn looks_protected_endpoint(req: &PreparedRequest, resp: &SendResult) -> bool {
+    if matches!(req.method.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        return true;
+    }
+    if req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty()) {
+        return true;
+    }
+    let mime = resp.mime.to_ascii_lowercase();
+    let trimmed = resp.body.trim_start();
+    if mime.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return true;
+    }
+    let (_, raw_path) = crate::http::split_url(&req.url);
+    let path = raw_path.split(['?', '#']).next().unwrap_or(&raw_path).to_ascii_lowercase();
+    const PROTECTED_MARKERS: &[&str] = &[
+        "/api/", "/admin", "/account", "/profile", "/user", "/order", "/invoice", "/me",
+        "/settings", "/dashboard", "/private", "/secret", "/billing", "/report", "/org",
+        "/tenant", "/project", "/member", "/document", "/record",
+    ];
+    if PROTECTED_MARKERS.iter().any(|m| path.contains(m)) {
+        return true;
+    }
+    // Path segment that looks like a numeric or UUID object identifier (e.g. /items/42)
+    path.split('/').any(|seg| {
+        !seg.is_empty()
+            && (seg.chars().all(|c| c.is_ascii_digit())
+                || (seg.len() >= 32 && seg.chars().all(|c| c.is_ascii_hexdigit() || c == '-')))
+    })
+}
+
+/// Compare a secondary or anonymous identity's replay response against the primary authenticated
+/// response and return an access-control finding when authorization appears to be missing or
+/// broken.
+///
+/// `anon_rejected` is `Some(true)` when an unauthenticated replay of the same request was denied
+/// (401/403/404/3xx or materially different body), which proves the endpoint is gated and raises
+/// confidence for cross-user findings.
+pub fn compare_identity_replay(
+    candidate: &AccessCheckCandidate,
+    identity: &UserIdentity,
+    replay_req: &PreparedRequest,
+    replay_resp: &SendResult,
+    anon_rejected: Option<bool>,
+) -> Option<crate::scan::Finding> {
+    if candidate.primary_resp.error.is_some() || replay_resp.error.is_some() {
+        return None;
+    }
+    let primary_code = crate::http::status_code(&candidate.primary_resp.status)?;
+    if !(200..=299).contains(&primary_code) {
+        return None;
+    }
+    let state_changing = matches!(
+        candidate.req.method.to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH" | "DELETE"
+    );
+    if !state_changing && candidate.primary_resp.body.trim().len() < 16 {
+        return None;
+    }
+
+    let replay_code = crate::http::status_code(&replay_resp.status)?;
+    if !(200..=299).contains(&replay_code) {
+        return None;
+    }
+
+    let sim = crate::checks::active::body_similarity(&candidate.primary_resp.body, &replay_resp.body);
+    if sim < 0.85 {
+        return None;
+    }
+
+    let exact_match = candidate.primary_resp.body == replay_resp.body;
+    let protected = looks_protected_endpoint(&candidate.req, &candidate.primary_resp);
+    let (host, path) = crate::http::split_url(&candidate.req.url);
+    let role = if identity.role.trim().is_empty() {
+        if identity.is_anonymous() { "anonymous" } else { "secondary" }
+    } else {
+        identity.role.trim()
+    };
+    let sim_pct = (sim * 100.0).round() as u32;
+
+    if identity.is_anonymous() {
+        if !protected && !candidate.explicit_target {
+            return None;
+        }
+        let confidence = if exact_match || protected {
+            crate::scan::Confidence::Firm
+        } else {
+            crate::scan::Confidence::Tentative
+        };
+        let mut f = crate::scan::Finding::new(
+            crate::scan::MISSING_AUTHORIZATION,
+            confidence,
+            &host,
+            &path,
+            &format!(
+                "Replaying {} {} without credentials as '{}' ({role}) returned HTTP {} ({} bytes, {sim_pct}% body similarity to the primary authenticated HTTP {} response of {} bytes).",
+                candidate.req.method,
+                path,
+                identity.name,
+                replay_resp.status,
+                replay_resp.length,
+                candidate.primary_resp.status,
+                candidate.primary_resp.length,
+            ),
+        );
+        f.point = format!("Identity: {} ({role})", identity.name);
+        f.request = replay_req.to_raw();
+        f.response = replay_resp.raw_response();
+        return Some(f);
+    }
+
+    // Secondary authenticated user: if anonymous also succeeded on a non-sensitive public page,
+    // skip to avoid flagging public HTML pages as cross-user IDOR.
+    if anon_rejected == Some(false) && !protected && !candidate.explicit_target {
+        return None;
+    }
+    if anon_rejected.is_none() && !protected && !candidate.explicit_target && !exact_match {
+        return None;
+    }
+
+    let confidence = if anon_rejected == Some(true) {
+        if exact_match { crate::scan::Confidence::Certain } else { crate::scan::Confidence::Firm }
+    } else if exact_match && (protected || candidate.explicit_target) {
+        crate::scan::Confidence::Firm
+    } else {
+        crate::scan::Confidence::Tentative
+    };
+    let anon_note = match anon_rejected {
+        Some(true) => "; unauthenticated access was denied",
+        Some(false) => "; unauthenticated access also succeeded",
+        None => "",
+    };
+    let mut f = crate::scan::Finding::new(
+        crate::scan::BROKEN_ACCESS_CONTROL,
+        confidence,
+        &host,
+        &path,
+        &format!(
+            "Replaying {} {} as '{}' ({role}) returned HTTP {} ({} bytes, {sim_pct}% body similarity to the primary user's HTTP {} response of {} bytes{anon_note}).",
+            candidate.req.method,
+            path,
+            identity.name,
+            replay_resp.status,
+            replay_resp.length,
+            candidate.primary_resp.status,
+            candidate.primary_resp.length,
+        ),
+    );
+    f.point = format!("Identity: {} ({role})", identity.name);
+    f.request = replay_req.to_raw();
+    f.response = replay_resp.raw_response();
+    Some(f)
+}
+
+/// Parse a comma- or space-separated list of HTTP status codes (e.g. `"401, 403"`).
+pub fn parse_status_codes(csv: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for tok in csv.split([',', ' ', ';']) {
+        if let Ok(code) = tok.trim().parse::<u16>() {
+            if (100..=599).contains(&code) && !out.contains(&code) {
+                out.push(code);
+            }
+        }
+    }
+    out
+}
+
+/// Format HTTP status codes as a compact comma-separated list (e.g. `"401, 403"`).
+pub fn format_status_codes(codes: &[u16]) -> String {
+    codes.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// Parse `Name: value` lines (one per line) for a [`MacroStep`]'s request headers.
+pub fn parse_header_lines(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            let k = k.trim();
+            if k.is_empty() { None } else { Some((k.to_string(), v.trim().to_string())) }
+        })
+        .collect()
+}
+
+/// Format [`MacroStep`] request headers as `Name: value` lines.
+pub fn format_header_lines(headers: &[(String, String)]) -> String {
+    headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")
+}
+
 // ---- Project-level session manager & thread-safe runtime -----------------------------------
 
 /// All session state persisted with a project: cookie jar, recorded login macros, session rules,
 /// secondary user identities, and extracted macro variables.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SessionManager {
     pub cookie_jar: CookieJar,
@@ -476,7 +704,23 @@ pub struct SessionManager {
     pub rules: Vec<SessionRule>,
     pub identities: Vec<UserIdentity>,
     pub vars: HashMap<String, String>,
+    /// Monotonic refresh counter so concurrent workers that observe expiry for the same stale
+    /// session do not trigger duplicate login macro runs.
+    #[serde(skip)]
+    generation: u64,
 }
+
+impl PartialEq for SessionManager {
+    fn eq(&self, other: &Self) -> bool {
+        self.cookie_jar == other.cookie_jar
+            && self.macros == other.macros
+            && self.rules == other.rules
+            && self.identities == other.identities
+            && self.vars == other.vars
+    }
+}
+
+impl Eq for SessionManager {}
 
 impl SessionManager {
     /// True when at least one session rule is enabled for `tool` and `url`.
@@ -484,8 +728,20 @@ impl SessionManager {
         self.rules.iter().any(|r| r.applies_to(tool, url))
     }
 
-    /// Apply matching rules' cookie jar and injected header templates to `headers`.
-    pub fn prepare_request(&self, tool: SessionTool, url: &str, headers: &mut Vec<(String, String)>) {
+    /// True when an active rule for `(tool, url)` watches `Location` redirects for session expiry,
+    /// so the caller should inspect the initial 3xx response before following redirects.
+    pub fn has_location_rule(&self, tool: SessionTool, url: &str) -> bool {
+        self.rules.iter().any(|r| r.applies_to(tool, url) && !r.invalid_location_contains.trim().is_empty())
+    }
+
+    /// True when at least one secondary or anonymous [`UserIdentity`] is enabled.
+    pub fn has_enabled_identities(&self) -> bool {
+        self.identities.iter().any(|id| id.enabled)
+    }
+
+    /// Apply matching rules' cookie jar and injected header templates to `headers`. Returns the
+    /// session generation active when the request was prepared.
+    pub fn prepare_request(&self, tool: SessionTool, url: &str, headers: &mut Vec<(String, String)>) -> u64 {
         let mut use_jar = false;
         let mut inject: Vec<(String, String)> = Vec::new();
         for rule in &self.rules {
@@ -512,16 +768,31 @@ impl SessionManager {
                 headers.push((name, val));
             }
         }
+        self.generation
+    }
+
+    /// Execute a named [`LoginMacro`] against the primary cookie jar and variable map.
+    pub fn run_macro_by_name(&mut self, name: &str, opts: &crate::http::SendOptions) -> Result<(usize, usize), String> {
+        let Some(m) = self.macros.iter().find(|m| m.name == name).cloned() else {
+            return Err(format!("Session rule referenced missing login macro '{name}'"));
+        };
+        let new_vars = m.run(&mut self.cookie_jar, opts)?;
+        let extracted = new_vars.len();
+        self.vars.extend(new_vars);
+        self.generation = self.generation.wrapping_add(1);
+        Ok((self.cookie_jar.entries.len(), extracted))
     }
 
     /// Process a response: ingest `Set-Cookie` into the jar if a matching rule uses it, and if
-    /// any matching rule detects a logged-out response, execute its configured login macro and
-    /// return `Ok(true)` to signal that the caller should retry the request once.
+    /// any matching rule detects a logged-out response, execute its configured login macro (unless
+    /// another worker already refreshed past `sent_gen`) and return `Ok(true)` to signal that the
+    /// caller should retry the request once.
     pub fn on_response(
         &mut self,
         tool: SessionTool,
         url: &str,
         resp: &SendResult,
+        sent_gen: u64,
         opts: &crate::http::SendOptions,
     ) -> Result<bool, String> {
         let mut macro_to_run: Option<String> = None;
@@ -537,14 +808,53 @@ impl SessionManager {
             }
         }
         if let Some(mname) = macro_to_run {
-            let Some(m) = self.macros.iter().find(|m| m.name == mname).cloned() else {
-                return Err(format!("Session rule referenced missing login macro '{mname}'"));
-            };
-            let new_vars = m.run(&mut self.cookie_jar, opts)?;
-            self.vars.extend(new_vars);
+            if self.generation != sent_gen {
+                // Another worker already refreshed this session while our request was in flight.
+                return Ok(true);
+            }
+            self.run_macro_by_name(&mname, opts)?;
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Prepare all enabled [`UserIdentity`] entries for multi-user replay. Identities backed by a
+    /// [`LoginMacro`] run into their own isolated [`CookieJar`] so primary cookies are untouched.
+    pub fn resolve_identities(&self, opts: &crate::http::SendOptions) -> (Vec<ResolvedIdentity>, Vec<String>) {
+        let mut resolved = Vec::new();
+        let mut warnings = Vec::new();
+        for id in self.identities.iter().filter(|i| i.enabled) {
+            let mname = id.macro_name.trim();
+            if mname.is_empty() {
+                resolved.push(ResolvedIdentity {
+                    identity: id.clone(),
+                    cookie_jar: CookieJar::default(),
+                    vars: self.vars.clone(),
+                });
+                continue;
+            }
+            let Some(m) = self.macros.iter().find(|m| m.name == mname) else {
+                warnings.push(format!(
+                    "User identity '{}' references missing login macro '{mname}'; skipped.",
+                    id.name
+                ));
+                continue;
+            };
+            let mut isolated_jar = CookieJar::default();
+            match m.run(&mut isolated_jar, opts) {
+                Ok(vars) => {
+                    resolved.push(ResolvedIdentity {
+                        identity: id.clone(),
+                        cookie_jar: isolated_jar,
+                        vars,
+                    });
+                }
+                Err(e) => {
+                    warnings.push(format!("User identity '{}' login macro failed: {e}", id.name));
+                }
+            }
+        }
+        (resolved, warnings)
     }
 }
 
@@ -688,14 +998,19 @@ mod tests {
         let opts = crate::http::SendOptions::default();
         let me_url = format!("{base}/me");
         let mut hdrs = Vec::new();
-        mgr.prepare_request(SessionTool::Repeater, &me_url, &mut hdrs);
+        let gen0 = mgr.prepare_request(SessionTool::Repeater, &me_url, &mut hdrs);
         let r1 = crate::http::send("GET", &me_url, &hdrs, "", false, true, &opts);
         assert!(r1.status.starts_with("401"));
-        assert!(mgr.on_response(SessionTool::Repeater, &me_url, &r1, &opts).unwrap());
+        assert!(mgr.on_response(SessionTool::Repeater, &me_url, &r1, gen0, &opts).unwrap());
+
+        // A second stale worker observing 401 from the same generation gets Ok(true) without
+        // re-running the macro.
+        assert!(mgr.on_response(SessionTool::Repeater, &me_url, &r1, gen0, &opts).unwrap());
 
         // Retry with refreshed jar + Bearer token
         let mut hdrs2 = Vec::new();
-        mgr.prepare_request(SessionTool::Repeater, &me_url, &mut hdrs2);
+        let gen1 = mgr.prepare_request(SessionTool::Repeater, &me_url, &mut hdrs2);
+        assert_ne!(gen0, gen1);
         let r2 = crate::http::send("GET", &me_url, &hdrs2, "", false, true, &opts);
         assert!(r2.status.starts_with("200") && r2.body == "profile-ok", "status={} body={} err={:?}", r2.status, r2.body, r2.error);
     }
@@ -709,12 +1024,182 @@ mod tests {
             body: String::new(),
         };
         let anon = UserIdentity { name: "Anon".into(), enabled: true, role: "anonymous".into(), ..Default::default() };
+        assert!(anon.is_anonymous());
         let r_anon = anon.apply_to(&req, None, &HashMap::new());
         assert!(!r_anon.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization")));
         assert!(r_anon.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")));
 
         let user_b = UserIdentity { name: "Bob".into(), enabled: true, role: "user".into(), cookie_header: "sid=bob".into(), ..Default::default() };
+        assert!(!user_b.is_anonymous());
         let r_bob = user_b.apply_to(&req, None, &HashMap::new());
         assert_eq!(r_bob.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).unwrap().1, "sid=bob");
+    }
+
+    #[test]
+    fn session_rule_helpers_and_logout_detection_matrix() {
+        assert_eq!(parse_status_codes("401, 403; 401 999"), vec![401, 403]);
+        assert_eq!(format_status_codes(&[401, 403]), "401, 403");
+        let hdrs = parse_header_lines("Content-Type: application/json\nX-Custom: val:1\ninvalid");
+        assert_eq!(hdrs, vec![("Content-Type".into(), "application/json".into()), ("X-Custom".into(), "val:1".into())]);
+        assert_eq!(format_header_lines(&hdrs), "Content-Type: application/json\nX-Custom: val:1");
+
+        let rule = SessionRule {
+            invalid_status_codes: vec![401],
+            invalid_location_contains: "/auth/login".into(),
+            invalid_body_contains: "session expired".into(),
+            ..Default::default()
+        };
+        let mk = |status: &str, headers: &str, body: &str| SendResult {
+            status: status.into(),
+            version: "HTTP/1.1".into(),
+            body: body.into(),
+            raw_body: None,
+            elapsed: Default::default(),
+            headers: headers.into(),
+            length: body.len(),
+            mime: "text/html".into(),
+            error: None,
+        };
+        assert!(rule.is_logged_out(&mk("401 Unauthorized", "", "")));
+        assert!(rule.is_logged_out(&mk("302 Found", "location: /auth/login?next=/app\n", "")));
+        assert!(rule.is_logged_out(&mk("200 OK", "", "Your Session Expired, please sign in")));
+        assert!(!rule.is_logged_out(&mk("302 Found", "location: /dashboard\n", "")));
+        assert!(!rule.is_logged_out(&mk("200 OK", "", "Welcome back")));
+    }
+
+    #[test]
+    fn compare_identity_replay_distinguishes_idor_missing_auth_and_safe_endpoints() {
+        let mk_resp = |status: &str, mime: &str, body: &str| SendResult {
+            status: status.into(),
+            version: "HTTP/1.1".into(),
+            body: body.into(),
+            raw_body: None,
+            elapsed: Default::default(),
+            headers: format!("content-type: {mime}\n"),
+            length: body.len(),
+            mime: mime.into(),
+            error: None,
+        };
+        let alice_order = r#"{"order_id":42,"owner":"alice","total":9500,"note":"confidential"}"#;
+        let cand = AccessCheckCandidate {
+            req: PreparedRequest {
+                method: "GET".into(),
+                url: "https://app.test/api/orders/42".into(),
+                headers: vec![("Cookie".into(), "sid=alice".into())],
+                body: String::new(),
+            },
+            primary_resp: mk_resp("200 OK", "application/json", alice_order),
+            explicit_target: false,
+        };
+        let bob = UserIdentity { name: "Bob".into(), enabled: true, role: "peer-user".into(), cookie_header: "sid=bob".into(), ..Default::default() };
+        let anon = UserIdentity { name: "Anonymous".into(), enabled: true, role: "anonymous".into(), ..Default::default() };
+        let bob_req = bob.apply_to(&cand.req, None, &HashMap::new());
+        let anon_req = anon.apply_to(&cand.req, None, &HashMap::new());
+
+        // 1. Horizontal IDOR: anonymous rejected, Bob gets Alice's exact JSON -> Certain CWE-639
+        let f_idor = compare_identity_replay(&cand, &bob, &bob_req, &mk_resp("200 OK", "application/json", alice_order), Some(true))
+            .expect("IDOR should be reported");
+        assert_eq!(f_idor.cwe, crate::scan::BROKEN_ACCESS_CONTROL.0);
+        assert_eq!(f_idor.confidence, crate::scan::Confidence::Certain);
+        assert!(f_idor.detail.contains("Bob") && f_idor.detail.contains("unauthenticated access was denied"));
+
+        // 2. Properly isolated per-user data: Bob gets Bob's own distinct JSON -> no finding
+        let bob_own = r#"{"order_id":99,"owner":"bob","total":120,"note":"personal"}"#;
+        assert!(compare_identity_replay(&cand, &bob, &bob_req, &mk_resp("200 OK", "application/json", bob_own), Some(true)).is_none());
+
+        // 3. Properly denied (403 / 302) -> no finding
+        assert!(compare_identity_replay(&cand, &bob, &bob_req, &mk_resp("403 Forbidden", "text/plain", "denied"), Some(true)).is_none());
+        assert!(compare_identity_replay(&cand, &anon, &anon_req, &mk_resp("302 Found", "text/html", ""), Some(true)).is_none());
+
+        // 4. Missing authorization: Anonymous gets protected API JSON -> Firm CWE-862
+        let f_anon = compare_identity_replay(&cand, &anon, &anon_req, &mk_resp("200 OK", "application/json", alice_order), Some(false))
+            .expect("missing auth should be reported");
+        assert_eq!(f_anon.cwe, crate::scan::MISSING_AUTHORIZATION.0);
+        assert_eq!(f_anon.confidence, crate::scan::Confidence::Firm);
+
+        // 5. Public landing HTML page: identical for everyone, not sensitive/explicit -> no FP
+        let pub_cand = AccessCheckCandidate {
+            req: PreparedRequest {
+                method: "GET".into(),
+                url: "https://app.test/about".into(),
+                headers: vec![("Cookie".into(), "sid=alice".into())],
+                body: String::new(),
+            },
+            primary_resp: mk_resp("200 OK", "text/html", "<html><body><h1>About our company</h1></body></html>"),
+            explicit_target: false,
+        };
+        assert!(compare_identity_replay(&pub_cand, &anon, &anon_req, &pub_cand.primary_resp, Some(false)).is_none());
+        assert!(compare_identity_replay(&pub_cand, &bob, &bob_req, &pub_cand.primary_resp, Some(false)).is_none());
+    }
+
+    #[test]
+    fn resolve_identities_runs_macro_in_isolated_cookie_jar() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = r#"{"token":"bob_jwt_99"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: sid=bob_isolated; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut stream = stream;
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                let mut drain = [0u8; 64];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut mgr = SessionManager::default();
+        mgr.cookie_jar.ingest_set_cookie(&format!("{base}/"), "Set-Cookie: sid=alice_primary; Path=/\n");
+        mgr.macros.push(LoginMacro {
+            name: "BobLogin".into(),
+            steps: vec![MacroStep {
+                method: "POST".into(),
+                url: format!("{base}/login-bob"),
+                headers: Vec::new(),
+                body: String::new(),
+                extractors: vec![MacroExtractor {
+                    var_name: "bob_jwt".into(),
+                    target: ExtractorTarget::JsonPointer,
+                    pattern: "/token".into(),
+                }],
+            }],
+        });
+        mgr.identities.push(UserIdentity {
+            name: "Bob".into(),
+            enabled: true,
+            role: "peer".into(),
+            cookie_header: String::new(),
+            auth_header: "Bearer {{bob_jwt}}".into(),
+            macro_name: "BobLogin".into(),
+        });
+
+        let opts = crate::http::SendOptions::default();
+        let (resolved, warnings) = mgr.resolve_identities(&opts);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(resolved.len(), 1);
+        // Primary cookie jar must remain untouched
+        assert_eq!(mgr.cookie_jar.cookie_header_for(&format!("{base}/api")).as_deref(), Some("sid=alice_primary"));
+        let req = PreparedRequest {
+            method: "GET".into(),
+            url: format!("{base}/api/orders/1"),
+            headers: vec![("Cookie".into(), "sid=alice_primary".into()), ("Authorization".into(), "Bearer alice_jwt".into())],
+            body: String::new(),
+        };
+        let replayed = resolved[0].apply_to(&req);
+        assert_eq!(replayed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).unwrap().1, "sid=bob_isolated");
+        assert_eq!(replayed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).unwrap().1, "Bearer bob_jwt_99");
     }
 }
