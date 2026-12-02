@@ -6,6 +6,36 @@ use crate::state::App;
 use crate::viewer::MessageViewMode;
 use serde::{Deserialize, Serialize};
 
+/// Maximum exchanges kept per Repeater tab so memory stays bounded.
+pub const MAX_TAB_HISTORY: usize = 50;
+/// Cap stored history response snapshots so multi-MB responses don't accumulate across 50 sends.
+const MAX_HISTORY_TEXT_BYTES: usize = 256 * 1024;
+
+/// How a Repeater tab group is dispatched (A13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupSendMode {
+    /// Send tabs one after another in tab order (preserves session/state transitions).
+    Sequential,
+    /// Release all tabs at once behind a barrier (for race-condition testing).
+    Parallel,
+}
+
+/// One historical send recorded on a [`RepeaterTab`] for back/forward navigation (A13).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RepeaterExchange {
+    pub method: String,
+    pub url: String,
+    pub request: String,
+    pub response: Option<String>,
+    pub response_status: Option<u16>,
+    pub response_time_ms: Option<u128>,
+    pub response_bytes: Option<usize>,
+    #[serde(default)]
+    pub status_text: String,
+    #[serde(default)]
+    pub time_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RepeaterTab {
     pub id: usize,
@@ -23,9 +53,29 @@ pub struct RepeaterTab {
     /// Status line text shown above the response ("200 OK", "Sending...", an error).
     #[serde(default)]
     pub status_text: String,
+    /// Optional tab group name for organizing tabs and sending groups (A13).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Per-tab send history for back/forward navigation (A13).
+    #[serde(default)]
+    pub history: Vec<RepeaterExchange>,
+    /// Index into `history` currently being viewed, if any.
+    #[serde(default)]
+    pub history_pos: Option<usize>,
     /// A request is on its way (not saved: a reopened project has nothing in flight).
     #[serde(skip)]
     pub waiting: bool,
+    /// Monotonic send generation so cancelling or re-sending ignores late responses.
+    #[serde(skip)]
+    pub send_gen: u64,
+}
+
+fn cap_history_text(s: &str) -> String {
+    if s.len() <= MAX_HISTORY_TEXT_BYTES {
+        return s.to_string();
+    }
+    let cut = s.floor_char_boundary(MAX_HISTORY_TEXT_BYTES);
+    format!("{}\n\n[truncated in tab history: {} bytes total]", &s[..cut], s.len())
 }
 
 impl RepeaterTab {
@@ -42,7 +92,70 @@ impl RepeaterTab {
             response_bytes: None,
             view_mode: MessageViewMode::Raw,
             status_text: String::new(),
+            group: None,
+            history: Vec::new(),
+            history_pos: None,
             waiting: false,
+            send_gen: 0,
+        }
+    }
+
+    /// Record a completed exchange in this tab's bounded send history and point `history_pos` to it.
+    pub fn record_exchange(&mut self, mut ex: RepeaterExchange) {
+        ex.request = cap_history_text(&ex.request);
+        ex.response = ex.response.as_deref().map(cap_history_text);
+        if self.history.len() >= MAX_TAB_HISTORY {
+            let drop_n = self.history.len() - MAX_TAB_HISTORY + 1;
+            self.history.drain(..drop_n);
+        }
+        self.history.push(ex);
+        self.history_pos = Some(self.history.len() - 1);
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_pos.is_some_and(|p| p > 0)
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_pos.is_some_and(|p| p + 1 < self.history.len())
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        if let Some(p) = self.history_pos.filter(|&p| p > 0) {
+            self.select_history(p - 1)
+        } else {
+            false
+        }
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        if let Some(p) = self.history_pos.filter(|&p| p + 1 < self.history.len()) {
+            self.select_history(p + 1)
+        } else {
+            false
+        }
+    }
+
+    pub fn select_history(&mut self, idx: usize) -> bool {
+        let Some(ex) = self.history.get(idx).cloned() else { return false };
+        self.method = ex.method;
+        self.url = ex.url;
+        self.request = ex.request;
+        self.response = ex.response;
+        self.response_status = ex.response_status;
+        self.response_time_ms = ex.response_time_ms;
+        self.response_bytes = ex.response_bytes;
+        self.status_text = ex.status_text;
+        self.history_pos = Some(idx);
+        true
+    }
+
+    /// Cancel an in-flight request by bumping `send_gen` so any late reply is ignored.
+    pub fn cancel_send(&mut self) {
+        if self.waiting {
+            self.waiting = false;
+            self.send_gen = self.send_gen.wrapping_add(1);
+            self.status_text = "Cancelled".into();
         }
     }
 
@@ -117,7 +230,7 @@ impl App {
         let Some(tab) = self.repeater_tabs.get(i).cloned() else { return };
         let id = self.take_repeater_id();
         let title = next_title(&self.repeater_tabs);
-        self.repeater_tabs.insert(i + 1, RepeaterTab { id, title, waiting: false, ..tab });
+        self.repeater_tabs.insert(i + 1, RepeaterTab { id, title, waiting: false, send_gen: 0, ..tab });
         self.active_repeater_tab = i + 1;
     }
 
@@ -155,6 +268,41 @@ impl App {
         }
     }
 
+    /// Distinct non-empty tab group names in order of first appearance (A13).
+    pub fn repeater_groups(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for t in &self.repeater_tabs {
+            if let Some(g) = t.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                if !out.iter().any(|x| x == g) {
+                    out.push(g.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Indices of all Repeater tabs belonging to `group` in tab order.
+    pub fn repeater_tabs_in_group(&self, group: &str) -> Vec<usize> {
+        self.repeater_tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.group.as_deref() == Some(group)).then_some(i))
+            .collect()
+    }
+
+    /// Assign or remove a tab's group (blank names clear the group).
+    pub fn set_repeater_tab_group(&mut self, i: usize, group: Option<String>) {
+        if let Some(tab) = self.repeater_tabs.get_mut(i) {
+            tab.group = group.map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+        }
+    }
+
+    /// Deterministic index into `theme::HIGHLIGHTS` for a group name so grouped tabs share a palette hue.
+    pub fn repeater_group_color_idx(group: &str) -> usize {
+        let hash = group.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        hash % crate::theme::HIGHLIGHTS.len()
+    }
+
     /// Index of the tab with this id (it may have been closed since).
     pub fn repeater_tab_index(&self, id: usize) -> Option<usize> {
         self.repeater_tabs.iter().position(|t| t.id == id)
@@ -189,6 +337,10 @@ impl App {
         let mut next = tabs.iter().map(|t| t.id).max().unwrap_or(0);
         for t in &mut tabs {
             t.waiting = false;
+            t.send_gen = 0;
+            if let Some(p) = t.history_pos {
+                t.history_pos = (!t.history.is_empty()).then(|| p.min(t.history.len() - 1));
+            }
             if !seen.insert(t.id) {
                 next += 1;
                 t.id = next;
@@ -318,14 +470,14 @@ mod tests {
         let first = app.repeater_tabs[0].id;
         app.active_repeater_tab = 1;
         let r = crate::http::SendResult { status: "404 Not Found".into(), version: "HTTP/1.1".into(), body: "nope".into(), raw_body: None, elapsed: Default::default(), headers: "Server: x\n".into(), length: 4, mime: String::new(), error: None };
-        app.tx.send(crate::state::Job::Repeater { tab: first, result: r, elapsed_ms: 12 }).unwrap();
+        app.tx.send(crate::state::Job::Repeater { tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://example.com/".into(), sent_request: "GET / HTTP/1.1\n\n".into(), result: r, elapsed_ms: 12 }).unwrap();
         let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
         let t = &app.repeater_tabs[0];
         assert_eq!(t.response.as_deref(), Some("HTTP/1.1 404 Not Found\nServer: x\n\nnope"));
         assert_eq!((t.response_status, t.response_time_ms, t.response_bytes), (Some(404), Some(12), Some(4)));
         assert!(app.repeater_tabs[1].response.is_none(), "the shown tab is untouched");
         // a response for a tab closed meanwhile is dropped
-        app.tx.send(crate::state::Job::Repeater { tab: 999, result: crate::http::SendResult { status: String::new(), version: String::new(), body: String::new(), raw_body: None, elapsed: Default::default(), headers: String::new(), length: 0, mime: String::new(), error: Some("x".into()) }, elapsed_ms: 1 }).unwrap();
+        app.tx.send(crate::state::Job::Repeater { tab: 999, gen: 0, sent_method: "GET".into(), sent_url: String::new(), sent_request: String::new(), result: crate::http::SendResult { status: String::new(), version: String::new(), body: String::new(), raw_body: None, elapsed: Default::default(), headers: String::new(), length: 0, mime: String::new(), error: Some("x".into()) }, elapsed_ms: 1 }).unwrap();
         let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
         assert_eq!(app.repeater_tabs.len(), 2);
     }
@@ -377,5 +529,58 @@ mod tests {
         crate::project::apply_all(&mut app, old);
         assert_eq!(titles(&app), ["1"]);
         assert_eq!((app.rep().method.as_str(), app.rep().url.as_str()), ("PUT", "https://old.test/"));
+    }
+
+    #[test]
+    fn tab_history_back_forward_cancel_and_groups() {
+        let (ctx, mut app) = app_ctx();
+        let first = app.repeater_tabs[0].id;
+        app.set_repeater_tab_group(0, Some("Race".into()));
+        app.add_blank_repeater_tab();
+        app.set_repeater_tab_group(1, Some("Race".into()));
+        assert_eq!(app.repeater_groups(), vec!["Race"]);
+        assert_eq!(app.repeater_tabs_in_group("Race"), vec![0, 1]);
+
+        let mk = |body: &str| crate::http::SendResult {
+            status: "200 OK".into(), version: "HTTP/1.1".into(), body: body.into(), raw_body: None,
+            elapsed: Default::default(), headers: String::new(), length: body.len(), mime: String::new(), error: None,
+        };
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://a.test/1".into(),
+            sent_request: "GET /1 HTTP/1.1\nHost: a.test\n\n".into(), result: mk("first"), elapsed_ms: 5,
+        }).unwrap();
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 0, sent_method: "POST".into(), sent_url: "https://a.test/2".into(),
+            sent_request: "POST /2 HTTP/1.1\nHost: a.test\n\nx=1".into(), result: mk("second"), elapsed_ms: 9,
+        }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+
+        let t = &mut app.repeater_tabs[0];
+        assert_eq!(t.history.len(), 2);
+        assert_eq!(t.history_pos, Some(1));
+        assert!(t.can_go_back());
+        assert!(!t.can_go_forward());
+        assert!(t.go_back());
+        assert_eq!(t.history_pos, Some(0));
+        assert!(t.response.as_deref().unwrap().contains("first"));
+        assert_eq!(t.method, "GET");
+        assert!(t.go_forward());
+        assert_eq!(t.history_pos, Some(1));
+        assert!(t.response.as_deref().unwrap().contains("second"));
+        assert_eq!(t.method, "POST");
+
+        // Cancelling bumps send_gen so a stale reply for the cancelled generation is ignored
+        t.waiting = true;
+        t.send_gen = 7;
+        t.cancel_send();
+        assert!(!t.waiting);
+        assert_eq!(t.status_text, "Cancelled");
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 7, sent_method: "GET".into(), sent_url: "https://a.test/stale".into(),
+            sent_request: "GET /stale HTTP/1.1\n\n".into(), result: mk("stale"), elapsed_ms: 1,
+        }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        assert_eq!(app.repeater_tabs[0].history.len(), 2, "cancelled response was dropped");
+        assert_eq!(app.repeater_tabs[0].status_text, "Cancelled");
     }
 }

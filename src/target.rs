@@ -23,6 +23,8 @@ pub struct SiteMapNode {
     pub latest_status: Option<String>,
     /// The distinct methods seen on this node, in first-seen order.
     pub methods: Vec<String>,
+    /// Distinct query parameter names observed on URLs filed directly on this node (C8).
+    pub params: Vec<String>,
     pub children: BTreeMap<String, SiteMapNode>,
 }
 
@@ -31,9 +33,9 @@ impl SiteMapNode {
         SiteMapNode { name: name.into(), full_url: full_url.into(), ..Default::default() }
     }
 
-    /// File a request on this exact node: remember the history id (once), the method (once)
-    /// and the latest status.
-    fn record(&mut self, history_id: usize, method: &str, status: Option<&str>) {
+    /// File a request on this exact node: remember the history id (once), the method (once),
+    /// any query parameter names, and the latest status.
+    fn record(&mut self, history_id: usize, method: &str, status: Option<&str>, query_params: &[String]) {
         // ids arrive in increasing order, so a repeat can only be the last one recorded; looking
         // through the whole list would make a busy endpoint quadratic. An id older than the last
         // (a rebuild out of order) is checked against the whole list as before.
@@ -47,6 +49,11 @@ impl SiteMapNode {
         }
         if !method.is_empty() && !self.methods.iter().any(|m| m == method) {
             self.methods.push(method.to_string());
+        }
+        for p in query_params {
+            if !p.is_empty() && !self.params.iter().any(|x| x == p) {
+                self.params.push(p.clone());
+            }
         }
         if let Some(s) = status.filter(|s| !s.is_empty()) {
             self.latest_status = Some(s.to_string());
@@ -184,6 +191,7 @@ impl SiteMap {
     /// segment, and record the request on the deepest node.
     pub fn insert_url(&mut self, url: &str, history_id: usize, method: &str, status: Option<&str>) {
         let (origin, path) = split_origin_path(url);
+        let qparams = extract_query_params(url);
         let root = self
             .roots
             .entry(origin.clone())
@@ -196,7 +204,7 @@ impl SiteMap {
                 .entry(seg.to_string())
                 .or_insert_with(|| SiteMapNode::new(seg, full));
         }
-        node.record(history_id, method, status);
+        node.record(history_id, method, status, &qparams);
     }
 
     /// Every history id filed under the node whose `full_url` is `path` (the node itself and
@@ -210,6 +218,255 @@ impl SiteMap {
         out.dedup();
         out
     }
+}
+
+/// Extract distinct query parameter names from a URL (e.g. `https://a.test/x?id=1&sort=asc`).
+pub fn extract_query_params(url: &str) -> Vec<String> {
+    let Some((_, rest)) = url.split_once('?') else { return Vec::new() };
+    let query = rest.split('#').next().unwrap_or(rest);
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        let name = pair.split('=').next().unwrap_or("").trim();
+        if !name.is_empty() && !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Extract parameter names and their source (`query`, `form`, `json`, `cookie`) from a raw HTTP request.
+pub fn extract_request_params(url: &str, raw_request: &str) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    let mut push = |name: String, kind: &'static str| {
+        if !name.is_empty() && !out.iter().any(|(n, k)| n == &name && *k == kind) {
+            out.push((name, kind));
+        }
+    };
+    for p in extract_query_params(url) {
+        push(p, "query");
+    }
+    let (_, _, headers, body) = crate::actions::parse_raw_request(raw_request);
+    let mut content_type = String::new();
+    for (k, v) in &headers {
+        if k.eq_ignore_ascii_case("cookie") {
+            for part in v.split(';') {
+                if let Some((name, _)) = part.split_once('=') {
+                    push(name.trim().to_string(), "cookie");
+                }
+            }
+        } else if k.eq_ignore_ascii_case("content-type") {
+            content_type = v.to_ascii_lowercase();
+        }
+    }
+    let body_trimmed = body.trim();
+    if !body_trimmed.is_empty() {
+        if content_type.contains("json") || body_trimmed.starts_with('{') {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(body_trimmed) {
+                for k in map.keys() {
+                    push(k.clone(), "json");
+                }
+            }
+        } else if content_type.contains("x-www-form-urlencoded") || (!body_trimmed.starts_with('<') && body_trimmed.contains('=')) {
+            for pair in body_trimmed.split('&') {
+                if let Some((k, _)) = pair.split_once('=') {
+                    let k = k.trim();
+                    if !k.is_empty() && k.len() <= 64 && !k.contains(char::is_whitespace) {
+                        push(k.to_string(), "form");
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract external `<script src="...">` URLs from an HTML response body.
+pub fn extract_script_srcs(base_url: &str, html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let low = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(rel) = low[pos..].find("<script") {
+        let start = pos + rel;
+        let Some(end_rel) = html[start..].find('>') else { break };
+        let tag = &html[start..start + end_rel + 1];
+        if let Some(src) = attr_value(tag, "src") {
+            let resolved = resolve_script_url(base_url, &src);
+            if !resolved.is_empty() && !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+        pos = start + end_rel + 1;
+    }
+    out
+}
+
+fn attr_value(tag: &str, name: &str) -> Option<String> {
+    let low = tag.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = low[i..].find(name) {
+        let at = i + rel;
+        let before_ok = at == 0 || bytes[at - 1].is_ascii_whitespace();
+        let after = at + name.len();
+        if before_ok && after < bytes.len() {
+            let rest = tag[after..].trim_start();
+            if let Some(val_part) = rest.strip_prefix('=') {
+                let val_part = val_part.trim_start();
+                let val = if let Some(q) = val_part.strip_prefix('"') {
+                    q.split('"').next().unwrap_or("")
+                } else if let Some(q) = val_part.strip_prefix('\'') {
+                    q.split('\'').next().unwrap_or("")
+                } else {
+                    val_part.split(|c: char| c.is_ascii_whitespace() || c == '>').next().unwrap_or("")
+                };
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        i = after;
+    }
+    None
+}
+
+fn resolve_script_url(base: &str, src: &str) -> String {
+    let s = src.trim();
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return s.to_string();
+    }
+    let (origin, base_path) = split_origin_path(base);
+    if s.starts_with("//") {
+        let scheme = origin.split("://").next().unwrap_or("https");
+        return format!("{scheme}:{s}");
+    }
+    if s.starts_with('/') {
+        return format!("{origin}{s}");
+    }
+    let dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    format!("{origin}{dir}{s}")
+}
+
+/// True when `finding` belongs to `branch_url` (same host and segment-aligned path prefix).
+pub fn finding_under_branch(finding: &crate::scan::Finding, branch_url: &str) -> bool {
+    let (origin, bpath) = split_origin_path(branch_url);
+    let bhost = origin.split("://").nth(1).unwrap_or(&origin);
+    let fhost = finding.host.trim().to_ascii_lowercase();
+    let fhost_norm = fhost
+        .strip_suffix(":80")
+        .or_else(|| fhost.strip_suffix(":443"))
+        .unwrap_or(&fhost);
+    if fhost != bhost && fhost_norm != bhost {
+        return false;
+    }
+    let bclean = bpath.trim_end_matches('/');
+    if bclean.is_empty() {
+        return true;
+    }
+    let fpath = finding.path.split(['?', '#']).next().unwrap_or(&finding.path);
+    fpath == bclean || fpath.starts_with(&format!("{bclean}/"))
+}
+
+/// Count findings and return highest severity under `branch_url` for tree badges (C8).
+pub fn node_issue_summary(branch_url: &str, findings: &[&crate::scan::Finding]) -> Option<(usize, crate::scan::Severity)> {
+    let mut count = 0usize;
+    let mut max_sev: Option<crate::scan::Severity> = None;
+    for f in findings {
+        if finding_under_branch(f, branch_url) {
+            count += 1;
+            max_sev = Some(match max_sev {
+                None => f.severity,
+                Some(cur) if f.severity > cur => f.severity,
+                Some(cur) => cur,
+            });
+        }
+    }
+    max_sev.map(|s| (count, s))
+}
+
+/// Enriched per-branch intelligence aggregated lazily for the selected Site Map node (C8).
+#[derive(Clone, Debug, Default)]
+pub struct BranchInsights {
+    /// Distinct `(parameter_name, source)` pairs discovered across requests in this branch.
+    pub parameters: Vec<(String, &'static str)>,
+    /// All scanner / imported findings matching this branch.
+    pub issues: Vec<crate::scan::Finding>,
+    /// Annotated rows `(history_id, url, note_summary)` under this branch.
+    pub comments: Vec<(usize, String, String)>,
+    /// Script URLs (`.js` resources and `<script src>` references) under this branch.
+    pub scripts: Vec<String>,
+    /// JS-referenced endpoints extracted from HTML/JS responses in this branch.
+    pub js_endpoints: Vec<String>,
+}
+
+/// Collect enriched insights for `branch_url` from the store and findings (bounded to at most
+/// 200 recent entries so large branches stay fast and memory-safe).
+pub fn collect_branch_insights(
+    branch_url: &str,
+    history_ids: &[usize],
+    store: &crate::store::Store,
+    all_findings: &[&crate::scan::Finding],
+) -> BranchInsights {
+    const MAX_ENTRIES: usize = 200;
+    let mut out = BranchInsights::default();
+
+    for f in all_findings {
+        if finding_under_branch(f, branch_url) {
+            out.issues.push((*f).clone());
+        }
+    }
+    out.issues.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.name.cmp(&b.name)));
+
+    let start = history_ids.len().saturating_sub(MAX_ENTRIES);
+    for &id in &history_ids[start..] {
+        if let Some(row) = store.row(id) {
+            let url = crate::actions::entry_url(&row);
+            let note = row.note_summary();
+            if !note.is_empty() {
+                out.comments.push((id, url.clone(), note));
+            }
+            let path_low = row.path.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+            let mime_low = row.mime.to_ascii_lowercase();
+            let is_js = path_low.ends_with(".js") || path_low.ends_with(".mjs") || mime_low.contains("javascript");
+            if is_js && !out.scripts.contains(&url) {
+                out.scripts.push(url.clone());
+            }
+            if let Some(entry) = store.load(id) {
+                let req_text = entry.request.text();
+                for (name, src) in extract_request_params(&url, &req_text) {
+                    if !out.parameters.iter().any(|(n, s)| n == &name && *s == src) {
+                        out.parameters.push((name, src));
+                    }
+                }
+                let is_html = mime_low.contains("html");
+                if is_html || is_js {
+                    let resp_text = entry.response.text();
+                    let body = resp_text
+                        .split_once("\r\n\r\n")
+                        .or_else(|| resp_text.split_once("\n\n"))
+                        .map_or("", |(_, b)| b);
+                    if is_html {
+                        for s in extract_script_srcs(&url, body) {
+                            if !out.scripts.contains(&s) {
+                                out.scripts.push(s);
+                            }
+                        }
+                    }
+                    for ep in crate::scan::extract_js_endpoints(&url, body) {
+                        if !out.js_endpoints.contains(&ep) {
+                            out.js_endpoints.push(ep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.parameters.sort();
+    out.scripts.sort();
+    out.js_endpoints.sort();
+    out
 }
 
 #[cfg(test)]
@@ -483,5 +740,58 @@ mod tests {
             let matched = findings.iter().any(|f| f.path == node_path && f.name == expected_issue);
             assert_eq!(matched, should_exist, "node '{node_url}' issue '{expected_issue}'");
         });
+    }
+
+    #[test]
+    fn branch_insights_extracts_params_issues_comments_scripts_and_js_endpoints() {
+        let store = crate::store::Store::temporary();
+        let mut e1 = HttpFixture::post("shop.test", "/api/v1/orders?page=2&sort=desc", r#"{"itemId":42,"qty":1}"#)
+            .with_tls(true)
+            .with_header("Content-Type", "application/json")
+            .with_header("Cookie", "sid=abc; theme=dark")
+            .with_response("200 OK", "<html><head><script src=\"/assets/app.js\"></script></head><script>fetch('/api/v1/checkout')</script></html>")
+            .into_history_entry(1, "Proxy");
+        e1.row.mime = "text/html".into();
+        e1.row.comment = "Check authz on itemId".into();
+        store.push(e1);
+
+        let mut e2 = HttpFixture::get("shop.test", "/api/v1/app.js")
+            .with_tls(true)
+            .with_response("200 OK", "const u = '/api/v1/profile';")
+            .into_history_entry(2, "Proxy");
+        e2.row.mime = "application/javascript".into();
+        store.push(e2);
+
+        let mut f_in = crate::scan::Finding::new(
+            crate::scan::REFLECTED_XSS,
+            crate::scan::Confidence::Firm,
+            "shop.test",
+            "/api/v1/orders?page=2",
+            "test",
+        );
+        f_in.severity = crate::scan::Severity::High;
+        let f_out = crate::scan::Finding::new(
+            crate::scan::REFLECTED_XSS,
+            crate::scan::Confidence::Firm,
+            "shop.test",
+            "/other/page",
+            "test",
+        );
+        let findings = [&f_in, &f_out];
+
+        assert_eq!(node_issue_summary("https://shop.test/api/v1", &findings), Some((1, crate::scan::Severity::High)));
+        assert_eq!(node_issue_summary("https://shop.test/other", &findings), Some((1, crate::scan::Severity::High)));
+
+        let ins = collect_branch_insights("https://shop.test/api/v1", &[1, 2], &store, &findings);
+        assert!(ins.parameters.contains(&("page".into(), "query")));
+        assert!(ins.parameters.contains(&("itemId".into(), "json")));
+        assert!(ins.parameters.contains(&("sid".into(), "cookie")));
+        assert_eq!(ins.issues.len(), 1);
+        assert_eq!(ins.comments.len(), 1);
+        assert!(ins.comments[0].2.contains("Check authz"));
+        assert!(ins.scripts.iter().any(|s| s.ends_with("/assets/app.js")));
+        assert!(ins.scripts.iter().any(|s| s.ends_with("/api/v1/app.js")));
+        assert!(ins.js_endpoints.iter().any(|u| u.ends_with("/api/v1/checkout")));
+        assert!(ins.js_endpoints.iter().any(|u| u.ends_with("/api/v1/profile")));
     }
 }

@@ -411,6 +411,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the message being read, and the handshake it belongs to
     let selected = app.ws_sel.and_then(|id| messages.iter().find(|m| m.id == id)).cloned();
     let mut clicked = None;
+    let mut send_to_ws_replay: Option<(String, String, String, bool)> = None;
     let avail = ui.available_height();
     if let Some(m) = &selected {
         egui::TopBottomPanel::bottom("ws_detail")
@@ -436,6 +437,12 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                     if m.truncated {
                         ui.label(RichText::new("truncated").size(theme::FONT_CAPTION).color(p.warning));
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::plain_button(ui, p, "WebSocket Replay", true).on_hover_text("Open this endpoint and message in WebSocket Replay").clicked() {
+                            let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
+                            send_to_ws_replay = Some((m.host.clone(), m.path.clone(), m.payload.clone(), is_bin));
+                        }
+                    });
                 });
                 ui.add_space(4.0);
                 let h = (ui.available_height() - 4.0).max(60.0);
@@ -480,6 +487,17 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                     if row.clicked() {
                         clicked = Some(m.id);
                     }
+                    row.context_menu(|ui| {
+                        if ui.button("Send to WebSocket Replay").clicked() {
+                            let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
+                            send_to_ws_replay = Some((m.host.clone(), m.path.clone(), m.payload.clone(), is_bin));
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy payload").clicked() {
+                            ui.ctx().copy_text(m.payload.clone());
+                            ui.close_menu();
+                        }
+                    });
                 }
             });
         });
@@ -487,6 +505,9 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     // applied after the drawing, which borrows the app
     if let Some(id) = clicked {
         app.ws_sel = Some(id);
+    }
+    if let Some((host, path, payload, is_bin)) = send_to_ws_replay {
+        crate::actions::send_ws_to_replay(app, &host, &path, &payload, is_bin);
     }
 }
 

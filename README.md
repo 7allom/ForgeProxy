@@ -23,7 +23,7 @@ The same single binary also runs without a window, so you can capture traffic, s
 - **HTTPS with little or no setup.** The built-in **Open browser** button launches an installed browser in an isolated profile that already uses the proxy. Where the browser accepts it, ForgeProxy's root CA is trusted through a certificate pin given on the command line, so nothing is added to your operating system's or your everyday browser's certificate stores and certificate errors are never switched off wholesale. A browser that can't take the pin still gets the proxy, and you import the CA into that profile yourself.
 - **Lightweight and native.** One executable, no runtime to install, a small memory footprint, and a native GUI on Linux and Windows.
 - **A full toolkit around your traffic.** Intercept, HTTP history, a site map and scope, a scanner, Repeater, Intruder, Interactor, Sequencer, Decoder, Comparer, Logger, Organizer and Automation, all sharing the same history and scope.
-- **Scriptable.** Headless `proxy`, `scan`, `repeat`, `intruder`, `sequence` and `decode` subcommands, most with JSON output, and CI-friendly exit codes.
+- **Scriptable.** Headless `proxy`, `scan`, `repeat`, `intruder`, `discover`, `sequence` and `decode` subcommands, most with JSON output, and CI-friendly exit codes.
 
 ---
 
@@ -118,8 +118,9 @@ If a client refuses the intercepted connection because it pins its server certif
 
 ### Target
 
-- **Site map**: a tree of every host and path in the history, grouped by origin and then by path.
+- **Site map**: a hierarchical tree of every host and path in history (grouped by origin and path segment), with issue severity count badges per branch, per-branch **Insights** (discovered query/form/JSON/cookie parameters, issues, analyst comments/tags, scripts, and statically extracted JS-referenced endpoints), **Scan this branch**, **Discover content under branch…**, filter expressions, and **Search all traffic** across request and response headers and bodies.
 - **Scope**: include and exclude rules. A simple rule is a URL prefix, an origin, a host name, or a domain with its subdomains (`*.example.com`). An advanced rule matches protocol, host, port and path separately, with regular expressions. Scope decides what **Only in scope** holds in Intercept and what the history and site map show when you filter to it.
+- **Discovery**: recursive route and file inventory under any base URL, driven by user-loaded input iteration sets (list, number range, character set, combinations, or streamed wordlist file) plus segment names already observed in the site map, with per-directory soft-404 baseline filtering and shared resource-pool pacing. Also available headless via `forgeproxy discover`.
 
 ### Scanner
 
@@ -144,8 +145,8 @@ The Dashboard also has a **live passive crawl** task. While its **Capturing** sw
 
 | Tool | What it does |
 | --- | --- |
-| **Repeater** | Edit and resend requests, each in its own tab, with the address bar, method and `Host` header kept in sync. Can follow redirects. |
-| **Intruder** | Mark positions with `§...§` and run an input list through them: one position at a time, the same value everywhere, two lists in parallel, or every combination of two lists. Each input set is a typed or pasted list, a number range (stepped, zero-padded, prefixed), every string of a character set up to a length, every combination of a few slots of values, or a wordlist file read a line at a time as the attack runs. Generated sets are worked out value by value as requests go out, so a million-value range costs no memory up front. The command line's `intruder` takes `--wordlist`, `--numbers` or `--charset`. |
+| **Repeater** | Edit and resend HTTP requests in named tabs with per-tab send history (Back/Forward and history jump), in-flight request cancel, tab groups with **Send group** (sequential for stateful flows or barrier-synchronized parallel for race-condition testing), and standalone **WebSocket Replay** (`ws://` / `wss://` client with custom handshake headers, live message log, and a WebSocket Iterator over `§...§` positions). |
+| **Intruder** | Mark positions with `§...§` and run Sniper, Battering ram, Pitchfork or Cluster bomb across **N input sets** with per-set **processing rules** (prefix/suffix, URL/Base64/HTML/hex encode/decode, case, MD5/SHA-1/SHA-256 hash, regex replace), **save/load JSON attack configs**, per-attack **grep-match** rules, **regex extract columns**, response timing, and **baseline response diffing** with full result filtering and sorting. Each input set is a list, number range, character-set generator, slot combinations, or a streamed wordlist file evaluated lazily by index. The CLI `intruder` supports `--wordlist`, `--numbers`, `--charset`, `--grep`, `--extract`, `--baseline`, `--only-diff` and `--attack-config`. |
 | **Interactor** | Generate unique callback addresses, plant them in requests, and watch for the DNS, HTTP, SMTP and other interactions they trigger on the relay. |
 | **Sequencer** | Collect session tokens live or paste them in, then measure their randomness with character-level and bit-level statistical tests and an effective-entropy estimate. |
 | **Decoder** | Chain URL, HTML, Base64, Base64URL, Base32, hex, octal, binary, Unicode/JavaScript/CSS escapes, quoted-printable, GZIP, raw deflate, zlib and Brotli encode and decode steps, compute MD5/SHA-1/SHA-2/SHA-3 hashes and HMACs, try smart decode, or split a JWT into its header and payload. |
@@ -209,8 +210,11 @@ forgeproxy scan https://staging.example.com --crawl --interactor relay.example.c
 # send a raw request saved in a file
 forgeproxy repeat --req login.txt --target https://staging.example.com --follow-redirects
 
-# run an input set through a request, keeping only 200s and redirects
-forgeproxy intruder --req search.txt --wordlist terms.txt --match-status 200,3xx
+# run an input set through a request with baseline diffing, grep match and regex extract
+forgeproxy intruder --req search.txt --wordlist terms.txt --baseline --grep "welcome" --extract "id=id=(\d+)" --match-status 200,3xx
+
+# enumerate routes under a base URL with recursion and soft-404 filtering
+forgeproxy discover https://staging.example.com/api --wordlist routes.txt --ext ",.json" --depth 2 --json
 
 # token randomness and decoding
 forgeproxy sequence --file tokens.txt

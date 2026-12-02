@@ -73,7 +73,7 @@ impl Tab {
     /// the tool -- so the Dashboard's card header carries no bar either.
     pub fn sub_views(&self) -> &'static [&'static str] {
         match self {
-            Tab::Target => &["Site map", "Scope", "Issues"],
+            Tab::Target => &["Site map", "Scope", "Issues", "Discovery"],
             Tab::Proxy => &["Intercept", "HTTP history", "WebSockets", "Match and replace", "Proxy settings"],
             Tab::Sequencer => &["Capture", "Manual load", "Analysis"],
             Tab::Decoder => &["Transform", "JWT Inspector"],
@@ -194,12 +194,16 @@ impl Task {
 }
 
 /// One row of the Intruder attack results.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IntResult {
     pub request: usize,
     pub payload: String,
     pub status: String,
     pub length: usize,
+    pub elapsed_ms: u64,
+    pub differs_from_baseline: bool,
+    pub grep_matches: Vec<String>,
+    pub extracts: Vec<String>,
     pub error: String,
     /// The request/response as recorded in history, or 0 when it was not recorded because
     /// Logger's capture was paused.
@@ -209,7 +213,15 @@ pub struct IntResult {
 /// Messages from background worker threads.
 pub enum Job {
     /// A Repeater response, for the tab with this id (which may have been closed since).
-    Repeater { tab: usize, result: crate::http::SendResult, elapsed_ms: u128 },
+    Repeater {
+        tab: usize,
+        gen: u64,
+        sent_method: String,
+        sent_url: String,
+        sent_request: String,
+        result: crate::http::SendResult,
+        elapsed_ms: u128,
+    },
     /// One finished Intruder request; `attack` is the attack it belongs to.
     Intruder { attack: u64, result: IntResult },
     IntruderDone { attack: u64 },
@@ -224,6 +236,15 @@ pub enum Job {
     InteractorSession(Result<crate::interactor::OastSession, String>),
     /// Result message from running a login macro asynchronously in Settings > Network.
     SessionMacroDone(String),
+    /// Event from a standalone WebSocket Replay client connection (C12).
+    WsReplay { conn_id: u64, event: crate::websocket::WsReplayEvent },
+    /// Progress and completion of a WebSocket Iterator run (C12).
+    WsIteratorProgress { run_id: u64, sent: usize },
+    WsIteratorDone { run_id: u64 },
+    /// Route-inventory content discovery events (C7).
+    DiscoveryHit { run_id: u64, hit: crate::discovery::DiscoveryHit },
+    DiscoveryProgress { run_id: u64, sent: usize, max: usize, last_url: String },
+    DiscoveryDone { run_id: u64, error: Option<String> },
 }
 
 /// Tabs of the bottom drawer.
@@ -678,6 +699,13 @@ pub struct App {
     /// tree; one that reads the messages is checked on a worker.
     pub site_map_expression: String,
     pub site_map_expression_search: crate::history::BackgroundHits,
+    /// Global text search across ALL captured requests and responses (C8).
+    pub site_map_global_search: String,
+    pub site_map_global_hits: crate::history::BackgroundHits,
+    /// Right-pane view in Target > Site map: 0 = Requests, 1 = Branch insights (C8).
+    pub site_map_panel_tab: u8,
+    /// Cached per-branch insights keyed by `(branch_url, history_rev, total_findings)`.
+    pub site_map_insights_cache: Option<(String, u64, usize, crate::target::BranchInsights)>,
     /// The site map node (its `full_url`) whose requests are shown, if any.
     pub target_selected_node: Option<String>,
     /// The history id open in the site map's request/response viewer, if any.
@@ -685,6 +713,26 @@ pub struct App {
     /// Selected scope rule: (in the exclude list, index).
     pub scope_sel: Option<(bool, usize)>,
     pub issue_sel: usize,
+    // Target > Discovery (C7)
+    pub disc_base_url: String,
+    pub disc_source: crate::intruder::InputSource,
+    pub disc_list: String,
+    pub disc_include_sitemap: bool,
+    pub disc_extensions: String,
+    pub disc_max_depth: usize,
+    pub disc_max_requests: usize,
+    pub disc_concurrency: usize,
+    pub disc_delay_ms: u64,
+    pub disc_respect_scope: bool,
+    pub disc_running: bool,
+    pub disc_run_id: u64,
+    pub disc_stop: Arc<std::sync::atomic::AtomicBool>,
+    pub disc_sent: usize,
+    pub disc_max_shown: usize,
+    pub disc_last_url: String,
+    pub disc_msg: String,
+    pub disc_hits: Vec<crate::discovery::DiscoveryHit>,
+    pub disc_sel: Option<usize>,
 
     // repeater: never empty; `active_repeater_tab` always indexes it (see crate::repeater)
     pub repeater_tabs: Vec<crate::repeater::RepeaterTab>,
@@ -694,6 +742,30 @@ pub struct App {
     pub next_repeater_id: usize,
     /// The tab being renamed in the tab strip, and the name typed so far.
     pub rep_renaming: Option<(usize, String)>,
+    /// The tab being assigned to a new group in the tab strip, and the group name typed so far.
+    pub rep_grouping: Option<(usize, String)>,
+    /// False = HTTP Repeater tabs; True = WebSocket Replay & WS Iterator (C12).
+    pub rep_ws_mode: bool,
+    pub ws_rep_url: String,
+    pub ws_rep_headers: String,
+    pub ws_rep_connected: bool,
+    pub ws_rep_connecting: bool,
+    pub ws_rep_status: String,
+    pub ws_rep_conn_id: u64,
+    pub ws_rep_handle: Option<crate::websocket::WsClientHandle>,
+    pub ws_rep_messages: Vec<crate::websocket::WsReplayMsg>,
+    pub ws_rep_sel: Option<usize>,
+    pub ws_rep_draft: String,
+    pub ws_rep_binary: bool,
+    pub ws_iter_source: crate::intruder::InputSource,
+    pub ws_iter_list: String,
+    pub ws_iter_delay_ms: u64,
+    pub ws_iter_running: bool,
+    pub ws_iter_run_id: u64,
+    pub ws_iter_stop: Arc<std::sync::atomic::AtomicBool>,
+    pub ws_iter_sent: usize,
+    pub ws_iter_total: usize,
+    pub ws_iter_msg: String,
 
     // intruder
     pub int_target: String,
@@ -703,6 +775,33 @@ pub struct App {
     /// Where each input iteration set's values come from: the list above, or a generator.
     pub int_source_a: crate::intruder::InputSource,
     pub int_source_b: crate::intruder::InputSource,
+    /// Per-value processing rules for set 1 and set 2 (A12).
+    pub int_rules_a: Vec<crate::intruder::ProcessingRule>,
+    pub int_rules_b: Vec<crate::intruder::ProcessingRule>,
+    /// Additional input iteration sets (sets 3..N) for Pitchfork/Cluster bomb with 3+ positions (A12).
+    pub int_extra_sets: Vec<crate::intruder::PayloadSetConfig>,
+    /// Which payload set index (0-based) is currently open in the Intruder side panel.
+    pub int_active_set: usize,
+    /// Draft processing rule kind index and parameter inputs in the Intruder UI.
+    pub int_new_rule_kind: usize,
+    pub int_new_rule_arg1: String,
+    pub int_new_rule_arg2: String,
+    /// Per-attack grep-match rules (A11).
+    pub int_grep_match: Vec<crate::intruder::GrepMatchRule>,
+    pub int_new_grep_label: String,
+    pub int_new_grep_pattern: String,
+    pub int_new_grep_regex: bool,
+    pub int_new_grep_case: bool,
+    /// Per-attack regex extract rules (A11).
+    pub int_grep_extract: Vec<crate::intruder::GrepExtractRule>,
+    pub int_new_extract_name: String,
+    pub int_new_extract_pattern: String,
+    /// Send a baseline request before an attack and flag responses that differ (A11).
+    pub int_compare_baseline: bool,
+    /// Snapshot of extract rule names active for the currently displayed attack results.
+    pub int_result_extract_names: Vec<String>,
+    /// Filter applied to the attack results table (A11).
+    pub int_filter: crate::intruder::IntruderFilter,
     pub int_attack: AttackType,
     pub int_results: Vec<IntResult>,
     pub int_running: bool,
@@ -1079,20 +1178,83 @@ impl App {
             site_map_search: String::new(),
             site_map_expression: String::new(),
             site_map_expression_search: Default::default(),
+            site_map_global_search: String::new(),
+            site_map_global_hits: Default::default(),
+            site_map_panel_tab: 0,
+            site_map_insights_cache: None,
             target_selected_node: None,
             target_selected_history_id: None,
             scope_sel: None,
             issue_sel: 0,
+            disc_base_url: "https://example.com/".into(),
+            disc_source: Default::default(),
+            disc_list: String::new(),
+            disc_include_sitemap: true,
+            disc_extensions: ", .json, .txt".into(),
+            disc_max_depth: 2,
+            disc_max_requests: 2_000,
+            disc_concurrency: 8,
+            disc_delay_ms: 0,
+            disc_respect_scope: false,
+            disc_running: false,
+            disc_run_id: 0,
+            disc_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            disc_sent: 0,
+            disc_max_shown: 0,
+            disc_last_url: String::new(),
+            disc_msg: String::new(),
+            disc_hits: Vec::new(),
+            disc_sel: None,
             repeater_tabs: crate::repeater::default_tabs(),
             active_repeater_tab: 0,
             next_repeater_id: 1,
             rep_renaming: None,
+            rep_grouping: None,
+            rep_ws_mode: false,
+            ws_rep_url: "ws://127.0.0.1:8080/ws".into(),
+            ws_rep_headers: String::new(),
+            ws_rep_connected: false,
+            ws_rep_connecting: false,
+            ws_rep_status: "Disconnected".into(),
+            ws_rep_conn_id: 0,
+            ws_rep_handle: None,
+            ws_rep_messages: Vec::new(),
+            ws_rep_sel: None,
+            ws_rep_draft: String::new(),
+            ws_rep_binary: false,
+            ws_iter_source: Default::default(),
+            ws_iter_list: String::new(),
+            ws_iter_delay_ms: 50,
+            ws_iter_running: false,
+            ws_iter_run_id: 0,
+            ws_iter_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ws_iter_sent: 0,
+            ws_iter_total: 0,
+            ws_iter_msg: String::new(),
             int_target: DEFAULT_INT_TARGET.into(),
             int_template: DEFAULT_INT_TEMPLATE.into(),
             int_payloads: String::new(),
             int_payloads_b: String::new(),
             int_source_a: Default::default(),
             int_source_b: Default::default(),
+            int_rules_a: Vec::new(),
+            int_rules_b: Vec::new(),
+            int_extra_sets: Vec::new(),
+            int_active_set: 0,
+            int_new_rule_kind: 0,
+            int_new_rule_arg1: String::new(),
+            int_new_rule_arg2: String::new(),
+            int_grep_match: Vec::new(),
+            int_new_grep_label: String::new(),
+            int_new_grep_pattern: String::new(),
+            int_new_grep_regex: false,
+            int_new_grep_case: false,
+            int_grep_extract: Vec::new(),
+            int_new_extract_name: String::new(),
+            int_new_extract_pattern: String::new(),
+            int_compare_baseline: false,
+            int_result_extract_names: Vec::new(),
+            int_filter: Default::default(),
             int_attack: AttackType::Sniper,
             int_results: Vec::new(),
             int_running: false,
@@ -1441,6 +1603,11 @@ impl App {
             || !self.int_payloads_b.trim().is_empty()
             || self.int_source_a != Default::default()
             || self.int_source_b != Default::default()
+            || !self.int_rules_a.is_empty()
+            || !self.int_rules_b.is_empty()
+            || !self.int_extra_sets.is_empty()
+            || !self.int_grep_match.is_empty()
+            || !self.int_grep_extract.is_empty()
             || !self.interactor_interactions.is_empty()
             || !self.interactor_payloads.is_empty()
             || self.overrides != Overrides::default()
@@ -1661,15 +1828,31 @@ impl eframe::App for App {
         let mut intruder_dirty = false;
         while let Ok(job) = self.rx.try_recv() {
             match job {
-                Job::Repeater { tab, result: r, elapsed_ms } => {
+                Job::Repeater { tab, gen, sent_method, sent_url, sent_request, result: r, elapsed_ms } => {
                     if let Some(i) = self.repeater_tab_index(tab) {
                         let t = &mut self.repeater_tabs[i];
-                        t.status_text = r.error.clone().unwrap_or_else(|| r.status.clone());
-                        t.response = Some(r.raw_response());
-                        t.response_status = r.status.get(..3).and_then(|c| c.parse().ok()).filter(|_| r.error.is_none());
-                        t.response_time_ms = Some(elapsed_ms);
-                        t.response_bytes = Some(r.length);
-                        t.waiting = false;
+                        if gen == 0 || gen == t.send_gen {
+                            let status_text = r.error.clone().unwrap_or_else(|| r.status.clone());
+                            let raw_resp = r.raw_response();
+                            let resp_status = r.status.get(..3).and_then(|c| c.parse().ok()).filter(|_| r.error.is_none());
+                            t.status_text = status_text.clone();
+                            t.response = Some(raw_resp.clone());
+                            t.response_status = resp_status;
+                            t.response_time_ms = Some(elapsed_ms);
+                            t.response_bytes = Some(r.length);
+                            t.waiting = false;
+                            t.record_exchange(crate::repeater::RepeaterExchange {
+                                method: sent_method,
+                                url: sent_url,
+                                request: sent_request,
+                                response: Some(raw_resp),
+                                response_status: resp_status,
+                                response_time_ms: Some(elapsed_ms),
+                                response_bytes: Some(r.length),
+                                status_text,
+                                time_ms: crate::http::now_ms(),
+                            });
+                        }
                     }
                 }
                 Job::Intruder { attack, result } => {
@@ -1754,6 +1937,65 @@ impl eframe::App for App {
                     self.sess_msg = msg;
                     self.sess_macro_running = false;
                 }
+                Job::WsReplay { conn_id, event } => {
+                    if conn_id == self.ws_rep_conn_id {
+                        match event {
+                            crate::websocket::WsReplayEvent::Connected { status_line } => {
+                                self.ws_rep_connecting = false;
+                                self.ws_rep_connected = true;
+                                self.ws_rep_status = status_line;
+                            }
+                            crate::websocket::WsReplayEvent::Message(msg) => {
+                                const MAX_WS_REPLAY_MSGS: usize = 5_000;
+                                if self.ws_rep_messages.len() >= MAX_WS_REPLAY_MSGS {
+                                    let drop_n = self.ws_rep_messages.len() - MAX_WS_REPLAY_MSGS + 1;
+                                    self.ws_rep_messages.drain(..drop_n);
+                                }
+                                self.ws_rep_messages.push(msg);
+                            }
+                            crate::websocket::WsReplayEvent::Closed(reason) => {
+                                self.ws_rep_connecting = false;
+                                self.ws_rep_connected = false;
+                                self.ws_rep_handle = None;
+                                self.ws_rep_status = reason;
+                                self.ws_iter_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                                self.ws_iter_running = false;
+                            }
+                        }
+                    }
+                }
+                Job::WsIteratorProgress { run_id, sent } => {
+                    if run_id == self.ws_iter_run_id {
+                        self.ws_iter_sent = sent;
+                    }
+                }
+                Job::WsIteratorDone { run_id } => {
+                    if run_id == self.ws_iter_run_id {
+                        self.ws_iter_running = false;
+                    }
+                }
+                Job::DiscoveryHit { run_id, hit } => {
+                    if run_id == self.disc_run_id {
+                        self.disc_hits.push(hit);
+                    }
+                }
+                Job::DiscoveryProgress { run_id, sent, max, last_url } => {
+                    if run_id == self.disc_run_id {
+                        self.disc_sent = sent;
+                        self.disc_max_shown = max;
+                        self.disc_last_url = last_url;
+                    }
+                }
+                Job::DiscoveryDone { run_id, error } => {
+                    if run_id == self.disc_run_id {
+                        self.disc_running = false;
+                        if let Some(e) = error {
+                            self.disc_msg = e;
+                        } else {
+                            self.disc_msg = format!("Finished: {} endpoint(s) discovered.", self.disc_hits.len());
+                        }
+                    }
+                }
             }
         }
         if intruder_dirty {
@@ -1811,6 +2053,10 @@ impl eframe::App for App {
             || self.interactor_polling
             || self.interactor_registering
             || self.repeater_tabs.iter().any(|t| t.waiting)
+            || self.ws_rep_connected
+            || self.ws_rep_connecting
+            || self.ws_iter_running
+            || self.disc_running
             || self.tasks.iter().any(|t| t.running && !matches!(t.kind, TaskKind::LiveCrawl))
             || self.runs.running() > 0
         {

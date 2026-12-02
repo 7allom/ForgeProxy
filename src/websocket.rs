@@ -521,6 +521,379 @@ pub fn payload_for(opcode: Opcode, bytes: &[u8]) -> String {
     }
 }
 
+/// Parsed `ws://` or `wss://` endpoint for WebSocket Replay (C12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WsEndpoint {
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl WsEndpoint {
+    pub fn parse(url: &str) -> Result<Self, String> {
+        let s = url.trim();
+        let (tls, rest) = if let Some(r) = s.strip_prefix("wss://").or_else(|| s.strip_prefix("https://")) {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix("ws://").or_else(|| s.strip_prefix("http://")) {
+            (false, r)
+        } else {
+            return Err("WebSocket URL must start with ws:// or wss://".into());
+        };
+        let cut = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (auth, tail) = rest.split_at(cut);
+        let auth = auth.rsplit('@').next().unwrap_or(auth);
+        if auth.is_empty() {
+            return Err("WebSocket URL is missing a host".into());
+        }
+        let (host_raw, port_opt) = crate::actions::split_host_port(auth);
+        let host = host_raw.trim_start_matches('[').trim_end_matches(']').to_string();
+        if host.is_empty() {
+            return Err("WebSocket URL is missing a host".into());
+        }
+        let default_port = if tls { 443 } else { 80 };
+        let port = match port_opt {
+            Some(p) => p.parse::<u16>().map_err(|_| format!("Invalid WebSocket port: {p}"))?,
+            None => default_port,
+        };
+        let path = if tail.is_empty() {
+            "/".to_string()
+        } else if tail.starts_with('?') {
+            format!("/{tail}")
+        } else {
+            tail.to_string()
+        };
+        Ok(WsEndpoint { tls, host, port, path })
+    }
+
+    pub fn host_header(&self) -> String {
+        let bare = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        let default_port = if self.tls { 443 } else { 80 };
+        if self.port == default_port { bare } else { format!("{bare}:{}", self.port) }
+    }
+}
+
+/// One message recorded in a WebSocket Replay session (C12).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WsReplayMsg {
+    pub id: usize,
+    pub direction: Direction,
+    pub opcode: Opcode,
+    pub payload: String,
+    pub length: usize,
+    pub time_ms: u64,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Events emitted by a live WebSocket Replay client connection.
+#[derive(Clone, Debug)]
+pub enum WsReplayEvent {
+    Connected { status_line: String },
+    Message(WsReplayMsg),
+    Closed(String),
+}
+
+/// Outbound command sent to a live WebSocket Replay client worker.
+#[derive(Clone, Debug)]
+pub enum WsCommand {
+    Send { opcode: Opcode, payload: Vec<u8>, note: String },
+    Close,
+}
+
+/// Handle to a live standalone WebSocket Replay connection (C12).
+#[derive(Clone)]
+pub struct WsClientHandle {
+    pub cmd_tx: std::sync::mpsc::Sender<WsCommand>,
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WsClientHandle {
+    pub fn send(&self, opcode: Opcode, payload: Vec<u8>, note: String) -> Result<(), String> {
+        self.cmd_tx
+            .send(WsCommand::Send { opcode, payload, note })
+            .map_err(|_| "WebSocket connection is closed".into())
+    }
+
+    pub fn close(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.cmd_tx.send(WsCommand::Close);
+    }
+}
+
+enum WsStream {
+    Plain(std::net::TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>),
+}
+
+impl WsStream {
+    fn set_read_timeout(&self, dur: Option<std::time::Duration>) {
+        match self {
+            WsStream::Plain(s) => { let _ = s.set_read_timeout(dur); }
+            WsStream::Tls(s) => { let _ = s.get_ref().set_read_timeout(dur); }
+        }
+    }
+}
+
+impl std::io::Read for WsStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            WsStream::Plain(s) => s.read(buf),
+            WsStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for WsStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            WsStream::Plain(s) => s.write(buf),
+            WsStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            WsStream::Plain(s) => s.flush(),
+            WsStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn random_ws_key() -> String {
+    use rand::RngExt;
+    let mut raw = [0u8; 16];
+    rand::rng().fill(&mut raw[..]);
+    crate::codec::base64_encode(&raw, false, true)
+}
+
+/// Open a standalone RFC 6455 WebSocket connection on a background thread and stream
+/// events through `on_event` (C12). Reuses ForgeProxy's upstream routing and TLS settings.
+pub fn connect_client<F>(
+    url: String,
+    custom_headers: Vec<(String, String)>,
+    opts: crate::http::SendOptions,
+    mut on_event: F,
+) -> Result<WsClientHandle, String>
+where
+    F: FnMut(WsReplayEvent) + Send + 'static,
+{
+    let ep = WsEndpoint::parse(&url)?;
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<WsCommand>();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handle = WsClientHandle { cmd_tx, stop: stop.clone() };
+
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let route = match opts.net.upstream.route_for(&ep.host) {
+            Ok(r) => r,
+            Err(e) => {
+                on_event(WsReplayEvent::Closed(format!("Upstream route error: {e}")));
+                return;
+            }
+        };
+        let timeout = opts.timeout.max(std::time::Duration::from_secs(5));
+        let tcp = match crate::upstream::connect(route.as_ref(), &ep.host, ep.port, timeout) {
+            Ok(s) => s,
+            Err(e) => {
+                on_event(WsReplayEvent::Closed(format!("Connect failed: {e}")));
+                return;
+            }
+        };
+        let _ = tcp.set_write_timeout(Some(timeout));
+        let _ = tcp.set_read_timeout(Some(timeout));
+        let mut stream = if ep.tls {
+            let tls_cfg = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &ep.host) {
+                Ok(c) => c,
+                Err(e) => {
+                    on_event(WsReplayEvent::Closed(format!("TLS config error: {e}")));
+                    return;
+                }
+            };
+            let server_name = match rustls_pki_types::ServerName::try_from(ep.host.clone()) {
+                Ok(n) => n,
+                Err(_) => {
+                    on_event(WsReplayEvent::Closed(format!("Invalid TLS host name: {}", ep.host)));
+                    return;
+                }
+            };
+            let conn = match rustls::ClientConnection::new(tls_cfg, server_name) {
+                Ok(c) => c,
+                Err(e) => {
+                    on_event(WsReplayEvent::Closed(format!("TLS handshake init failed: {e}")));
+                    return;
+                }
+            };
+            WsStream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
+        } else {
+            WsStream::Plain(tcp)
+        };
+
+        // RFC 6455 HTTP/1.1 Upgrade handshake
+        let key = random_ws_key();
+        let mut req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {}\r\n",
+            ep.path,
+            ep.host_header(),
+            key
+        );
+        for (k, v) in &custom_headers {
+            let k_clean = k.replace(['\r', '\n'], "");
+            let v_clean = v.replace(['\r', '\n'], "");
+            if !k_clean.is_empty()
+                && !k_clean.eq_ignore_ascii_case("host")
+                && !k_clean.eq_ignore_ascii_case("upgrade")
+                && !k_clean.eq_ignore_ascii_case("connection")
+                && !k_clean.eq_ignore_ascii_case("sec-websocket-key")
+                && !k_clean.eq_ignore_ascii_case("sec-websocket-version")
+            {
+                req.push_str(&format!("{k_clean}: {v_clean}\r\n"));
+            }
+        }
+        req.push_str("\r\n");
+        if let Err(e) = stream.write_all(req.as_bytes()).and_then(|_| stream.flush()) {
+            on_event(WsReplayEvent::Closed(format!("Handshake write failed: {e}")));
+            return;
+        }
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            if buf.len() > 64 * 1024 {
+                on_event(WsReplayEvent::Closed("Handshake response header exceeded 64 KiB".into()));
+                return;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    on_event(WsReplayEvent::Closed("Server closed connection during handshake".into()));
+                    return;
+                }
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(e) => {
+                    on_event(WsReplayEvent::Closed(format!("Handshake read failed: {e}")));
+                    return;
+                }
+            }
+        };
+        let head_str = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let status_line = head_str.lines().next().unwrap_or("").trim().to_string();
+        if !status_line.contains(" 101") {
+            on_event(WsReplayEvent::Closed(format!("Upgrade rejected: {status_line}")));
+            return;
+        }
+        let expected_accept = accept_key(&key);
+        let got_accept = head_str
+            .lines()
+            .skip(1)
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("sec-websocket-accept").then(|| v.trim().to_string())
+            });
+        if let Some(got) = got_accept {
+            if got != expected_accept {
+                on_event(WsReplayEvent::Closed("Invalid Sec-WebSocket-Accept from server".into()));
+                return;
+            }
+        }
+        let neg = negotiated(&head_str);
+        let mut reassembler = Reassembler::new(neg.deflate, neg.server_no_context_takeover);
+        let mut leftover = buf[head_end..].to_vec();
+        on_event(WsReplayEvent::Connected { status_line });
+
+        stream.set_read_timeout(Some(std::time::Duration::from_millis(25)));
+        let mut next_msg_id = 0usize;
+        let mut close_reason = "Disconnected".to_string();
+
+        'session: loop {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let frame = encode(Opcode::Close, &[], Some(masking_key()));
+                let _ = stream.write_all(&frame).and_then(|_| stream.flush());
+                break 'session;
+            }
+            // Drain any outbound messages queued by the UI or WS Iterator
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    WsCommand::Close => {
+                        let frame = encode(Opcode::Close, &[], Some(masking_key()));
+                        let _ = stream.write_all(&frame).and_then(|_| stream.flush());
+                        break 'session;
+                    }
+                    WsCommand::Send { opcode, payload, note } => {
+                        let frame = encode(opcode, &payload, Some(masking_key()));
+                        if let Err(e) = stream.write_all(&frame).and_then(|_| stream.flush()) {
+                            close_reason = format!("Write failed: {e}");
+                            break 'session;
+                        }
+                        next_msg_id += 1;
+                        on_event(WsReplayEvent::Message(WsReplayMsg {
+                            id: next_msg_id,
+                            direction: Direction::ClientToServer,
+                            opcode,
+                            payload: payload_for(opcode, &payload),
+                            length: payload.len(),
+                            time_ms: crate::http::now_ms(),
+                            note,
+                        }));
+                    }
+                }
+            }
+            // Process any buffered frames first, then read from socket
+            loop {
+                match next_frame(&leftover) {
+                    Ok(Some((frame, used))) => {
+                        leftover.drain(..used);
+                        if frame.opcode == Opcode::Ping {
+                            let pong = encode(Opcode::Pong, &frame.payload, Some(masking_key()));
+                            let _ = stream.write_all(&pong).and_then(|_| stream.flush());
+                        }
+                        if let Some(msg) = reassembler.push(frame) {
+                            let closed = msg.opcode == Opcode::Close;
+                            let text = payload_for(msg.opcode, &msg.payload);
+                            next_msg_id += 1;
+                            on_event(WsReplayEvent::Message(WsReplayMsg {
+                                id: next_msg_id,
+                                direction: Direction::ServerToClient,
+                                opcode: msg.opcode,
+                                payload: text.clone(),
+                                length: msg.payload.len(),
+                                time_ms: crate::http::now_ms(),
+                                note: String::new(),
+                            }));
+                            if closed {
+                                close_reason = if text.is_empty() { "Server closed connection".into() } else { format!("Closed: {text}") };
+                                break 'session;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(FrameError::TooLarge(n)) => {
+                        close_reason = format!("Server sent frame larger than cap ({n} bytes)");
+                        break 'session;
+                    }
+                }
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    close_reason = "Server closed connection".into();
+                    break 'session;
+                }
+                Ok(n) => leftover.extend_from_slice(&tmp[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => {
+                    close_reason = format!("Read error: {e}");
+                    break 'session;
+                }
+            }
+        }
+        on_event(WsReplayEvent::Closed(close_reason));
+    });
+
+    Ok(handle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,5 +1299,82 @@ mod tests {
         assert!(m1.truncated && m1.payload.len() == MAX_MESSAGE, "the big one is kept short");
         let m2 = r.push(Frame { fin: true, rsv1: true, opcode: Opcode::Binary, payload: second }).unwrap();
         assert_eq!(m2.payload, tail, "the window stayed in step");
+    }
+
+    #[test]
+    fn ws_endpoint_parsing_and_live_echo_client() {
+        use std::io::{Read, Write};
+        let ep = WsEndpoint::parse("wss://chat.example:8443/room?id=1").unwrap();
+        assert_eq!((ep.tls, ep.host.as_str(), ep.port, ep.path.as_str()), (true, "chat.example", 8443, "/room?id=1"));
+        assert_eq!(ep.host_header(), "chat.example:8443");
+        assert!(WsEndpoint::parse("ftp://bad").is_err());
+
+        // Local loopback RFC 6455 echo server
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 { return; }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let req_s = String::from_utf8_lossy(&req);
+            let key = req_s.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+            }).unwrap();
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept_key(&key)
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            loop {
+                match sock.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+                while let Ok(Some((frame, used))) = next_frame(&buf) {
+                    buf.drain(..used);
+                    if frame.opcode == Opcode::Close {
+                        let _ = sock.write_all(&encode(Opcode::Close, &[], None));
+                        return;
+                    }
+                    let mut reply = b"echo:".to_vec();
+                    reply.extend_from_slice(&frame.payload);
+                    let _ = sock.write_all(&encode(Opcode::Text, &reply, None));
+                }
+            }
+        });
+
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let handle = connect_client(
+            format!("ws://127.0.0.1:{port}/echo"),
+            vec![("Origin".into(), "http://127.0.0.1".into())],
+            crate::http::SendOptions::default(),
+            move |ev| { let _ = ev_tx.send(ev); },
+        ).unwrap();
+
+        match ev_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap() {
+            WsReplayEvent::Connected { status_line } => assert!(status_line.contains("101")),
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        handle.send(Opcode::Text, b"hello".to_vec(), String::new()).unwrap();
+        let mut saw_echo = false;
+        for _ in 0..4 {
+            if let Ok(WsReplayEvent::Message(m)) = ev_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                if m.direction == Direction::ServerToClient && m.payload == "echo:hello" {
+                    saw_echo = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_echo, "expected server echo frame");
+        handle.close();
+        let _ = srv.join();
     }
 }

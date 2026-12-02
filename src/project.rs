@@ -56,6 +56,24 @@ pub struct ProjectFile {
     pub intruder_source_a: crate::intruder::InputSource,
     #[serde(default)]
     pub intruder_source_b: crate::intruder::InputSource,
+    /// Per-value processing rules for payload sets 1 and 2, plus extra sets 3..N (A12).
+    #[serde(default)]
+    pub intruder_rules_a: Vec<crate::intruder::ProcessingRule>,
+    #[serde(default)]
+    pub intruder_rules_b: Vec<crate::intruder::ProcessingRule>,
+    #[serde(default)]
+    pub intruder_extra_sets: Vec<crate::intruder::PayloadSetConfig>,
+    /// Per-attack grep-match and regex-extract rules and baseline diff toggle (A11).
+    #[serde(default)]
+    pub intruder_grep_match: Vec<crate::intruder::GrepMatchRule>,
+    #[serde(default)]
+    pub intruder_grep_extract: Vec<crate::intruder::GrepExtractRule>,
+    #[serde(default)]
+    pub intruder_compare_baseline: bool,
+    #[serde(default)]
+    pub intruder_attack: crate::intruder::AttackType,
+    #[serde(default)]
+    pub intruder_payload_encoding: crate::intruder::PayloadEncoding,
     /// The relay this project uses. `None` in a file that never carried the field, which
     /// takes the default from Settings; `Some("")` in one where the relay was cleared on
     /// purpose, which is left cleared.
@@ -146,6 +164,14 @@ pub fn snapshot(app: &App) -> ProjectFile {
         intruder_payloads_b: app.int_payloads_b.clone(),
         intruder_source_a: app.int_source_a.clone(),
         intruder_source_b: app.int_source_b.clone(),
+        intruder_rules_a: app.int_rules_a.clone(),
+        intruder_rules_b: app.int_rules_b.clone(),
+        intruder_extra_sets: app.int_extra_sets.clone(),
+        intruder_grep_match: app.int_grep_match.clone(),
+        intruder_grep_extract: app.int_grep_extract.clone(),
+        intruder_compare_baseline: app.int_compare_baseline,
+        intruder_attack: app.int_attack,
+        intruder_payload_encoding: app.int_payload_encoding,
         interactor_server: Some(app.interactor_server.clone()),
         interactor_token: app.interactor_token.clone(),
         interactor_session: app.interactor_session.clone(),
@@ -498,6 +524,8 @@ pub fn stop_running_work(app: &mut App) {
     app.seq_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     app.seq_run_id = app.seq_run_id.wrapping_add(1);
     app.seq_running = false;
+    crate::actions::ws_replay_disconnect(app);
+    crate::actions::stop_discovery(app);
 }
 
 pub fn reset(app: &mut App) {
@@ -518,6 +546,9 @@ pub fn reset(app: &mut App) {
     app.target_selected_node = None;
     app.target_selected_history_id = None;
     app.sitemap_path = None;
+    app.site_map_global_search.clear();
+    app.site_map_panel_tab = 0;
+    app.site_map_insights_cache = None;
     app.target_scope = TargetScope::default();
     app.overrides = Overrides::default();
     app.mr_rules = crate::rewrite::defaults();
@@ -548,10 +579,33 @@ pub fn reset(app: &mut App) {
     app.org_message.clear();
     app.reset_repeater();
     app.rep_renaming = None;
+    app.rep_grouping = None;
+    app.ws_rep_messages.clear();
+    app.ws_rep_sel = None;
+    app.ws_rep_draft.clear();
+    app.ws_iter_list.clear();
+    app.ws_iter_msg.clear();
+    app.disc_hits.clear();
+    app.disc_sel = None;
+    app.disc_sent = 0;
+    app.disc_max_shown = 0;
+    app.disc_last_url.clear();
+    app.disc_msg.clear();
     app.int_target = DEFAULT_INT_TARGET.into();
     app.int_template = DEFAULT_INT_TEMPLATE.into();
     app.int_payloads.clear();
     app.int_payloads_b.clear();
+    app.int_source_a = Default::default();
+    app.int_source_b = Default::default();
+    app.int_rules_a.clear();
+    app.int_rules_b.clear();
+    app.int_extra_sets.clear();
+    app.int_active_set = 0;
+    app.int_grep_match.clear();
+    app.int_grep_extract.clear();
+    app.int_compare_baseline = false;
+    app.int_result_extract_names.clear();
+    app.int_filter = Default::default();
     app.int_results.clear();
     app.int_result_sel = None;
     app.interactor_server = default_relay(app);
@@ -599,6 +653,9 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.target_selected_node = None;
     app.target_selected_history_id = None;
     app.sitemap_path = None;
+    app.site_map_global_search.clear();
+    app.site_map_panel_tab = 0;
+    app.site_map_insights_cache = None;
     // the messages, and the watermark their numbering carries on from
     let ws_max = f.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
     *app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()) = f.websocket_messages;
@@ -635,6 +692,18 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.org_message.clear();
     // the project's Repeater tabs replace the open ones
     app.rep_renaming = None;
+    app.rep_grouping = None;
+    app.ws_rep_messages.clear();
+    app.ws_rep_sel = None;
+    app.ws_rep_draft.clear();
+    app.ws_iter_list.clear();
+    app.ws_iter_msg.clear();
+    app.disc_hits.clear();
+    app.disc_sel = None;
+    app.disc_sent = 0;
+    app.disc_max_shown = 0;
+    app.disc_last_url.clear();
+    app.disc_msg.clear();
     if !f.repeater_tabs.is_empty() {
         app.load_repeater_tabs(f.repeater_tabs, f.repeater_active);
     } else if !f.repeater_request.is_empty() {
@@ -656,6 +725,17 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.int_payloads_b = f.intruder_payloads_b;
     app.int_source_a = f.intruder_source_a;
     app.int_source_b = f.intruder_source_b;
+    app.int_rules_a = f.intruder_rules_a;
+    app.int_rules_b = f.intruder_rules_b;
+    app.int_extra_sets = f.intruder_extra_sets;
+    app.int_active_set = 0;
+    app.int_grep_match = f.intruder_grep_match;
+    app.int_grep_extract = f.intruder_grep_extract;
+    app.int_compare_baseline = f.intruder_compare_baseline;
+    app.int_attack = f.intruder_attack;
+    app.int_payload_encoding = f.intruder_payload_encoding;
+    app.int_result_extract_names.clear();
+    app.int_filter = Default::default();
     app.int_results.clear();
     app.int_result_sel = None;
     // a project opened on another machine keeps its session: the payloads already out in the

@@ -23,6 +23,7 @@ pub fn target(app: &mut App, ui: &mut Ui, p: &Palette) {
     match app.target_sub {
         1 => target_scope(app, ui, p),
         2 => target_issues(app, ui, p),
+        3 => target_discovery(app, ui, p),
         _ => {
             if app.history.is_empty() {
                 let (_, open) = theme::empty_state(ui, p, EmptyIcon::SiteMap, "Site map URL view is empty",
@@ -445,6 +446,185 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
 }
 
+/// Target > Discovery: route inventory discovery using user-supplied input iteration sets and
+/// names observed in the site map, with recursion and soft-404 baseline filtering (C7).
+fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
+    ui.add_space(4.0);
+    let avail_w = ui.available_width().max(0.0);
+    let max_cfg = (avail_w * 0.45).min(420.0).max(0.0);
+    let min_cfg = 280.0_f32.min(max_cfg);
+    egui::SidePanel::left("disc_config_panel")
+        .resizable(true)
+        .default_width(330.0_f32.clamp(min_cfg, max_cfg.max(min_cfg)))
+        .width_range(min_cfg..=max_cfg.max(min_cfg))
+        .frame(egui::Frame::new().fill(p.deep).stroke(Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(10)))
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("disc_cfg_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.label(bold("Route Discovery", theme::FONT_TITLE).color(p.strong));
+                ui.label(RichText::new("Enumerate routes under a base URL using an input iteration set and site-map names, filtering soft-404 responses.").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Base URL").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add(egui::TextEdit::singleline(&mut app.disc_base_url).id_salt("disc_base_url").desired_width(ui.available_width()).hint_text("https://target.example/"));
+                ui.add_space(6.0);
+                if input_source_picker(ui, p, &mut app.disc_source, "disc") {
+                    theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                        let w = ui.available_width();
+                        egui::ScrollArea::vertical().id_salt("disc_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut app.disc_list)
+                                    .id_salt("disc_list")
+                                    .desired_rows(5)
+                                    .desired_width(w)
+                                    .font(FontId::monospace(theme::FONT_CODE))
+                                    .frame(false)
+                                    .hint_text("One route segment per line"),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    payload_controls(ui, p, &mut app.disc_list, &mut app.disc_msg, "disc");
+                }
+                ui.add_space(6.0);
+                let sm_count = crate::discovery::site_map_names(&app.site_map).len();
+                ui.checkbox(&mut app.disc_include_sitemap, format!("Include site-map segment names ({sm_count})"));
+                ui.checkbox(&mut app.disc_respect_scope, "Restrict to Target > Scope");
+                ui.add_space(6.0);
+                egui::Grid::new("disc_opts_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Extensions").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::TextEdit::singleline(&mut app.disc_extensions).desired_width(170.0).hint_text(", .json, .txt"));
+                    ui.end_row();
+                    ui.label(RichText::new("Recursion depth").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.disc_max_depth).range(0..=6));
+                    ui.end_row();
+                    ui.label(RichText::new("Max requests").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.disc_max_requests).range(10..=50_000));
+                    ui.end_row();
+                    ui.label(RichText::new("Threads").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.disc_concurrency).range(1..=32));
+                    ui.end_row();
+                    ui.label(RichText::new("Delay").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.disc_delay_ms).range(0..=10_000).suffix(" ms"));
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if app.disc_running {
+                        if theme::plain_button(ui, p, "Stop", true).clicked() {
+                            actions::stop_discovery(app);
+                        }
+                    } else if theme::action_button(ui, p, "Start discovery", true, egui::vec2(124.0, theme::CONTROL_H)).clicked() {
+                        actions::start_discovery(app);
+                    }
+                    if theme::plain_button(ui, p, "Clear", !app.disc_running && !app.disc_hits.is_empty()).clicked() {
+                        app.disc_hits.clear();
+                        app.disc_sel = None;
+                        app.disc_msg.clear();
+                    }
+                });
+                if !app.disc_msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&app.disc_msg).size(theme::FONT_CAPTION).color(p.warning));
+                }
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().inner_margin(egui::Margin { left: 8, ..Default::default() }))
+        .show_inside(ui, |ui| {
+            if app.disc_running || app.disc_sent > 0 {
+                let frac = if app.disc_max_shown == 0 { 0.0 } else { (app.disc_sent as f32 / app.disc_max_shown as f32).min(1.0) };
+                let bar_txt = if app.disc_running {
+                    format!("{} requests · {} discovered · {}", app.disc_sent, app.disc_hits.len(), app.disc_last_url)
+                } else {
+                    format!("{} requests · {} discovered", app.disc_sent, app.disc_hits.len())
+                };
+                ui.add(egui::ProgressBar::new(frac).text(bar_txt).animate(app.disc_running));
+                ui.add_space(4.0);
+            }
+            let detail = app.disc_sel.and_then(|id| (id != 0).then(|| app.history.load(id)).flatten());
+            if let Some(e) = detail {
+                let avail_h = ui.available_height().max(0.0);
+                let max_h = (avail_h * 0.65).max(80.0);
+                egui::TopBottomPanel::bottom("disc_detail")
+                    .resizable(true)
+                    .default_height(220.0)
+                    .height_range(80.0_f32.min(max_h)..=max_h)
+                    .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
+                    .show_inside(ui, |ui| {
+                        let (req_t, resp_t) = (e.request.text(), e.response.text());
+                        let h = (ui.available_height() - 22.0).max(40.0);
+                        theme::columns(ui, 2, |cols| {
+                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                            let _ = editor::message_view_bytes(&mut cols[0], p, "disc_req", &req_t, e.request.bytes(), h);
+                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                            let _ = editor::message_view_bytes(&mut cols[1], p, "disc_resp", &resp_t, e.response.bytes(), h);
+                        });
+                    });
+            }
+            const DISC_COLS: [(f32, f32); 6] = [(110.0, 0.0), (70.0, 0.0), (58.0, 0.0), (54.0, 0.0), (110.0, 0.0), (220.0, 1.0)];
+            let table_h = ui.available_height().max(60.0);
+            let mut row_pick = None;
+            let mut send_pick: Option<(usize, actions::SendTo)> = None;
+            theme::fitted_table(ui, p, "disc_table", table_h, &DISC_COLS, |ui, w| {
+                theme::table_header(ui, p, &[("Status", w[0]), ("Length", w[1]), ("Type", w[2]), ("Depth", w[3]), ("MIME", w[4]), ("URL", w[5])]);
+                if app.disc_hits.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.label(RichText::new("No routes discovered yet. Configure a base URL and input set on the left, then click Start discovery.").size(theme::FONT_UI).color(p.disabled));
+                    });
+                    return;
+                }
+                let sel = app.disc_sel;
+                egui::ScrollArea::vertical().id_salt("disc_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, app.disc_hits.len(), |ui, range| {
+                    for (i, h) in app.disc_hits.iter().enumerate().skip(range.start).take(range.len()) {
+                        let cells = [
+                            (h.status.clone(), w[0], Some(crate::ui_core::status_color(p, &h.status))),
+                            (h.length.to_string(), w[1], None),
+                            (if h.is_dir { "Dir".into() } else { "File".into() }, w[2], Some(if h.is_dir { p.badge_info } else { p.disabled })),
+                            (h.depth.to_string(), w[3], Some(p.disabled)),
+                            (h.mime.clone(), w[4], Some(p.disabled)),
+                            (h.url.clone(), w[5], None),
+                        ];
+                        let id = h.history_id;
+                        let row = theme::table_row(ui, p, &cells, id != 0 && sel == Some(id), i % 2 == 1);
+                        if row.clicked() && id != 0 {
+                            row_pick = Some(id);
+                        }
+                        row.context_menu(|ui| {
+                            if ui.button("Copy URL").clicked() {
+                                ui.ctx().copy_text(h.url.clone());
+                                ui.close_menu();
+                            }
+                            if id != 0 {
+                                ui.separator();
+                                if ui.button("Send to Repeater").clicked() {
+                                    send_pick = Some((id, actions::SendTo::Repeater));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Send to Intruder").clicked() {
+                                    send_pick = Some((id, actions::SendTo::Intruder));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Scan this request").clicked() {
+                                    send_pick = Some((id, actions::SendTo::Scanner));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            if let Some(id) = row_pick {
+                app.disc_sel = (app.disc_sel != Some(id)).then_some(id);
+            }
+            if let Some((id, to)) = send_pick {
+                if let Some(e) = app.history.load(id) {
+                    actions::send_to(app, &e, to);
+                }
+            }
+        });
+}
+
 // ---- Intruder (picture-16) ----------------------------------------------
 pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the two sides of the target/Host sync as they stood before this frame's edits
@@ -465,6 +645,26 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
             if running || !app.int_results.is_empty() {
                 let label = if running { "Show attack".to_string() } else { format!("Show results ({})", app.int_results.len()) };
                 if theme::plain_button(ui, p, &label, true).clicked() { app.show_attack = true; }
+            }
+            if theme::plain_button(ui, p, "Load…", !running).on_hover_text("Load saved attack configuration (JSON)").clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Attack config", &["json"]).add_filter("All files", &["*"]).pick_file() {
+                    match std::fs::read_to_string(&path).and_then(|s| serde_json::from_str::<intruder::AttackConfig>(&s).map_err(std::io::Error::other)) {
+                        Ok(cfg) => {
+                            actions::intruder_apply_config(app, cfg);
+                            app.int_msg = format!("Loaded attack config from {}", path.display());
+                        }
+                        Err(e) => app.int_msg = format!("Couldn't load config: {e}"),
+                    }
+                }
+            }
+            if theme::plain_button(ui, p, "Save…", true).on_hover_text("Save attack configuration (JSON)").clicked() {
+                if let Some(path) = rfd::FileDialog::new().set_file_name("attack.json").add_filter("Attack config", &["json"]).save_file() {
+                    let cfg = actions::intruder_export_config(app);
+                    match serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other).and_then(|s| crate::paths::write_private(&path, s.as_bytes()).map_err(std::io::Error::other)) {
+                        Ok(()) => app.int_msg = format!("Saved attack config to {}", path.display()),
+                        Err(e) => app.int_msg = format!("Couldn't save config: {e}"),
+                    }
+                }
             }
             let note = if running { None } else { problem.or_else(|| (!app.int_msg.is_empty()).then(|| app.int_msg.clone())) };
             if let Some(note) = note {
@@ -503,17 +703,38 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
             egui::ScrollArea::vertical().id_salt("int_payloads_panel").auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(bold("Payloads", theme::FONT_TITLE).color(p.strong));
                 ui.add_space(6.0);
-                let two = matches!(app.int_attack, AttackType::Pitchfork | AttackType::ClusterBomb);
-                let count = input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads).unwrap_or(0);
-                let count_b = input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b).unwrap_or(0);
+                let set_count = actions::intruder_set_count(app);
+                actions::ensure_intruder_sets(app, set_count);
+                if app.int_active_set >= set_count {
+                    app.int_active_set = 0;
+                }
                 let positions = intruder::count_positions(&app.int_template);
-                let total = intruder::request_count(app.int_attack, positions, count, count_b);
+                let mut counts = Vec::with_capacity(set_count);
+                counts.push(input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads).unwrap_or(0));
+                if set_count >= 2 {
+                    counts.push(input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b).unwrap_or(0));
+                }
+                for k in 2..set_count {
+                    let cfg = &app.int_extra_sets[k - 2];
+                    counts.push(input_set_len(ui.ctx(), &cfg.source, &cfg.list).unwrap_or(0));
+                }
+                let active_count = counts.get(app.int_active_set).copied().unwrap_or(0);
+                let total = intruder::request_count_sets(app.int_attack, positions, &counts);
                 egui::Grid::new("int_payload_meta").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
                     ui.label(RichText::new("Payload set").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.label(RichText::new(if two { "1" } else { "All positions" }).size(theme::FONT_UI).color(p.text));
+                    if set_count > 1 {
+                        let sel_text = format!("Set {} ({})", app.int_active_set + 1, count_label(active_count));
+                        egui::ComboBox::from_id_salt("int_set_picker").width(150.0).selected_text(sel_text).show_ui(ui, |ui| {
+                            for (k, &c) in counts.iter().enumerate() {
+                                ui.selectable_value(&mut app.int_active_set, k, format!("Set {} ({})", k + 1, count_label(c)));
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new("All positions").size(theme::FONT_UI).color(p.text));
+                    }
                     ui.end_row();
                     ui.label(RichText::new("Payloads").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.label(RichText::new(count_label(count)).size(theme::FONT_UI).monospace().color(p.text));
+                    ui.label(RichText::new(count_label(active_count)).size(theme::FONT_UI).monospace().color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Requests").size(theme::FONT_CAPTION).color(p.disabled));
                     ui.label(RichText::new(count_label(total)).size(theme::FONT_UI).monospace().color(p.strong));
@@ -538,24 +759,151 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                 };
-                if input_source_picker(ui, p, &mut app.int_source_a, "a") {
-                    payload_box(ui, &mut app.int_payloads, 8, "int_payloads_a");
-                    ui.add_space(4.0);
-                    payload_controls(ui, p, &mut app.int_payloads, &mut app.int_msg, "a");
-                }
-                if two {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(bold("Payload set 2", theme::FONT_UI).color(p.strong));
-                        ui.label(RichText::new(format!("({count_b})")).size(theme::FONT_CAPTION).monospace().color(p.disabled));
-                    });
-                    ui.add_space(4.0);
-                    if input_source_picker(ui, p, &mut app.int_source_b, "b") {
-                        payload_box(ui, &mut app.int_payloads_b, 5, "int_payloads_b");
-                        ui.add_space(4.0);
-                        payload_controls(ui, p, &mut app.int_payloads_b, &mut app.int_msg, "b");
+                let set_idx = app.int_active_set;
+                let salt = format!("set_{set_idx}");
+                let msg = &mut app.int_msg;
+                let (source, list, rules): (&mut intruder::InputSource, &mut String, &mut Vec<intruder::ProcessingRule>) = match set_idx {
+                    0 => (&mut app.int_source_a, &mut app.int_payloads, &mut app.int_rules_a),
+                    1 => (&mut app.int_source_b, &mut app.int_payloads_b, &mut app.int_rules_b),
+                    k => {
+                        let cfg = &mut app.int_extra_sets[k - 2];
+                        (&mut cfg.source, &mut cfg.list, &mut cfg.rules)
                     }
+                };
+                if input_source_picker(ui, p, source, &salt) {
+                    payload_box(ui, list, 6, &format!("int_payloads_{salt}"));
+                    ui.add_space(4.0);
+                    payload_controls(ui, p, list, msg, &salt);
                 }
+                ui.add_space(8.0);
+                // Per-value processing rules for the active set (A12)
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Processing rules ({})", rules.len())).size(theme::FONT_UI).color(p.strong),
+                )
+                .id_salt(("int_proc_rules", set_idx))
+                .default_open(!rules.is_empty())
+                .show(ui, |ui| {
+                    let mut remove_idx = None;
+                    let mut swap_up = None;
+                    for (idx, rule) in rules.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}. {}", idx + 1, rule.summary())).size(theme::FONT_CAPTION).monospace().color(p.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").on_hover_text("Remove rule").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                                if idx > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+                                    swap_up = Some(idx);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(i) = remove_idx {
+                        rules.remove(i);
+                    } else if let Some(i) = swap_up {
+                        rules.swap(i - 1, i);
+                    }
+                    ui.add_space(4.0);
+                    let kinds = intruder::ProcessingRule::KINDS;
+                    app.int_new_rule_kind = app.int_new_rule_kind.min(kinds.len() - 1);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("int_new_rule_kind").width(135.0)
+                            .selected_text(kinds[app.int_new_rule_kind])
+                            .show_ui(ui, |ui| {
+                                for (k, label) in kinds.iter().enumerate() {
+                                    ui.selectable_value(&mut app.int_new_rule_kind, k, *label);
+                                }
+                            });
+                        if theme::plain_button(ui, p, "Add", true).clicked() {
+                            let mut rule = intruder::ProcessingRule::of_kind(app.int_new_rule_kind);
+                            match &mut rule {
+                                intruder::ProcessingRule::Prefix { value } | intruder::ProcessingRule::Suffix { value } => {
+                                    *value = app.int_new_rule_arg1.clone();
+                                }
+                                intruder::ProcessingRule::RegexReplace { pattern, replacement } => {
+                                    *pattern = app.int_new_rule_arg1.clone();
+                                    *replacement = app.int_new_rule_arg2.clone();
+                                }
+                                _ => {}
+                            }
+                            rules.push(rule);
+                            app.int_new_rule_arg1.clear();
+                            app.int_new_rule_arg2.clear();
+                        }
+                    });
+                    if matches!(app.int_new_rule_kind, 0 | 1) {
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg1).desired_width(ui.available_width()).hint_text("Text to prepend or append"));
+                    } else if app.int_new_rule_kind == 14 {
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg1).desired_width(ui.available_width()).hint_text("Regex pattern"));
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg2).desired_width(ui.available_width()).hint_text("Replacement"));
+                    }
+                });
+                ui.add_space(8.0);
+                // Baseline & Grep-Match / Regex Extract rules (A11)
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Analysis & grep ({})", app.int_grep_match.len() + app.int_grep_extract.len())).size(theme::FONT_UI).color(p.strong),
+                )
+                .id_salt("int_analysis_grep")
+                .default_open(!app.int_grep_match.is_empty() || !app.int_grep_extract.is_empty())
+                .show(ui, |ui| {
+                    ui.checkbox(&mut app.int_compare_baseline, "Compare against baseline response")
+                        .on_hover_text("Sends one baseline request (template defaults) first and flags rows whose status, length, or body differs");
+                    ui.add_space(4.0);
+                    ui.label(bold("Grep match", theme::FONT_CAPTION).color(p.strong));
+                    let mut del_m = None;
+                    for (idx, r) in app.int_grep_match.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let tag = if r.regex { "re" } else { "str" };
+                            ui.label(RichText::new(format!("[{tag}] {}: {}", r.display_label(), r.pattern)).size(theme::FONT_CAPTION).monospace().color(p.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() { del_m = Some(idx); }
+                            });
+                        });
+                    }
+                    if let Some(i) = del_m { app.int_grep_match.remove(i); }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_label).desired_width(72.0).hint_text("Label"));
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_pattern).desired_width((ui.available_width() - 48.0).max(60.0)).hint_text("Match text or regex"));
+                        if theme::plain_button(ui, p, "Add", !app.int_new_grep_pattern.trim().is_empty()).clicked() {
+                            app.int_grep_match.push(intruder::GrepMatchRule {
+                                label: app.int_new_grep_label.trim().to_string(),
+                                pattern: app.int_new_grep_pattern.clone(),
+                                regex: app.int_new_grep_regex,
+                                case_sensitive: app.int_new_grep_case,
+                            });
+                            app.int_new_grep_label.clear();
+                            app.int_new_grep_pattern.clear();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut app.int_new_grep_regex, "Regex");
+                        ui.checkbox(&mut app.int_new_grep_case, "Case-sensitive");
+                    });
+                    ui.add_space(6.0);
+                    ui.label(bold("Regex extract columns", theme::FONT_CAPTION).color(p.strong));
+                    let mut del_e = None;
+                    for (idx, r) in app.int_grep_extract.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}: {}", r.display_name(), r.pattern)).size(theme::FONT_CAPTION).monospace().color(p.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() { del_e = Some(idx); }
+                            });
+                        });
+                    }
+                    if let Some(i) = del_e { app.int_grep_extract.remove(i); }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_name).desired_width(72.0).hint_text("Column"));
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_pattern).desired_width((ui.available_width() - 48.0).max(60.0)).hint_text("Regex (group 1)"));
+                        if theme::plain_button(ui, p, "Add", !app.int_new_extract_pattern.trim().is_empty()).clicked() {
+                            app.int_grep_extract.push(intruder::GrepExtractRule {
+                                name: app.int_new_extract_name.trim().to_string(),
+                                pattern: app.int_new_extract_pattern.clone(),
+                            });
+                            app.int_new_extract_name.clear();
+                            app.int_new_extract_pattern.clear();
+                        }
+                    });
+                });
             });
         });
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { right: 8, ..Default::default() })).show_inside(ui, |ui| {
@@ -819,8 +1167,37 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
             let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
             ui.add(egui::ProgressBar::new(frac).text(format!("{done} of {total} requests")).animate(app.int_running));
             ui.add_space(4.0);
+            // Filter bar for attack results (A11)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(egui::TextEdit::singleline(&mut app.int_filter.search).id_salt("int_res_search").desired_width(180.0).hint_text("Filter payload, match, extract…"));
+                ui.add(egui::TextEdit::singleline(&mut app.int_filter.status_filter).id_salt("int_res_status").desired_width(110.0).hint_text("Status (2xx, !404)"));
+                if theme::pill(ui, p, "Differs from baseline", app.int_filter.differs_only).clicked() {
+                    app.int_filter.differs_only = !app.int_filter.differs_only;
+                }
+                if theme::pill(ui, p, "Grep matched", app.int_filter.matched_only).clicked() {
+                    app.int_filter.matched_only = !app.int_filter.matched_only;
+                }
+                if !app.int_filter.is_empty() && theme::plain_button(ui, p, "Clear", true).clicked() {
+                    app.int_filter = Default::default();
+                }
+            });
+            ui.add_space(4.0);
             use crate::intruder::IntruderSortColumn as C;
-            const INT_COLS: [(f32, f32); 5] = [(70.0, 0.0), (180.0, 0.45), (170.0, 0.0), (80.0, 0.0), (180.0, 0.55)];
+            let extract_names = app.int_result_extract_names.clone();
+            let mut col_specs: Vec<(f32, f32)> = vec![
+                (56.0, 0.0),  // Request
+                (150.0, 0.35), // Payload
+                (140.0, 0.0), // Status code
+                (70.0, 0.0),  // Length
+                (68.0, 0.0),  // Time (ms)
+                (68.0, 0.0),  // Baseline
+                (110.0, 0.25), // Match
+            ];
+            for _ in &extract_names {
+                col_specs.push((120.0, 0.2));
+            }
+            col_specs.push((140.0, 0.2)); // Error
             let mut row_click = None;
             let mut sort_click = None;
             let detail = app.int_result_sel.map(|id| {
@@ -859,16 +1236,22 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     });
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
-                let order = app.int_sort.order(&app.int_results);
+                let order = app.int_sort.filtered_order(&app.int_results, &app.int_filter);
                 let table_h = (ui.available_height() - 4.0).max(60.0);
-                theme::fitted_table(ui, p, "int_results_table", table_h, &INT_COLS, |ui, w| {
-                    let cols: [(&str, f32, C); 5] = [
+                theme::fitted_table(ui, p, "int_results_table", table_h, &col_specs, |ui, w| {
+                    let mut cols: Vec<(&str, f32, C)> = vec![
                         ("Request", w[0], C::Request),
                         ("Payload", w[1], C::Payload),
                         ("Status code", w[2], C::StatusCode),
                         ("Length", w[3], C::Length),
-                        ("Error", w[4], C::Error),
+                        ("Time (ms)", w[4], C::ElapsedMs),
+                        ("Baseline", w[5], C::DiffersBaseline),
+                        ("Match", w[6], C::GrepMatches),
                     ];
+                    for (k, name) in extract_names.iter().enumerate() {
+                        cols.push((name.as_str(), w[7 + k], C::Extract(k)));
+                    }
+                    cols.push(("Error", w[7 + extract_names.len()], C::Error));
                     sort_click = theme::sort_header(ui, p, &cols, app.int_sort.sort_column, !app.int_sort.sort_desc);
                     if app.int_results.is_empty() {
                         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -876,16 +1259,36 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         });
                         return;
                     }
+                    if order.is_empty() {
+                        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                            ui.label(RichText::new("No rows match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                        });
+                        return;
+                    }
                     egui::ScrollArea::vertical().id_salt("int_results").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, order.len(), |ui, range| {
                         for (i, &k) in order.iter().enumerate().skip(range.start).take(range.len()) {
                             let r = &app.int_results[k];
-                            let cells = [
-                                (r.request.to_string(), w[0], None),
-                                (r.payload.clone(), w[1], None),
-                                (r.status.clone(), w[2], Some(crate::ui_core::status_color(p, &r.status))),
-                                (r.length.to_string(), w[3], None),
-                                (r.error.clone(), w[4], Some(p.error)),
-                            ];
+                            let mut cells: Vec<(String, f32, Option<egui::Color32>)> = Vec::with_capacity(w.len());
+                            cells.push((r.request.to_string(), w[0], None));
+                            cells.push((r.payload.clone(), w[1], None));
+                            cells.push((r.status.clone(), w[2], Some(crate::ui_core::status_color(p, &r.status))));
+                            cells.push((r.length.to_string(), w[3], None));
+                            cells.push((r.elapsed_ms.to_string(), w[4], Some(p.disabled)));
+                            cells.push((
+                                if r.differs_from_baseline { "Diff".to_string() } else { String::new() },
+                                w[5],
+                                r.differs_from_baseline.then_some(p.warning),
+                            ));
+                            cells.push((
+                                r.grep_matches.join(", "),
+                                w[6],
+                                (!r.grep_matches.is_empty()).then_some(p.accent),
+                            ));
+                            for ex_idx in 0..extract_names.len() {
+                                let val = r.extracts.get(ex_idx).cloned().unwrap_or_default();
+                                cells.push((val, w[7 + ex_idx], None));
+                            }
+                            cells.push((r.error.clone(), w[7 + extract_names.len()], Some(p.error)));
                             let id = r.history_id;
                             let row = theme::table_row(ui, p, &cells, id != 0 && app.int_result_sel == Some(id), i % 2 == 1);
                             if row.clicked() && id != 0 {
@@ -938,16 +1341,58 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
 // ---- Repeater (picture-17) ----------------------------------------------
 pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut send = false;
+    let mut cancel_active = false;
+    let mut send_group: Option<(String, crate::repeater::GroupSendMode)> = None;
     let mut to_sequencer: Option<(String, String)> = None;
-    repeater_tab_strip(app, ui, p);
+    if app.rep_ws_mode {
+        ui.horizontal(|ui| {
+            ui.label(bold("WebSocket Replay", theme::FONT_TITLE).color(p.strong));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut mode_idx = u8::from(app.rep_ws_mode);
+                theme::segmented(ui, p, &["HTTP", "WebSocket"], &mut mode_idx);
+                app.rep_ws_mode = mode_idx == 1;
+            });
+        });
+        ui.add_space(6.0);
+        ws_repeater(app, ui, p);
+        return;
+    }
+    repeater_tab_strip(app, ui, p, &mut send_group);
     ui.add_space(6.0);
     let i = app.active_repeater_tab.min(app.repeater_tabs.len() - 1);
     app.active_repeater_tab = i;
     let tab_id = app.repeater_tabs[i].id;
     let url_before = app.repeater_tabs[i].url.clone();
     let request_before = app.repeater_tabs[i].request.clone();
+    let active_group = app.repeater_tabs[i].group.clone();
     ui.horizontal(|ui| {
         let tab = &mut app.repeater_tabs[i];
+        // Per-tab history navigation (Back / Forward / History jump) (A13)
+        if theme::plain_button(ui, p, "<", tab.can_go_back()).on_hover_text("Previous exchange in tab history").clicked() {
+            tab.go_back();
+        }
+        if theme::plain_button(ui, p, ">", tab.can_go_forward()).on_hover_text("Next exchange in tab history").clicked() {
+            tab.go_forward();
+        }
+        if !tab.history.is_empty() {
+            let cur = tab.history_pos.map_or(tab.history.len(), |p| p + 1);
+            let hist_label = format!("{cur}/{}", tab.history.len());
+            ui.menu_button(RichText::new(&hist_label).size(theme::FONT_CAPTION).monospace().color(p.text), |ui| {
+                let mut jump = None;
+                for (hidx, ex) in tab.history.iter().enumerate().rev() {
+                    let mark = if tab.history_pos == Some(hidx) { "● " } else { "  " };
+                    let time = crate::history::time_of_day(ex.time_ms);
+                    let entry_lbl = format!("{mark}#{} {time} {} {} ({})", hidx + 1, ex.method, ex.status_text, ex.response_time_ms.unwrap_or(0));
+                    if ui.button(entry_lbl).clicked() {
+                        jump = Some(hidx);
+                        ui.close_menu();
+                    }
+                }
+                if let Some(hidx) = jump {
+                    tab.select_history(hidx);
+                }
+            }).response.on_hover_text("Tab send history");
+        }
         if let Some(m) = actions::request_method(&tab.request) { tab.method = m; }
         let shown = tab.method.clone();
         egui::ComboBox::from_id_salt(("rep_m", tab_id)).width(86.0).selected_text(&shown)
@@ -963,11 +1408,28 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             if theme::plain_button(ui, p, "Copy cURL", tab.can_send()).on_hover_text("Copy request as curl").clicked() {
                 ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
             }
-            let can_send = tab.can_send();
-            let why = if tab.waiting { "Waiting for response" } else { "Write a request first" };
-            if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
-                .on_disabled_hover_text(why).clicked() {
-                send = true;
+            if let Some(grp) = &active_group {
+                ui.menu_button(RichText::new("Send group ▾").size(theme::FONT_UI).color(p.strong), |ui| {
+                    if ui.button("Send sequentially (in order)").clicked() {
+                        send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Sequential));
+                        ui.close_menu();
+                    }
+                    if ui.button("Send in parallel (race burst)").clicked() {
+                        send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Parallel));
+                        ui.close_menu();
+                    }
+                }).response.on_hover_text(format!("Send all tabs in group \"{grp}\""));
+            }
+            if tab.waiting {
+                if theme::plain_button(ui, p, "Cancel", true).on_hover_text("Cancel waiting for this response").clicked() {
+                    cancel_active = true;
+                }
+            } else {
+                let can_send = tab.can_send();
+                if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
+                    .on_disabled_hover_text("Write a request first").clicked() {
+                    send = true;
+                }
             }
             let room = (ui.available_width() - ui.spacing().item_spacing.x).max(80.0);
             let url_resp = ui.add(egui::TextEdit::singleline(&mut tab.url).id_salt(("rep_url", tab_id)).hint_text("https://target.example/").desired_width(room));
@@ -1052,7 +1514,11 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         actions::send_to_sequencer(app, &url, &template);
         return;
     }
-    if send {
+    if cancel_active {
+        app.rep_mut().cancel_send();
+    } else if let Some((grp, mode)) = send_group {
+        actions::send_repeater_group(app, &grp, mode);
+    } else if send {
         actions::send_repeater(app);
     }
 }
@@ -1078,16 +1544,26 @@ fn response_summary(tab: &crate::repeater::RepeaterTab) -> (String, Vec<String>)
 }
 
 /// What a click in the tab strip asks for (applied after drawing it).
-enum TabAction { Select(usize), New, Close(usize), CloseOthers(usize), Duplicate(usize), Rename(usize), Compare(usize, usize) }
+enum TabAction {
+    Select(usize),
+    New,
+    Close(usize),
+    CloseOthers(usize),
+    Duplicate(usize),
+    Rename(usize),
+    SetGroup(usize, Option<String>),
+    Compare(usize, usize),
+}
 
-/// The tab strip: one button per tab (active highlighted, "…" while sending), scrolling
-/// sideways when they don't fit, and "+" for a new tab. Middle-click closes a tab;
-/// right-click has Rename, Duplicate, Compare response with..., Close and Close others.
-fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
+/// The tab strip: one button per tab (active highlighted, "…" while sending, optional group tag),
+/// scrolling sideways when they don't fit, and "+" for a new tab. Middle-click closes a tab;
+/// right-click has Rename, Duplicate, Group, Send group, Compare response with..., Close and Close others.
+fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut Option<(String, crate::repeater::GroupSendMode)>) {
     let mut action = None;
     let active = app.active_repeater_tab;
+    let existing_groups = app.repeater_groups();
     ui.horizontal(|ui| {
-        let room = (ui.available_width() - 34.0).max(60.0);
+        let room = (ui.available_width() - 180.0).max(60.0);
         egui::ScrollArea::horizontal().id_salt("rep_tab_strip").max_width(room).auto_shrink([true, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1105,16 +1581,48 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
                         }
                         continue;
                     }
-                    let label = if t.waiting { format!("{} …", t.title) } else { t.title.clone() };
+                    // assigning a new group inline
+                    if let Some((id, grp)) = app.rep_grouping.as_mut().filter(|(id, _)| *id == t.id) {
+                        let r = ui.add(egui::TextEdit::singleline(grp).id_salt(("rep_group", *id)).hint_text("Group name").desired_width(100.0));
+                        if !r.has_focus() && !r.lost_focus() {
+                            r.request_focus();
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            app.rep_grouping = None;
+                        } else if r.lost_focus() {
+                            let chosen = grp.clone();
+                            app.rep_grouping = None;
+                            action = Some(TabAction::SetGroup(i, Some(chosen)));
+                        }
+                        continue;
+                    }
+                    let base_label = match &t.group {
+                        Some(g) => format!("[{g}] {}", t.title),
+                        None => t.title.clone(),
+                    };
+                    let label = if t.waiting { format!("{base_label} …") } else { base_label };
                     let is_act = i == active;
+                    let border_col = if is_act {
+                        p.accent
+                    } else if let Some(g) = &t.group {
+                        theme::HIGHLIGHTS[App::repeater_group_color_idx(g)].1
+                    } else {
+                        p.border_subtle
+                    };
+                    let hover = match (&t.group, t.url.is_empty()) {
+                        (Some(g), true) => format!("Group: {g} (empty tab)"),
+                        (Some(g), false) => format!("Group: {g} · {} {}", t.method, t.url),
+                        (None, true) => "Empty tab".to_string(),
+                        (None, false) => format!("{} {}", t.method, t.url),
+                    };
                     let r = ui.add(
                         egui::Button::new(RichText::new(label).size(theme::FONT_UI).color(if is_act { p.selection_text } else { p.text }))
                             .fill(if is_act { p.selection } else { p.header })
-                            .stroke(Stroke::new(1.0_f32, if is_act { p.accent } else { p.border_subtle }))
+                            .stroke(Stroke::new(if t.group.is_some() && !is_act { 1.5_f32 } else { 1.0_f32 }, border_col))
                             .corner_radius(egui::CornerRadius::same(p.corner))
                             .min_size(egui::vec2(34.0, theme::TOOLBAR_H)),
                     )
-                    .on_hover_text(if t.url.is_empty() { "Empty tab".to_string() } else { format!("{} {}", t.method, t.url) });
+                    .on_hover_text(hover);
                     if r.clicked() {
                         action = Some(TabAction::Select(i));
                     }
@@ -1129,6 +1637,36 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
                         if ui.button("Duplicate").clicked() {
                             action = Some(TabAction::Duplicate(i));
                             ui.close_menu();
+                        }
+                        ui.menu_button("Group", |ui| {
+                            for g in &existing_groups {
+                                let checked = t.group.as_deref() == Some(g.as_str());
+                                if ui.selectable_label(checked, g).clicked() {
+                                    action = Some(TabAction::SetGroup(i, Some(g.clone())));
+                                    ui.close_menu();
+                                }
+                            }
+                            if !existing_groups.is_empty() {
+                                ui.separator();
+                            }
+                            if ui.button("New group…").clicked() {
+                                app.rep_grouping = Some((t.id, t.group.clone().unwrap_or_default()));
+                                ui.close_menu();
+                            }
+                            if t.group.is_some() && ui.button("Remove from group").clicked() {
+                                action = Some(TabAction::SetGroup(i, None));
+                                ui.close_menu();
+                            }
+                        });
+                        if let Some(g) = &t.group {
+                            if ui.button(format!("Send group \"{g}\" sequentially")).clicked() {
+                                *send_group = Some((g.clone(), crate::repeater::GroupSendMode::Sequential));
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("Send group \"{g}\" in parallel")).clicked() {
+                                *send_group = Some((g.clone(), crate::repeater::GroupSendMode::Parallel));
+                                ui.close_menu();
+                            }
                         }
                         let others: Vec<(usize, &str)> = app.repeater_tabs.iter().enumerate()
                             .filter(|(j, o)| *j != i && o.response.is_some()).map(|(j, o)| (j, o.title.as_str())).collect();
@@ -1165,6 +1703,11 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
         ).on_hover_text("New tab").clicked() {
             action = Some(TabAction::New);
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut mode_idx = u8::from(app.rep_ws_mode);
+            theme::segmented(ui, p, &["HTTP", "WebSocket"], &mut mode_idx);
+            app.rep_ws_mode = mode_idx == 1;
+        });
     });
     match action {
         Some(TabAction::Select(i)) => app.active_repeater_tab = i,
@@ -1177,6 +1720,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
                 app.rename_repeater_tab(i, &name);
             }
         }
+        Some(TabAction::SetGroup(i, g)) => app.set_repeater_tab_group(i, g),
         Some(TabAction::Compare(a, b)) => { app.compare_repeater_responses(a, b); }
         None => {}
     }
@@ -1201,6 +1745,223 @@ fn sync_repeater_target(tab: &mut crate::repeater::RepeaterTab, url_before: &str
         // header when it does not
         tab.url = actions::repeater_target(&tab.request, &tab.url);
     }
+}
+
+/// WebSocket Replay & WebSocket Iterator screen inside Repeater (C12).
+fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
+    // Connection bar
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("URL").color(p.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let status_col = if app.ws_rep_connected {
+                p.success
+            } else if app.ws_rep_connecting {
+                p.warning
+            } else {
+                p.disabled
+            };
+            theme::status_badge(ui, p, &app.ws_rep_status, status_col);
+            if app.ws_rep_connected || app.ws_rep_connecting {
+                if theme::plain_button(ui, p, "Disconnect", true).clicked() {
+                    actions::ws_replay_disconnect(app);
+                }
+            } else if theme::action_button(ui, p, "Connect", !app.ws_rep_url.trim().is_empty(), egui::vec2(86.0, theme::CONTROL_H)).clicked() {
+                actions::ws_replay_connect(app);
+            }
+            let room = (ui.available_width() - 8.0).max(100.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut app.ws_rep_url)
+                    .id_salt("ws_rep_url")
+                    .hint_text("ws://127.0.0.1:8080/ws or wss://target.example/ws")
+                    .desired_width(room),
+            );
+        });
+    });
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(RichText::new("Handshake headers (Origin, Cookie, Authorization…)").size(theme::FONT_CAPTION).color(p.disabled))
+        .id_salt("ws_rep_headers_hdr")
+        .default_open(false)
+        .show(ui, |ui| {
+            theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut app.ws_rep_headers)
+                        .id_salt("ws_rep_headers")
+                        .desired_rows(3)
+                        .desired_width(ui.available_width())
+                        .font(FontId::monospace(theme::FONT_CODE))
+                        .frame(false)
+                        .hint_text("Origin: https://target.example\nCookie: session=abc"),
+                );
+            });
+        });
+    ui.add_space(6.0);
+
+    // Right panel: WebSocket Iterator (run input iteration sets over §...§ in the message draft)
+    let avail_w = ui.available_width().max(0.0);
+    let max_iter = (avail_w * 0.45).min(420.0).max(0.0);
+    let min_iter = 260.0_f32.min(max_iter);
+    egui::SidePanel::right("ws_iterator_panel")
+        .resizable(true)
+        .default_width(300.0_f32.clamp(min_iter, max_iter.max(min_iter)))
+        .width_range(min_iter..=max_iter.max(min_iter))
+        .frame(egui::Frame::new().fill(p.deep).stroke(Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(10)))
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("ws_iter_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.label(bold("WebSocket Iterator", theme::FONT_TITLE).color(p.strong));
+                ui.label(RichText::new("Wrap values in §...§ in the message composer below, then iterate over the live connection.").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add_space(6.0);
+                let pos = intruder::count_positions(&app.ws_rep_draft);
+                ui.label(RichText::new(intruder::positions_label(pos)).size(theme::FONT_CAPTION).monospace().color(p.text));
+                ui.add_space(4.0);
+                if input_source_picker(ui, p, &mut app.ws_iter_source, "ws_iter") {
+                    theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                        let w = ui.available_width();
+                        egui::ScrollArea::vertical().id_salt("ws_iter_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut app.ws_iter_list)
+                                    .id_salt("ws_iter_list")
+                                    .desired_rows(5)
+                                    .desired_width(w)
+                                    .font(FontId::monospace(theme::FONT_CODE))
+                                    .frame(false)
+                                    .hint_text("One value per line"),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    payload_controls(ui, p, &mut app.ws_iter_list, &mut app.ws_iter_msg, "ws_iter");
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Delay").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.ws_iter_delay_ms).range(0..=10_000).suffix(" ms"));
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let can_run = app.ws_rep_connected && !app.ws_iter_running && pos > 0;
+                    if theme::action_button(ui, p, "Run over WS", can_run, egui::vec2(104.0, theme::CONTROL_H)).clicked() {
+                        actions::ws_iterator_start(app);
+                    }
+                    if app.ws_iter_running && theme::plain_button(ui, p, "Stop", true).clicked() {
+                        app.ws_iter_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+                if app.ws_iter_running || app.ws_iter_total > 0 {
+                    ui.add_space(4.0);
+                    let frac = if app.ws_iter_total == 0 { 0.0 } else { app.ws_iter_sent as f32 / app.ws_iter_total as f32 };
+                    ui.add(egui::ProgressBar::new(frac).text(format!("{} / {}", app.ws_iter_sent, app.ws_iter_total)).animate(app.ws_iter_running));
+                }
+                if !app.ws_iter_msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&app.ws_iter_msg).size(theme::FONT_CAPTION).color(p.warning));
+                }
+            });
+        });
+
+    // Bottom composer panel
+    egui::TopBottomPanel::bottom("ws_rep_composer")
+        .resizable(true)
+        .default_height(150.0)
+        .min_height(90.0)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, right: 6, ..Default::default() }))
+        .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(bold("Message composer", theme::FONT_UI).color(p.strong));
+                let mut bin_idx = u8::from(app.ws_rep_binary);
+                theme::segmented(ui, p, &["Text", "Binary (hex)"], &mut bin_idx);
+                app.ws_rep_binary = bin_idx == 1;
+                if theme::plain_button(ui, p, "Clear §", app.ws_rep_draft.contains('§')).clicked() {
+                    app.ws_rep_draft = app.ws_rep_draft.replace('§', "");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_send = app.ws_rep_connected && !app.ws_rep_draft.is_empty();
+                    if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H)).clicked() {
+                        actions::ws_replay_send_draft(app);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let h = (ui.available_height() - 2.0).max(40.0);
+            let _ = editor::message_editor(ui, p, "ws_rep_draft", &mut app.ws_rep_draft, true, true, h);
+        });
+
+    // Center: live WebSocket Replay message log
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().inner_margin(egui::Margin { right: 6, ..Default::default() }))
+        .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(bold(format!("Messages ({})", app.ws_rep_messages.len()), theme::FONT_UI).color(p.strong));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::plain_button(ui, p, "Clear log", !app.ws_rep_messages.is_empty()).clicked() {
+                        app.ws_rep_messages.clear();
+                        app.ws_rep_sel = None;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            const WS_REP_COLS: [(f32, f32); 6] = [(48.0, 0.0), (70.0, 0.0), (84.0, 0.0), (74.0, 0.0), (62.0, 0.0), (180.0, 1.0)];
+            let table_h = (ui.available_height() - 2.0).max(60.0);
+            let mut load_draft: Option<(String, bool)> = None;
+            let mut clicked = None;
+            theme::fitted_table(ui, p, "ws_rep_table", table_h, &WS_REP_COLS, |ui, w| {
+                theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Direction", w[2]), ("Opcode", w[3]), ("Length", w[4]), ("Payload", w[5])]);
+                if app.ws_rep_messages.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.label(RichText::new("Connect to a WebSocket endpoint and send messages to see traffic here.").size(theme::FONT_UI).color(p.disabled));
+                    });
+                    return;
+                }
+                let sel = app.ws_rep_sel;
+                egui::ScrollArea::vertical().id_salt("ws_rep_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, app.ws_rep_messages.len(), |ui, range| {
+                    for (i, m) in app.ws_rep_messages.iter().enumerate().skip(range.start).take(range.len()) {
+                        let dir_col = match m.direction {
+                            crate::websocket::Direction::ClientToServer => p.post,
+                            crate::websocket::Direction::ServerToClient => p.get,
+                        };
+                        let preview: String = if m.note.is_empty() {
+                            m.payload.lines().next().unwrap_or("").chars().take(180).collect()
+                        } else {
+                            format!("[{}] {}", m.note, m.payload.lines().next().unwrap_or("").chars().take(140).collect::<String>())
+                        };
+                        let cells = [
+                            (m.id.to_string(), w[0], None),
+                            (crate::history::time_of_day(m.time_ms), w[1], Some(p.disabled)),
+                            (m.direction.label().to_string(), w[2], Some(dir_col)),
+                            (m.opcode.label(), w[3], None),
+                            (m.length.to_string(), w[4], None),
+                            (preview, w[5], None),
+                        ];
+                        let row = theme::table_row(ui, p, &cells, sel == Some(m.id), i % 2 == 1);
+                        if row.clicked() {
+                            clicked = Some(m.id);
+                        }
+                        if row.double_clicked() {
+                            let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
+                            load_draft = Some((m.payload.clone(), is_bin));
+                        }
+                        row.context_menu(|ui| {
+                            if ui.button("Load into composer").clicked() {
+                                let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
+                                load_draft = Some((m.payload.clone(), is_bin));
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy payload").clicked() {
+                                ui.ctx().copy_text(m.payload.clone());
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                });
+            });
+            if let Some(id) = clicked {
+                app.ws_rep_sel = Some(id);
+            }
+            if let Some((payload, is_bin)) = load_draft {
+                app.ws_rep_draft = payload;
+                app.ws_rep_binary = is_bin;
+            }
+        });
 }
 
 // ---- Interactor (picture-18) ------------------------------------------
@@ -3047,6 +3808,7 @@ mod external_tools_menu_tests {
             length: 2,
             error: String::new(),
             history_id: 1,
+            ..Default::default()
         }];
         app.int_total = 1;
         app.show_attack = true;

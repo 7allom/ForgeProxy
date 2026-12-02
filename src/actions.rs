@@ -9,108 +9,264 @@ use crate::state::{App, IntResult, Job, Task, TaskKind};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Snapshot of everything a worker needs to execute one Repeater tab's request.
+struct RepeaterSendSpec {
+    tab_id: usize,
+    gen: u64,
+    raw_request: String,
+    tab_url: String,
+    rules: Vec<rewrite::Rule>,
+    follow: bool,
+    unpack: bool,
+    opts: http::SendOptions,
+    tx: std::sync::mpsc::Sender<Job>,
+    rec: http::Recorder,
+    session: Arc<std::sync::Mutex<crate::session::SessionManager>>,
+    events: crate::proxy::Events,
+}
+
+fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> {
+    let tab = app.repeater_tabs.get_mut(idx)?;
+    if !tab.can_send() {
+        return None;
+    }
+    tab.waiting = true;
+    tab.send_gen = tab.send_gen.wrapping_add(1).max(1);
+    tab.status_text = "Sending...".into();
+    tab.url = repeater_target(&tab.request, &tab.url);
+    let tab_id = tab.id;
+    let gen = tab.send_gen;
+    let raw_request = tab.request.clone();
+    let tab_url = tab.url.clone();
+    Some(RepeaterSendSpec {
+        tab_id,
+        gen,
+        raw_request,
+        tab_url,
+        rules: rewrite::resolve(&app.mr_rules, &app.settings.external_tools),
+        follow: app.rep_follow,
+        unpack: app.rep_unpack,
+        opts: app.send_options(),
+        tx: app.tx.clone(),
+        rec: app.recorder(),
+        session: app.session.clone(),
+        events: app.proxy.events.clone(),
+    })
+}
+
+fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::Barrier>>) {
+    let RepeaterSendSpec { tab_id, gen, raw_request, tab_url, rules, follow, unpack, opts, tx, rec, session, events } = spec;
+    let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
+    let (method, _, mut headers, body) = parse_raw_request(&req_sent);
+    let url = repeater_target(&req_sent, &tab_url);
+    if let Some(host) = host_header(&req_sent) {
+        headers.insert(0, ("Host".to_string(), host));
+    }
+    let orig_htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+    let (htext, body2) = rewrite::apply(&rules, true, &orig_htext, &body);
+    let mut hv = parse_headers(&htext);
+    let hv_before_session = hv.clone();
+    let (session_active, sent_gen) = {
+        let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
+            (true, mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))
+        } else {
+            (false, 0)
+        }
+    };
+    if let Some(b) = barrier {
+        b.wait();
+    }
+    let started = std::time::Instant::now();
+    let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+    if session_active {
+        let should_retry = match session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &opts)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                crate::proxy::log_error(&events, format!("Session rule: {e}"));
+                false
+            }
+        };
+        if should_retry {
+            session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
+            r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+        }
+    }
+    let logged_req = if htext == orig_htext && body2 == body && hv == hv_before_session {
+        req_sent
+    } else {
+        let first_line = req_sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
+        let mut wire = String::from(first_line);
+        if !hv.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            if let Some(host) = host_header(&req_sent) {
+                wire.push_str("\nHost: ");
+                wire.push_str(&host);
+            }
+        }
+        for (k, v) in &hv {
+            wire.push('\n');
+            wire.push_str(k);
+            wire.push_str(": ");
+            wire.push_str(v);
+        }
+        wire.push_str("\n\n");
+        wire.push_str(&body2);
+        wire
+    };
+    let elapsed = started.elapsed();
+    let elapsed_ms = elapsed.as_millis();
+    let (rh, rb) = rewrite::apply(&rules, false, &r.headers, &r.body);
+    r.headers = rh;
+    r.body = rb;
+    if r.error.is_none() {
+        r.length = r.body.len();
+    }
+    let _ = record_bg_full(&rec, "Repeater", &method, &url, logged_req.clone(), elapsed, &r);
+    let _ = tx.send(Job::Repeater {
+        tab: tab_id,
+        gen,
+        sent_method: method,
+        sent_url: url,
+        sent_request: logged_req,
+        result: r,
+        elapsed_ms,
+    });
+}
+
 /// Send the active Repeater tab's request; the response comes back to that tab (by id),
 /// whichever tab is showing by then.
 pub fn send_repeater(app: &mut App) {
-    if !app.rep().can_send() {
+    let idx = app.active_repeater_tab.min(app.repeater_tabs.len().saturating_sub(1));
+    send_repeater_tab(app, idx);
+}
+
+/// Send Repeater tab `idx`.
+pub fn send_repeater_tab(app: &mut App, idx: usize) {
+    let Some(spec) = prepare_repeater_spec(app, idx) else { return };
+    std::thread::spawn(move || execute_repeater_spec(spec, None));
+}
+
+/// Send every sendable tab in `group`, either sequentially (one worker thread in order) or
+/// in parallel (synchronized behind a barrier for race-condition testing) (A13).
+pub fn send_repeater_group(app: &mut App, group: &str, mode: crate::repeater::GroupSendMode) {
+    let indices = app.repeater_tabs_in_group(group);
+    let mut specs = Vec::new();
+    for idx in indices {
+        if let Some(spec) = prepare_repeater_spec(app, idx) {
+            specs.push(spec);
+        }
+    }
+    if specs.is_empty() {
         return;
     }
-    let tab = app.rep_mut();
-    tab.waiting = true;
-    tab.status_text = "Sending...".into();
-    let tab_id = tab.id;
-    // the address bar follows the user's own request; the rules then act on the copy that is
-    // sent, so a rewritten request line never writes itself back into the editor
-    tab.url = repeater_target(&tab.request, &tab.url);
-    let raw_request = tab.request.clone();
-    let tab_url = tab.url.clone();
-    // External command rules run the user's registered program of the name they give; execute
-    // them on the worker thread so subprocess transforms never stall the UI frame loop.
-    let rules = rewrite::resolve(&app.mr_rules, &app.settings.external_tools);
-    let follow = app.rep_follow;
-    let unpack = app.rep_unpack;
-    let opts = app.send_options();
+    match mode {
+        crate::repeater::GroupSendMode::Sequential => {
+            std::thread::spawn(move || {
+                for spec in specs {
+                    execute_repeater_spec(spec, None);
+                }
+            });
+        }
+        crate::repeater::GroupSendMode::Parallel => {
+            let barrier = Arc::new(std::sync::Barrier::new(specs.len()));
+            for spec in specs {
+                let b = barrier.clone();
+                std::thread::spawn(move || execute_repeater_spec(spec, Some(b)));
+            }
+        }
+    }
+}
+
+/// Stop any running content discovery job (C7).
+pub fn stop_discovery(app: &mut App) {
+    app.disc_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.disc_run_id = app.disc_run_id.wrapping_add(1);
+    app.disc_running = false;
+}
+
+/// Launch route-inventory content discovery on a background thread (C7).
+pub fn start_discovery(app: &mut App) {
+    stop_discovery(app);
+    app.disc_hits.clear();
+    app.disc_sel = None;
+    app.disc_sent = 0;
+    app.disc_last_url.clear();
+    app.disc_msg.clear();
+
+    let cfg = crate::discovery::DiscoveryConfig {
+        base_url: app.disc_base_url.trim().to_string(),
+        source: app.disc_source.clone(),
+        list: app.disc_list.clone(),
+        include_site_map_names: app.disc_include_sitemap,
+        extensions: crate::discovery::parse_extensions(&app.disc_extensions),
+        max_depth: app.disc_max_depth.min(6),
+        max_requests: app.disc_max_requests.clamp(1, 50_000),
+        concurrency: app.disc_concurrency.clamp(1, 32),
+        delay_ms: app.disc_delay_ms,
+        respect_scope: app.disc_respect_scope,
+    };
+    if let Err(e) = crate::discovery::normalize_dir_url(&cfg.base_url) {
+        app.disc_msg = e;
+        return;
+    }
+    let site_map_candidates = if cfg.include_site_map_names {
+        crate::discovery::site_map_names(&app.site_map)
+    } else {
+        Vec::new()
+    };
+    let primary_empty = match cfg.source.build(&cfg.list) {
+        Ok(set) => set.is_empty(),
+        Err(e) => {
+            app.disc_msg = e;
+            return;
+        }
+    };
+    if primary_empty && site_map_candidates.is_empty() {
+        app.disc_msg = "Provide an input iteration set or capture site-map paths first".into();
+        return;
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.disc_stop = stop.clone();
+    app.disc_run_id = app.disc_run_id.wrapping_add(1).max(1);
+    let run_id = app.disc_run_id;
+    app.disc_running = true;
+    app.disc_max_shown = cfg.max_requests;
+    let scope = app.target_scope.clone();
+    let pool_opts = app.settings.pool(cfg.concurrency, cfg.delay_ms);
+    let send_opts = app.send_options();
+    let session = Some(app.session.clone());
+    let recorder = Some(app.recorder());
     let tx = app.tx.clone();
-    let rec = app.recorder();
-    let session = app.session.clone();
-    let events = app.proxy.events.clone();
+
     std::thread::spawn(move || {
-        let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
-        let (method, _, mut headers, body) = parse_raw_request(&req_sent);
-        // and the send follows the rewritten line, so a rewritten path is the path asked for
-        let url = repeater_target(&req_sent, &tab_url);
-        // the Host header goes out as written: the connection follows the address bar, and the
-        // header is the user's to set to something else
-        if let Some(host) = host_header(&req_sent) {
-            headers.insert(0, ("Host".to_string(), host));
-        }
-        let orig_htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
-        let (htext, body2) = rewrite::apply(&rules, true, &orig_htext, &body);
-        let mut hv = parse_headers(&htext);
-        let hv_before_session = hv.clone();
-        let (session_active, sent_gen) = {
-            let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
-            if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
-                (true, mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))
-            } else {
-                (false, 0)
-            }
-        };
-        let started = std::time::Instant::now();
-        // Repeater reads the socket itself, so the response keeps the header names the
-        // server wrote them in -- the pane is labelled Raw and has to earn it.
-        let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
-        if session_active {
-            let should_retry = match session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &opts)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    crate::proxy::log_error(&events, format!("Session rule: {e}"));
-                    false
-                }
-            };
-            if should_retry {
-                session
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
-                r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
-            }
-        }
-        let logged_req = if htext == orig_htext && body2 == body && hv == hv_before_session {
-            req_sent
-        } else {
-            let first_line = req_sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
-            let mut wire = String::from(first_line);
-            if !hv.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
-                if let Some(host) = host_header(&req_sent) {
-                    wire.push_str("\nHost: ");
-                    wire.push_str(&host);
-                }
-            }
-            for (k, v) in &hv {
-                wire.push('\n');
-                wire.push_str(k);
-                wire.push_str(": ");
-                wire.push_str(v);
-            }
-            wire.push_str("\n\n");
-            wire.push_str(&body2);
-            wire
-        };
-        let elapsed = started.elapsed();
-        let elapsed_ms = elapsed.as_millis();
-        let (rh, rb) = rewrite::apply(&rules, false, &r.headers, &r.body);
-        r.headers = rh;
-        r.body = rb;
-        if r.error.is_none() {
-            r.length = r.body.len();
-        }
-        let _ = record_bg_full(&rec, "Repeater", &method, &url, logged_req, elapsed, &r);
-        let _ = tx.send(Job::Repeater { tab: tab_id, result: r, elapsed_ms });
+        let tx_hit = tx.clone();
+        let tx_prog = tx.clone();
+        let res = crate::discovery::run_discovery(
+            &cfg,
+            site_map_candidates,
+            &scope,
+            pool_opts,
+            &send_opts,
+            session,
+            recorder,
+            stop,
+            move |hit| {
+                let _ = tx_hit.send(Job::DiscoveryHit { run_id, hit });
+            },
+            move |sent, max, last_url| {
+                let _ = tx_prog.send(Job::DiscoveryProgress { run_id, sent, max, last_url });
+            },
+        );
+        let err = res.err();
+        let _ = tx.send(Job::DiscoveryDone { run_id, error: err });
     });
 }
 
@@ -123,12 +279,250 @@ pub fn send_to_repeater(app: &mut App, method: &str, url: &str, request: &str) {
     let full_url = format!("{}{path}", target.to_url());
     let method = request_method(request).unwrap_or_else(|| method.to_string());
     app.add_repeater_tab(&method, &full_url, request);
+    app.rep_ws_mode = false;
     app.tab = crate::state::Tab::Repeater;
+}
+
+/// Open WebSocket Replay pre-filled with a captured WebSocket endpoint and message (C12).
+pub fn send_ws_to_replay(app: &mut App, host: &str, path: &str, payload: &str, binary: bool) {
+    let scheme = if host.ends_with(":80") { "ws" } else { "wss" };
+    let clean_path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    if !host.is_empty() {
+        app.ws_rep_url = format!("{scheme}://{host}{clean_path}");
+    }
+    app.ws_rep_draft = payload.to_string();
+    app.ws_rep_binary = binary;
+    app.rep_ws_mode = true;
+    app.tab = crate::state::Tab::Repeater;
+}
+
+/// Connect WebSocket Replay to `app.ws_rep_url` with optional custom handshake headers (C12).
+pub fn ws_replay_connect(app: &mut App) {
+    ws_replay_disconnect(app);
+    let url = app.ws_rep_url.trim().to_string();
+    let custom_headers = parse_headers(&app.ws_rep_headers);
+    app.ws_rep_conn_id = app.ws_rep_conn_id.wrapping_add(1).max(1);
+    let conn_id = app.ws_rep_conn_id;
+    app.ws_rep_connecting = true;
+    app.ws_rep_connected = false;
+    app.ws_rep_status = "Connecting...".into();
+    let tx = app.tx.clone();
+    let opts = app.send_options();
+    match crate::websocket::connect_client(url, custom_headers, opts, move |event| {
+        let _ = tx.send(Job::WsReplay { conn_id, event });
+    }) {
+        Ok(handle) => {
+            app.ws_rep_handle = Some(handle);
+        }
+        Err(e) => {
+            app.ws_rep_connecting = false;
+            app.ws_rep_status = e;
+        }
+    }
+}
+
+/// Disconnect any active WebSocket Replay connection and stop any running WS Iterator (C12).
+pub fn ws_replay_disconnect(app: &mut App) {
+    app.ws_iter_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.ws_iter_running = false;
+    if let Some(h) = app.ws_rep_handle.take() {
+        h.close();
+    }
+    app.ws_rep_connected = false;
+    app.ws_rep_connecting = false;
+    app.ws_rep_status = "Disconnected".into();
+}
+
+/// Send one text or binary frame over the live WebSocket Replay connection (C12).
+pub fn ws_replay_send_draft(app: &mut App) {
+    let Some(handle) = app.ws_rep_handle.clone() else {
+        app.ws_rep_status = "Not connected".into();
+        return;
+    };
+    let (opcode, payload) = if app.ws_rep_binary {
+        (crate::websocket::Opcode::Binary, crate::codec::hex_decode(&app.ws_rep_draft))
+    } else {
+        (crate::websocket::Opcode::Text, app.ws_rep_draft.as_bytes().to_vec())
+    };
+    if let Err(e) = handle.send(opcode, payload, String::new()) {
+        app.ws_rep_status = e;
+    }
+}
+
+/// Run an input iteration set over the live WebSocket Replay connection, substituting every
+/// `§...§` position in `app.ws_rep_draft` (C12).
+pub fn ws_iterator_start(app: &mut App) {
+    let Some(handle) = app.ws_rep_handle.clone() else {
+        app.ws_iter_msg = "Connect WebSocket first".into();
+        return;
+    };
+    if !app.ws_rep_connected {
+        app.ws_iter_msg = "Wait for WebSocket handshake to complete".into();
+        return;
+    }
+    if intruder::count_positions(&app.ws_rep_draft) == 0 {
+        app.ws_iter_msg = "Mark at least one §position§ in the message draft".into();
+        return;
+    }
+    let set = match app.ws_iter_source.build(&app.ws_iter_list) {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => {
+            app.ws_iter_msg = "Input iteration set is empty".into();
+            return;
+        }
+        Err(e) => {
+            app.ws_iter_msg = e;
+            return;
+        }
+    };
+    let plan = intruder::AttackPlan::with_sets(intruder::AttackType::Sniper, &app.ws_rep_draft, vec![set])
+        .with_encoding(intruder::PayloadEncoding::Raw);
+    let total = plan.len();
+    if total == 0 {
+        app.ws_iter_msg = "No messages generated".into();
+        return;
+    }
+    app.ws_iter_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.ws_iter_stop = stop.clone();
+    app.ws_iter_run_id = app.ws_iter_run_id.wrapping_add(1).max(1);
+    let run_id = app.ws_iter_run_id;
+    app.ws_iter_running = true;
+    app.ws_iter_sent = 0;
+    app.ws_iter_total = total;
+    app.ws_iter_msg.clear();
+    let delay_ms = app.ws_iter_delay_ms;
+    let binary = app.ws_rep_binary;
+    let tx = app.tx.clone();
+
+    std::thread::spawn(move || {
+        for i in 0..total {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let (label, msg) = plan.request(i);
+            let (opcode, bytes) = if binary {
+                (crate::websocket::Opcode::Binary, crate::codec::hex_decode(&msg))
+            } else {
+                (crate::websocket::Opcode::Text, msg.into_bytes())
+            };
+            if handle.send(opcode, bytes, format!("iter #{}: {label}", i + 1)).is_err() {
+                break;
+            }
+            let _ = tx.send(Job::WsIteratorProgress { run_id, sent: i + 1 });
+            if delay_ms > 0 && i + 1 < total {
+                let mut left = delay_ms;
+                while left > 0 && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let step = left.min(25);
+                    std::thread::sleep(Duration::from_millis(step));
+                    left -= step;
+                }
+            }
+        }
+        let _ = tx.send(Job::WsIteratorDone { run_id });
+    });
 }
 
 /// Non-empty payload lines.
 pub fn payload_lines(s: &str) -> Vec<String> {
     s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect()
+}
+
+/// How many payload sets are active for the current Intruder attack type and template.
+pub fn intruder_set_count(app: &App) -> usize {
+    match app.int_attack {
+        intruder::AttackType::Sniper | intruder::AttackType::BatteringRam => 1,
+        intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb => {
+            intruder::count_positions(&app.int_template).max(2)
+        }
+    }
+}
+
+/// Ensure `app.int_extra_sets` has enough slots to cover `count` total payload sets (sets 3..=N).
+pub fn ensure_intruder_sets(app: &mut App, count: usize) {
+    let extra = count.saturating_sub(2);
+    if app.int_extra_sets.len() < extra {
+        app.int_extra_sets.resize_with(extra, intruder::PayloadSetConfig::default);
+    }
+}
+
+/// Snapshot all currently configured payload sets (1..=N) as [`intruder::PayloadSetConfig`].
+pub fn intruder_set_configs(app: &App) -> Vec<intruder::PayloadSetConfig> {
+    let n = intruder_set_count(app);
+    let mut out = Vec::with_capacity(n);
+    out.push(intruder::PayloadSetConfig {
+        source: app.int_source_a.clone(),
+        list: app.int_payloads.clone(),
+        rules: app.int_rules_a.clone(),
+    });
+    if n >= 2 {
+        out.push(intruder::PayloadSetConfig {
+            source: app.int_source_b.clone(),
+            list: app.int_payloads_b.clone(),
+            rules: app.int_rules_b.clone(),
+        });
+    }
+    for k in 2..n {
+        out.push(app.int_extra_sets.get(k - 2).cloned().unwrap_or_default());
+    }
+    out
+}
+
+/// Snapshot the full Intruder configuration for saving to JSON (A12).
+pub fn intruder_export_config(app: &App) -> intruder::AttackConfig {
+    let mut sets = vec![
+        intruder::PayloadSetConfig {
+            source: app.int_source_a.clone(),
+            list: app.int_payloads.clone(),
+            rules: app.int_rules_a.clone(),
+        },
+        intruder::PayloadSetConfig {
+            source: app.int_source_b.clone(),
+            list: app.int_payloads_b.clone(),
+            rules: app.int_rules_b.clone(),
+        },
+    ];
+    sets.extend(app.int_extra_sets.iter().cloned());
+    intruder::AttackConfig {
+        version: 1,
+        target: app.int_target.clone(),
+        template: app.int_template.clone(),
+        attack_type: app.int_attack,
+        update_host: app.int_update_host,
+        payload_encoding: app.int_payload_encoding,
+        sets,
+        grep_match: app.int_grep_match.clone(),
+        grep_extract: app.int_grep_extract.clone(),
+        compare_baseline: app.int_compare_baseline,
+    }
+}
+
+/// Apply a loaded [`intruder::AttackConfig`] to `app` (A12).
+pub fn intruder_apply_config(app: &mut App, cfg: intruder::AttackConfig) {
+    reset_attack(app);
+    if !cfg.target.is_empty() {
+        app.int_target = cfg.target;
+    }
+    if !cfg.template.is_empty() {
+        app.int_template = cfg.template;
+    }
+    app.int_attack = cfg.attack_type;
+    app.int_update_host = cfg.update_host;
+    app.int_payload_encoding = cfg.payload_encoding;
+    let mut it = cfg.sets.into_iter();
+    let s0 = it.next().unwrap_or_default();
+    let s1 = it.next().unwrap_or_default();
+    app.int_source_a = s0.source;
+    app.int_payloads = s0.list;
+    app.int_rules_a = s0.rules;
+    app.int_source_b = s1.source;
+    app.int_payloads_b = s1.list;
+    app.int_rules_b = s1.rules;
+    app.int_extra_sets = it.collect();
+    app.int_active_set = 0;
+    app.int_grep_match = cfg.grep_match;
+    app.int_grep_extract = cfg.grep_extract;
+    app.int_compare_baseline = cfg.compare_baseline;
 }
 
 /// Why the Intruder attack can't start yet, or None when it can.
@@ -137,7 +531,8 @@ pub fn attack_problem(app: &App) -> Option<String> {
     if !(target.starts_with("http://") || target.starts_with("https://")) || url_parts(target).1.is_empty() {
         return Some("Enter a target such as http://host:port".into());
     }
-    if intruder::count_positions(&app.int_template) == 0 {
+    let positions = intruder::count_positions(&app.int_template);
+    if positions == 0 {
         return Some("Mark at least one payload position with § (Add § or Auto §)".into());
     }
     let set_problem = |source: &intruder::InputSource, list: &str, which: &str| match source.build(list) {
@@ -152,10 +547,24 @@ pub fn attack_problem(app: &App) -> Option<String> {
     if let Some(p) = set_problem(&app.int_source_a, &app.int_payloads, "") {
         return Some(p);
     }
-    let two_sets = matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb);
-    if two_sets && intruder::count_positions(&app.int_template) > 1 {
+    let multi = matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb);
+    if multi && positions > 1 {
         if let Some(p) = set_problem(&app.int_source_b, &app.int_payloads_b, " in payload set 2") {
             return Some(p);
+        }
+        // Extra sets (3..=positions) are validated if configured (non-empty/non-list), or required when
+        // all positions are expected to carry inputs. Leave unpopulated extra List sets harmlessly at
+        // default so existing 2-set templates with 3+ markers still work, while invalid files/generators report errors.
+        for k in 2..positions {
+            if let Some(cfg) = app.int_extra_sets.get(k - 2) {
+                let non_default = cfg.source != intruder::InputSource::List || !cfg.list.trim().is_empty();
+                if non_default {
+                    let which = format!(" in payload set {}", k + 1);
+                    if let Some(p) = set_problem(&cfg.source, &cfg.list, &which) {
+                        return Some(p);
+                    }
+                }
+            }
         }
     }
     None
@@ -171,9 +580,8 @@ pub fn reset_attack(app: &mut App) {
     app.int_result_sel = None;
 }
 
-/// Run the Intruder attack with the default resource pool: up to 10 requests at once, no delay.
-/// Each worker takes the next filled-in request, sends it to the target and reports the result
-/// over the job channel; the attack window shows them as they arrive.
+/// Run the Intruder attack with the shared resource pool, optional baseline diffing,
+/// per-set processing rules, and per-attack grep-match / regex-extract rules.
 pub fn start_attack(app: &mut App) {
     if let Some(problem) = attack_problem(app) {
         app.int_msg = problem;
@@ -183,16 +591,27 @@ pub fn start_attack(app: &mut App) {
     reset_attack(app);
     // the plan computes each request from its index on demand, so a large Cluster bomb is
     // never materialised in memory
-    let (set_a, set_b) = match (app.int_source_a.build(&app.int_payloads), app.int_source_b.build(&app.int_payloads_b)) {
-        (Ok(a), Ok(b)) => (a, b),
-        // set 2 only matters to the attack types that use it
-        (Ok(a), Err(_)) if !matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb) => (a, intruder::InputSet::List(Vec::new())),
-        (Err(e), _) | (_, Err(e)) => {
-            app.int_msg = e;
-            return;
+    let configs = intruder_set_configs(app);
+    let mut built_sets = Vec::with_capacity(configs.len());
+    let mut built_rules = Vec::with_capacity(configs.len());
+    for (idx, cfg) in configs.into_iter().enumerate() {
+        match cfg.source.build(&cfg.list) {
+            Ok(set) => {
+                built_sets.push(set);
+                built_rules.push(cfg.rules);
+            }
+            // Extra sets (idx >= 1) only matter for Pitchfork/ClusterBomb
+            Err(_) if idx > 0 && !matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb) => {
+                built_sets.push(intruder::InputSet::List(Vec::new()));
+                built_rules.push(Vec::new());
+            }
+            Err(e) => {
+                app.int_msg = e;
+                return;
+            }
         }
-    };
-    let plan = intruder::AttackPlan::from_two_sets(app.int_attack, &app.int_template, set_a, set_b)
+    }
+    let plan = intruder::AttackPlan::with_sets_and_rules(app.int_attack, &app.int_template, built_sets, built_rules)
         .with_encoding(app.int_payload_encoding);
     if plan.is_empty() {
         app.int_msg = "These payloads produce no requests for this attack type".into();
@@ -206,95 +625,151 @@ pub fn start_attack(app: &mut App) {
     app.int_total = total;
     app.int_running = true;
     app.show_attack = true;
+    let grep_match = Arc::new(app.int_grep_match.clone());
+    let grep_extract = Arc::new(app.int_grep_extract.clone());
+    app.int_result_extract_names = grep_extract.iter().map(|r| r.display_name().to_string()).collect();
+    let compare_baseline = app.int_compare_baseline;
     let origin = origin_of(app.int_target.trim());
     let update_host = app.int_update_host;
     let plan = Arc::new(plan);
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let workers = app.int_concurrency.max(1).min(total);
     let opts = app.send_options();
-    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // the delay paces the attack as a whole, whichever worker sends; failures are retried and a
-    // target answering 429/503 is given room (Settings > Resource pool)
-    let pool = crate::pool::ResourcePool::new(app.settings.pool(workers, app.int_delay_ms));
-    for _ in 0..workers {
-        let (plan, next, done, origin, stop, pool) = (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pool.clone());
-        let (tx, rec, session, events) = (app.tx.clone(), app.recorder(), app.session.clone(), app.proxy.events.clone());
-        let opts = opts.clone();
-        std::thread::spawn(move || {
-            let agent = http::agent(false, &opts);
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if i >= total {
-                    break;
+    let pool_cfg = app.settings.pool(workers, app.int_delay_ms);
+    let (tx, rec, session, events) = (app.tx.clone(), app.recorder(), app.session.clone(), app.proxy.events.clone());
+
+    std::thread::spawn(move || {
+        let pool = crate::pool::ResourcePool::new(pool_cfg);
+        let baseline: Arc<Option<intruder::BaselineRef>> = if compare_baseline && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let base_raw = plan.baseline_request();
+            let (method, path, _, body) = parse_raw_request(&base_raw);
+            let mut headers = intruder::dispatch_headers(&base_raw, update_host);
+            let path = if path.starts_with('/') { path } else { format!("/{path}") };
+            let full = format!("{origin}{path}");
+            {
+                let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
+                    mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
                 }
-                let (label, raw) = plan.request(i);
-                // the target supplies scheme and host to connect to; the filled-in request supplies
-                // method, path, headers and body (and the Host header when update_host is off)
-                let (method, path, _, body) = parse_raw_request(&raw);
-                let mut headers = intruder::dispatch_headers(&raw, update_host);
-                let path = if path.starts_with('/') { path } else { format!("/{path}") };
-                let full = format!("{origin}{path}");
-                let (session_active, sent_gen) = {
-                    let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
-                    if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
-                        (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
-                    } else {
-                        (false, 0)
+            }
+            let agent = http::agent(false, &opts);
+            let r = pool.send(&stop, || match &agent {
+                Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
+            });
+            if r.error.is_none() && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                Arc::new(Some(intruder::BaselineRef::from_response(&r.status, r.length, &r.body)))
+            } else {
+                Arc::new(None)
+            }
+        } else {
+            Arc::new(None)
+        };
+
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = tx.send(Job::IntruderDone { attack });
+            return;
+        }
+
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..workers {
+            let (plan, next, done, origin, stop, pool) =
+                (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pool.clone());
+            let (tx, rec, session, events) = (tx.clone(), rec.clone(), session.clone(), events.clone());
+            let (grep_match, grep_extract, baseline) = (grep_match.clone(), grep_extract.clone(), baseline.clone());
+            let opts = opts.clone();
+            std::thread::spawn(move || {
+                let agent = http::agent(false, &opts);
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if i >= total {
+                        break;
                     }
-                };
-                let mut r = pool.send(&stop, || match &agent {
-                    Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
-                    Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
-                });
-                if session_active && !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    let should_retry = match session
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            crate::proxy::log_error(&events, format!("Session rule: {e}"));
-                            false
+                    let (label, raw) = plan.request(i);
+                    let (method, path, _, body) = parse_raw_request(&raw);
+                    let mut headers = intruder::dispatch_headers(&raw, update_host);
+                    let path = if path.starts_with('/') { path } else { format!("/{path}") };
+                    let full = format!("{origin}{path}");
+                    let (session_active, sent_gen) = {
+                        let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                        if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
+                            (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
+                        } else {
+                            (false, 0)
                         }
                     };
-                    if should_retry {
-                        session
+                    let mut r = pool.send(&stop, || match &agent {
+                        Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                        Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
+                    });
+                    if session_active && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let should_retry = match session
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
-                        r = pool.send(&stop, || match &agent {
-                            Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
-                            Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
-                        });
+                            .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::proxy::log_error(&events, format!("Session rule: {e}"));
+                                false
+                            }
+                        };
+                        if should_retry {
+                            session
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
+                            r = pool.send(&stop, || match &agent {
+                                Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                                Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
+                            });
+                        }
                     }
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let logged_raw = if session_active {
+                        crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
+                    } else {
+                        raw
+                    };
+                    let history_id = record_bg_full(&rec, "Intruder", &method, &full, logged_raw, r.elapsed, &r);
+                    let resp_haystack = if grep_match.is_empty() && grep_extract.is_empty() {
+                        String::new()
+                    } else {
+                        r.raw_response()
+                    };
+                    let grep_matches: Vec<String> = grep_match
+                        .iter()
+                        .filter(|rule| rule.matches(&resp_haystack))
+                        .map(|rule| rule.display_label().to_string())
+                        .collect();
+                    let extracts: Vec<String> = grep_extract
+                        .iter()
+                        .map(|rule| rule.extract(&resp_haystack))
+                        .collect();
+                    let differs_from_baseline = r.error.is_none()
+                        && baseline.as_ref().as_ref().is_some_and(|b| b.differs_from(&r.status, r.length, &r.body));
+                    let result = IntResult {
+                        request: i + 1,
+                        payload: label,
+                        status: if r.error.is_some() { String::new() } else { r.status.clone() },
+                        length: r.length,
+                        elapsed_ms: r.elapsed.as_millis() as u64,
+                        differs_from_baseline,
+                        grep_matches,
+                        extracts,
+                        error: r.error.clone().unwrap_or_default(),
+                        history_id,
+                    };
+                    let _ = tx.send(Job::Intruder { attack, result });
                 }
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
+                if done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == workers {
+                    let _ = tx.send(Job::IntruderDone { attack });
                 }
-                let logged_raw = if session_active {
-                    crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
-                } else {
-                    raw
-                };
-                // keep the full substituted request (line, headers, body) so the results
-                // inspector and "Copy as cURL" show exactly what was generated for this payload
-                let history_id = record_bg_full(&rec, "Intruder", &method, &full, logged_raw, r.elapsed, &r);
-                let result = IntResult {
-                    request: i + 1,
-                    payload: label,
-                    status: if r.error.is_some() { String::new() } else { r.status.clone() },
-                    length: r.length,
-                    error: r.error.clone().unwrap_or_default(),
-                    history_id,
-                };
-                let _ = tx.send(Job::Intruder { attack, result });
-            }
-            if done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == workers {
-                let _ = tx.send(Job::IntruderDone { attack });
-            }
-        });
-    }
+            });
+        }
+    });
 }
 
 /// Run a [`crate::session::LoginMacro`] on a background worker thread so testing a macro in
@@ -363,18 +838,41 @@ pub fn audit_traffic_passively(app: &mut App) {
 /// Start a scan task: optional crawl of same-site links within the crawl limits,
 /// passive checks on every page, then a benign marker check on the start page.
 pub fn start_scan(app: &mut App, url: String, crawl: bool) {
-    start_scan_of(app, url, crawl, None);
+    start_scan_of(app, url, crawl, None, None);
 }
 
 /// "Scan this request": audit a captured request as it is -- its method, headers and body --
 /// without crawling from it. The scan shows on the Dashboard like any other.
 pub fn scan_request(app: &mut App, url: &str, raw: &str) {
     let base = crate::insertion::BaseRequest::from_raw(url, raw);
-    start_scan_of(app, url.to_string(), false, Some(base));
+    start_scan_of(app, url.to_string(), false, Some(base), None);
     app.tab = crate::state::Tab::Dashboard;
 }
 
-fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::insertion::BaseRequest>) {
+/// "Scan this branch": crawl and audit strictly under `branch_url`, preserving any existing
+/// scope exclusions (C8).
+pub fn scan_branch(app: &mut App, branch_url: &str) {
+    let mut branch_scope = crate::scope::TargetScope::default();
+    branch_scope.include.push(crate::scope::ScopeRule::new(branch_url));
+    branch_scope.exclude = app.target_scope.exclude.clone();
+    start_scan_of(app, branch_url.to_string(), true, None, Some(branch_scope));
+    app.tab = crate::state::Tab::Dashboard;
+}
+
+/// Open Target > Discovery pre-filled with `branch_url` (C7 + C8).
+pub fn discover_branch(app: &mut App, branch_url: &str) {
+    app.disc_base_url = branch_url.to_string();
+    app.tab = crate::state::Tab::Target;
+    app.target_sub = 3;
+}
+
+fn start_scan_of(
+    app: &mut App,
+    url: String,
+    crawl: bool,
+    base: Option<crate::insertion::BaseRequest>,
+    scope_override: Option<crate::scope::TargetScope>,
+) {
     let task = crate::state::next_task_id();
     // the Stop button and closing the project raise this; so does the crawl time limit
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -418,9 +916,10 @@ fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::in
         ),
     };
     let pool = app.settings.pool(1, delay_ms);
-    // A scope the user has set bounds the crawl and the probes; a default (empty) scope leaves
-    // the same-origin rule to do the bounding, exactly as before.
-    let scope = (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone());
+    // A branch override or user-configured scope bounds the crawl and probes; an empty default
+    // scope leaves the same-origin rule to do the bounding.
+    let scope = scope_override
+        .or_else(|| (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone()));
     let login = scan::Login { username: app.scan_login_user.clone(), password: app.scan_login_password.clone() };
     let login = login.is_set().then_some(login);
     let session = app.session.clone();
@@ -1030,8 +1529,10 @@ pub fn sync_site_map(app: &mut App) {
                 .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
                 .collect()
         } else if last_id > app.site_map_cursor {
-            hist.iter()
-                .filter(|e| e.id > app.site_map_cursor)
+            // ids are strictly monotonic, so binary search directly to the first unseen entry
+            let start = hist.partition_point(|e| e.id <= app.site_map_cursor);
+            hist[start..]
+                .iter()
                 .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
                 .collect()
         } else {
