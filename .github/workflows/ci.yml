@@ -3,14 +3,79 @@ name: CI
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+  pull-requests: read
+  actions: read
 
 jobs:
+  gate:
+    name: Check if CI already passed on PR
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Decide whether to run matrix
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "push" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Skip redundant push runs on main/master only when the commit came from a merged PR
+          # whose exact Git tree already passed this CI workflow on pull_request.
+          PR_HEAD_SHA=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null)] | .[0].head.sha // ""' 2>/dev/null || true)
+
+          if [ -z "$PR_HEAD_SHA" ]; then
+            echo "Direct push without a merged PR — running CI."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PUSH_TREE=$(gh api "repos/$REPO/commits/$SHA" --jq '.commit.tree.sha // ""' 2>/dev/null || true)
+          PR_TREE=$(gh api "repos/$REPO/commits/$PR_HEAD_SHA" --jq '.commit.tree.sha // ""' 2>/dev/null || true)
+
+          if [ -z "$PUSH_TREE" ] || [ "$PUSH_TREE" != "$PR_TREE" ]; then
+            echo "Merged tree differs from tested PR tree — running CI."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PASSED=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$PR_HEAD_SHA&event=pull_request&status=completed&per_page=10" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length' 2>/dev/null || echo "0")
+
+          if [ "${PASSED:-0}" -ge 1 ]; then
+            echo "CI already passed on PR head $PR_HEAD_SHA with identical tree $PUSH_TREE — skipping duplicate push run."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No successful PR CI run found for $PR_HEAD_SHA — running CI."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
     name: Build & Test (${{ matrix.os }})
+    needs: gate
+    if: needs.gate.outputs.should_run == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -24,13 +89,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Install Linux GUI build dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 
-      # CLAUDE.md's standard: the whole crate, tests included, builds with no warnings at all
       - name: Check (warnings are errors)
         run: cargo check --all-targets --locked
         env:
