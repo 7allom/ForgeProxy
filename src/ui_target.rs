@@ -16,6 +16,10 @@ use egui::{RichText, Ui};
 enum NodeAction {
     /// Add the node's origin to the target scope (via a representative request).
     AddHostToScope(usize),
+    /// Crawl and audit strictly under this branch URL (C8).
+    ScanBranch(String),
+    /// Open Content Discovery pre-filled with this branch URL (C7 + C8).
+    DiscoverBranch(String),
     /// Send a request under the node to another tool.
     Send(usize, actions::SendTo),
     /// Set or clear a row's highlight colour.
@@ -35,6 +39,13 @@ fn node_menu(ui: &mut Ui, p: &Palette, node: &SiteMapNode, tools: &[(usize, Stri
     let mut pick = None;
     ui.set_max_width(320.0);
     ui.add(egui::Label::new(RichText::new(&node.full_url).monospace().size(theme::FONT_CAPTION).color(p.disabled)).truncate());
+    ui.separator();
+    if ui.button("Scan this branch").clicked() {
+        pick = Some(NodeAction::ScanBranch(node.full_url.clone()));
+    }
+    if ui.button("Discover content under branch…").clicked() {
+        pick = Some(NodeAction::DiscoverBranch(node.full_url.clone()));
+    }
     ui.separator();
     if let Some(id) = first_id(node) {
         if ui.button("Add host to scope").clicked() {
@@ -58,6 +69,13 @@ fn node_menu(ui: &mut Ui, p: &Palette, node: &SiteMapNode, tools: &[(usize, Stri
     if ui.button("Copy URL").clicked() {
         pick = Some(NodeAction::CopyUrl(node.full_url.clone()));
     }
+    if ui.button("Scan this branch").clicked() {
+        pick = Some(NodeAction::ScanBranch(node.full_url.clone()));
+    }
+    if ui.button("Discover content under branch…").clicked() {
+        pick = Some(NodeAction::DiscoverBranch(node.full_url.clone()));
+    }
+    ui.separator();
     if let Some(id) = first_id(node) {
         if let Some(t) = crate::ui_tools::external_tools_menu_pick(ui, tools) {
             pick = Some(NodeAction::Send(id, actions::SendTo::External(t)));
@@ -76,6 +94,12 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
                 app.target_scope.add(&actions::scope_prefix(&e));
             }
         }
+        NodeAction::ScanBranch(url) => {
+            actions::scan_branch(app, &url);
+        }
+        NodeAction::DiscoverBranch(url) => {
+            actions::discover_branch(app, &url);
+        }
         NodeAction::Send(id, to) => {
             if let Some(e) = app.history.load(id) {
                 actions::send_to(app, &e, to);
@@ -85,6 +109,16 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
             app.history.set_highlight(id, h);
         }
         NodeAction::CopyUrl(url) => ctx.copy_text(url),
+    }
+}
+
+fn sev_color(p: &Palette, s: crate::scan::Severity) -> egui::Color32 {
+    match s {
+        crate::scan::Severity::High => p.high,
+        crate::scan::Severity::Medium => p.medium,
+        crate::scan::Severity::Low => p.low,
+        crate::scan::Severity::Info => p.info,
+        crate::scan::Severity::FalsePositive => p.disabled,
     }
 }
 
@@ -102,6 +136,7 @@ fn draw_node(
     pick: &mut Option<String>,
     menu: &mut Option<NodeAction>,
     tools: &[(usize, String)],
+    all_findings: &[&crate::scan::Finding],
 ) {
     if !filter.keeps(node) {
         return;
@@ -116,8 +151,21 @@ fn draw_node(
         p.disabled
     };
     let label = RichText::new(&node.name).size(theme::FONT_UI).color(col).monospace();
+    let badge = crate::target::node_issue_summary(&node.full_url, all_findings);
+    let draw_row = |ui: &mut Ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let resp = ui.selectable_label(is_sel, label.clone());
+            if let Some((cnt, sev)) = badge {
+                ui.label(RichText::new(format!("[{cnt}]")).size(theme::FONT_CAPTION).monospace().color(sev_color(p, sev)))
+                    .on_hover_text(format!("{cnt} issue(s) under this branch (highest: {})", sev.label()));
+            }
+            resp
+        })
+        .inner
+    };
     if node.children.is_empty() {
-        let resp = ui.selectable_label(is_sel, label);
+        let resp = draw_row(ui);
         if resp.clicked() {
             *pick = Some(node.full_url.clone());
         }
@@ -130,7 +178,7 @@ fn draw_node(
         let id = ui.make_persistent_id(&node.full_url);
         let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
         let header = state.show_header(ui, |ui| {
-            let resp = ui.selectable_label(is_sel, label);
+            let resp = draw_row(ui);
             if resp.clicked() {
                 *pick = Some(node.full_url.clone());
             }
@@ -143,7 +191,7 @@ fn draw_node(
         });
         header.body(|ui| {
             for child in node.children.values() {
-                draw_node(ui, p, child, below, selected, false, pick, menu, tools);
+                draw_node(ui, p, child, below, selected, false, pick, menu, tools, all_findings);
             }
         });
     }
@@ -185,6 +233,23 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
                 theme::chrome_divider(ui, p);
                 crate::ui_proxy::expression_field(ui, p, &mut app.site_map_expression, "site_map_expression");
+                theme::chrome_divider(ui, p);
+                let global_w = ui.available_width().min(200.0).max(110.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.site_map_global_search)
+                        .id_salt("site_map_global_search")
+                        .hint_text("Search all traffic…")
+                        .desired_width(global_w),
+                )
+                .on_hover_text("Search request and response headers and bodies across all captured traffic");
+                if !app.site_map_global_search.is_empty()
+                    && ui
+                        .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
+                        .on_hover_text("Clear traffic search")
+                        .clicked()
+                {
+                    app.site_map_global_search.clear();
+                }
             });
         });
     ui.add_space(4.0);
@@ -229,6 +294,13 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     let filter = crate::target::SiteMapFilter { scope: &scope, scope_only: app.site_map_scope_only, query: &query };
     // likewise the registered programs the node menus offer: the tree is drawn from `app`
     let menu_tools = crate::ui_tools::menu_external_tools(&app.settings);
+    let all_findings_owned: Vec<crate::scan::Finding> = app
+        .findings
+        .iter()
+        .chain(app.tasks.iter().flat_map(|t| t.findings.iter()))
+        .cloned()
+        .collect();
+    let all_findings_refs: Vec<&crate::scan::Finding> = all_findings_owned.iter().collect();
 
     // the tree gives way as the window narrows: it keeps at most 60% of whatever width there
     // is, so the requests beside it always have room, and the splitter cannot be dragged past
@@ -249,7 +321,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
                 let shown = app.site_map.roots.values().filter(|r| filter.keeps(r)).count();
                 for root in app.site_map.roots.values() {
-                    draw_node(ui, p, root, filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools);
+                    draw_node(ui, p, root, filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools, &all_findings_refs);
                 }
                 if shown == 0 && !app.site_map.roots.is_empty() {
                     ui.label(RichText::new("Nothing here matches the filter.").size(theme::FONT_UI).color(p.disabled));
@@ -259,7 +331,20 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
 
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
         let expression_keeps = site_map_keeps(app, ui.ctx());
-        // the requests filed under the selected branch (O(1) lookup by id)
+        let global_q = app.site_map_global_search.trim().to_string();
+        let (global_hits, global_searching) = if !global_q.is_empty() {
+            let mut hf = crate::history::HistoryFilter::default();
+            hf.search_term = global_q.clone();
+            hf.search_messages = true;
+            let repaint = ui.ctx().clone();
+            match app.site_map_global_hits.hits(&hf, &app.history, move || repaint.request_repaint()) {
+                Some(m) => (Some(m.hits), m.searching),
+                None => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        // the requests filed under the selected branch (or across all traffic when searching globally)
         let by_id: std::collections::HashMap<usize, &std::sync::Arc<crate::http::EntryRow>> =
             all.iter().map(|e| (e.id, e)).collect();
         let ids = app
@@ -267,12 +352,45 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             .as_ref()
             .map(|n| app.site_map.collect_history_ids(n))
             .unwrap_or_default();
-        let rows: Vec<std::sync::Arc<crate::http::EntryRow>> = ids
-            .iter()
-            .filter_map(|id| by_id.get(id).copied())
-            .filter(|e| filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e))
-            .cloned()
-            .collect();
+        let rows: Vec<std::sync::Arc<crate::http::EntryRow>> = if !global_q.is_empty() {
+            let qlow = global_q.to_ascii_lowercase();
+            all.iter()
+                .filter(|e| {
+                    let meta_hit = e.host.to_ascii_lowercase().contains(&qlow)
+                        || e.path.to_ascii_lowercase().contains(&qlow)
+                        || e.method.to_ascii_lowercase().contains(&qlow)
+                        || e.status.to_ascii_lowercase().contains(&qlow)
+                        || e.comment.to_ascii_lowercase().contains(&qlow)
+                        || e.tags.iter().any(|t| t.to_ascii_lowercase().contains(&qlow));
+                    let body_hit = global_hits.as_ref().is_some_and(|h| h.contains(&e.id));
+                    (meta_hit || body_hit) && filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e)
+                })
+                .cloned()
+                .collect()
+        } else {
+            ids.iter()
+                .filter_map(|id| by_id.get(id).copied())
+                .filter(|e| filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e))
+                .cloned()
+                .collect()
+        };
+
+        // Branch insights header & cached computation when a node is selected (C8)
+        let branch_insights = if let Some(branch_url) = app.target_selected_node.clone() {
+            let rev = app.history.revision();
+            let f_count = all_findings_refs.len();
+            let cache_hit = app
+                .site_map_insights_cache
+                .as_ref()
+                .is_some_and(|(u, r, fc, _)| u == &branch_url && *r == rev && *fc == f_count);
+            if !cache_hit {
+                let ins = crate::target::collect_branch_insights(&branch_url, &ids, &app.history, &all_findings_refs);
+                app.site_map_insights_cache = Some((branch_url, rev, f_count, ins));
+            }
+            app.site_map_insights_cache.as_ref().map(|(_, _, _, ins)| ins.clone())
+        } else {
+            None
+        };
 
         // the detail viewer for the selected row, pinned to the bottom
         let detail = app
@@ -347,8 +465,47 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
 
         egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
-            if app.target_selected_node.is_none() {
-                let _ = theme::empty_state(ui, p, theme::EmptyIcon::SiteMap, "Select a branch", "Choose a host or path on the left to inspect its requests.", None);
+            if !global_q.is_empty() {
+                ui.horizontal(|ui| {
+                    let status = if global_searching {
+                        format!("Searching all traffic for \"{global_q}\"… ({} match(es) so far)", rows.len())
+                    } else {
+                        format!("All-traffic search \"{global_q}\": {} match(es)", rows.len())
+                    };
+                    ui.label(bold(status, theme::FONT_UI).color(p.strong));
+                });
+                ui.add_space(4.0);
+            } else if let Some(branch_url) = app.target_selected_node.clone() {
+                let ins_counts = branch_insights.as_ref().map(|i| {
+                    format!(
+                        "Insights ({} params · {} issues · {} scripts)",
+                        i.parameters.len(),
+                        i.issues.len(),
+                        i.scripts.len() + i.js_endpoints.len()
+                    )
+                }).unwrap_or_else(|| "Insights".into());
+                let req_lbl = format!("Requests ({})", rows.len());
+                ui.horizontal(|ui| {
+                    theme::segmented(ui, p, &[req_lbl.as_str(), ins_counts.as_str()], &mut app.site_map_panel_tab);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::plain_button(ui, p, "Scan branch", true).on_hover_text("Crawl and audit strictly under this branch").clicked() {
+                            menu = Some(NodeAction::ScanBranch(branch_url.clone()));
+                        }
+                        if theme::plain_button(ui, p, "Discover…", true).on_hover_text("Run route discovery under this branch").clicked() {
+                            menu = Some(NodeAction::DiscoverBranch(branch_url.clone()));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            } else {
+                let _ = theme::empty_state(ui, p, theme::EmptyIcon::SiteMap, "Select a branch", "Choose a host or path on the left to inspect its requests, or search across all traffic above.", None);
+                return;
+            }
+
+            if global_q.is_empty() && app.site_map_panel_tab == 1 {
+                if let Some(ins) = &branch_insights {
+                    draw_branch_insights(app, ui, p, ins);
+                }
                 return;
             }
             // as tall as the space the viewer below has left, never taller
@@ -454,6 +611,121 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     if let Some(a) = menu {
         apply_node_action(app, a, ui.ctx());
+    }
+}
+
+/// Draw the enriched per-branch insights panel (parameters, issues, comments, scripts & JS endpoints) (C8).
+fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::target::BranchInsights) {
+    let mut open_history_id = None;
+    let mut send_url_to_repeater = None;
+    egui::ScrollArea::vertical().id_salt("site_map_insights_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        // Parameters
+        egui::CollapsingHeader::new(bold(format!("Discovered parameters ({})", ins.parameters.len()), theme::FONT_UI).color(p.strong))
+            .id_salt("sm_ins_params")
+            .default_open(true)
+            .show(ui, |ui| {
+                if ins.parameters.is_empty() {
+                    ui.label(RichText::new("No parameters observed under this branch.").size(theme::FONT_CAPTION).color(p.disabled));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, src) in &ins.parameters {
+                            theme::status_badge(ui, p, &format!("{name} ({src})"), p.badge_info);
+                        }
+                    });
+                }
+            });
+        ui.add_space(6.0);
+
+        // Issues
+        egui::CollapsingHeader::new(bold(format!("Issues ({})", ins.issues.len()), theme::FONT_UI).color(p.strong))
+            .id_salt("sm_ins_issues")
+            .default_open(true)
+            .show(ui, |ui| {
+                if ins.issues.is_empty() {
+                    ui.label(RichText::new("No issues reported under this branch.").size(theme::FONT_CAPTION).color(p.disabled));
+                } else {
+                    for f in &ins.issues {
+                        ui.horizontal(|ui| {
+                            theme::status_badge(ui, p, f.severity.label(), sev_color(p, f.severity));
+                            ui.label(RichText::new(&f.name).size(theme::FONT_UI).color(p.text));
+                            ui.label(RichText::new(&f.path).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                        });
+                    }
+                }
+            });
+        ui.add_space(6.0);
+
+        // Comments & annotations
+        egui::CollapsingHeader::new(bold(format!("Comments & annotations ({})", ins.comments.len()), theme::FONT_UI).color(p.strong))
+            .id_salt("sm_ins_comments")
+            .default_open(!ins.comments.is_empty())
+            .show(ui, |ui| {
+                if ins.comments.is_empty() {
+                    ui.label(RichText::new("No analyst comments or tags under this branch.").size(theme::FONT_CAPTION).color(p.disabled));
+                } else {
+                    for (id, url, note) in &ins.comments {
+                        ui.horizontal(|ui| {
+                            if ui.link(format!("#{id}")).clicked() {
+                                open_history_id = Some(*id);
+                            }
+                            ui.label(RichText::new(note).size(theme::FONT_UI).color(p.text));
+                            ui.label(RichText::new(url).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                        });
+                    }
+                }
+            });
+        ui.add_space(6.0);
+
+        // Scripts
+        egui::CollapsingHeader::new(bold(format!("Scripts ({})", ins.scripts.len()), theme::FONT_UI).color(p.strong))
+            .id_salt("sm_ins_scripts")
+            .default_open(!ins.scripts.is_empty())
+            .show(ui, |ui| {
+                if ins.scripts.is_empty() {
+                    ui.label(RichText::new("No scripts observed under this branch.").size(theme::FONT_CAPTION).color(p.disabled));
+                } else {
+                    for s in &ins.scripts {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(s).size(theme::FONT_CAPTION).monospace().color(p.text));
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(s.clone());
+                            }
+                        });
+                    }
+                }
+            });
+        ui.add_space(6.0);
+
+        // JS-referenced endpoints
+        egui::CollapsingHeader::new(bold(format!("JS-referenced endpoints ({})", ins.js_endpoints.len()), theme::FONT_UI).color(p.strong))
+            .id_salt("sm_ins_js_eps")
+            .default_open(!ins.js_endpoints.is_empty())
+            .show(ui, |ui| {
+                if ins.js_endpoints.is_empty() {
+                    ui.label(RichText::new("No JS-referenced endpoints extracted under this branch.").size(theme::FONT_CAPTION).color(p.disabled));
+                } else {
+                    for ep in &ins.js_endpoints {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(ep).size(theme::FONT_CAPTION).monospace().color(p.text));
+                            if ui.small_button("Repeater").clicked() {
+                                send_url_to_repeater = Some(ep.clone());
+                            }
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(ep.clone());
+                            }
+                        });
+                    }
+                }
+            });
+    });
+    if let Some(id) = open_history_id {
+        app.target_selected_history_id = Some(id);
+        app.site_map_panel_tab = 0;
+    }
+    if let Some(url) = send_url_to_repeater {
+        let (host, path) = crate::http::split_url(&url);
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ForgeProxy/1.2\r\nAccept: */*\r\n\r\n");
+        actions::send_to_repeater(app, "GET", &url, &raw);
     }
 }
 

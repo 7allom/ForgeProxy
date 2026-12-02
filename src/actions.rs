@@ -838,18 +838,41 @@ pub fn audit_traffic_passively(app: &mut App) {
 /// Start a scan task: optional crawl of same-site links within the crawl limits,
 /// passive checks on every page, then a benign marker check on the start page.
 pub fn start_scan(app: &mut App, url: String, crawl: bool) {
-    start_scan_of(app, url, crawl, None);
+    start_scan_of(app, url, crawl, None, None);
 }
 
 /// "Scan this request": audit a captured request as it is -- its method, headers and body --
 /// without crawling from it. The scan shows on the Dashboard like any other.
 pub fn scan_request(app: &mut App, url: &str, raw: &str) {
     let base = crate::insertion::BaseRequest::from_raw(url, raw);
-    start_scan_of(app, url.to_string(), false, Some(base));
+    start_scan_of(app, url.to_string(), false, Some(base), None);
     app.tab = crate::state::Tab::Dashboard;
 }
 
-fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::insertion::BaseRequest>) {
+/// "Scan this branch": crawl and audit strictly under `branch_url`, preserving any existing
+/// scope exclusions (C8).
+pub fn scan_branch(app: &mut App, branch_url: &str) {
+    let mut branch_scope = crate::scope::TargetScope::default();
+    branch_scope.include.push(crate::scope::ScopeRule::new(branch_url));
+    branch_scope.exclude = app.target_scope.exclude.clone();
+    start_scan_of(app, branch_url.to_string(), true, None, Some(branch_scope));
+    app.tab = crate::state::Tab::Dashboard;
+}
+
+/// Open Target > Discovery pre-filled with `branch_url` (C7 + C8).
+pub fn discover_branch(app: &mut App, branch_url: &str) {
+    app.disc_base_url = branch_url.to_string();
+    app.tab = crate::state::Tab::Target;
+    app.target_sub = 3;
+}
+
+fn start_scan_of(
+    app: &mut App,
+    url: String,
+    crawl: bool,
+    base: Option<crate::insertion::BaseRequest>,
+    scope_override: Option<crate::scope::TargetScope>,
+) {
     let task = crate::state::next_task_id();
     // the Stop button and closing the project raise this; so does the crawl time limit
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -893,9 +916,10 @@ fn start_scan_of(app: &mut App, url: String, crawl: bool, base: Option<crate::in
         ),
     };
     let pool = app.settings.pool(1, delay_ms);
-    // A scope the user has set bounds the crawl and the probes; a default (empty) scope leaves
-    // the same-origin rule to do the bounding, exactly as before.
-    let scope = (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone());
+    // A branch override or user-configured scope bounds the crawl and probes; an empty default
+    // scope leaves the same-origin rule to do the bounding.
+    let scope = scope_override
+        .or_else(|| (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone()));
     let login = scan::Login { username: app.scan_login_user.clone(), password: app.scan_login_password.clone() };
     let login = login.is_set().then_some(login);
     let session = app.session.clone();
@@ -1505,8 +1529,10 @@ pub fn sync_site_map(app: &mut App) {
                 .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
                 .collect()
         } else if last_id > app.site_map_cursor {
-            hist.iter()
-                .filter(|e| e.id > app.site_map_cursor)
+            // ids are strictly monotonic, so binary search directly to the first unseen entry
+            let start = hist.partition_point(|e| e.id <= app.site_map_cursor);
+            hist[start..]
+                .iter()
                 .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
                 .collect()
         } else {

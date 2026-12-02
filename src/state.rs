@@ -699,6 +699,13 @@ pub struct App {
     /// tree; one that reads the messages is checked on a worker.
     pub site_map_expression: String,
     pub site_map_expression_search: crate::history::BackgroundHits,
+    /// Global text search across ALL captured requests and responses (C8).
+    pub site_map_global_search: String,
+    pub site_map_global_hits: crate::history::BackgroundHits,
+    /// Right-pane view in Target > Site map: 0 = Requests, 1 = Branch insights (C8).
+    pub site_map_panel_tab: u8,
+    /// Cached per-branch insights keyed by `(branch_url, history_rev, total_findings)`.
+    pub site_map_insights_cache: Option<(String, u64, usize, crate::target::BranchInsights)>,
     /// The site map node (its `full_url`) whose requests are shown, if any.
     pub target_selected_node: Option<String>,
     /// The history id open in the site map's request/response viewer, if any.
@@ -1171,6 +1178,10 @@ impl App {
             site_map_search: String::new(),
             site_map_expression: String::new(),
             site_map_expression_search: Default::default(),
+            site_map_global_search: String::new(),
+            site_map_global_hits: Default::default(),
+            site_map_panel_tab: 0,
+            site_map_insights_cache: None,
             target_selected_node: None,
             target_selected_history_id: None,
             scope_sel: None,

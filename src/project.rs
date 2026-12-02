@@ -550,6 +550,9 @@ pub fn reset(app: &mut App) {
     app.target_selected_node = None;
     app.target_selected_history_id = None;
     app.sitemap_path = None;
+    app.site_map_global_search.clear();
+    app.site_map_panel_tab = 0;
+    app.site_map_insights_cache = None;
     app.target_scope = TargetScope::default();
     app.overrides = Overrides::default();
     app.mr_rules = crate::rewrite::defaults();
@@ -654,6 +657,9 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.target_selected_node = None;
     app.target_selected_history_id = None;
     app.sitemap_path = None;
+    app.site_map_global_search.clear();
+    app.site_map_panel_tab = 0;
+    app.site_map_insights_cache = None;
     // the messages, and the watermark their numbering carries on from
     let ws_max = f.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
     *app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()) = f.websocket_messages;
