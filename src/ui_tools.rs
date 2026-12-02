@@ -2129,12 +2129,61 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
         let server = ui.add(
             egui::TextEdit::singleline(&mut app.interactor_server)
                 .desired_width(168.0)
-                .hint_text("relay.example.com"),
+                .hint_text("oast.pro or custom relay"),
         );
         if server.changed() {
-            app.interactor_session = None;
+            let prev = app.interactor_session.take();
+            actions::deregister_interactor_bg(app, prev);
             app.interactor_registering = false;
         }
+        ui.menu_button(RichText::new("Interactsh ▾").size(theme::FONT_UI).color(p.text), |ui| {
+            let mut pick_server: Option<String> = None;
+            ui.label(RichText::new("Public Interactsh relays").size(theme::FONT_CAPTION).color(p.disabled));
+            if ui.button("Auto-fallback (all public relays)").clicked() {
+                pick_server = Some(crate::interactor::PUBLIC_FALLBACK_LIST.to_string());
+                ui.close_menu();
+            }
+            for srv in crate::interactor::PUBLIC_SERVERS {
+                if ui.button(srv).clicked() {
+                    pick_server = Some(srv.to_string());
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.button("Self-host interactsh-server…").clicked() {
+                if app.interactor_self_host_token.is_empty() {
+                    app.interactor_self_host_token = crate::interactor::generate_server_token();
+                }
+                if app.interactor_self_host_domain.is_empty() && !app.interactor_server.trim().is_empty() {
+                    let first = crate::interactor::candidate_servers(&app.interactor_server)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    if !crate::interactor::PUBLIC_SERVERS.contains(&crate::interactor::server_host(&first)) {
+                        app.interactor_self_host_domain = crate::interactor::server_host(&first).to_string();
+                    }
+                }
+                app.show_interactor_self_host = true;
+                ui.close_menu();
+            }
+            if ui.add_enabled(!app.interactor_server.trim().is_empty(), egui::Button::new("New session (deregister & reconnect)")).clicked() {
+                let prev = app.interactor_session.take();
+                actions::deregister_interactor_bg(app, prev);
+                app.interactor_registering = false;
+                actions::register_interactor(app);
+                app.interactor_msg = "Starting a fresh Interactsh session…".into();
+                ui.close_menu();
+            }
+            if let Some(srv) = pick_server {
+                let prev = app.interactor_session.take();
+                actions::deregister_interactor_bg(app, prev);
+                app.interactor_server = srv;
+                app.interactor_registering = false;
+                app.interactor_msg = format!("Selected relay {}.", app.interactor_server);
+            }
+        })
+        .response
+        .on_hover_text("Choose a public Interactsh relay, configure self-hosting, or rotate the session");
         ui.label(RichText::new("Token:").size(theme::FONT_UI).color(p.text));
         ui.add(
             egui::TextEdit::singleline(&mut app.interactor_token)
@@ -2142,9 +2191,12 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .password(true)
                 .hint_text("Optional token"),
         )
-        .on_hover_text("Authorization header for private relays");
+        .on_hover_text("Server token for private Interactsh relays (supports both raw token and Bearer schemes)");
         interactor_session_badge(app, ui, p);
     });
+    if app.show_interactor_self_host {
+        interactor_self_host_modal(app, ui, p);
+    }
     if !app.interactor_msg.is_empty() {
         let is_err = app.interactor_msg.starts_with("Poll failed:")
             || app.interactor_msg.starts_with("Registration failed:")
@@ -2153,6 +2205,105 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
         let col = if is_err { p.error } else { p.disabled };
         ui.add_space(3.0);
         ui.label(RichText::new(&app.interactor_msg).size(theme::FONT_CAPTION).color(col));
+    }
+}
+
+/// Self-hosted upstream `interactsh-server` setup helper modal.
+fn interactor_self_host_modal(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let mut close = false;
+    let mut apply = false;
+    let detected = crate::interactor::find_interactsh_server();
+    let modal = egui::Modal::new(egui::Id::new("interactor_self_host_modal")).show(ui.ctx(), |ui| {
+        ui.set_width(theme::modal_width(ui.ctx(), 520.0));
+        ui.label(bold("Self-host Interactsh Server", theme::FONT_TITLE).color(p.strong));
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Run upstream interactsh-server on a host with a domain and ports 53/80/443, then connect ForgeProxy using the same domain and token.",
+                )
+                .size(theme::FONT_CAPTION)
+                .color(p.disabled),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Domain:").size(theme::FONT_UI).color(p.text));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.interactor_self_host_domain)
+                    .desired_width(260.0)
+                    .hint_text("oast.example.com"),
+            );
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Token:").size(theme::FONT_UI).color(p.text));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.interactor_self_host_token)
+                    .desired_width(260.0)
+                    .font(FontId::monospace(theme::FONT_CODE))
+                    .hint_text("Secret token"),
+            );
+            if theme::plain_button(ui, p, "Regenerate", true).clicked() {
+                app.interactor_self_host_token = crate::interactor::generate_server_token();
+            }
+        });
+        let (bin_cmd, docker_cmd) =
+            crate::interactor::self_host_commands(&app.interactor_self_host_domain, &app.interactor_self_host_token);
+        ui.add_space(8.0);
+        let status_text = match &detected {
+            Some(path) => format!("Local binary detected: {}", path.display()),
+            None => "Local binary not found on PATH (install with `go install github.com/projectdiscovery/interactsh/cmd/interactsh-server@latest` or use Docker below).".to_string(),
+        };
+        ui.add(egui::Label::new(RichText::new(status_text).size(theme::FONT_CAPTION).color(if detected.is_some() { p.success } else { p.disabled })).wrap());
+        ui.add_space(6.0);
+        for (label, cmd) in [("Binary command:", &bin_cmd), ("Docker command:", &docker_cmd)] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(theme::FONT_CAPTION).color(p.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::plain_button(ui, p, "Copy", true).clicked() {
+                        ui.ctx().copy_text(cmd.clone());
+                        app.interactor_msg = format!("Copied {label}");
+                    }
+                });
+            });
+            let mut ro = cmd.as_str();
+            theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut ro)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::monospace(theme::FONT_CODE))
+                        .frame(false),
+                );
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(6.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let can_apply = !app.interactor_self_host_domain.trim().is_empty();
+            if theme::action_button(ui, p, "Use in ForgeProxy", can_apply, egui::vec2(140.0, theme::CONTROL_H)).clicked() {
+                apply = true;
+            }
+            if theme::plain_button(ui, p, "Close", true).clicked() {
+                close = true;
+            }
+        });
+    });
+    if modal.should_close() {
+        close = true;
+    }
+    if apply {
+        let prev = app.interactor_session.take();
+        actions::deregister_interactor_bg(app, prev);
+        app.interactor_server = crate::interactor::server_host(&app.interactor_self_host_domain).to_string();
+        app.interactor_token = app.interactor_self_host_token.trim().to_string();
+        app.interactor_registering = false;
+        app.interactor_msg = format!("Configured self-hosted relay {}.", app.interactor_server);
+        app.show_interactor_self_host = false;
+    } else if close {
+        app.show_interactor_self_host = false;
     }
 }
 

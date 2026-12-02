@@ -859,11 +859,52 @@ pub fn scan_branch(app: &mut App, branch_url: &str) {
     app.tab = crate::state::Tab::Dashboard;
 }
 
-/// Open Target > Discovery pre-filled with `branch_url` (C7 + C8).
+/// Open Target > Discovery pre-filled with `branch_url`.
 pub fn discover_branch(app: &mut App, branch_url: &str) {
     app.disc_base_url = branch_url.to_string();
     app.tab = crate::state::Tab::Target;
     app.target_sub = 3;
+}
+
+/// Import an OpenAPI/Swagger, Postman, HAR, or GraphQL schema JSON file into the project
+/// history & site map, returning a human-readable summary.
+pub fn import_api_into_history(app: &mut App, path: &std::path::Path, base_override: Option<&str>) -> Result<String, String> {
+    let outcome = crate::api_import::import_file(path, crate::api_import::ImportFormat::Auto, base_override)?;
+    let count = outcome.requests.len();
+    let rec = app.recorder();
+    for item in outcome.requests {
+        let raw_req = item.base.to_raw();
+        let (host, rpath) = http::split_url(&item.base.url);
+        let graphql = crate::graphql::operation_label(&raw_req);
+        let resp_str = item.response_raw.unwrap_or_default();
+        let resp_len = resp_str.len();
+        let status = item.response_status.unwrap_or_default();
+        let mime = item.response_mime.unwrap_or_default();
+        let _ = rec.record(|id| HttpEntry {
+            row: EntryRow {
+                id,
+                tool: "Import".into(),
+                method: item.base.method.clone(),
+                host,
+                path: rpath,
+                status,
+                length: resp_len,
+                mime,
+                url: item.base.url.clone(),
+                truncated: false,
+                time: http::now_ms(),
+                elapsed_ms: 0,
+                graphql,
+                ..Default::default()
+            },
+            request: raw_req.into(),
+            response: resp_str.into(),
+        });
+    }
+    sync_site_map(app);
+    let msg = format!("Imported {count} endpoint(s) from {} ({})", path.display(), outcome.format.label());
+    crate::proxy::log(&app.proxy.events, msg.clone());
+    Ok(msg)
 }
 
 fn start_scan_of(
@@ -923,6 +964,8 @@ fn start_scan_of(
     let login = scan::Login { username: app.scan_login_user.clone(), password: app.scan_login_password.clone() };
     let login = login.is_set().then_some(login);
     let session = app.session.clone();
+    let browser_crawl = crawl && app.new_scan_browser_crawl;
+    let browser_binary = app.settings.browser_binary.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         // Out-of-band wiring: built here on the worker so the relay key pair is made off the
@@ -944,7 +987,15 @@ fn start_scan_of(
         let limit = std::time::Duration::from_secs(rules::CRAWL_MAX_TIME_MIN * 60);
         let stop_clock = stop.clone();
         let mut requests = 0usize;
-        let ctx = scan::ScanContext { scope: scope.as_ref(), login, base, session: Some(session), ..Default::default() };
+        let ctx = scan::ScanContext {
+            scope: scope.as_ref(),
+            login,
+            base,
+            session: Some(session),
+            browser_crawl,
+            browser_binary,
+            ..Default::default()
+        };
         let outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
             let _ = record_bg_full(&rec, "Scanner", method, u, request.to_string(), elapsed, r);
             requests += 1;
@@ -1860,20 +1911,33 @@ pub fn start_sequencer(app: &mut App) {
 /// because that is not.
 pub fn interactor_session(app: &mut App) -> &mut crate::interactor::OastSession {
     let server = app.interactor_server.trim().to_string();
-    let matches = app
-        .interactor_session
-        .as_ref()
-        .is_some_and(|s| crate::interactor::server_host(&s.server) == crate::interactor::server_host(&server));
+    let candidates = crate::interactor::candidate_servers(&server);
+    let matches = app.interactor_session.as_ref().is_some_and(|s| {
+        let sh = crate::interactor::server_host(&s.server);
+        candidates.iter().any(|c| crate::interactor::server_host(c) == sh)
+    });
     if !matches {
-        app.interactor_session = Some(crate::interactor::OastSession::begin(&server));
+        let first = candidates.into_iter().next().unwrap_or(server);
+        app.interactor_session = Some(crate::interactor::OastSession::begin(&first));
         app.interactor_registering = false;
     }
     app.interactor_session.as_mut().expect("a session was just put there")
 }
 
-/// Register the current session with its relay, off the drawing thread: the key pair takes a
-/// moment to make, and the relay takes another to answer. Does nothing for a session that is
-/// already registered, or while one is being registered.
+/// Politely deregister a previously registered Interactsh session in the background.
+pub fn deregister_interactor_bg(app: &App, session: Option<crate::interactor::OastSession>) {
+    let Some(session) = session.filter(|s| s.registered) else {
+        return;
+    };
+    let (token, opts) = (app.interactor_token.clone(), app.send_options());
+    std::thread::spawn(move || {
+        let _ = crate::interactor::deregister(&session, &token, &opts);
+    });
+}
+
+/// Register the current session with its relay (or the first reachable fallback relay),
+/// off the drawing thread. Does nothing for a session that is already registered, or while
+/// one is being registered.
 pub fn register_interactor(app: &mut App) {
     if app.interactor_registering || app.interactor_server.trim().is_empty() {
         return;
@@ -1883,19 +1947,14 @@ pub fn register_interactor(app: &mut App) {
         return;
     }
     app.interactor_registering = true;
-    let (tx, token, opts) = (app.tx.clone(), app.interactor_token.clone(), app.send_options());
+    let (tx, server_list, token, opts) = (
+        app.tx.clone(),
+        app.interactor_server.trim().to_string(),
+        app.interactor_token.clone(),
+        app.send_options(),
+    );
     std::thread::spawn(move || {
-        let mut session = session;
-        let res = session.prepare().and_then(|()| match crate::interactor::register(&session, &token, &opts) {
-            Ok(()) => {
-                session.registered = true;
-                Ok(session)
-            }
-            // a relay with no registration to offer is polled the plain way, and that is not
-            // a failure worth reporting: the session stands, unregistered
-            Err(crate::interactor::RegisterError::NotSupported(_)) => Ok(session),
-            Err(crate::interactor::RegisterError::Failed(m)) => Err(m),
-        });
+        let res = crate::interactor::register_first_available(Some(session), &server_list, &token, &opts).map(|(s, _)| s);
         let _ = tx.send(Job::InteractorSession(res));
     });
 }

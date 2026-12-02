@@ -91,6 +91,21 @@ fn installed() -> Vec<(String, PathBuf, bool)> {
     out
 }
 
+/// Return the first installed Chromium-family executable, or the caller's override path if set.
+pub fn find_chromium(override_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() && !is_firefox(&pb) {
+            return Some(pb);
+        }
+        return None;
+    }
+    installed()
+        .into_iter()
+        .find(|(_, _, is_chromium)| *is_chromium)
+        .map(|(_, path, _)| path)
+}
+
 /// Where the browser lands when Settings names no page of its own.
 pub const DEFAULT_START_URL: &str = "about:blank";
 

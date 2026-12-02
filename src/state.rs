@@ -979,6 +979,7 @@ pub struct App {
     pub show_new_scan: bool,
     pub new_scan_urls: String,
     pub new_scan_crawl: bool,
+    pub new_scan_browser_crawl: bool,
     pub report_msg: String,
     /// Named scan profiles stored in the project (intensity, crawl bounds, per-check toggles).
     pub scan_profiles: Vec<crate::scan::ScanProfile>,
@@ -1001,6 +1002,12 @@ pub struct App {
     /// Sent as the `Authorization` header to a relay that asks for one. Blank for the public
     /// relays, which do not.
     pub interactor_token: String,
+    /// Whether the "Self-host Interactsh" helper modal is open.
+    pub show_interactor_self_host: bool,
+    /// Domain input in the "Self-host Interactsh" helper modal.
+    pub interactor_self_host_domain: String,
+    /// Generated or user-edited token in the "Self-host Interactsh" helper modal.
+    pub interactor_self_host_token: String,
     /// Settings > Scanner: credentials for the authenticated crawl, kept with the project.
     pub scan_login_user: String,
     pub scan_login_password: String,
@@ -1351,6 +1358,7 @@ impl App {
             show_new_scan: false,
             new_scan_urls: String::new(),
             new_scan_crawl: true,
+            new_scan_browser_crawl: false,
             report_msg: String::new(),
             scan_profiles: crate::scan::ScanProfile::builtins(),
             active_scan_profile: 0,
@@ -1363,6 +1371,9 @@ impl App {
             sess_macro_running: false,
             interactor_server: crate::interactor::DEFAULT_SERVER.into(),
             interactor_token: String::new(),
+            show_interactor_self_host: false,
+            interactor_self_host_domain: String::new(),
+            interactor_self_host_token: String::new(),
             scan_login_user: String::new(),
             scan_login_password: String::new(),
             interactor_session: None,
@@ -1700,7 +1711,9 @@ impl App {
         self.interactor_registering = false;
         match res {
             Ok(session) => {
-                let same_server = crate::interactor::server_host(&session.server) == crate::interactor::server_host(&self.interactor_server);
+                let same_server = crate::interactor::candidate_servers(&self.interactor_server)
+                    .iter()
+                    .any(|c| crate::interactor::server_host(c) == crate::interactor::server_host(&session.server));
                 let same_id = self.interactor_session.as_ref().is_none_or(|s| s.correlation_id == session.correlation_id);
                 if same_server && same_id {
                     // the payloads handed out meanwhile belong to this session too
@@ -1728,8 +1741,9 @@ impl App {
         self.interactor_polling = false;
         let res = res.map(|run| {
             if let Some(mut session) = run.session {
-                let same_server = crate::interactor::server_host(&session.server)
-                    == crate::interactor::server_host(&self.interactor_server);
+                let same_server = crate::interactor::candidate_servers(&self.interactor_server)
+                    .iter()
+                    .any(|c| crate::interactor::server_host(c) == crate::interactor::server_host(&session.server));
                 if same_server {
                     // Preserve any payloads handed out while the background poll was in flight.
                     if let Some(existing) = self.interactor_session.as_ref() {

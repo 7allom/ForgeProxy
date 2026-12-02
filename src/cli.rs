@@ -1075,6 +1075,17 @@ Options:
   --delay-ms <n>         Wait at least this long between requests (default from settings, 0).
   --retries <n>          Try a request that got no response this many more times (default 2).
   --no-backoff           Don't pause and retry when the target answers 429 or 503.
+  --from-openapi <path>  Import OpenAPI/Swagger JSON endpoints to seed the scan.
+  --from-postman <path>  Import Postman Collection JSON requests to seed the scan.
+  --from-har <path>      Import HAR 1.2 archive requests to seed the scan.
+  --from-graphql <path>  Import GraphQL introspection schema JSON to seed the scan.
+  --jwt-keys <path>      Candidate HMAC keys (one per line) for offline JWT key verification.
+  --browser-crawl        Drive headless Chromium over CDP to crawl JS-rendered SPAs, capture
+                         XHR/fetch requests, sync cookies, and inspect runtime DOM sinks.
+  --browser-binary <p>   Path to a Chromium/Chrome executable for --browser-crawl (auto-detected
+                         from PATH / standard install locations when omitted).
+  --browser-login <path> JSON file of recorded browser login steps (navigate/fill/click/wait)
+                         replayed over CDP before crawling.
   --config <dir>         Read settings.json from here.
 ";
 
@@ -1102,8 +1113,10 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user",
             "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries", "--req",
             "--session-file", "--compare-cookie", "--compare-auth",
+            "--from-openapi", "--from-postman", "--from-har", "--from-graphql", "--jwt-keys",
+            "--browser-binary", "--browser-login",
         ],
-        &["--crawl", "--fail-on-findings", "--json", "--no-backoff", "--compare-anonymous"],
+        &["--crawl", "--fail-on-findings", "--json", "--no-backoff", "--compare-anonymous", "--browser-crawl"],
         &["--header"],
     ) {
         Ok(p) => p,
@@ -1122,16 +1135,56 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         },
         None => None,
     };
+    // Import any API/traffic seed files (--from-openapi, --from-postman, --from-har, --from-graphql)
+    let mut seeds: Vec<crate::insertion::BaseRequest> = Vec::new();
+    let base_hint = parsed.positionals.first().map(String::as_str);
+    for (flag, fmt) in [
+        ("--from-openapi", crate::api_import::ImportFormat::OpenApi),
+        ("--from-postman", crate::api_import::ImportFormat::Postman),
+        ("--from-har", crate::api_import::ImportFormat::Har),
+        ("--from-graphql", crate::api_import::ImportFormat::GraphQlSchema),
+    ] {
+        if let Some(p) = parsed.value(flag) {
+            match crate::api_import::import_file(Path::new(p), fmt, base_hint) {
+                Ok(out_imp) => {
+                    let _ = writeln!(err, "Imported {} seed request(s) from {p} ({}).", out_imp.requests.len(), out_imp.format.label());
+                    seeds.extend(out_imp.requests.into_iter().map(|r| r.base));
+                }
+                Err(e) => return refuse(err, &format!("{flag} {p}: {e}")),
+            }
+        }
+    }
+    let jwt_keys: Vec<String> = match parsed.value("--jwt-keys") {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(text) => text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
+            Err(e) => return refuse(err, &format!("Couldn't read --jwt-keys {p}: {e}")),
+        },
+        None => Vec::new(),
+    };
+    let browser_login: Vec<crate::cdp::BrowserLoginStep> = match parsed.value("--browser-login") {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(steps) => steps,
+                Err(e) => return refuse(err, &format!("Couldn't parse --browser-login {p}: {e}")),
+            },
+            Err(e) => return refuse(err, &format!("Couldn't read --browser-login {p}: {e}")),
+        },
+        None => Vec::new(),
+    };
+    let browser_crawl = parsed.has("--browser-crawl") || !browser_login.is_empty();
     let url: String = match (&req_raw, parsed.positionals.first()) {
         (Some(raw), target) => match request_url(raw, target.map(String::as_str)) {
             Ok(u) => u,
             Err(e) => return refuse(err, &e),
         },
         (None, Some(u)) => u.clone(),
-        (None, None) => {
-            let _ = writeln!(err, "scan needs a URL: forgeproxy scan <url>, or a request: forgeproxy scan --req <file>.");
-            return EXIT_FAILED;
-        }
+        (None, None) => match seeds.first() {
+            Some(first) => first.url.clone(),
+            None => {
+                let _ = writeln!(err, "scan needs a URL: forgeproxy scan <url>, --req <file>, or --from-openapi/--from-postman/--from-har.");
+                return EXIT_FAILED;
+            }
+        },
     };
     let url = &url;
     let intensity = match parsed.value("--intensity") {
@@ -1239,12 +1292,22 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         use_session = true;
     }
     let shared_session = use_session.then(|| std::sync::Arc::new(std::sync::Mutex::new(sess_mgr)));
+    let browser_binary = parsed
+        .value("--browser-binary")
+        .map(str::to_string)
+        .unwrap_or_else(|| settings.browser_binary.clone());
     let ctx = crate::scan::ScanContext {
         scope: project_scope.as_ref(),
         login: login.is_set().then_some(login),
         headers,
         base: req_raw.as_deref().map(|raw| crate::insertion::BaseRequest::from_raw(url, raw)),
         session: shared_session.clone(),
+        seeds,
+        jwt_keys,
+        browser_crawl,
+        browser_binary,
+        browser_login,
+        browser_max_pages: 0,
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
@@ -4281,6 +4344,38 @@ mod subcommand_tests {
         let mut paths: Vec<String> = saved.history.iter().map(|e| e.path.clone()).collect();
         paths.sort();
         assert_eq!(paths, ["/first", "/second"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_browser_crawl_falls_back_gracefully_and_validates_login_json() {
+        let origin = serve(|_path, _| (200, "<html><body>ok</body></html>".into()));
+        let dir = work_dir("cli-browser-crawl");
+
+        // Invalid --browser-login JSON fails fast with a clear error.
+        let bad_login = dir.join("bad-login.json");
+        std::fs::write(&bad_login, "not json").unwrap();
+        let bad_login_s = bad_login.display().to_string();
+        let (code, _out, err) = run(sub_scan, &[&origin, "--browser-login", &bad_login_s]);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("Couldn't parse --browser-login"), "{err}");
+
+        // Unavailable --browser-binary warns and still completes the static scan cleanly.
+        let missing_bin = dir.join("no-such-chromium").display().to_string();
+        let (code, _out, err) = run(
+            sub_scan,
+            &[
+                &origin,
+                "--crawl",
+                "--intensity",
+                "passive",
+                "--browser-crawl",
+                "--browser-binary",
+                &missing_bin,
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(err.contains("Browser crawl (CDP) unavailable"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -581,6 +581,11 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 ui.label(bold("Scan type", theme::FONT_UI).color(p.strong));
                 ui.radio_value(&mut app.new_scan_crawl, true, "Crawl and audit");
                 ui.radio_value(&mut app.new_scan_crawl, false, "Audit only (no crawl)");
+                if app.new_scan_crawl {
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut app.new_scan_browser_crawl, "Browser crawl (headless Chromium / CDP)")
+                        .on_hover_text("Render JS-heavy SPAs in headless Chromium over CDP to discover dynamic routes, capture XHR/fetch requests, sync cookies, and inspect runtime DOM sinks.");
+                }
                 if !app.scan_profiles.is_empty() {
                     ui.add_space(6.0);
                     app.active_scan_profile = app.active_scan_profile.min(app.scan_profiles.len() - 1);
