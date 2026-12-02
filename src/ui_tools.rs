@@ -1164,6 +1164,19 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut cancel_active = false;
     let mut send_group: Option<(String, crate::repeater::GroupSendMode)> = None;
     let mut to_sequencer: Option<(String, String)> = None;
+    if app.rep_ws_mode {
+        ui.horizontal(|ui| {
+            ui.label(bold("WebSocket Replay", theme::FONT_TITLE).color(p.strong));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut mode_idx = u8::from(app.rep_ws_mode);
+                theme::segmented(ui, p, &["HTTP", "WebSocket"], &mut mode_idx);
+                app.rep_ws_mode = mode_idx == 1;
+            });
+        });
+        ui.add_space(6.0);
+        ws_repeater(app, ui, p);
+        return;
+    }
     repeater_tab_strip(app, ui, p, &mut send_group);
     ui.add_space(6.0);
     let i = app.active_repeater_tab.min(app.repeater_tabs.len() - 1);
@@ -1370,7 +1383,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
     let active = app.active_repeater_tab;
     let existing_groups = app.repeater_groups();
     ui.horizontal(|ui| {
-        let room = (ui.available_width() - 34.0).max(60.0);
+        let room = (ui.available_width() - 180.0).max(60.0);
         egui::ScrollArea::horizontal().id_salt("rep_tab_strip").max_width(room).auto_shrink([true, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1510,6 +1523,11 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
         ).on_hover_text("New tab").clicked() {
             action = Some(TabAction::New);
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut mode_idx = u8::from(app.rep_ws_mode);
+            theme::segmented(ui, p, &["HTTP", "WebSocket"], &mut mode_idx);
+            app.rep_ws_mode = mode_idx == 1;
+        });
     });
     match action {
         Some(TabAction::Select(i)) => app.active_repeater_tab = i,
@@ -1547,6 +1565,223 @@ fn sync_repeater_target(tab: &mut crate::repeater::RepeaterTab, url_before: &str
         // header when it does not
         tab.url = actions::repeater_target(&tab.request, &tab.url);
     }
+}
+
+/// WebSocket Replay & WebSocket Iterator screen inside Repeater (C12).
+fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
+    // Connection bar
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("URL").color(p.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let status_col = if app.ws_rep_connected {
+                p.success
+            } else if app.ws_rep_connecting {
+                p.warning
+            } else {
+                p.disabled
+            };
+            theme::status_badge(ui, p, &app.ws_rep_status, status_col);
+            if app.ws_rep_connected || app.ws_rep_connecting {
+                if theme::plain_button(ui, p, "Disconnect", true).clicked() {
+                    actions::ws_replay_disconnect(app);
+                }
+            } else if theme::action_button(ui, p, "Connect", !app.ws_rep_url.trim().is_empty(), egui::vec2(86.0, theme::CONTROL_H)).clicked() {
+                actions::ws_replay_connect(app);
+            }
+            let room = (ui.available_width() - 8.0).max(100.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut app.ws_rep_url)
+                    .id_salt("ws_rep_url")
+                    .hint_text("ws://127.0.0.1:8080/ws or wss://target.example/ws")
+                    .desired_width(room),
+            );
+        });
+    });
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(RichText::new("Handshake headers (Origin, Cookie, Authorization…)").size(theme::FONT_CAPTION).color(p.disabled))
+        .id_salt("ws_rep_headers_hdr")
+        .default_open(false)
+        .show(ui, |ui| {
+            theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut app.ws_rep_headers)
+                        .id_salt("ws_rep_headers")
+                        .desired_rows(3)
+                        .desired_width(ui.available_width())
+                        .font(FontId::monospace(theme::FONT_CODE))
+                        .frame(false)
+                        .hint_text("Origin: https://target.example\nCookie: session=abc"),
+                );
+            });
+        });
+    ui.add_space(6.0);
+
+    // Right panel: WebSocket Iterator (run input iteration sets over §...§ in the message draft)
+    let avail_w = ui.available_width().max(0.0);
+    let max_iter = (avail_w * 0.45).min(420.0).max(0.0);
+    let min_iter = 260.0_f32.min(max_iter);
+    egui::SidePanel::right("ws_iterator_panel")
+        .resizable(true)
+        .default_width(300.0_f32.clamp(min_iter, max_iter.max(min_iter)))
+        .width_range(min_iter..=max_iter.max(min_iter))
+        .frame(egui::Frame::new().fill(p.deep).stroke(Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(10)))
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("ws_iter_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.label(bold("WebSocket Iterator", theme::FONT_TITLE).color(p.strong));
+                ui.label(RichText::new("Wrap values in §...§ in the message composer below, then iterate over the live connection.").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add_space(6.0);
+                let pos = intruder::count_positions(&app.ws_rep_draft);
+                ui.label(RichText::new(intruder::positions_label(pos)).size(theme::FONT_CAPTION).monospace().color(p.text));
+                ui.add_space(4.0);
+                if input_source_picker(ui, p, &mut app.ws_iter_source, "ws_iter") {
+                    theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                        let w = ui.available_width();
+                        egui::ScrollArea::vertical().id_salt("ws_iter_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut app.ws_iter_list)
+                                    .id_salt("ws_iter_list")
+                                    .desired_rows(5)
+                                    .desired_width(w)
+                                    .font(FontId::monospace(theme::FONT_CODE))
+                                    .frame(false)
+                                    .hint_text("One value per line"),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    payload_controls(ui, p, &mut app.ws_iter_list, &mut app.ws_iter_msg, "ws_iter");
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Delay").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.ws_iter_delay_ms).range(0..=10_000).suffix(" ms"));
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let can_run = app.ws_rep_connected && !app.ws_iter_running && pos > 0;
+                    if theme::action_button(ui, p, "Run over WS", can_run, egui::vec2(104.0, theme::CONTROL_H)).clicked() {
+                        actions::ws_iterator_start(app);
+                    }
+                    if app.ws_iter_running && theme::plain_button(ui, p, "Stop", true).clicked() {
+                        app.ws_iter_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+                if app.ws_iter_running || app.ws_iter_total > 0 {
+                    ui.add_space(4.0);
+                    let frac = if app.ws_iter_total == 0 { 0.0 } else { app.ws_iter_sent as f32 / app.ws_iter_total as f32 };
+                    ui.add(egui::ProgressBar::new(frac).text(format!("{} / {}", app.ws_iter_sent, app.ws_iter_total)).animate(app.ws_iter_running));
+                }
+                if !app.ws_iter_msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&app.ws_iter_msg).size(theme::FONT_CAPTION).color(p.warning));
+                }
+            });
+        });
+
+    // Bottom composer panel
+    egui::TopBottomPanel::bottom("ws_rep_composer")
+        .resizable(true)
+        .default_height(150.0)
+        .min_height(90.0)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, right: 6, ..Default::default() }))
+        .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(bold("Message composer", theme::FONT_UI).color(p.strong));
+                let mut bin_idx = u8::from(app.ws_rep_binary);
+                theme::segmented(ui, p, &["Text", "Binary (hex)"], &mut bin_idx);
+                app.ws_rep_binary = bin_idx == 1;
+                if theme::plain_button(ui, p, "Clear §", app.ws_rep_draft.contains('§')).clicked() {
+                    app.ws_rep_draft = app.ws_rep_draft.replace('§', "");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_send = app.ws_rep_connected && !app.ws_rep_draft.is_empty();
+                    if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H)).clicked() {
+                        actions::ws_replay_send_draft(app);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let h = (ui.available_height() - 2.0).max(40.0);
+            let _ = editor::message_editor(ui, p, "ws_rep_draft", &mut app.ws_rep_draft, true, true, h);
+        });
+
+    // Center: live WebSocket Replay message log
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().inner_margin(egui::Margin { right: 6, ..Default::default() }))
+        .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(bold(format!("Messages ({})", app.ws_rep_messages.len()), theme::FONT_UI).color(p.strong));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::plain_button(ui, p, "Clear log", !app.ws_rep_messages.is_empty()).clicked() {
+                        app.ws_rep_messages.clear();
+                        app.ws_rep_sel = None;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            const WS_REP_COLS: [(f32, f32); 6] = [(48.0, 0.0), (70.0, 0.0), (84.0, 0.0), (74.0, 0.0), (62.0, 0.0), (180.0, 1.0)];
+            let table_h = (ui.available_height() - 2.0).max(60.0);
+            let mut load_draft: Option<(String, bool)> = None;
+            let mut clicked = None;
+            theme::fitted_table(ui, p, "ws_rep_table", table_h, &WS_REP_COLS, |ui, w| {
+                theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Direction", w[2]), ("Opcode", w[3]), ("Length", w[4]), ("Payload", w[5])]);
+                if app.ws_rep_messages.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.label(RichText::new("Connect to a WebSocket endpoint and send messages to see traffic here.").size(theme::FONT_UI).color(p.disabled));
+                    });
+                    return;
+                }
+                let sel = app.ws_rep_sel;
+                egui::ScrollArea::vertical().id_salt("ws_rep_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, app.ws_rep_messages.len(), |ui, range| {
+                    for (i, m) in app.ws_rep_messages.iter().enumerate().skip(range.start).take(range.len()) {
+                        let dir_col = match m.direction {
+                            crate::websocket::Direction::ClientToServer => p.post,
+                            crate::websocket::Direction::ServerToClient => p.get,
+                        };
+                        let preview: String = if m.note.is_empty() {
+                            m.payload.lines().next().unwrap_or("").chars().take(180).collect()
+                        } else {
+                            format!("[{}] {}", m.note, m.payload.lines().next().unwrap_or("").chars().take(140).collect::<String>())
+                        };
+                        let cells = [
+                            (m.id.to_string(), w[0], None),
+                            (crate::history::time_of_day(m.time_ms), w[1], Some(p.disabled)),
+                            (m.direction.label().to_string(), w[2], Some(dir_col)),
+                            (m.opcode.label(), w[3], None),
+                            (m.length.to_string(), w[4], None),
+                            (preview, w[5], None),
+                        ];
+                        let row = theme::table_row(ui, p, &cells, sel == Some(m.id), i % 2 == 1);
+                        if row.clicked() {
+                            clicked = Some(m.id);
+                        }
+                        if row.double_clicked() {
+                            let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
+                            load_draft = Some((m.payload.clone(), is_bin));
+                        }
+                        row.context_menu(|ui| {
+                            if ui.button("Load into composer").clicked() {
+                                let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
+                                load_draft = Some((m.payload.clone(), is_bin));
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy payload").clicked() {
+                                ui.ctx().copy_text(m.payload.clone());
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                });
+            });
+            if let Some(id) = clicked {
+                app.ws_rep_sel = Some(id);
+            }
+            if let Some((payload, is_bin)) = load_draft {
+                app.ws_rep_draft = payload;
+                app.ws_rep_binary = is_bin;
+            }
+        });
 }
 
 // ---- Interactor (picture-18) ------------------------------------------

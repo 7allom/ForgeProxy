@@ -236,6 +236,11 @@ pub enum Job {
     InteractorSession(Result<crate::interactor::OastSession, String>),
     /// Result message from running a login macro asynchronously in Settings > Network.
     SessionMacroDone(String),
+    /// Event from a standalone WebSocket Replay client connection (C12).
+    WsReplay { conn_id: u64, event: crate::websocket::WsReplayEvent },
+    /// Progress and completion of a WebSocket Iterator run (C12).
+    WsIteratorProgress { run_id: u64, sent: usize },
+    WsIteratorDone { run_id: u64 },
 }
 
 /// Tabs of the bottom drawer.
@@ -708,6 +713,28 @@ pub struct App {
     pub rep_renaming: Option<(usize, String)>,
     /// The tab being assigned to a new group in the tab strip, and the group name typed so far.
     pub rep_grouping: Option<(usize, String)>,
+    /// False = HTTP Repeater tabs; True = WebSocket Replay & WS Iterator (C12).
+    pub rep_ws_mode: bool,
+    pub ws_rep_url: String,
+    pub ws_rep_headers: String,
+    pub ws_rep_connected: bool,
+    pub ws_rep_connecting: bool,
+    pub ws_rep_status: String,
+    pub ws_rep_conn_id: u64,
+    pub ws_rep_handle: Option<crate::websocket::WsClientHandle>,
+    pub ws_rep_messages: Vec<crate::websocket::WsReplayMsg>,
+    pub ws_rep_sel: Option<usize>,
+    pub ws_rep_draft: String,
+    pub ws_rep_binary: bool,
+    pub ws_iter_source: crate::intruder::InputSource,
+    pub ws_iter_list: String,
+    pub ws_iter_delay_ms: u64,
+    pub ws_iter_running: bool,
+    pub ws_iter_run_id: u64,
+    pub ws_iter_stop: Arc<std::sync::atomic::AtomicBool>,
+    pub ws_iter_sent: usize,
+    pub ws_iter_total: usize,
+    pub ws_iter_msg: String,
 
     // intruder
     pub int_target: String,
@@ -1129,6 +1156,27 @@ impl App {
             next_repeater_id: 1,
             rep_renaming: None,
             rep_grouping: None,
+            rep_ws_mode: false,
+            ws_rep_url: "ws://127.0.0.1:8080/ws".into(),
+            ws_rep_headers: String::new(),
+            ws_rep_connected: false,
+            ws_rep_connecting: false,
+            ws_rep_status: "Disconnected".into(),
+            ws_rep_conn_id: 0,
+            ws_rep_handle: None,
+            ws_rep_messages: Vec::new(),
+            ws_rep_sel: None,
+            ws_rep_draft: String::new(),
+            ws_rep_binary: false,
+            ws_iter_source: Default::default(),
+            ws_iter_list: String::new(),
+            ws_iter_delay_ms: 50,
+            ws_iter_running: false,
+            ws_iter_run_id: 0,
+            ws_iter_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ws_iter_sent: 0,
+            ws_iter_total: 0,
+            ws_iter_msg: String::new(),
             int_target: DEFAULT_INT_TARGET.into(),
             int_template: DEFAULT_INT_TEMPLATE.into(),
             int_payloads: String::new(),
@@ -1835,6 +1883,43 @@ impl eframe::App for App {
                     self.sess_msg = msg;
                     self.sess_macro_running = false;
                 }
+                Job::WsReplay { conn_id, event } => {
+                    if conn_id == self.ws_rep_conn_id {
+                        match event {
+                            crate::websocket::WsReplayEvent::Connected { status_line } => {
+                                self.ws_rep_connecting = false;
+                                self.ws_rep_connected = true;
+                                self.ws_rep_status = status_line;
+                            }
+                            crate::websocket::WsReplayEvent::Message(msg) => {
+                                const MAX_WS_REPLAY_MSGS: usize = 5_000;
+                                if self.ws_rep_messages.len() >= MAX_WS_REPLAY_MSGS {
+                                    let drop_n = self.ws_rep_messages.len() - MAX_WS_REPLAY_MSGS + 1;
+                                    self.ws_rep_messages.drain(..drop_n);
+                                }
+                                self.ws_rep_messages.push(msg);
+                            }
+                            crate::websocket::WsReplayEvent::Closed(reason) => {
+                                self.ws_rep_connecting = false;
+                                self.ws_rep_connected = false;
+                                self.ws_rep_handle = None;
+                                self.ws_rep_status = reason;
+                                self.ws_iter_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                                self.ws_iter_running = false;
+                            }
+                        }
+                    }
+                }
+                Job::WsIteratorProgress { run_id, sent } => {
+                    if run_id == self.ws_iter_run_id {
+                        self.ws_iter_sent = sent;
+                    }
+                }
+                Job::WsIteratorDone { run_id } => {
+                    if run_id == self.ws_iter_run_id {
+                        self.ws_iter_running = false;
+                    }
+                }
             }
         }
         if intruder_dirty {
@@ -1892,6 +1977,9 @@ impl eframe::App for App {
             || self.interactor_polling
             || self.interactor_registering
             || self.repeater_tabs.iter().any(|t| t.waiting)
+            || self.ws_rep_connected
+            || self.ws_rep_connecting
+            || self.ws_iter_running
             || self.tasks.iter().any(|t| t.running && !matches!(t.kind, TaskKind::LiveCrawl))
             || self.runs.running() > 0
         {

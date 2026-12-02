@@ -528,6 +528,7 @@ pub fn stop_running_work(app: &mut App) {
     app.seq_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     app.seq_run_id = app.seq_run_id.wrapping_add(1);
     app.seq_running = false;
+    crate::actions::ws_replay_disconnect(app);
 }
 
 pub fn reset(app: &mut App) {
@@ -579,6 +580,11 @@ pub fn reset(app: &mut App) {
     app.reset_repeater();
     app.rep_renaming = None;
     app.rep_grouping = None;
+    app.ws_rep_messages.clear();
+    app.ws_rep_sel = None;
+    app.ws_rep_draft.clear();
+    app.ws_iter_list.clear();
+    app.ws_iter_msg.clear();
     app.int_target = DEFAULT_INT_TARGET.into();
     app.int_template = DEFAULT_INT_TEMPLATE.into();
     app.int_payloads.clear();
@@ -678,6 +684,11 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     // the project's Repeater tabs replace the open ones
     app.rep_renaming = None;
     app.rep_grouping = None;
+    app.ws_rep_messages.clear();
+    app.ws_rep_sel = None;
+    app.ws_rep_draft.clear();
+    app.ws_iter_list.clear();
+    app.ws_iter_msg.clear();
     if !f.repeater_tabs.is_empty() {
         app.load_repeater_tabs(f.repeater_tabs, f.repeater_active);
     } else if !f.repeater_request.is_empty() {

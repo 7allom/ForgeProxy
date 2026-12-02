@@ -193,7 +193,148 @@ pub fn send_to_repeater(app: &mut App, method: &str, url: &str, request: &str) {
     let full_url = format!("{}{path}", target.to_url());
     let method = request_method(request).unwrap_or_else(|| method.to_string());
     app.add_repeater_tab(&method, &full_url, request);
+    app.rep_ws_mode = false;
     app.tab = crate::state::Tab::Repeater;
+}
+
+/// Open WebSocket Replay pre-filled with a captured WebSocket endpoint and message (C12).
+pub fn send_ws_to_replay(app: &mut App, host: &str, path: &str, payload: &str, binary: bool) {
+    let scheme = if host.ends_with(":80") { "ws" } else { "wss" };
+    let clean_path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    if !host.is_empty() {
+        app.ws_rep_url = format!("{scheme}://{host}{clean_path}");
+    }
+    app.ws_rep_draft = payload.to_string();
+    app.ws_rep_binary = binary;
+    app.rep_ws_mode = true;
+    app.tab = crate::state::Tab::Repeater;
+}
+
+/// Connect WebSocket Replay to `app.ws_rep_url` with optional custom handshake headers (C12).
+pub fn ws_replay_connect(app: &mut App) {
+    ws_replay_disconnect(app);
+    let url = app.ws_rep_url.trim().to_string();
+    let custom_headers = parse_headers(&app.ws_rep_headers);
+    app.ws_rep_conn_id = app.ws_rep_conn_id.wrapping_add(1).max(1);
+    let conn_id = app.ws_rep_conn_id;
+    app.ws_rep_connecting = true;
+    app.ws_rep_connected = false;
+    app.ws_rep_status = "Connecting...".into();
+    let tx = app.tx.clone();
+    let opts = app.send_options();
+    match crate::websocket::connect_client(url, custom_headers, opts, move |event| {
+        let _ = tx.send(Job::WsReplay { conn_id, event });
+    }) {
+        Ok(handle) => {
+            app.ws_rep_handle = Some(handle);
+        }
+        Err(e) => {
+            app.ws_rep_connecting = false;
+            app.ws_rep_status = e;
+        }
+    }
+}
+
+/// Disconnect any active WebSocket Replay connection and stop any running WS Iterator (C12).
+pub fn ws_replay_disconnect(app: &mut App) {
+    app.ws_iter_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.ws_iter_running = false;
+    if let Some(h) = app.ws_rep_handle.take() {
+        h.close();
+    }
+    app.ws_rep_connected = false;
+    app.ws_rep_connecting = false;
+    app.ws_rep_status = "Disconnected".into();
+}
+
+/// Send one text or binary frame over the live WebSocket Replay connection (C12).
+pub fn ws_replay_send_draft(app: &mut App) {
+    let Some(handle) = app.ws_rep_handle.clone() else {
+        app.ws_rep_status = "Not connected".into();
+        return;
+    };
+    let (opcode, payload) = if app.ws_rep_binary {
+        (crate::websocket::Opcode::Binary, crate::codec::hex_decode(&app.ws_rep_draft))
+    } else {
+        (crate::websocket::Opcode::Text, app.ws_rep_draft.as_bytes().to_vec())
+    };
+    if let Err(e) = handle.send(opcode, payload, String::new()) {
+        app.ws_rep_status = e;
+    }
+}
+
+/// Run an input iteration set over the live WebSocket Replay connection, substituting every
+/// `§...§` position in `app.ws_rep_draft` (C12).
+pub fn ws_iterator_start(app: &mut App) {
+    let Some(handle) = app.ws_rep_handle.clone() else {
+        app.ws_iter_msg = "Connect WebSocket first".into();
+        return;
+    };
+    if !app.ws_rep_connected {
+        app.ws_iter_msg = "Wait for WebSocket handshake to complete".into();
+        return;
+    }
+    if intruder::count_positions(&app.ws_rep_draft) == 0 {
+        app.ws_iter_msg = "Mark at least one §position§ in the message draft".into();
+        return;
+    }
+    let set = match app.ws_iter_source.build(&app.ws_iter_list) {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => {
+            app.ws_iter_msg = "Input iteration set is empty".into();
+            return;
+        }
+        Err(e) => {
+            app.ws_iter_msg = e;
+            return;
+        }
+    };
+    let plan = intruder::AttackPlan::with_sets(intruder::AttackType::Sniper, &app.ws_rep_draft, vec![set])
+        .with_encoding(intruder::PayloadEncoding::Raw);
+    let total = plan.len();
+    if total == 0 {
+        app.ws_iter_msg = "No messages generated".into();
+        return;
+    }
+    app.ws_iter_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.ws_iter_stop = stop.clone();
+    app.ws_iter_run_id = app.ws_iter_run_id.wrapping_add(1).max(1);
+    let run_id = app.ws_iter_run_id;
+    app.ws_iter_running = true;
+    app.ws_iter_sent = 0;
+    app.ws_iter_total = total;
+    app.ws_iter_msg.clear();
+    let delay_ms = app.ws_iter_delay_ms;
+    let binary = app.ws_rep_binary;
+    let tx = app.tx.clone();
+
+    std::thread::spawn(move || {
+        for i in 0..total {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let (label, msg) = plan.request(i);
+            let (opcode, bytes) = if binary {
+                (crate::websocket::Opcode::Binary, crate::codec::hex_decode(&msg))
+            } else {
+                (crate::websocket::Opcode::Text, msg.into_bytes())
+            };
+            if handle.send(opcode, bytes, format!("iter #{}: {label}", i + 1)).is_err() {
+                break;
+            }
+            let _ = tx.send(Job::WsIteratorProgress { run_id, sent: i + 1 });
+            if delay_ms > 0 && i + 1 < total {
+                let mut left = delay_ms;
+                while left > 0 && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let step = left.min(25);
+                    std::thread::sleep(Duration::from_millis(step));
+                    left -= step;
+                }
+            }
+        }
+        let _ = tx.send(Job::WsIteratorDone { run_id });
+    });
 }
 
 /// Non-empty payload lines.
