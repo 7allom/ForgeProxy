@@ -466,6 +466,26 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 let label = if running { "Show attack".to_string() } else { format!("Show results ({})", app.int_results.len()) };
                 if theme::plain_button(ui, p, &label, true).clicked() { app.show_attack = true; }
             }
+            if theme::plain_button(ui, p, "Load…", !running).on_hover_text("Load saved attack configuration (JSON)").clicked() {
+                if let Some(path) = rfd::FileDialog::new().add_filter("Attack config", &["json"]).add_filter("All files", &["*"]).pick_file() {
+                    match std::fs::read_to_string(&path).and_then(|s| serde_json::from_str::<intruder::AttackConfig>(&s).map_err(std::io::Error::other)) {
+                        Ok(cfg) => {
+                            actions::intruder_apply_config(app, cfg);
+                            app.int_msg = format!("Loaded attack config from {}", path.display());
+                        }
+                        Err(e) => app.int_msg = format!("Couldn't load config: {e}"),
+                    }
+                }
+            }
+            if theme::plain_button(ui, p, "Save…", true).on_hover_text("Save attack configuration (JSON)").clicked() {
+                if let Some(path) = rfd::FileDialog::new().set_file_name("attack.json").add_filter("Attack config", &["json"]).save_file() {
+                    let cfg = actions::intruder_export_config(app);
+                    match serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other).and_then(|s| crate::paths::write_private(&path, s.as_bytes()).map_err(std::io::Error::other)) {
+                        Ok(()) => app.int_msg = format!("Saved attack config to {}", path.display()),
+                        Err(e) => app.int_msg = format!("Couldn't save config: {e}"),
+                    }
+                }
+            }
             let note = if running { None } else { problem.or_else(|| (!app.int_msg.is_empty()).then(|| app.int_msg.clone())) };
             if let Some(note) = note {
                 let room = (ui.available_width() - 8.0).max(0.0);
@@ -503,17 +523,38 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
             egui::ScrollArea::vertical().id_salt("int_payloads_panel").auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(bold("Payloads", theme::FONT_TITLE).color(p.strong));
                 ui.add_space(6.0);
-                let two = matches!(app.int_attack, AttackType::Pitchfork | AttackType::ClusterBomb);
-                let count = input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads).unwrap_or(0);
-                let count_b = input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b).unwrap_or(0);
+                let set_count = actions::intruder_set_count(app);
+                actions::ensure_intruder_sets(app, set_count);
+                if app.int_active_set >= set_count {
+                    app.int_active_set = 0;
+                }
                 let positions = intruder::count_positions(&app.int_template);
-                let total = intruder::request_count(app.int_attack, positions, count, count_b);
+                let mut counts = Vec::with_capacity(set_count);
+                counts.push(input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads).unwrap_or(0));
+                if set_count >= 2 {
+                    counts.push(input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b).unwrap_or(0));
+                }
+                for k in 2..set_count {
+                    let cfg = &app.int_extra_sets[k - 2];
+                    counts.push(input_set_len(ui.ctx(), &cfg.source, &cfg.list).unwrap_or(0));
+                }
+                let active_count = counts.get(app.int_active_set).copied().unwrap_or(0);
+                let total = intruder::request_count_sets(app.int_attack, positions, &counts);
                 egui::Grid::new("int_payload_meta").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
                     ui.label(RichText::new("Payload set").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.label(RichText::new(if two { "1" } else { "All positions" }).size(theme::FONT_UI).color(p.text));
+                    if set_count > 1 {
+                        let sel_text = format!("Set {} ({})", app.int_active_set + 1, count_label(active_count));
+                        egui::ComboBox::from_id_salt("int_set_picker").width(150.0).selected_text(sel_text).show_ui(ui, |ui| {
+                            for (k, &c) in counts.iter().enumerate() {
+                                ui.selectable_value(&mut app.int_active_set, k, format!("Set {} ({})", k + 1, count_label(c)));
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new("All positions").size(theme::FONT_UI).color(p.text));
+                    }
                     ui.end_row();
                     ui.label(RichText::new("Payloads").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.label(RichText::new(count_label(count)).size(theme::FONT_UI).monospace().color(p.text));
+                    ui.label(RichText::new(count_label(active_count)).size(theme::FONT_UI).monospace().color(p.text));
                     ui.end_row();
                     ui.label(RichText::new("Requests").size(theme::FONT_CAPTION).color(p.disabled));
                     ui.label(RichText::new(count_label(total)).size(theme::FONT_UI).monospace().color(p.strong));
@@ -538,24 +579,151 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                 };
-                if input_source_picker(ui, p, &mut app.int_source_a, "a") {
-                    payload_box(ui, &mut app.int_payloads, 8, "int_payloads_a");
-                    ui.add_space(4.0);
-                    payload_controls(ui, p, &mut app.int_payloads, &mut app.int_msg, "a");
-                }
-                if two {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(bold("Payload set 2", theme::FONT_UI).color(p.strong));
-                        ui.label(RichText::new(format!("({count_b})")).size(theme::FONT_CAPTION).monospace().color(p.disabled));
-                    });
-                    ui.add_space(4.0);
-                    if input_source_picker(ui, p, &mut app.int_source_b, "b") {
-                        payload_box(ui, &mut app.int_payloads_b, 5, "int_payloads_b");
-                        ui.add_space(4.0);
-                        payload_controls(ui, p, &mut app.int_payloads_b, &mut app.int_msg, "b");
+                let set_idx = app.int_active_set;
+                let salt = format!("set_{set_idx}");
+                let msg = &mut app.int_msg;
+                let (source, list, rules): (&mut intruder::InputSource, &mut String, &mut Vec<intruder::ProcessingRule>) = match set_idx {
+                    0 => (&mut app.int_source_a, &mut app.int_payloads, &mut app.int_rules_a),
+                    1 => (&mut app.int_source_b, &mut app.int_payloads_b, &mut app.int_rules_b),
+                    k => {
+                        let cfg = &mut app.int_extra_sets[k - 2];
+                        (&mut cfg.source, &mut cfg.list, &mut cfg.rules)
                     }
+                };
+                if input_source_picker(ui, p, source, &salt) {
+                    payload_box(ui, list, 6, &format!("int_payloads_{salt}"));
+                    ui.add_space(4.0);
+                    payload_controls(ui, p, list, msg, &salt);
                 }
+                ui.add_space(8.0);
+                // Per-value processing rules for the active set (A12)
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Processing rules ({})", rules.len())).size(theme::FONT_UI).color(p.strong),
+                )
+                .id_salt(("int_proc_rules", set_idx))
+                .default_open(!rules.is_empty())
+                .show(ui, |ui| {
+                    let mut remove_idx = None;
+                    let mut swap_up = None;
+                    for (idx, rule) in rules.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}. {}", idx + 1, rule.summary())).size(theme::FONT_CAPTION).monospace().color(p.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").on_hover_text("Remove rule").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                                if idx > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+                                    swap_up = Some(idx);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(i) = remove_idx {
+                        rules.remove(i);
+                    } else if let Some(i) = swap_up {
+                        rules.swap(i - 1, i);
+                    }
+                    ui.add_space(4.0);
+                    let kinds = intruder::ProcessingRule::KINDS;
+                    app.int_new_rule_kind = app.int_new_rule_kind.min(kinds.len() - 1);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("int_new_rule_kind").width(135.0)
+                            .selected_text(kinds[app.int_new_rule_kind])
+                            .show_ui(ui, |ui| {
+                                for (k, label) in kinds.iter().enumerate() {
+                                    ui.selectable_value(&mut app.int_new_rule_kind, k, *label);
+                                }
+                            });
+                        if theme::plain_button(ui, p, "Add", true).clicked() {
+                            let mut rule = intruder::ProcessingRule::of_kind(app.int_new_rule_kind);
+                            match &mut rule {
+                                intruder::ProcessingRule::Prefix { value } | intruder::ProcessingRule::Suffix { value } => {
+                                    *value = app.int_new_rule_arg1.clone();
+                                }
+                                intruder::ProcessingRule::RegexReplace { pattern, replacement } => {
+                                    *pattern = app.int_new_rule_arg1.clone();
+                                    *replacement = app.int_new_rule_arg2.clone();
+                                }
+                                _ => {}
+                            }
+                            rules.push(rule);
+                            app.int_new_rule_arg1.clear();
+                            app.int_new_rule_arg2.clear();
+                        }
+                    });
+                    if matches!(app.int_new_rule_kind, 0 | 1) {
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg1).desired_width(ui.available_width()).hint_text("Text to prepend or append"));
+                    } else if app.int_new_rule_kind == 14 {
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg1).desired_width(ui.available_width()).hint_text("Regex pattern"));
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg2).desired_width(ui.available_width()).hint_text("Replacement"));
+                    }
+                });
+                ui.add_space(8.0);
+                // Baseline & Grep-Match / Regex Extract rules (A11)
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("Analysis & grep ({})", app.int_grep_match.len() + app.int_grep_extract.len())).size(theme::FONT_UI).color(p.strong),
+                )
+                .id_salt("int_analysis_grep")
+                .default_open(!app.int_grep_match.is_empty() || !app.int_grep_extract.is_empty())
+                .show(ui, |ui| {
+                    ui.checkbox(&mut app.int_compare_baseline, "Compare against baseline response")
+                        .on_hover_text("Sends one baseline request (template defaults) first and flags rows whose status, length, or body differs");
+                    ui.add_space(4.0);
+                    ui.label(bold("Grep match", theme::FONT_CAPTION).color(p.strong));
+                    let mut del_m = None;
+                    for (idx, r) in app.int_grep_match.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let tag = if r.regex { "re" } else { "str" };
+                            ui.label(RichText::new(format!("[{tag}] {}: {}", r.display_label(), r.pattern)).size(theme::FONT_CAPTION).monospace().color(p.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() { del_m = Some(idx); }
+                            });
+                        });
+                    }
+                    if let Some(i) = del_m { app.int_grep_match.remove(i); }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_label).desired_width(72.0).hint_text("Label"));
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_pattern).desired_width((ui.available_width() - 48.0).max(60.0)).hint_text("Match text or regex"));
+                        if theme::plain_button(ui, p, "Add", !app.int_new_grep_pattern.trim().is_empty()).clicked() {
+                            app.int_grep_match.push(intruder::GrepMatchRule {
+                                label: app.int_new_grep_label.trim().to_string(),
+                                pattern: app.int_new_grep_pattern.clone(),
+                                regex: app.int_new_grep_regex,
+                                case_sensitive: app.int_new_grep_case,
+                            });
+                            app.int_new_grep_label.clear();
+                            app.int_new_grep_pattern.clear();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut app.int_new_grep_regex, "Regex");
+                        ui.checkbox(&mut app.int_new_grep_case, "Case-sensitive");
+                    });
+                    ui.add_space(6.0);
+                    ui.label(bold("Regex extract columns", theme::FONT_CAPTION).color(p.strong));
+                    let mut del_e = None;
+                    for (idx, r) in app.int_grep_extract.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}: {}", r.display_name(), r.pattern)).size(theme::FONT_CAPTION).monospace().color(p.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").clicked() { del_e = Some(idx); }
+                            });
+                        });
+                    }
+                    if let Some(i) = del_e { app.int_grep_extract.remove(i); }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_name).desired_width(72.0).hint_text("Column"));
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_pattern).desired_width((ui.available_width() - 48.0).max(60.0)).hint_text("Regex (group 1)"));
+                        if theme::plain_button(ui, p, "Add", !app.int_new_extract_pattern.trim().is_empty()).clicked() {
+                            app.int_grep_extract.push(intruder::GrepExtractRule {
+                                name: app.int_new_extract_name.trim().to_string(),
+                                pattern: app.int_new_extract_pattern.clone(),
+                            });
+                            app.int_new_extract_name.clear();
+                            app.int_new_extract_pattern.clear();
+                        }
+                    });
+                });
             });
         });
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { right: 8, ..Default::default() })).show_inside(ui, |ui| {
@@ -819,8 +987,37 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
             let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
             ui.add(egui::ProgressBar::new(frac).text(format!("{done} of {total} requests")).animate(app.int_running));
             ui.add_space(4.0);
+            // Filter bar for attack results (A11)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(egui::TextEdit::singleline(&mut app.int_filter.search).id_salt("int_res_search").desired_width(180.0).hint_text("Filter payload, match, extract…"));
+                ui.add(egui::TextEdit::singleline(&mut app.int_filter.status_filter).id_salt("int_res_status").desired_width(110.0).hint_text("Status (2xx, !404)"));
+                if theme::pill(ui, p, "Differs from baseline", app.int_filter.differs_only).clicked() {
+                    app.int_filter.differs_only = !app.int_filter.differs_only;
+                }
+                if theme::pill(ui, p, "Grep matched", app.int_filter.matched_only).clicked() {
+                    app.int_filter.matched_only = !app.int_filter.matched_only;
+                }
+                if !app.int_filter.is_empty() && theme::plain_button(ui, p, "Clear", true).clicked() {
+                    app.int_filter = Default::default();
+                }
+            });
+            ui.add_space(4.0);
             use crate::intruder::IntruderSortColumn as C;
-            const INT_COLS: [(f32, f32); 5] = [(70.0, 0.0), (180.0, 0.45), (170.0, 0.0), (80.0, 0.0), (180.0, 0.55)];
+            let extract_names = app.int_result_extract_names.clone();
+            let mut col_specs: Vec<(f32, f32)> = vec![
+                (56.0, 0.0),  // Request
+                (150.0, 0.35), // Payload
+                (140.0, 0.0), // Status code
+                (70.0, 0.0),  // Length
+                (68.0, 0.0),  // Time (ms)
+                (68.0, 0.0),  // Baseline
+                (110.0, 0.25), // Match
+            ];
+            for _ in &extract_names {
+                col_specs.push((120.0, 0.2));
+            }
+            col_specs.push((140.0, 0.2)); // Error
             let mut row_click = None;
             let mut sort_click = None;
             let detail = app.int_result_sel.map(|id| {
@@ -859,16 +1056,22 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     });
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
-                let order = app.int_sort.order(&app.int_results);
+                let order = app.int_sort.filtered_order(&app.int_results, &app.int_filter);
                 let table_h = (ui.available_height() - 4.0).max(60.0);
-                theme::fitted_table(ui, p, "int_results_table", table_h, &INT_COLS, |ui, w| {
-                    let cols: [(&str, f32, C); 5] = [
+                theme::fitted_table(ui, p, "int_results_table", table_h, &col_specs, |ui, w| {
+                    let mut cols: Vec<(&str, f32, C)> = vec![
                         ("Request", w[0], C::Request),
                         ("Payload", w[1], C::Payload),
                         ("Status code", w[2], C::StatusCode),
                         ("Length", w[3], C::Length),
-                        ("Error", w[4], C::Error),
+                        ("Time (ms)", w[4], C::ElapsedMs),
+                        ("Baseline", w[5], C::DiffersBaseline),
+                        ("Match", w[6], C::GrepMatches),
                     ];
+                    for (k, name) in extract_names.iter().enumerate() {
+                        cols.push((name.as_str(), w[7 + k], C::Extract(k)));
+                    }
+                    cols.push(("Error", w[7 + extract_names.len()], C::Error));
                     sort_click = theme::sort_header(ui, p, &cols, app.int_sort.sort_column, !app.int_sort.sort_desc);
                     if app.int_results.is_empty() {
                         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -876,16 +1079,36 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         });
                         return;
                     }
+                    if order.is_empty() {
+                        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                            ui.label(RichText::new("No rows match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                        });
+                        return;
+                    }
                     egui::ScrollArea::vertical().id_salt("int_results").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, order.len(), |ui, range| {
                         for (i, &k) in order.iter().enumerate().skip(range.start).take(range.len()) {
                             let r = &app.int_results[k];
-                            let cells = [
-                                (r.request.to_string(), w[0], None),
-                                (r.payload.clone(), w[1], None),
-                                (r.status.clone(), w[2], Some(crate::ui_core::status_color(p, &r.status))),
-                                (r.length.to_string(), w[3], None),
-                                (r.error.clone(), w[4], Some(p.error)),
-                            ];
+                            let mut cells: Vec<(String, f32, Option<egui::Color32>)> = Vec::with_capacity(w.len());
+                            cells.push((r.request.to_string(), w[0], None));
+                            cells.push((r.payload.clone(), w[1], None));
+                            cells.push((r.status.clone(), w[2], Some(crate::ui_core::status_color(p, &r.status))));
+                            cells.push((r.length.to_string(), w[3], None));
+                            cells.push((r.elapsed_ms.to_string(), w[4], Some(p.disabled)));
+                            cells.push((
+                                if r.differs_from_baseline { "Diff".to_string() } else { String::new() },
+                                w[5],
+                                r.differs_from_baseline.then_some(p.warning),
+                            ));
+                            cells.push((
+                                r.grep_matches.join(", "),
+                                w[6],
+                                (!r.grep_matches.is_empty()).then_some(p.accent),
+                            ));
+                            for ex_idx in 0..extract_names.len() {
+                                let val = r.extracts.get(ex_idx).cloned().unwrap_or_default();
+                                cells.push((val, w[7 + ex_idx], None));
+                            }
+                            cells.push((r.error.clone(), w[7 + extract_names.len()], Some(p.error)));
                             let id = r.history_id;
                             let row = theme::table_row(ui, p, &cells, id != 0 && app.int_result_sel == Some(id), i % 2 == 1);
                             if row.clicked() && id != 0 {
@@ -3047,6 +3270,7 @@ mod external_tools_menu_tests {
             length: 2,
             error: String::new(),
             history_id: 1,
+            ..Default::default()
         }];
         app.int_total = 1;
         app.show_attack = true;

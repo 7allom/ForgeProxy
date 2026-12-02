@@ -1062,6 +1062,7 @@ mod window_tests {
                         length: 128,
                         error: String::new(),
                         history_id: request,
+                        ..Default::default()
                     })
                     .collect();
             }

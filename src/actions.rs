@@ -131,13 +131,111 @@ pub fn payload_lines(s: &str) -> Vec<String> {
     s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect()
 }
 
+/// How many payload sets are active for the current Intruder attack type and template.
+pub fn intruder_set_count(app: &App) -> usize {
+    match app.int_attack {
+        intruder::AttackType::Sniper | intruder::AttackType::BatteringRam => 1,
+        intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb => {
+            intruder::count_positions(&app.int_template).max(2)
+        }
+    }
+}
+
+/// Ensure `app.int_extra_sets` has enough slots to cover `count` total payload sets (sets 3..=N).
+pub fn ensure_intruder_sets(app: &mut App, count: usize) {
+    let extra = count.saturating_sub(2);
+    if app.int_extra_sets.len() < extra {
+        app.int_extra_sets.resize_with(extra, intruder::PayloadSetConfig::default);
+    }
+}
+
+/// Snapshot all currently configured payload sets (1..=N) as [`intruder::PayloadSetConfig`].
+pub fn intruder_set_configs(app: &App) -> Vec<intruder::PayloadSetConfig> {
+    let n = intruder_set_count(app);
+    let mut out = Vec::with_capacity(n);
+    out.push(intruder::PayloadSetConfig {
+        source: app.int_source_a.clone(),
+        list: app.int_payloads.clone(),
+        rules: app.int_rules_a.clone(),
+    });
+    if n >= 2 {
+        out.push(intruder::PayloadSetConfig {
+            source: app.int_source_b.clone(),
+            list: app.int_payloads_b.clone(),
+            rules: app.int_rules_b.clone(),
+        });
+    }
+    for k in 2..n {
+        out.push(app.int_extra_sets.get(k - 2).cloned().unwrap_or_default());
+    }
+    out
+}
+
+/// Snapshot the full Intruder configuration for saving to JSON (A12).
+pub fn intruder_export_config(app: &App) -> intruder::AttackConfig {
+    let mut sets = vec![
+        intruder::PayloadSetConfig {
+            source: app.int_source_a.clone(),
+            list: app.int_payloads.clone(),
+            rules: app.int_rules_a.clone(),
+        },
+        intruder::PayloadSetConfig {
+            source: app.int_source_b.clone(),
+            list: app.int_payloads_b.clone(),
+            rules: app.int_rules_b.clone(),
+        },
+    ];
+    sets.extend(app.int_extra_sets.iter().cloned());
+    intruder::AttackConfig {
+        version: 1,
+        target: app.int_target.clone(),
+        template: app.int_template.clone(),
+        attack_type: app.int_attack,
+        update_host: app.int_update_host,
+        payload_encoding: app.int_payload_encoding,
+        sets,
+        grep_match: app.int_grep_match.clone(),
+        grep_extract: app.int_grep_extract.clone(),
+        compare_baseline: app.int_compare_baseline,
+    }
+}
+
+/// Apply a loaded [`intruder::AttackConfig`] to `app` (A12).
+pub fn intruder_apply_config(app: &mut App, cfg: intruder::AttackConfig) {
+    reset_attack(app);
+    if !cfg.target.is_empty() {
+        app.int_target = cfg.target;
+    }
+    if !cfg.template.is_empty() {
+        app.int_template = cfg.template;
+    }
+    app.int_attack = cfg.attack_type;
+    app.int_update_host = cfg.update_host;
+    app.int_payload_encoding = cfg.payload_encoding;
+    let mut it = cfg.sets.into_iter();
+    let s0 = it.next().unwrap_or_default();
+    let s1 = it.next().unwrap_or_default();
+    app.int_source_a = s0.source;
+    app.int_payloads = s0.list;
+    app.int_rules_a = s0.rules;
+    app.int_source_b = s1.source;
+    app.int_payloads_b = s1.list;
+    app.int_rules_b = s1.rules;
+    app.int_extra_sets = it.collect();
+    app.int_active_set = 0;
+    app.int_grep_match = cfg.grep_match;
+    app.int_grep_extract = cfg.grep_extract;
+    app.int_compare_baseline = cfg.compare_baseline;
+}
+
 /// Why the Intruder attack can't start yet, or None when it can.
 pub fn attack_problem(app: &App) -> Option<String> {
     let target = app.int_target.trim();
     if !(target.starts_with("http://") || target.starts_with("https://")) || url_parts(target).1.is_empty() {
         return Some("Enter a target such as http://host:port".into());
     }
-    if intruder::count_positions(&app.int_template) == 0 {
+    let positions = intruder::count_positions(&app.int_template);
+    if positions == 0 {
         return Some("Mark at least one payload position with § (Add § or Auto §)".into());
     }
     let set_problem = |source: &intruder::InputSource, list: &str, which: &str| match source.build(list) {
@@ -152,10 +250,24 @@ pub fn attack_problem(app: &App) -> Option<String> {
     if let Some(p) = set_problem(&app.int_source_a, &app.int_payloads, "") {
         return Some(p);
     }
-    let two_sets = matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb);
-    if two_sets && intruder::count_positions(&app.int_template) > 1 {
+    let multi = matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb);
+    if multi && positions > 1 {
         if let Some(p) = set_problem(&app.int_source_b, &app.int_payloads_b, " in payload set 2") {
             return Some(p);
+        }
+        // Extra sets (3..=positions) are validated if configured (non-empty/non-list), or required when
+        // all positions are expected to carry inputs. Leave unpopulated extra List sets harmlessly at
+        // default so existing 2-set templates with 3+ markers still work, while invalid files/generators report errors.
+        for k in 2..positions {
+            if let Some(cfg) = app.int_extra_sets.get(k - 2) {
+                let non_default = cfg.source != intruder::InputSource::List || !cfg.list.trim().is_empty();
+                if non_default {
+                    let which = format!(" in payload set {}", k + 1);
+                    if let Some(p) = set_problem(&cfg.source, &cfg.list, &which) {
+                        return Some(p);
+                    }
+                }
+            }
         }
     }
     None
@@ -171,9 +283,8 @@ pub fn reset_attack(app: &mut App) {
     app.int_result_sel = None;
 }
 
-/// Run the Intruder attack with the default resource pool: up to 10 requests at once, no delay.
-/// Each worker takes the next filled-in request, sends it to the target and reports the result
-/// over the job channel; the attack window shows them as they arrive.
+/// Run the Intruder attack with the shared resource pool, optional baseline diffing,
+/// per-set processing rules, and per-attack grep-match / regex-extract rules.
 pub fn start_attack(app: &mut App) {
     if let Some(problem) = attack_problem(app) {
         app.int_msg = problem;
@@ -183,16 +294,27 @@ pub fn start_attack(app: &mut App) {
     reset_attack(app);
     // the plan computes each request from its index on demand, so a large Cluster bomb is
     // never materialised in memory
-    let (set_a, set_b) = match (app.int_source_a.build(&app.int_payloads), app.int_source_b.build(&app.int_payloads_b)) {
-        (Ok(a), Ok(b)) => (a, b),
-        // set 2 only matters to the attack types that use it
-        (Ok(a), Err(_)) if !matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb) => (a, intruder::InputSet::List(Vec::new())),
-        (Err(e), _) | (_, Err(e)) => {
-            app.int_msg = e;
-            return;
+    let configs = intruder_set_configs(app);
+    let mut built_sets = Vec::with_capacity(configs.len());
+    let mut built_rules = Vec::with_capacity(configs.len());
+    for (idx, cfg) in configs.into_iter().enumerate() {
+        match cfg.source.build(&cfg.list) {
+            Ok(set) => {
+                built_sets.push(set);
+                built_rules.push(cfg.rules);
+            }
+            // Extra sets (idx >= 1) only matter for Pitchfork/ClusterBomb
+            Err(_) if idx > 0 && !matches!(app.int_attack, intruder::AttackType::Pitchfork | intruder::AttackType::ClusterBomb) => {
+                built_sets.push(intruder::InputSet::List(Vec::new()));
+                built_rules.push(Vec::new());
+            }
+            Err(e) => {
+                app.int_msg = e;
+                return;
+            }
         }
-    };
-    let plan = intruder::AttackPlan::from_two_sets(app.int_attack, &app.int_template, set_a, set_b)
+    }
+    let plan = intruder::AttackPlan::with_sets_and_rules(app.int_attack, &app.int_template, built_sets, built_rules)
         .with_encoding(app.int_payload_encoding);
     if plan.is_empty() {
         app.int_msg = "These payloads produce no requests for this attack type".into();
@@ -206,95 +328,151 @@ pub fn start_attack(app: &mut App) {
     app.int_total = total;
     app.int_running = true;
     app.show_attack = true;
+    let grep_match = Arc::new(app.int_grep_match.clone());
+    let grep_extract = Arc::new(app.int_grep_extract.clone());
+    app.int_result_extract_names = grep_extract.iter().map(|r| r.display_name().to_string()).collect();
+    let compare_baseline = app.int_compare_baseline;
     let origin = origin_of(app.int_target.trim());
     let update_host = app.int_update_host;
     let plan = Arc::new(plan);
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let workers = app.int_concurrency.max(1).min(total);
     let opts = app.send_options();
-    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // the delay paces the attack as a whole, whichever worker sends; failures are retried and a
-    // target answering 429/503 is given room (Settings > Resource pool)
-    let pool = crate::pool::ResourcePool::new(app.settings.pool(workers, app.int_delay_ms));
-    for _ in 0..workers {
-        let (plan, next, done, origin, stop, pool) = (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pool.clone());
-        let (tx, rec, session, events) = (app.tx.clone(), app.recorder(), app.session.clone(), app.proxy.events.clone());
-        let opts = opts.clone();
-        std::thread::spawn(move || {
-            let agent = http::agent(false, &opts);
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if i >= total {
-                    break;
+    let pool_cfg = app.settings.pool(workers, app.int_delay_ms);
+    let (tx, rec, session, events) = (app.tx.clone(), app.recorder(), app.session.clone(), app.proxy.events.clone());
+
+    std::thread::spawn(move || {
+        let pool = crate::pool::ResourcePool::new(pool_cfg);
+        let baseline: Arc<Option<intruder::BaselineRef>> = if compare_baseline && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let base_raw = plan.baseline_request();
+            let (method, path, _, body) = parse_raw_request(&base_raw);
+            let mut headers = intruder::dispatch_headers(&base_raw, update_host);
+            let path = if path.starts_with('/') { path } else { format!("/{path}") };
+            let full = format!("{origin}{path}");
+            {
+                let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
+                    mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
                 }
-                let (label, raw) = plan.request(i);
-                // the target supplies scheme and host to connect to; the filled-in request supplies
-                // method, path, headers and body (and the Host header when update_host is off)
-                let (method, path, _, body) = parse_raw_request(&raw);
-                let mut headers = intruder::dispatch_headers(&raw, update_host);
-                let path = if path.starts_with('/') { path } else { format!("/{path}") };
-                let full = format!("{origin}{path}");
-                let (session_active, sent_gen) = {
-                    let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
-                    if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
-                        (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
-                    } else {
-                        (false, 0)
+            }
+            let agent = http::agent(false, &opts);
+            let r = pool.send(&stop, || match &agent {
+                Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
+            });
+            if r.error.is_none() && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                Arc::new(Some(intruder::BaselineRef::from_response(&r.status, r.length, &r.body)))
+            } else {
+                Arc::new(None)
+            }
+        } else {
+            Arc::new(None)
+        };
+
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = tx.send(Job::IntruderDone { attack });
+            return;
+        }
+
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..workers {
+            let (plan, next, done, origin, stop, pool) =
+                (plan.clone(), next.clone(), done.clone(), origin.clone(), stop.clone(), pool.clone());
+            let (tx, rec, session, events) = (tx.clone(), rec.clone(), session.clone(), events.clone());
+            let (grep_match, grep_extract, baseline) = (grep_match.clone(), grep_extract.clone(), baseline.clone());
+            let opts = opts.clone();
+            std::thread::spawn(move || {
+                let agent = http::agent(false, &opts);
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if i >= total {
+                        break;
                     }
-                };
-                let mut r = pool.send(&stop, || match &agent {
-                    Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
-                    Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
-                });
-                if session_active && !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    let should_retry = match session
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            crate::proxy::log_error(&events, format!("Session rule: {e}"));
-                            false
+                    let (label, raw) = plan.request(i);
+                    let (method, path, _, body) = parse_raw_request(&raw);
+                    let mut headers = intruder::dispatch_headers(&raw, update_host);
+                    let path = if path.starts_with('/') { path } else { format!("/{path}") };
+                    let full = format!("{origin}{path}");
+                    let (session_active, sent_gen) = {
+                        let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                        if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
+                            (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
+                        } else {
+                            (false, 0)
                         }
                     };
-                    if should_retry {
-                        session
+                    let mut r = pool.send(&stop, || match &agent {
+                        Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                        Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
+                    });
+                    if session_active && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let should_retry = match session
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
-                        r = pool.send(&stop, || match &agent {
-                            Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
-                            Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
-                        });
+                            .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::proxy::log_error(&events, format!("Session rule: {e}"));
+                                false
+                            }
+                        };
+                        if should_retry {
+                            session
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
+                            r = pool.send(&stop, || match &agent {
+                                Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                                Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
+                            });
+                        }
                     }
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let logged_raw = if session_active {
+                        crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
+                    } else {
+                        raw
+                    };
+                    let history_id = record_bg_full(&rec, "Intruder", &method, &full, logged_raw, r.elapsed, &r);
+                    let resp_haystack = if grep_match.is_empty() && grep_extract.is_empty() {
+                        String::new()
+                    } else {
+                        r.raw_response()
+                    };
+                    let grep_matches: Vec<String> = grep_match
+                        .iter()
+                        .filter(|rule| rule.matches(&resp_haystack))
+                        .map(|rule| rule.display_label().to_string())
+                        .collect();
+                    let extracts: Vec<String> = grep_extract
+                        .iter()
+                        .map(|rule| rule.extract(&resp_haystack))
+                        .collect();
+                    let differs_from_baseline = r.error.is_none()
+                        && baseline.as_ref().as_ref().is_some_and(|b| b.differs_from(&r.status, r.length, &r.body));
+                    let result = IntResult {
+                        request: i + 1,
+                        payload: label,
+                        status: if r.error.is_some() { String::new() } else { r.status.clone() },
+                        length: r.length,
+                        elapsed_ms: r.elapsed.as_millis() as u64,
+                        differs_from_baseline,
+                        grep_matches,
+                        extracts,
+                        error: r.error.clone().unwrap_or_default(),
+                        history_id,
+                    };
+                    let _ = tx.send(Job::Intruder { attack, result });
                 }
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
+                if done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == workers {
+                    let _ = tx.send(Job::IntruderDone { attack });
                 }
-                let logged_raw = if session_active {
-                    crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
-                } else {
-                    raw
-                };
-                // keep the full substituted request (line, headers, body) so the results
-                // inspector and "Copy as cURL" show exactly what was generated for this payload
-                let history_id = record_bg_full(&rec, "Intruder", &method, &full, logged_raw, r.elapsed, &r);
-                let result = IntResult {
-                    request: i + 1,
-                    payload: label,
-                    status: if r.error.is_some() { String::new() } else { r.status.clone() },
-                    length: r.length,
-                    error: r.error.clone().unwrap_or_default(),
-                    history_id,
-                };
-                let _ = tx.send(Job::Intruder { attack, result });
-            }
-            if done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == workers {
-                let _ = tx.send(Job::IntruderDone { attack });
-            }
-        });
-    }
+            });
+        }
+    });
 }
 
 /// Run a [`crate::session::LoginMacro`] on a background worker thread so testing a macro in

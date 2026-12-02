@@ -4,8 +4,9 @@
 
 use crate::state::IntResult;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AttackType {
+    #[default]
     Sniper,
     BatteringRam,
     Pitchfork,
@@ -32,7 +33,83 @@ pub enum IntruderSortColumn {
     Payload,
     StatusCode,
     Length,
+    ElapsedMs,
+    DiffersBaseline,
+    GrepMatches,
+    Extract(usize),
     Error,
+}
+
+/// Filter applied to the Intruder attack results table (A11).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntruderFilter {
+    /// Substring matched case-insensitively against payload, status, grep matches, extracts and error.
+    pub search: String,
+    /// Show only rows flagged as differing from the baseline response.
+    pub differs_only: bool,
+    /// Show only rows that matched at least one grep-match rule.
+    pub matched_only: bool,
+    /// Optional status filter: e.g. `200`, `2xx`, `4xx`, `!404`, or comma-separated list.
+    pub status_filter: String,
+}
+
+impl IntruderFilter {
+    pub fn is_empty(&self) -> bool {
+        self.search.trim().is_empty()
+            && !self.differs_only
+            && !self.matched_only
+            && self.status_filter.trim().is_empty()
+    }
+
+    pub fn matches(&self, row: &IntResult) -> bool {
+        if self.differs_only && !row.differs_from_baseline {
+            return false;
+        }
+        if self.matched_only && row.grep_matches.is_empty() {
+            return false;
+        }
+        let sf = self.status_filter.trim();
+        if !sf.is_empty() {
+            let code = crate::http::status_code(&row.status);
+            let mut positives = Vec::new();
+            let mut negatives = Vec::new();
+            for tok in sf.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                if let Some(rest) = tok.strip_prefix('!') {
+                    negatives.push(rest);
+                } else {
+                    positives.push(tok);
+                }
+            }
+            let match_tok = |tok: &str, code: Option<u16>| -> bool {
+                let Some(c) = code else { return false };
+                let low = tok.to_ascii_lowercase();
+                if let Some(prefix) = low.strip_suffix("xx") {
+                    if let Ok(hundreds) = prefix.parse::<u16>() {
+                        return c / 100 == hundreds;
+                    }
+                }
+                low.parse::<u16>().is_ok_and(|want| c == want)
+            };
+            if !positives.is_empty() && !positives.iter().any(|t| match_tok(t, code)) {
+                return false;
+            }
+            if negatives.iter().any(|t| match_tok(t, code)) {
+                return false;
+            }
+        }
+        let q = self.search.trim().to_ascii_lowercase();
+        if !q.is_empty() {
+            let hit = row.payload.to_ascii_lowercase().contains(&q)
+                || row.status.to_ascii_lowercase().contains(&q)
+                || row.error.to_ascii_lowercase().contains(&q)
+                || row.grep_matches.iter().any(|m| m.to_ascii_lowercase().contains(&q))
+                || row.extracts.iter().any(|e| e.to_ascii_lowercase().contains(&q));
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// The attack results table's sort order. The results themselves are never reordered:
@@ -64,14 +141,27 @@ impl IntruderSort {
         }
     }
 
+    /// Indices into `rows` in display order, after applying `filter`.
+    pub fn filtered_order(&self, rows: &[IntResult], filter: &IntruderFilter) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..rows.len()).filter(|&i| filter.matches(&rows[i])).collect();
+        self.sort_indices(rows, &mut idx);
+        idx
+    }
+
     /// Indices into `rows` in display order. Numeric columns compare as numbers, so a 558-byte
     /// response sorts before a 1024-byte one; requests that never got a response sort after
     /// every status code, and rows without an error after every error, whichever way the
     /// column is pointing. Ties keep request order, so the table never shuffles on its own.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn order(&self, rows: &[IntResult]) -> Vec<usize> {
-        use std::cmp::Ordering;
         let mut idx: Vec<usize> = (0..rows.len()).collect();
-        let Some(col) = self.sort_column else { return idx };
+        self.sort_indices(rows, &mut idx);
+        idx
+    }
+
+    fn sort_indices(&self, rows: &[IntResult], idx: &mut [usize]) {
+        use std::cmp::Ordering;
+        let Some(col) = self.sort_column else { return };
         let text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
         idx.sort_by(|&x, &y| {
             let (a, b) = (&rows[x], &rows[y]);
@@ -80,6 +170,22 @@ impl IntruderSort {
                 IntruderSortColumn::Request => a.request.cmp(&b.request),
                 IntruderSortColumn::Payload => text(&a.payload, &b.payload),
                 IntruderSortColumn::Length => a.length.cmp(&b.length),
+                IntruderSortColumn::ElapsedMs => a.elapsed_ms.cmp(&b.elapsed_ms),
+                IntruderSortColumn::DiffersBaseline => a.differs_from_baseline.cmp(&b.differs_from_baseline),
+                IntruderSortColumn::GrepMatches => {
+                    a.grep_matches.len().cmp(&b.grep_matches.len())
+                        .then_with(|| text(&a.grep_matches.join(","), &b.grep_matches.join(",")))
+                }
+                IntruderSortColumn::Extract(k) => {
+                    let ea = a.extracts.get(k).map_or("", String::as_str);
+                    let eb = b.extracts.get(k).map_or("", String::as_str);
+                    match (ea.is_empty(), eb.is_empty()) {
+                        (false, false) => text(ea, eb),
+                        (false, true) => return Ordering::Less,
+                        (true, false) => return Ordering::Greater,
+                        (true, true) => Ordering::Equal,
+                    }
+                }
                 IntruderSortColumn::StatusCode => {
                     match (crate::http::status_code(&a.status), crate::http::status_code(&b.status)) {
                         (Some(m), Some(n)) => m.cmp(&n),
@@ -100,7 +206,6 @@ impl IntruderSort {
             };
             flip(primary).then(a.request.cmp(&b.request))
         });
-        idx
     }
 }
 
@@ -776,6 +881,298 @@ pub fn position_contexts(parts: &[String], defaults: &[String]) -> Vec<PositionC
     out
 }
 
+/// A transformation applied lazily to each generated value of an input iteration set (A12).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind")]
+pub enum ProcessingRule {
+    Prefix { value: String },
+    Suffix { value: String },
+    UrlEncode,
+    UrlDecode,
+    Base64Encode,
+    Base64Decode,
+    HtmlEncode,
+    HtmlDecode,
+    HexEncode,
+    Uppercase,
+    Lowercase,
+    HashMd5,
+    HashSha1,
+    HashSha256,
+    RegexReplace { pattern: String, replacement: String },
+}
+
+impl ProcessingRule {
+    pub const KINDS: [&'static str; 15] = [
+        "Add prefix",
+        "Add suffix",
+        "URL encode",
+        "URL decode",
+        "Base64 encode",
+        "Base64 decode",
+        "HTML encode",
+        "HTML decode",
+        "Hex encode",
+        "Uppercase",
+        "Lowercase",
+        "MD5 hash",
+        "SHA-1 hash",
+        "SHA-256 hash",
+        "Regex replace",
+    ];
+
+    pub fn of_kind(index: usize) -> Self {
+        match index {
+            0 => ProcessingRule::Prefix { value: String::new() },
+            1 => ProcessingRule::Suffix { value: String::new() },
+            2 => ProcessingRule::UrlEncode,
+            3 => ProcessingRule::UrlDecode,
+            4 => ProcessingRule::Base64Encode,
+            5 => ProcessingRule::Base64Decode,
+            6 => ProcessingRule::HtmlEncode,
+            7 => ProcessingRule::HtmlDecode,
+            8 => ProcessingRule::HexEncode,
+            9 => ProcessingRule::Uppercase,
+            10 => ProcessingRule::Lowercase,
+            11 => ProcessingRule::HashMd5,
+            12 => ProcessingRule::HashSha1,
+            13 => ProcessingRule::HashSha256,
+            _ => ProcessingRule::RegexReplace { pattern: String::new(), replacement: String::new() },
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            ProcessingRule::Prefix { value } => format!("Prefix \"{value}\""),
+            ProcessingRule::Suffix { value } => format!("Suffix \"{value}\""),
+            ProcessingRule::UrlEncode => "URL encode".into(),
+            ProcessingRule::UrlDecode => "URL decode".into(),
+            ProcessingRule::Base64Encode => "Base64 encode".into(),
+            ProcessingRule::Base64Decode => "Base64 decode".into(),
+            ProcessingRule::HtmlEncode => "HTML encode".into(),
+            ProcessingRule::HtmlDecode => "HTML decode".into(),
+            ProcessingRule::HexEncode => "Hex encode".into(),
+            ProcessingRule::Uppercase => "Uppercase".into(),
+            ProcessingRule::Lowercase => "Lowercase".into(),
+            ProcessingRule::HashMd5 => "MD5 hash".into(),
+            ProcessingRule::HashSha1 => "SHA-1 hash".into(),
+            ProcessingRule::HashSha256 => "SHA-256 hash".into(),
+            ProcessingRule::RegexReplace { pattern, replacement } => format!("Regex s/{pattern}/{replacement}/g"),
+        }
+    }
+
+    pub fn apply(&self, input: &str) -> String {
+        match self {
+            ProcessingRule::Prefix { value } => format!("{value}{input}"),
+            ProcessingRule::Suffix { value } => format!("{input}{value}"),
+            ProcessingRule::UrlEncode => crate::codec::url_encode(input, false),
+            ProcessingRule::UrlDecode => crate::codec::url_decode(input),
+            ProcessingRule::Base64Encode => crate::codec::base64_encode(input.as_bytes(), false, true),
+            ProcessingRule::Base64Decode => {
+                let b = crate::codec::base64_decode(input);
+                if b.is_empty() && !input.trim().is_empty() {
+                    input.to_string()
+                } else {
+                    String::from_utf8_lossy(&b).into_owned()
+                }
+            }
+            ProcessingRule::HtmlEncode => crate::codec::html_encode(input, crate::codec::HtmlMode::Standard),
+            ProcessingRule::HtmlDecode => crate::codec::html_decode(input),
+            ProcessingRule::HexEncode => crate::codec::hex_encode(input.as_bytes()),
+            ProcessingRule::Uppercase => input.to_uppercase(),
+            ProcessingRule::Lowercase => input.to_lowercase(),
+            ProcessingRule::HashMd5 => {
+                use md5::Digest;
+                crate::codec::hex_encode(&md5::Md5::digest(input.as_bytes()))
+            }
+            ProcessingRule::HashSha1 => {
+                use sha1::Digest;
+                crate::codec::hex_encode(&sha1::Sha1::digest(input.as_bytes()))
+            }
+            ProcessingRule::HashSha256 => {
+                use sha2::Digest;
+                crate::codec::hex_encode(&sha2::Sha256::digest(input.as_bytes()))
+            }
+            ProcessingRule::RegexReplace { pattern, replacement } => {
+                if pattern.is_empty() {
+                    return input.to_string();
+                }
+                match crate::regex_cache::get(pattern) {
+                    Some(re) => re.replace_all(input, replacement.as_str()).into_owned(),
+                    None => input.to_string(),
+                }
+            }
+        }
+    }
+}
+
+/// Apply a sequence of [`ProcessingRule`]s in order.
+pub fn apply_processing_rules(input: &str, rules: &[ProcessingRule]) -> String {
+    let mut cur = input.to_string();
+    for rule in rules {
+        cur = rule.apply(&cur);
+    }
+    cur
+}
+
+/// Complete configuration for one input iteration set (source, list text, and processing rules).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PayloadSetConfig {
+    #[serde(default)]
+    pub source: InputSource,
+    #[serde(default)]
+    pub list: String,
+    #[serde(default)]
+    pub rules: Vec<ProcessingRule>,
+}
+
+/// Per-attack grep-match rule: flags responses containing a substring or matching a regex (A11).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GrepMatchRule {
+    pub label: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+}
+
+impl GrepMatchRule {
+    pub fn display_label(&self) -> &str {
+        if self.label.trim().is_empty() {
+            &self.pattern
+        } else {
+            &self.label
+        }
+    }
+
+    pub fn matches(&self, haystack: &str) -> bool {
+        if self.pattern.is_empty() {
+            return false;
+        }
+        if self.regex {
+            let pat = if self.case_sensitive {
+                self.pattern.clone()
+            } else {
+                format!("(?i){}", self.pattern)
+            };
+            crate::regex_cache::get(&pat).is_some_and(|re| re.is_match(haystack))
+        } else if self.case_sensitive {
+            haystack.contains(&self.pattern)
+        } else {
+            haystack.to_ascii_lowercase().contains(&self.pattern.to_ascii_lowercase())
+        }
+    }
+}
+
+/// Per-attack regex extract rule: adds a column showing capture group 1 (or the full match) (A11).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GrepExtractRule {
+    pub name: String,
+    pub pattern: String,
+}
+
+impl GrepExtractRule {
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() {
+            "Extract"
+        } else {
+            &self.name
+        }
+    }
+
+    pub fn extract(&self, haystack: &str) -> String {
+        const MAX_EXTRACT_CHARS: usize = 200;
+        if self.pattern.is_empty() {
+            return String::new();
+        }
+        let Some(re) = crate::regex_cache::get(&self.pattern) else {
+            return String::new();
+        };
+        let Some(caps) = re.captures(haystack) else {
+            return String::new();
+        };
+        let m = caps.get(1).or_else(|| caps.get(0)).map_or("", |m| m.as_str());
+        if m.chars().count() > MAX_EXTRACT_CHARS {
+            let mut s: String = m.chars().take(MAX_EXTRACT_CHARS).collect();
+            s.push('…');
+            s
+        } else {
+            m.to_string()
+        }
+    }
+}
+
+/// Captured baseline response (the template with default values substituted) used to flag
+/// anomalous responses in Intruder results (A11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaselineRef {
+    pub status_code: Option<u16>,
+    pub length: usize,
+    pub body_sample: String,
+}
+
+impl BaselineRef {
+    const SAMPLE_CAP: usize = 64 * 1024;
+
+    pub fn from_response(status: &str, length: usize, body: &str) -> Self {
+        let cap = body.floor_char_boundary(Self::SAMPLE_CAP.min(body.len()));
+        BaselineRef {
+            status_code: crate::http::status_code(status),
+            length,
+            body_sample: body[..cap].to_string(),
+        }
+    }
+
+    /// True when the response differs meaningfully from the baseline (different status code,
+    /// noticeable length delta, or body similarity below 98%).
+    pub fn differs_from(&self, status: &str, length: usize, body: &str) -> bool {
+        if crate::http::status_code(status) != self.status_code {
+            return true;
+        }
+        let delta = self.length.abs_diff(length);
+        let tol = (self.length / 50).max(16);
+        if delta > tol {
+            return true;
+        }
+        let cap = body.floor_char_boundary(Self::SAMPLE_CAP.min(body.len()));
+        let sample = &body[..cap];
+        if sample == self.body_sample {
+            return false;
+        }
+        crate::checks::active::body_similarity(&self.body_sample, sample) < 0.98
+    }
+}
+
+fn default_attack_config_version() -> u32 {
+    1
+}
+
+/// Serializable Intruder attack configuration for Save / Load (A12).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttackConfig {
+    #[serde(default = "default_attack_config_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub template: String,
+    #[serde(default)]
+    pub attack_type: AttackType,
+    #[serde(default)]
+    pub update_host: bool,
+    #[serde(default)]
+    pub payload_encoding: PayloadEncoding,
+    #[serde(default)]
+    pub sets: Vec<PayloadSetConfig>,
+    #[serde(default)]
+    pub grep_match: Vec<GrepMatchRule>,
+    #[serde(default)]
+    pub grep_extract: Vec<GrepExtractRule>,
+    #[serde(default)]
+    pub compare_baseline: bool,
+}
+
 /// An attack prepared for execution: it computes request `i` from its index on demand, so
 /// even a large Cluster bomb needs no memory beyond the template and the payload lists.
 ///
@@ -789,6 +1186,7 @@ pub struct AttackPlan {
     parts: Vec<String>,
     defaults: Vec<String>,
     sets: Vec<InputSet>,
+    rules: Vec<Vec<ProcessingRule>>,
     len: usize,
     encoding: PayloadEncoding,
     contexts: Vec<PositionContext>,
@@ -803,6 +1201,16 @@ impl AttackPlan {
 
     /// An attack over input iteration sets of any kind (lists, ranges, combinations, files).
     pub fn with_sets(kind: AttackType, template: &str, sets: Vec<InputSet>) -> Self {
+        Self::with_sets_and_rules(kind, template, sets, Vec::new())
+    }
+
+    /// An attack over input iteration sets with optional per-set [`ProcessingRule`] pipelines.
+    pub fn with_sets_and_rules(
+        kind: AttackType,
+        template: &str,
+        sets: Vec<InputSet>,
+        rules: Vec<Vec<ProcessingRule>>,
+    ) -> Self {
         let sync_cl = !content_length_marked(template);
         let (parts, defaults) = split_template(template);
         let positions = defaults.len();
@@ -826,7 +1234,7 @@ impl AttackPlan {
         };
         let len = if driving.is_empty() && !matches!(kind, AttackType::Sniper | AttackType::BatteringRam) { 0 } else { len };
         let contexts = position_contexts(&parts, &defaults);
-        AttackPlan { kind, parts, defaults, sets, len, encoding: PayloadEncoding::default(), contexts, sync_cl }
+        AttackPlan { kind, parts, defaults, sets, rules, len, encoding: PayloadEncoding::default(), contexts, sync_cl }
     }
 
     /// Two payload lists, the shape the current UI produces: Sniper and Battering ram take
@@ -837,12 +1245,27 @@ impl AttackPlan {
     }
 
     /// [`AttackPlan::from_two`] over input iteration sets of any kind.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_two_sets(kind: AttackType, template: &str, set_a: InputSet, set_b: InputSet) -> Self {
         let sets = match kind {
             AttackType::Sniper | AttackType::BatteringRam => vec![set_a],
             AttackType::Pitchfork | AttackType::ClusterBomb => vec![set_a, set_b],
         };
         Self::with_sets(kind, template, sets)
+    }
+
+    /// The baseline request: every marked position left at its template default.
+    pub fn baseline_request(&self) -> String {
+        let values = vec![None; self.defaults.len()];
+        fill_values(&self.parts, &self.defaults, &values, self.encoding, &self.contexts, self.sync_cl)
+    }
+
+    fn value_for(&self, set_idx: usize, item_idx: usize) -> Option<String> {
+        let raw = self.sets.get(set_idx)?.get(item_idx)?;
+        match self.rules.get(set_idx) {
+            Some(r) if !r.is_empty() => Some(apply_processing_rules(&raw, r)),
+            _ => Some(raw),
+        }
     }
 
     /// How payloads are written into the request. Encoding is the default; this is how a
@@ -869,13 +1292,13 @@ impl AttackPlan {
         match self.kind {
             AttackType::Sniper => {
                 if positions > 0 {
-                    if let Some(p) = self.sets.first().and_then(|s| s.get(i / positions)) {
+                    if let Some(p) = self.value_for(0, i / positions) {
                         values[i % positions] = Some(p);
                     }
                 }
             }
             AttackType::BatteringRam => {
-                if let Some(p) = self.sets.first().and_then(|s| s.get(i)) {
+                if let Some(p) = self.value_for(0, i) {
                     for v in values.iter_mut() {
                         *v = Some(p.clone());
                     }
@@ -883,8 +1306,8 @@ impl AttackPlan {
             }
             AttackType::Pitchfork => {
                 for k in 0..positions {
-                    if let Some(p) = self.sets.get(k).filter(|s| !s.is_empty()).and_then(|s| s.get(i)) {
-                        values[k] = Some(p);
+                    if self.sets.get(k).is_some_and(|s| !s.is_empty()) {
+                        values[k] = self.value_for(k, i);
                     }
                 }
             }
@@ -897,7 +1320,7 @@ impl AttackPlan {
                 let mut idx = i;
                 for &k in active.iter().rev() {
                     let s = &self.sets[k];
-                    values[k] = s.get(idx % s.len());
+                    values[k] = self.value_for(k, idx % s.len());
                     idx /= s.len();
                 }
             }
@@ -919,30 +1342,34 @@ pub fn dispatch_headers(raw: &str, update_host: bool) -> Vec<(String, String)> {
     headers
 }
 
-/// How many requests the attack will produce, computed in O(1) with zero allocations.
-/// `set_a`/`set_b` are payload-line counts (the two lists the current UI offers).
-pub fn request_count(kind: AttackType, positions: usize, set_a: usize, set_b: usize) -> usize {
+/// How many requests an attack over N sets will produce, computed in O(positions) with zero allocations.
+pub fn request_count_sets(kind: AttackType, positions: usize, counts: &[usize]) -> usize {
     if positions == 0 {
         return 0;
     }
-    match kind {
-        AttackType::Sniper => set_a.saturating_mul(positions),
-        AttackType::BatteringRam => set_a,
-        AttackType::Pitchfork => {
-            if positions == 1 || set_b == 0 {
-                set_a
-            } else {
-                set_a.min(set_b)
-            }
-        }
-        AttackType::ClusterBomb => {
-            if positions == 1 || set_b == 0 {
-                set_a
-            } else {
-                set_a.saturating_mul(set_b)
-            }
-        }
+    let s0 = counts.first().copied().unwrap_or(0);
+    if s0 == 0 {
+        return 0;
     }
+    match kind {
+        AttackType::Sniper => s0.saturating_mul(positions),
+        AttackType::BatteringRam => s0,
+        AttackType::Pitchfork => (0..positions)
+            .filter_map(|k| counts.get(k).copied().filter(|&n| n > 0))
+            .min()
+            .unwrap_or(0),
+        AttackType::ClusterBomb => (0..positions)
+            .filter_map(|k| counts.get(k).copied().filter(|&n| n > 0))
+            .try_fold(1usize, |acc, n| acc.checked_mul(n))
+            .unwrap_or(usize::MAX),
+    }
+}
+
+/// How many requests the attack will produce, computed in O(1) with zero allocations.
+/// `set_a`/`set_b` are payload-line counts (two-set convenience wrapper).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn request_count(kind: AttackType, positions: usize, set_a: usize, set_b: usize) -> usize {
+    request_count_sets(kind, positions, &[set_a, set_b])
 }
 
 /// Produce all the filled requests for an attack (the runner uses `AttackPlan` lazily
@@ -967,6 +1394,10 @@ mod tests {
             payload: payload.to_string(),
             status: status.to_string(),
             length,
+            elapsed_ms: 0,
+            differs_from_baseline: false,
+            grep_matches: Vec::new(),
+            extracts: Vec::new(),
             error: error.to_string(),
             history_id: 100 + request,
         };
@@ -1524,5 +1955,91 @@ mod tests {
         let template = "POST / HTTP/1.1\n\n{\"a\":\"x\\\"y §p§\"}";
         let (parts, defaults) = split_template(template);
         assert_eq!(position_contexts(&parts, &defaults), vec![PositionContext::JsonString]);
+    }
+
+    #[test]
+    fn processing_rules_chain_and_apply_lazily_in_attack_plan() {
+        let rules = vec![
+            ProcessingRule::Prefix { value: "usr_".into() },
+            ProcessingRule::Suffix { value: "!".into() },
+            ProcessingRule::Uppercase,
+            ProcessingRule::RegexReplace { pattern: "!".into(), replacement: "_ok".into() },
+        ];
+        assert_eq!(apply_processing_rules("alice", &rules), "USR_ALICE_ok");
+        assert_eq!(ProcessingRule::Base64Encode.apply("hi"), "aGk=");
+        assert_eq!(ProcessingRule::Base64Decode.apply("aGk="), "hi");
+        assert_eq!(ProcessingRule::HexEncode.apply("AB"), "4142");
+        assert_eq!(ProcessingRule::HashSha256.apply("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        let template = "GET /api?u=§a§&p=§b§&r=§c§ HTTP/1.1\r\nHost: x.test\r\n\r\n";
+        let sets = vec![
+            InputSet::List(vec!["a".into(), "b".into()]),
+            InputSet::List(vec!["1".into(), "2".into()]),
+            InputSet::List(vec!["x".into(), "y".into()]),
+        ];
+        let set_rules = vec![
+            vec![ProcessingRule::Prefix { value: "u-".into() }],
+            vec![ProcessingRule::Suffix { value: "0".into() }],
+            vec![ProcessingRule::Uppercase],
+        ];
+        let plan = AttackPlan::with_sets_and_rules(AttackType::ClusterBomb, template, sets, set_rules);
+        assert_eq!(plan.len(), 8);
+        assert_eq!(request_count_sets(AttackType::ClusterBomb, 3, &[2, 2, 2]), 8);
+        assert_eq!(request_count_sets(AttackType::Pitchfork, 3, &[2, 3, 4]), 2);
+        let (lbl, req) = plan.request(0);
+        assert_eq!(lbl, "u-a, 10, X");
+        assert!(req.contains("u=u-a&p=10&r=X"));
+        assert!(plan.baseline_request().contains("u=a&p=b&r=c"));
+    }
+
+    #[test]
+    fn grep_match_extract_baseline_and_filter_work() {
+        let gm = GrepMatchRule { label: "Flag".into(), pattern: "secret-\\d+".into(), regex: true, case_sensitive: false };
+        assert!(gm.matches("HTTP/1.1 200 OK\n\nFound SECRET-42 here"));
+        assert!(!gm.matches("HTTP/1.1 200 OK\n\nnothing"));
+
+        let ge = GrepExtractRule { name: "Role".into(), pattern: r#""role"\s*:\s*"([^"]+)""#.into() };
+        assert_eq!(ge.extract(r#"{"role": "admin"}"#), "admin");
+        assert_eq!(ge.extract("{}"), "");
+
+        let base = BaselineRef::from_response("200 OK", 20, "welcome guest user!!");
+        assert!(!base.differs_from("200 OK", 20, "welcome guest user!!"));
+        assert!(base.differs_from("403 Forbidden", 20, "welcome guest user!!"));
+        assert!(base.differs_from("200 OK", 200, "a completely different page with much more content than baseline"));
+
+        let rows = vec![
+            IntResult { request: 1, payload: "a".into(), status: "200 OK".into(), length: 100, elapsed_ms: 40, differs_from_baseline: false, grep_matches: vec![], extracts: vec!["user".into()], error: String::new(), history_id: 1 },
+            IntResult { request: 2, payload: "b".into(), status: "200 OK".into(), length: 240, elapsed_ms: 15, differs_from_baseline: true, grep_matches: vec!["Flag".into()], extracts: vec!["admin".into()], error: String::new(), history_id: 2 },
+            IntResult { request: 3, payload: "c".into(), status: "404 Not Found".into(), length: 10, elapsed_ms: 90, differs_from_baseline: true, grep_matches: vec![], extracts: vec!["".into()], error: String::new(), history_id: 3 },
+        ];
+        let mut f = IntruderFilter { differs_only: true, status_filter: "2xx".into(), ..Default::default() };
+        let sort = IntruderSort { sort_column: Some(IntruderSortColumn::ElapsedMs), sort_desc: false };
+        assert_eq!(sort.filtered_order(&rows, &f), vec![1]);
+        f.differs_only = false;
+        f.status_filter = "!404".into();
+        assert_eq!(sort.filtered_order(&rows, &f), vec![1, 0]);
+    }
+
+    #[test]
+    fn attack_config_round_trips_json() {
+        let cfg = AttackConfig {
+            version: 1,
+            target: "https://api.example".into(),
+            template: "GET /?a=§1§&b=§2§&c=§3§ HTTP/1.1\nHost: api.example\n\n".into(),
+            attack_type: AttackType::Pitchfork,
+            update_host: false,
+            payload_encoding: PayloadEncoding::Raw,
+            sets: vec![
+                PayloadSetConfig { source: InputSource::List, list: "a\nb".into(), rules: vec![ProcessingRule::Uppercase] },
+                PayloadSetConfig { source: InputSource::Numbers { from: 1, to: 2, step: 1, pad: 0, prefix: String::new() }, list: String::new(), rules: vec![] },
+                PayloadSetConfig { source: InputSource::List, list: "x\ny".into(), rules: vec![ProcessingRule::HashMd5] },
+            ],
+            grep_match: vec![GrepMatchRule { label: "Hit".into(), pattern: "ok".into(), regex: false, case_sensitive: false }],
+            grep_extract: vec![GrepExtractRule { name: "Id".into(), pattern: "id=(\\d+)".into() }],
+            compare_baseline: true,
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AttackConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
     }
 }

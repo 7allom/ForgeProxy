@@ -56,6 +56,24 @@ pub struct ProjectFile {
     pub intruder_source_a: crate::intruder::InputSource,
     #[serde(default)]
     pub intruder_source_b: crate::intruder::InputSource,
+    /// Per-value processing rules for payload sets 1 and 2, plus extra sets 3..N (A12).
+    #[serde(default)]
+    pub intruder_rules_a: Vec<crate::intruder::ProcessingRule>,
+    #[serde(default)]
+    pub intruder_rules_b: Vec<crate::intruder::ProcessingRule>,
+    #[serde(default)]
+    pub intruder_extra_sets: Vec<crate::intruder::PayloadSetConfig>,
+    /// Per-attack grep-match and regex-extract rules and baseline diff toggle (A11).
+    #[serde(default)]
+    pub intruder_grep_match: Vec<crate::intruder::GrepMatchRule>,
+    #[serde(default)]
+    pub intruder_grep_extract: Vec<crate::intruder::GrepExtractRule>,
+    #[serde(default = "default_true")]
+    pub intruder_compare_baseline: bool,
+    #[serde(default)]
+    pub intruder_attack: crate::intruder::AttackType,
+    #[serde(default)]
+    pub intruder_payload_encoding: crate::intruder::PayloadEncoding,
     /// The relay this project uses. `None` in a file that never carried the field, which
     /// takes the default from Settings; `Some("")` in one where the relay was cleared on
     /// purpose, which is left cleared.
@@ -116,6 +134,10 @@ pub struct ProjectFile {
     pub websocket_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// The format a project is written in: a SQLite database with the project's JSON in it.
 pub const FORMAT: u32 = 2;
 
@@ -146,6 +168,14 @@ pub fn snapshot(app: &App) -> ProjectFile {
         intruder_payloads_b: app.int_payloads_b.clone(),
         intruder_source_a: app.int_source_a.clone(),
         intruder_source_b: app.int_source_b.clone(),
+        intruder_rules_a: app.int_rules_a.clone(),
+        intruder_rules_b: app.int_rules_b.clone(),
+        intruder_extra_sets: app.int_extra_sets.clone(),
+        intruder_grep_match: app.int_grep_match.clone(),
+        intruder_grep_extract: app.int_grep_extract.clone(),
+        intruder_compare_baseline: app.int_compare_baseline,
+        intruder_attack: app.int_attack,
+        intruder_payload_encoding: app.int_payload_encoding,
         interactor_server: Some(app.interactor_server.clone()),
         interactor_token: app.interactor_token.clone(),
         interactor_session: app.interactor_session.clone(),
@@ -552,6 +582,17 @@ pub fn reset(app: &mut App) {
     app.int_template = DEFAULT_INT_TEMPLATE.into();
     app.int_payloads.clear();
     app.int_payloads_b.clear();
+    app.int_source_a = Default::default();
+    app.int_source_b = Default::default();
+    app.int_rules_a.clear();
+    app.int_rules_b.clear();
+    app.int_extra_sets.clear();
+    app.int_active_set = 0;
+    app.int_grep_match.clear();
+    app.int_grep_extract.clear();
+    app.int_compare_baseline = true;
+    app.int_result_extract_names.clear();
+    app.int_filter = Default::default();
     app.int_results.clear();
     app.int_result_sel = None;
     app.interactor_server = default_relay(app);
@@ -656,6 +697,17 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.int_payloads_b = f.intruder_payloads_b;
     app.int_source_a = f.intruder_source_a;
     app.int_source_b = f.intruder_source_b;
+    app.int_rules_a = f.intruder_rules_a;
+    app.int_rules_b = f.intruder_rules_b;
+    app.int_extra_sets = f.intruder_extra_sets;
+    app.int_active_set = 0;
+    app.int_grep_match = f.intruder_grep_match;
+    app.int_grep_extract = f.intruder_grep_extract;
+    app.int_compare_baseline = f.intruder_compare_baseline;
+    app.int_attack = f.intruder_attack;
+    app.int_payload_encoding = f.intruder_payload_encoding;
+    app.int_result_extract_names.clear();
+    app.int_filter = Default::default();
     app.int_results.clear();
     app.int_result_sel = None;
     // a project opened on another machine keeps its session: the payloads already out in the

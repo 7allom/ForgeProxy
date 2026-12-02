@@ -1510,6 +1510,11 @@ Options:
   --no-backoff           Don't pause and retry when the target answers 429 or 503.
   --match-status <csv>   Keep only these status codes or classes (e.g. 200,3xx).
   --hide-length <csv>    Drop results whose length is one of these.
+  --grep <pattern>       Flag responses matching this substring (or `re:<regex>`). Repeatable.
+  --extract <name=re>    Extract capture group 1 from responses into a named column. Repeatable.
+  --baseline             Compare each response against a baseline (default values) request.
+  --only-diff            With --baseline: show only responses that differ from the baseline.
+  --attack-config <path> Load a saved JSON attack config (target, template, sets, rules, grep).
   --raw-payloads         Substitute each word byte for byte. Without this, characters that
                          would otherwise end the value (a space, & or =) are percent-encoded.
   --project <path>       Keep the exchanges in this .forge file.
@@ -1566,9 +1571,9 @@ fn intruder_source(parsed: &SubArgs) -> Result<crate::intruder::InputSource, Str
 fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--req", "--wordlist", "--numbers", "--charset", "--length", "--prefix", "--target", "--threads", "--match-status", "--hide-length", "--project", "--config", "--delay-ms", "--retries"],
-        &["--battering-ram", "--json", "--raw-payloads", "--no-backoff"],
-        &[],
+        &["--req", "--wordlist", "--numbers", "--charset", "--length", "--prefix", "--target", "--threads", "--match-status", "--hide-length", "--project", "--config", "--delay-ms", "--retries", "--attack-config"],
+        &["--battering-ram", "--json", "--raw-payloads", "--no-backoff", "--baseline", "--only-diff"],
+        &["--grep", "--extract"],
     ) {
         Ok(p) => p,
         Err(e) => return refuse(err, &e),
@@ -1577,35 +1582,110 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         let _ = write!(out, "{INTRUDER_USAGE}");
         return EXIT_OK;
     }
-    let Some(req_path) = parsed.value("--req") else {
-        let _ = writeln!(err, "intruder needs --req <file>, and one of --wordlist, --numbers or --charset.");
-        return EXIT_FAILED;
+    let loaded_cfg: Option<crate::intruder::AttackConfig> = match parsed.value("--attack-config") {
+        Some(path) => match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
+            Ok(c) => Some(c),
+            Err(e) => return refuse(err, &format!("Couldn't load --attack-config {path}: {e}")),
+        },
+        None => None,
     };
-    let source = match intruder_source(&parsed) {
-        Ok(s) => s,
-        Err(e) => return refuse(err, &e),
-    };
-    let template = match read_request_file(req_path) {
-        Ok(t) => t,
-        Err(e) => return refuse(err, &e),
-    };
-    if crate::intruder::count_positions(&template) == 0 {
-        let _ = writeln!(err, "The request has no \u{00a7}\u{00a7} marks, so there is nothing to vary.");
-        return EXIT_FAILED;
-    }
-    let words = match source.build("") {
-        Ok(set) => set,
-        Err(e) => return refuse(err, &e),
-    };
-    if words.is_empty() {
-        let _ = writeln!(err, "The input set is empty.");
-        return EXIT_FAILED;
-    }
-    let kind = if parsed.has("--battering-ram") {
-        crate::intruder::AttackType::BatteringRam
+
+    let (template, plan, mut grep_match, mut grep_extract, mut compare_baseline, cfg_target, cfg_update_host) = if let Some(cfg) = loaded_cfg {
+        let tmpl = match parsed.value("--req") {
+            Some(p) => match read_request_file(p) {
+                Ok(t) => t,
+                Err(e) => return refuse(err, &e),
+            },
+            None => cfg.template.clone(),
+        };
+        if crate::intruder::count_positions(&tmpl) == 0 {
+            let _ = writeln!(err, "The request has no \u{00a7}\u{00a7} marks, so there is nothing to vary.");
+            return EXIT_FAILED;
+        }
+        let mut sets = Vec::with_capacity(cfg.sets.len());
+        let mut rules = Vec::with_capacity(cfg.sets.len());
+        for s in &cfg.sets {
+            match s.source.build(&s.list) {
+                Ok(built) => {
+                    sets.push(built);
+                    rules.push(s.rules.clone());
+                }
+                Err(e) => return refuse(err, &e),
+            }
+        }
+        let encoding = if parsed.has("--raw-payloads") {
+            crate::intruder::PayloadEncoding::Raw
+        } else {
+            cfg.payload_encoding
+        };
+        let plan = crate::intruder::AttackPlan::with_sets_and_rules(cfg.attack_type, &tmpl, sets, rules).with_encoding(encoding);
+        (tmpl, plan, cfg.grep_match, cfg.grep_extract, cfg.compare_baseline, Some(cfg.target), Some(cfg.update_host))
     } else {
-        crate::intruder::AttackType::Sniper
+        let Some(req_path) = parsed.value("--req") else {
+            let _ = writeln!(err, "intruder needs --req <file>, and one of --wordlist, --numbers or --charset.");
+            return EXIT_FAILED;
+        };
+        let source = match intruder_source(&parsed) {
+            Ok(s) => s,
+            Err(e) => return refuse(err, &e),
+        };
+        let template = match read_request_file(req_path) {
+            Ok(t) => t,
+            Err(e) => return refuse(err, &e),
+        };
+        if crate::intruder::count_positions(&template) == 0 {
+            let _ = writeln!(err, "The request has no \u{00a7}\u{00a7} marks, so there is nothing to vary.");
+            return EXIT_FAILED;
+        }
+        let words = match source.build("") {
+            Ok(set) => set,
+            Err(e) => return refuse(err, &e),
+        };
+        if words.is_empty() {
+            let _ = writeln!(err, "The input set is empty.");
+            return EXIT_FAILED;
+        }
+        let kind = if parsed.has("--battering-ram") {
+            crate::intruder::AttackType::BatteringRam
+        } else {
+            crate::intruder::AttackType::Sniper
+        };
+        let encoding = if parsed.has("--raw-payloads") {
+            crate::intruder::PayloadEncoding::Raw
+        } else {
+            crate::intruder::PayloadEncoding::Auto
+        };
+        let plan = crate::intruder::AttackPlan::with_sets(kind, &template, vec![words]).with_encoding(encoding);
+        (template, plan, Vec::new(), Vec::new(), false, None, None)
     };
+    if parsed.has("--baseline") || parsed.has("--only-diff") {
+        compare_baseline = true;
+    }
+    for raw_g in parsed.multi.get("--grep").map(Vec::as_slice).unwrap_or(&[]) {
+        if let Some(re_pat) = raw_g.strip_prefix("re:") {
+            grep_match.push(crate::intruder::GrepMatchRule {
+                label: re_pat.to_string(),
+                pattern: re_pat.to_string(),
+                regex: true,
+                case_sensitive: false,
+            });
+        } else {
+            grep_match.push(crate::intruder::GrepMatchRule {
+                label: raw_g.clone(),
+                pattern: raw_g.clone(),
+                regex: false,
+                case_sensitive: false,
+            });
+        }
+    }
+    for raw_e in parsed.multi.get("--extract").map(Vec::as_slice).unwrap_or(&[]) {
+        let (name, pat) = match raw_e.split_once('=') {
+            Some((n, p)) if !n.trim().is_empty() && !p.is_empty() => (n.trim().to_string(), p.to_string()),
+            _ => return refuse(err, &format!("--extract wants NAME=REGEX, not {raw_e:?}.")),
+        };
+        grep_extract.push(crate::intruder::GrepExtractRule { name, pattern: pat });
+    }
+
     let threads = match parsed.number("--threads", 10) {
         Ok(n) => n.clamp(1, 50),
         Err(e) => return refuse(err, &e),
@@ -1620,18 +1700,13 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     };
 
     // the origin every request connects to, taken once from the target or the first request
-    let origin = match request_origin(&template, parsed.value("--target")) {
+    let target_opt = parsed.value("--target").or_else(|| cfg_target.as_deref().filter(|s| !s.is_empty()));
+    let origin = match request_origin(&template, target_opt) {
         Ok(o) => o,
         Err(e) => return refuse(err, &e),
     };
     let settings = settings_of_config(&parsed, err);
-    let encoding = if parsed.has("--raw-payloads") {
-        crate::intruder::PayloadEncoding::Raw
-    } else {
-        crate::intruder::PayloadEncoding::Auto
-    };
-    let plan =
-        std::sync::Arc::new(crate::intruder::AttackPlan::with_sets(kind, &template, vec![words]).with_encoding(encoding));
+    let plan = std::sync::Arc::new(plan);
     let total = plan.len();
     if total == 0 {
         let _ = writeln!(err, "These payloads produce no requests for this attack type.");
@@ -1654,7 +1729,7 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<IntruderRow>::new()));
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let opts = settings.send_options();
-    let update_host = settings.int_update_host;
+    let update_host = cfg_update_host.unwrap_or(settings.int_update_host);
     let keep_bodies = project.is_some();
     let workers = threads.min(total);
     let pool = match pool_options(&parsed, &settings, workers, settings.int_delay_ms) {
@@ -1663,9 +1738,32 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     };
     // a headless run is stopped by ending the process: the pool's waits never see a stop
     let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let baseline: std::sync::Arc<Option<crate::intruder::BaselineRef>> = if compare_baseline {
+        let base_raw = plan.baseline_request();
+        let (method, path, _, body) = crate::actions::parse_raw_request(&base_raw);
+        let mut headers = crate::intruder::dispatch_headers(&base_raw, update_host);
+        let path = if path.starts_with('/') { path } else { format!("/{path}") };
+        let full = format!("{origin}{path}");
+        if let Some(s) = shared_session.as_ref() {
+            let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
+                mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
+            }
+        }
+        let agent = crate::http::agent(false, &opts).ok();
+        let r = pool.send(&never, || match &agent {
+            Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+            None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
+        });
+        std::sync::Arc::new(r.error.is_none().then(|| crate::intruder::BaselineRef::from_response(&r.status, r.length, &r.body)))
+    } else {
+        std::sync::Arc::new(None)
+    };
+    let grep_match = std::sync::Arc::new(grep_match);
+    let grep_extract = std::sync::Arc::new(grep_extract);
     let mut handles = Vec::new();
     for _ in 0..workers {
-        let (plan, rows, next, origin, opts, pool, never, session) = (
+        let (plan, rows, next, origin, opts, pool, never, session, grep_match, grep_extract, baseline) = (
             plan.clone(),
             rows.clone(),
             next.clone(),
@@ -1674,6 +1772,9 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
             pool.clone(),
             never.clone(),
             shared_session.clone(),
+            grep_match.clone(),
+            grep_extract.clone(),
+            baseline.clone(),
         );
         handles.push(std::thread::spawn(move || {
             let agent = crate::http::agent(false, &opts).ok();
@@ -1718,6 +1819,22 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
                     }
                 }
                 let elapsed_ms = r.elapsed.as_millis();
+                let resp_haystack = if grep_match.is_empty() && grep_extract.is_empty() {
+                    String::new()
+                } else {
+                    r.raw_response()
+                };
+                let grep_matches: Vec<String> = grep_match
+                    .iter()
+                    .filter(|rule| rule.matches(&resp_haystack))
+                    .map(|rule| rule.display_label().to_string())
+                    .collect();
+                let extracts: Vec<(String, String)> = grep_extract
+                    .iter()
+                    .map(|rule| (rule.display_name().to_string(), rule.extract(&resp_haystack)))
+                    .collect();
+                let differs_from_baseline = r.error.is_none()
+                    && baseline.as_ref().as_ref().is_some_and(|b| b.differs_from(&r.status, r.length, &r.body));
                 let req_kept = if keep_bodies {
                     if session_active {
                         crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
@@ -1738,6 +1855,9 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
                     status_code: crate::http::status_code(&r.status),
                     length: r.length,
                     elapsed_ms,
+                    differs_from_baseline,
+                    grep_matches,
+                    extracts,
                     error: r.error.clone(),
                     method,
                     url: full,
@@ -1753,16 +1873,22 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     let mut rows = std::sync::Arc::try_unwrap(rows).map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).unwrap_or_default();
     rows.sort_by_key(|r| r.index);
 
+    let only_diff = parsed.has("--only-diff");
     let shown: Vec<&IntruderRow> = rows
         .iter()
         .filter(|r| keep.as_ref().map_or(true, |f| f.allows(r.status_code)))
         .filter(|r| !hide_len.contains(&r.length))
+        .filter(|r| !only_diff || r.differs_from_baseline)
         .collect();
 
     if parsed.has("--json") {
         let items: Vec<serde_json::Value> = shown
             .iter()
             .map(|r| {
+                let mut ex = serde_json::Map::new();
+                for (k, v) in &r.extracts {
+                    ex.insert(k.clone(), serde_json::Value::String(v.clone()));
+                }
                 serde_json::json!({
                     "index": r.index,
                     "payload": r.payload,
@@ -1770,14 +1896,25 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
                     "status_code": r.status_code,
                     "length": r.length,
                     "elapsed_ms": r.elapsed_ms,
+                    "differs_from_baseline": r.differs_from_baseline,
+                    "grep_matches": r.grep_matches,
+                    "extracts": ex,
                     "error": r.error,
                 })
             })
             .collect();
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "results": items })).unwrap_or_else(|_| "{}".into()));
     } else {
+        let has_extra = compare_baseline || !grep_match.is_empty() || !grep_extract.is_empty();
         for r in &shown {
-            let _ = writeln!(out, "{}\t{}\t{}\t{}\t{} ms", r.index, r.payload, r.status, r.length, r.elapsed_ms);
+            if has_extra {
+                let diff = if r.differs_from_baseline { "DIFF" } else { "-" };
+                let gm = r.grep_matches.join(",");
+                let ex: Vec<String> = r.extracts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let _ = writeln!(out, "{}\t{}\t{}\t{}\t{} ms\t{}\t{}\t{}", r.index, r.payload, r.status, r.length, r.elapsed_ms, diff, gm, ex.join(" "));
+            } else {
+                let _ = writeln!(out, "{}\t{}\t{}\t{}\t{} ms", r.index, r.payload, r.status, r.length, r.elapsed_ms);
+            }
         }
         let _ = writeln!(err, "{} of {} results shown.", shown.len(), rows.len());
     }
@@ -1811,6 +1948,9 @@ struct IntruderRow {
     status_code: Option<u16>,
     length: usize,
     elapsed_ms: u128,
+    differs_from_baseline: bool,
+    grep_matches: Vec<String>,
+    extracts: Vec<(String, String)>,
     error: Option<String>,
     method: String,
     url: String,

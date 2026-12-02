@@ -194,12 +194,16 @@ impl Task {
 }
 
 /// One row of the Intruder attack results.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IntResult {
     pub request: usize,
     pub payload: String,
     pub status: String,
     pub length: usize,
+    pub elapsed_ms: u64,
+    pub differs_from_baseline: bool,
+    pub grep_matches: Vec<String>,
+    pub extracts: Vec<String>,
     pub error: String,
     /// The request/response as recorded in history, or 0 when it was not recorded because
     /// Logger's capture was paused.
@@ -703,6 +707,33 @@ pub struct App {
     /// Where each input iteration set's values come from: the list above, or a generator.
     pub int_source_a: crate::intruder::InputSource,
     pub int_source_b: crate::intruder::InputSource,
+    /// Per-value processing rules for set 1 and set 2 (A12).
+    pub int_rules_a: Vec<crate::intruder::ProcessingRule>,
+    pub int_rules_b: Vec<crate::intruder::ProcessingRule>,
+    /// Additional input iteration sets (sets 3..N) for Pitchfork/Cluster bomb with 3+ positions (A12).
+    pub int_extra_sets: Vec<crate::intruder::PayloadSetConfig>,
+    /// Which payload set index (0-based) is currently open in the Intruder side panel.
+    pub int_active_set: usize,
+    /// Draft processing rule kind index and parameter inputs in the Intruder UI.
+    pub int_new_rule_kind: usize,
+    pub int_new_rule_arg1: String,
+    pub int_new_rule_arg2: String,
+    /// Per-attack grep-match rules (A11).
+    pub int_grep_match: Vec<crate::intruder::GrepMatchRule>,
+    pub int_new_grep_label: String,
+    pub int_new_grep_pattern: String,
+    pub int_new_grep_regex: bool,
+    pub int_new_grep_case: bool,
+    /// Per-attack regex extract rules (A11).
+    pub int_grep_extract: Vec<crate::intruder::GrepExtractRule>,
+    pub int_new_extract_name: String,
+    pub int_new_extract_pattern: String,
+    /// Send a baseline request before an attack and flag responses that differ (A11).
+    pub int_compare_baseline: bool,
+    /// Snapshot of extract rule names active for the currently displayed attack results.
+    pub int_result_extract_names: Vec<String>,
+    /// Filter applied to the attack results table (A11).
+    pub int_filter: crate::intruder::IntruderFilter,
     pub int_attack: AttackType,
     pub int_results: Vec<IntResult>,
     pub int_running: bool,
@@ -1093,6 +1124,24 @@ impl App {
             int_payloads_b: String::new(),
             int_source_a: Default::default(),
             int_source_b: Default::default(),
+            int_rules_a: Vec::new(),
+            int_rules_b: Vec::new(),
+            int_extra_sets: Vec::new(),
+            int_active_set: 0,
+            int_new_rule_kind: 0,
+            int_new_rule_arg1: String::new(),
+            int_new_rule_arg2: String::new(),
+            int_grep_match: Vec::new(),
+            int_new_grep_label: String::new(),
+            int_new_grep_pattern: String::new(),
+            int_new_grep_regex: false,
+            int_new_grep_case: false,
+            int_grep_extract: Vec::new(),
+            int_new_extract_name: String::new(),
+            int_new_extract_pattern: String::new(),
+            int_compare_baseline: true,
+            int_result_extract_names: Vec::new(),
+            int_filter: Default::default(),
             int_attack: AttackType::Sniper,
             int_results: Vec::new(),
             int_running: false,
@@ -1441,6 +1490,11 @@ impl App {
             || !self.int_payloads_b.trim().is_empty()
             || self.int_source_a != Default::default()
             || self.int_source_b != Default::default()
+            || !self.int_rules_a.is_empty()
+            || !self.int_rules_b.is_empty()
+            || !self.int_extra_sets.is_empty()
+            || !self.int_grep_match.is_empty()
+            || !self.int_grep_extract.is_empty()
             || !self.interactor_interactions.is_empty()
             || !self.interactor_payloads.is_empty()
             || self.overrides != Overrides::default()
