@@ -11,6 +11,7 @@ mod insertion;
 mod interactor;
 mod comparer;
 mod decoder_ops;
+mod discovery;
 mod editor;
 mod export;
 mod filter;

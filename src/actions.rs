@@ -184,6 +184,92 @@ pub fn send_repeater_group(app: &mut App, group: &str, mode: crate::repeater::Gr
     }
 }
 
+/// Stop any running content discovery job (C7).
+pub fn stop_discovery(app: &mut App) {
+    app.disc_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.disc_run_id = app.disc_run_id.wrapping_add(1);
+    app.disc_running = false;
+}
+
+/// Launch route-inventory content discovery on a background thread (C7).
+pub fn start_discovery(app: &mut App) {
+    stop_discovery(app);
+    app.disc_hits.clear();
+    app.disc_sel = None;
+    app.disc_sent = 0;
+    app.disc_last_url.clear();
+    app.disc_msg.clear();
+
+    let cfg = crate::discovery::DiscoveryConfig {
+        base_url: app.disc_base_url.trim().to_string(),
+        source: app.disc_source.clone(),
+        list: app.disc_list.clone(),
+        include_site_map_names: app.disc_include_sitemap,
+        extensions: crate::discovery::parse_extensions(&app.disc_extensions),
+        max_depth: app.disc_max_depth.min(6),
+        max_requests: app.disc_max_requests.clamp(1, 50_000),
+        concurrency: app.disc_concurrency.clamp(1, 32),
+        delay_ms: app.disc_delay_ms,
+        respect_scope: app.disc_respect_scope,
+    };
+    if let Err(e) = crate::discovery::normalize_dir_url(&cfg.base_url) {
+        app.disc_msg = e;
+        return;
+    }
+    let site_map_candidates = if cfg.include_site_map_names {
+        crate::discovery::site_map_names(&app.site_map)
+    } else {
+        Vec::new()
+    };
+    let primary_empty = match cfg.source.build(&cfg.list) {
+        Ok(set) => set.is_empty(),
+        Err(e) => {
+            app.disc_msg = e;
+            return;
+        }
+    };
+    if primary_empty && site_map_candidates.is_empty() {
+        app.disc_msg = "Provide an input iteration set or capture site-map paths first".into();
+        return;
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.disc_stop = stop.clone();
+    app.disc_run_id = app.disc_run_id.wrapping_add(1).max(1);
+    let run_id = app.disc_run_id;
+    app.disc_running = true;
+    app.disc_max_shown = cfg.max_requests;
+    let scope = app.target_scope.clone();
+    let pool_opts = app.settings.pool(cfg.concurrency, cfg.delay_ms);
+    let send_opts = app.send_options();
+    let session = Some(app.session.clone());
+    let recorder = Some(app.recorder());
+    let tx = app.tx.clone();
+
+    std::thread::spawn(move || {
+        let tx_hit = tx.clone();
+        let tx_prog = tx.clone();
+        let res = crate::discovery::run_discovery(
+            &cfg,
+            site_map_candidates,
+            &scope,
+            pool_opts,
+            &send_opts,
+            session,
+            recorder,
+            stop,
+            move |hit| {
+                let _ = tx_hit.send(Job::DiscoveryHit { run_id, hit });
+            },
+            move |sent, max, last_url| {
+                let _ = tx_prog.send(Job::DiscoveryProgress { run_id, sent, max, last_url });
+            },
+        );
+        let err = res.err();
+        let _ = tx.send(Job::DiscoveryDone { run_id, error: err });
+    });
+}
+
 /// "Send to Repeater": the request goes into a new tab (numbered after the others), which
 /// is shown; existing tabs are left as they are.
 pub fn send_to_repeater(app: &mut App, method: &str, url: &str, request: &str) {

@@ -73,7 +73,7 @@ impl Tab {
     /// the tool -- so the Dashboard's card header carries no bar either.
     pub fn sub_views(&self) -> &'static [&'static str] {
         match self {
-            Tab::Target => &["Site map", "Scope", "Issues"],
+            Tab::Target => &["Site map", "Scope", "Issues", "Discovery"],
             Tab::Proxy => &["Intercept", "HTTP history", "WebSockets", "Match and replace", "Proxy settings"],
             Tab::Sequencer => &["Capture", "Manual load", "Analysis"],
             Tab::Decoder => &["Transform", "JWT Inspector"],
@@ -241,6 +241,10 @@ pub enum Job {
     /// Progress and completion of a WebSocket Iterator run (C12).
     WsIteratorProgress { run_id: u64, sent: usize },
     WsIteratorDone { run_id: u64 },
+    /// Route-inventory content discovery events (C7).
+    DiscoveryHit { run_id: u64, hit: crate::discovery::DiscoveryHit },
+    DiscoveryProgress { run_id: u64, sent: usize, max: usize, last_url: String },
+    DiscoveryDone { run_id: u64, error: Option<String> },
 }
 
 /// Tabs of the bottom drawer.
@@ -702,6 +706,26 @@ pub struct App {
     /// Selected scope rule: (in the exclude list, index).
     pub scope_sel: Option<(bool, usize)>,
     pub issue_sel: usize,
+    // Target > Discovery (C7)
+    pub disc_base_url: String,
+    pub disc_source: crate::intruder::InputSource,
+    pub disc_list: String,
+    pub disc_include_sitemap: bool,
+    pub disc_extensions: String,
+    pub disc_max_depth: usize,
+    pub disc_max_requests: usize,
+    pub disc_concurrency: usize,
+    pub disc_delay_ms: u64,
+    pub disc_respect_scope: bool,
+    pub disc_running: bool,
+    pub disc_run_id: u64,
+    pub disc_stop: Arc<std::sync::atomic::AtomicBool>,
+    pub disc_sent: usize,
+    pub disc_max_shown: usize,
+    pub disc_last_url: String,
+    pub disc_msg: String,
+    pub disc_hits: Vec<crate::discovery::DiscoveryHit>,
+    pub disc_sel: Option<usize>,
 
     // repeater: never empty; `active_repeater_tab` always indexes it (see crate::repeater)
     pub repeater_tabs: Vec<crate::repeater::RepeaterTab>,
@@ -1151,6 +1175,25 @@ impl App {
             target_selected_history_id: None,
             scope_sel: None,
             issue_sel: 0,
+            disc_base_url: "https://example.com/".into(),
+            disc_source: Default::default(),
+            disc_list: String::new(),
+            disc_include_sitemap: true,
+            disc_extensions: ", .json, .txt".into(),
+            disc_max_depth: 2,
+            disc_max_requests: 2_000,
+            disc_concurrency: 8,
+            disc_delay_ms: 0,
+            disc_respect_scope: false,
+            disc_running: false,
+            disc_run_id: 0,
+            disc_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            disc_sent: 0,
+            disc_max_shown: 0,
+            disc_last_url: String::new(),
+            disc_msg: String::new(),
+            disc_hits: Vec::new(),
+            disc_sel: None,
             repeater_tabs: crate::repeater::default_tabs(),
             active_repeater_tab: 0,
             next_repeater_id: 1,
@@ -1920,6 +1963,28 @@ impl eframe::App for App {
                         self.ws_iter_running = false;
                     }
                 }
+                Job::DiscoveryHit { run_id, hit } => {
+                    if run_id == self.disc_run_id {
+                        self.disc_hits.push(hit);
+                    }
+                }
+                Job::DiscoveryProgress { run_id, sent, max, last_url } => {
+                    if run_id == self.disc_run_id {
+                        self.disc_sent = sent;
+                        self.disc_max_shown = max;
+                        self.disc_last_url = last_url;
+                    }
+                }
+                Job::DiscoveryDone { run_id, error } => {
+                    if run_id == self.disc_run_id {
+                        self.disc_running = false;
+                        if let Some(e) = error {
+                            self.disc_msg = e;
+                        } else {
+                            self.disc_msg = format!("Finished: {} endpoint(s) discovered.", self.disc_hits.len());
+                        }
+                    }
+                }
             }
         }
         if intruder_dirty {
@@ -1980,6 +2045,7 @@ impl eframe::App for App {
             || self.ws_rep_connected
             || self.ws_rep_connecting
             || self.ws_iter_running
+            || self.disc_running
             || self.tasks.iter().any(|t| t.running && !matches!(t.kind, TaskKind::LiveCrawl))
             || self.runs.running() > 0
         {

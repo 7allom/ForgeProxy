@@ -23,6 +23,7 @@ pub fn target(app: &mut App, ui: &mut Ui, p: &Palette) {
     match app.target_sub {
         1 => target_scope(app, ui, p),
         2 => target_issues(app, ui, p),
+        3 => target_discovery(app, ui, p),
         _ => {
             if app.history.is_empty() {
                 let (_, open) = theme::empty_state(ui, p, EmptyIcon::SiteMap, "Site map URL view is empty",
@@ -443,6 +444,185 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
     });
+}
+
+/// Target > Discovery: route inventory discovery using user-supplied input iteration sets and
+/// names observed in the site map, with recursion and soft-404 baseline filtering (C7).
+fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
+    ui.add_space(4.0);
+    let avail_w = ui.available_width().max(0.0);
+    let max_cfg = (avail_w * 0.45).min(420.0).max(0.0);
+    let min_cfg = 280.0_f32.min(max_cfg);
+    egui::SidePanel::left("disc_config_panel")
+        .resizable(true)
+        .default_width(330.0_f32.clamp(min_cfg, max_cfg.max(min_cfg)))
+        .width_range(min_cfg..=max_cfg.max(min_cfg))
+        .frame(egui::Frame::new().fill(p.deep).stroke(Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(10)))
+        .show_separator_line(false)
+        .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("disc_cfg_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.label(bold("Route Discovery", theme::FONT_TITLE).color(p.strong));
+                ui.label(RichText::new("Enumerate routes under a base URL using an input iteration set and site-map names, filtering soft-404 responses.").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Base URL").size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add(egui::TextEdit::singleline(&mut app.disc_base_url).id_salt("disc_base_url").desired_width(ui.available_width()).hint_text("https://target.example/"));
+                ui.add_space(6.0);
+                if input_source_picker(ui, p, &mut app.disc_source, "disc") {
+                    theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                        let w = ui.available_width();
+                        egui::ScrollArea::vertical().id_salt("disc_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut app.disc_list)
+                                    .id_salt("disc_list")
+                                    .desired_rows(5)
+                                    .desired_width(w)
+                                    .font(FontId::monospace(theme::FONT_CODE))
+                                    .frame(false)
+                                    .hint_text("One route segment per line"),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    payload_controls(ui, p, &mut app.disc_list, &mut app.disc_msg, "disc");
+                }
+                ui.add_space(6.0);
+                let sm_count = crate::discovery::site_map_names(&app.site_map).len();
+                ui.checkbox(&mut app.disc_include_sitemap, format!("Include site-map segment names ({sm_count})"));
+                ui.checkbox(&mut app.disc_respect_scope, "Restrict to Target > Scope");
+                ui.add_space(6.0);
+                egui::Grid::new("disc_opts_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Extensions").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::TextEdit::singleline(&mut app.disc_extensions).desired_width(170.0).hint_text(", .json, .txt"));
+                    ui.end_row();
+                    ui.label(RichText::new("Recursion depth").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.disc_max_depth).range(0..=6));
+                    ui.end_row();
+                    ui.label(RichText::new("Max requests").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.disc_max_requests).range(10..=50_000));
+                    ui.end_row();
+                    ui.label(RichText::new("Threads").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.disc_concurrency).range(1..=32));
+                    ui.end_row();
+                    ui.label(RichText::new("Delay").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.add(egui::DragValue::new(&mut app.disc_delay_ms).range(0..=10_000).suffix(" ms"));
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if app.disc_running {
+                        if theme::plain_button(ui, p, "Stop", true).clicked() {
+                            actions::stop_discovery(app);
+                        }
+                    } else if theme::action_button(ui, p, "Start discovery", true, egui::vec2(124.0, theme::CONTROL_H)).clicked() {
+                        actions::start_discovery(app);
+                    }
+                    if theme::plain_button(ui, p, "Clear", !app.disc_running && !app.disc_hits.is_empty()).clicked() {
+                        app.disc_hits.clear();
+                        app.disc_sel = None;
+                        app.disc_msg.clear();
+                    }
+                });
+                if !app.disc_msg.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&app.disc_msg).size(theme::FONT_CAPTION).color(p.warning));
+                }
+            });
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().inner_margin(egui::Margin { left: 8, ..Default::default() }))
+        .show_inside(ui, |ui| {
+            if app.disc_running || app.disc_sent > 0 {
+                let frac = if app.disc_max_shown == 0 { 0.0 } else { (app.disc_sent as f32 / app.disc_max_shown as f32).min(1.0) };
+                let bar_txt = if app.disc_running {
+                    format!("{} requests · {} discovered · {}", app.disc_sent, app.disc_hits.len(), app.disc_last_url)
+                } else {
+                    format!("{} requests · {} discovered", app.disc_sent, app.disc_hits.len())
+                };
+                ui.add(egui::ProgressBar::new(frac).text(bar_txt).animate(app.disc_running));
+                ui.add_space(4.0);
+            }
+            let detail = app.disc_sel.and_then(|id| (id != 0).then(|| app.history.load(id)).flatten());
+            if let Some(e) = detail {
+                let avail_h = ui.available_height().max(0.0);
+                let max_h = (avail_h * 0.65).max(80.0);
+                egui::TopBottomPanel::bottom("disc_detail")
+                    .resizable(true)
+                    .default_height(220.0)
+                    .height_range(80.0_f32.min(max_h)..=max_h)
+                    .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
+                    .show_inside(ui, |ui| {
+                        let (req_t, resp_t) = (e.request.text(), e.response.text());
+                        let h = (ui.available_height() - 22.0).max(40.0);
+                        theme::columns(ui, 2, |cols| {
+                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                            let _ = editor::message_view_bytes(&mut cols[0], p, "disc_req", &req_t, e.request.bytes(), h);
+                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                            let _ = editor::message_view_bytes(&mut cols[1], p, "disc_resp", &resp_t, e.response.bytes(), h);
+                        });
+                    });
+            }
+            const DISC_COLS: [(f32, f32); 6] = [(110.0, 0.0), (70.0, 0.0), (58.0, 0.0), (54.0, 0.0), (110.0, 0.0), (220.0, 1.0)];
+            let table_h = ui.available_height().max(60.0);
+            let mut row_pick = None;
+            let mut send_pick: Option<(usize, actions::SendTo)> = None;
+            theme::fitted_table(ui, p, "disc_table", table_h, &DISC_COLS, |ui, w| {
+                theme::table_header(ui, p, &[("Status", w[0]), ("Length", w[1]), ("Type", w[2]), ("Depth", w[3]), ("MIME", w[4]), ("URL", w[5])]);
+                if app.disc_hits.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                        ui.label(RichText::new("No routes discovered yet. Configure a base URL and input set on the left, then click Start discovery.").size(theme::FONT_UI).color(p.disabled));
+                    });
+                    return;
+                }
+                let sel = app.disc_sel;
+                egui::ScrollArea::vertical().id_salt("disc_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, app.disc_hits.len(), |ui, range| {
+                    for (i, h) in app.disc_hits.iter().enumerate().skip(range.start).take(range.len()) {
+                        let cells = [
+                            (h.status.clone(), w[0], Some(crate::ui_core::status_color(p, &h.status))),
+                            (h.length.to_string(), w[1], None),
+                            (if h.is_dir { "Dir".into() } else { "File".into() }, w[2], Some(if h.is_dir { p.badge_info } else { p.disabled })),
+                            (h.depth.to_string(), w[3], Some(p.disabled)),
+                            (h.mime.clone(), w[4], Some(p.disabled)),
+                            (h.url.clone(), w[5], None),
+                        ];
+                        let id = h.history_id;
+                        let row = theme::table_row(ui, p, &cells, id != 0 && sel == Some(id), i % 2 == 1);
+                        if row.clicked() && id != 0 {
+                            row_pick = Some(id);
+                        }
+                        row.context_menu(|ui| {
+                            if ui.button("Copy URL").clicked() {
+                                ui.ctx().copy_text(h.url.clone());
+                                ui.close_menu();
+                            }
+                            if id != 0 {
+                                ui.separator();
+                                if ui.button("Send to Repeater").clicked() {
+                                    send_pick = Some((id, actions::SendTo::Repeater));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Send to Intruder").clicked() {
+                                    send_pick = Some((id, actions::SendTo::Intruder));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Scan this request").clicked() {
+                                    send_pick = Some((id, actions::SendTo::Scanner));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            if let Some(id) = row_pick {
+                app.disc_sel = (app.disc_sel != Some(id)).then_some(id);
+            }
+            if let Some((id, to)) = send_pick {
+                if let Some(e) = app.history.load(id) {
+                    actions::send_to(app, &e, to);
+                }
+            }
+        });
 }
 
 // ---- Intruder (picture-16) ----------------------------------------------

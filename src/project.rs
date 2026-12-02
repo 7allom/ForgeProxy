@@ -529,6 +529,7 @@ pub fn stop_running_work(app: &mut App) {
     app.seq_run_id = app.seq_run_id.wrapping_add(1);
     app.seq_running = false;
     crate::actions::ws_replay_disconnect(app);
+    crate::actions::stop_discovery(app);
 }
 
 pub fn reset(app: &mut App) {
@@ -585,6 +586,12 @@ pub fn reset(app: &mut App) {
     app.ws_rep_draft.clear();
     app.ws_iter_list.clear();
     app.ws_iter_msg.clear();
+    app.disc_hits.clear();
+    app.disc_sel = None;
+    app.disc_sent = 0;
+    app.disc_max_shown = 0;
+    app.disc_last_url.clear();
+    app.disc_msg.clear();
     app.int_target = DEFAULT_INT_TARGET.into();
     app.int_template = DEFAULT_INT_TEMPLATE.into();
     app.int_payloads.clear();
@@ -689,6 +696,12 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.ws_rep_draft.clear();
     app.ws_iter_list.clear();
     app.ws_iter_msg.clear();
+    app.disc_hits.clear();
+    app.disc_sel = None;
+    app.disc_sent = 0;
+    app.disc_max_shown = 0;
+    app.disc_last_url.clear();
+    app.disc_msg.clear();
     if !f.repeater_tabs.is_empty() {
         app.load_repeater_tabs(f.repeater_tabs, f.repeater_active);
     } else if !f.repeater_request.is_empty() {

@@ -39,6 +39,7 @@ Subcommands (each takes --help of its own):
   proxy      Run the intercepting proxy with no window, into a project.
   sequence   Measure the randomness of a set of tokens.
   decode     Run text through a chain of decoder transforms.
+  discover   Enumerate routes under a base URL with soft-404 filtering.
 
 With no subcommand, the flags below open the app or run an automation, as before:
 
@@ -801,7 +802,7 @@ fn run_one_tool(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32
 // ======================================================================
 
 /// The subcommand names this build knows.
-pub const SUBCOMMANDS: [&str; 6] = ["scan", "intruder", "repeat", "proxy", "sequence", "decode"];
+pub const SUBCOMMANDS: [&str; 7] = ["scan", "intruder", "repeat", "proxy", "sequence", "decode", "discover"];
 
 /// The subcommand `args` names, if its first argument is one. The caller runs it with
 /// [`run_subcommand`]; a first argument that is a flag or a bare path is not a subcommand, so
@@ -827,6 +828,7 @@ pub fn run_subcommand(args: &[String], out: &mut dyn Write, err: &mut dyn Write)
         "proxy" => sub_proxy(rest, out, err),
         "sequence" => sub_sequence(rest, out, err),
         "decode" => sub_decode(rest, out, err),
+        "discover" => sub_discover(rest, out, err),
         _ => unreachable!("subcommand_of only returns a known name"),
     };
     Some(code)
@@ -1938,6 +1940,127 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     } else {
         EXIT_OK
     }
+}
+
+const DISCOVER_USAGE: &str = "\
+forgeproxy discover <base-url> (--wordlist <file> | --numbers <range> | --charset <chars>) [options]
+
+Enumerate routes and directories under <base-url> with recursion and soft-404 baseline filtering.
+
+Options:
+  --wordlist <path>      One candidate segment per line, streamed from disk.
+  --numbers <range>      Numeric range FROM:TO[:STEP[:PAD]].
+  --charset <chars>      Character-set combinations of lengths --length.
+  --length <min[:max]>   With --charset: lengths to generate (default 1).
+  --prefix <text>        With --numbers or --charset: prefix every candidate.
+  --ext <csv>            Comma-separated suffixes to try (default: none, e.g. \", .json, .txt\").
+  --depth <n>            Maximum directory recursion depth (default 2).
+  --max-requests <n>     Maximum requests to send (default 2000).
+  --threads <n>          Concurrent worker threads (default 8).
+  --delay-ms <n>         Minimum delay between requests across threads.
+  --retries <n>          Retries after a network failure (default 2).
+  --no-backoff           Disable automatic 429/503 pause backoff.
+  --project <path>       Use site-map names and session rules from this .forge file.
+  --json                 Print discovered routes as JSON.
+  --config <dir>         Read settings.json from here.
+";
+
+fn sub_discover(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let parsed = match SubArgs::parse(
+        argv,
+        &["--wordlist", "--numbers", "--charset", "--length", "--prefix", "--ext", "--depth", "--max-requests", "--threads", "--delay-ms", "--retries", "--project", "--config"],
+        &["--json", "--no-backoff", "--no-sitemap"],
+        &[],
+    ) {
+        Ok(p) => p,
+        Err(e) => return refuse(err, &e),
+    };
+    if parsed.help {
+        let _ = write!(out, "{DISCOVER_USAGE}");
+        return EXIT_OK;
+    }
+    let Some(base_url) = parsed.positionals.first() else {
+        let _ = writeln!(err, "discover needs a base URL (e.g. https://target.example/).");
+        return EXIT_FAILED;
+    };
+    let source = match intruder_source(&parsed) {
+        Ok(s) => s,
+        Err(e) => return refuse(err, &e),
+    };
+    let extensions = parsed.value("--ext").map(crate::discovery::parse_extensions).unwrap_or_else(|| vec![String::new()]);
+    let max_depth = match parsed.number("--depth", 2) {
+        Ok(n) => n.min(6),
+        Err(e) => return refuse(err, &e),
+    };
+    let max_requests = match parsed.number("--max-requests", 2_000) {
+        Ok(n) => n.clamp(1, 50_000),
+        Err(e) => return refuse(err, &e),
+    };
+    let threads = match parsed.number("--threads", 8) {
+        Ok(n) => n.clamp(1, 32),
+        Err(e) => return refuse(err, &e),
+    };
+    let settings = settings_of_config(&parsed, err);
+    let pool_opts = match pool_options(&parsed, &settings, threads, settings.int_delay_ms) {
+        Ok(p) => p,
+        Err(e) => return refuse(err, &e),
+    };
+    let project = match parsed.value("--project") {
+        Some(path) => match open_or_new_project(path, "Discovery run") {
+            Ok(f) => Some(f),
+            Err(e) => return refuse(err, &e),
+        },
+        None => None,
+    };
+    let (scope, session, sitemap_names) = match &project {
+        Some(f) => {
+            let mut sm = crate::target::SiteMap::default();
+            for e in &f.history {
+                sm.insert_url(&e.url, e.id, &e.method, Some(&e.status));
+            }
+            let names = if parsed.has("--no-sitemap") { Vec::new() } else { crate::discovery::site_map_names(&sm) };
+            (f.target_scope.clone(), Some(Arc::new(std::sync::Mutex::new(f.session.clone()))), names)
+        }
+        None => (crate::scope::TargetScope::default(), None, Vec::new()),
+    };
+    let cfg = crate::discovery::DiscoveryConfig {
+        base_url: base_url.clone(),
+        source,
+        list: String::new(),
+        include_site_map_names: !sitemap_names.is_empty(),
+        extensions,
+        max_depth,
+        max_requests,
+        concurrency: threads,
+        delay_ms: pool_opts.delay_ms,
+        respect_scope: false,
+    };
+    let opts = settings.send_options();
+    let hits = match crate::discovery::run_discovery(
+        &cfg,
+        sitemap_names,
+        &scope,
+        pool_opts,
+        &opts,
+        session,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+        |_, _, _| {},
+    ) {
+        Ok(h) => h,
+        Err(e) => return refuse(err, &e),
+    };
+    if parsed.has("--json") {
+        let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "hits": hits })).unwrap_or_else(|_| "{}".into()));
+    } else {
+        for h in &hits {
+            let kind = if h.is_dir { "DIR" } else { "FILE" };
+            let _ = writeln!(out, "{}\t{}\t{}\t{}", h.status, h.length, kind, h.url);
+        }
+        let _ = writeln!(err, "{} route(s) discovered.", hits.len());
+    }
+    EXIT_OK
 }
 
 /// One finished Intruder request, before filtering.
@@ -3608,13 +3731,14 @@ mod subcommand_tests {
     /// Every subcommand prints its own help and stops, touching no network.
     #[test]
     fn each_subcommand_has_its_own_help() {
-        let subs: [(&str, fn(&[String], &mut dyn Write, &mut dyn Write) -> i32); 6] = [
+        let subs: [(&str, fn(&[String], &mut dyn Write, &mut dyn Write) -> i32); 7] = [
             ("scan", sub_scan),
             ("intruder", sub_intruder),
             ("repeat", sub_repeat),
             ("proxy", sub_proxy),
             ("sequence", sub_sequence),
             ("decode", sub_decode),
+            ("discover", sub_discover),
         ];
         assert_table!(subs, |idx, (name, f)| {
             let (code, out, err) = run(f, &["--help"]);
