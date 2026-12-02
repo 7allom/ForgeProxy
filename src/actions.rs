@@ -1572,7 +1572,11 @@ mod tests {
                     log.lock().unwrap().push(first);
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
                     let _ = s.flush();
-                    let _ = s.shutdown(std::net::Shutdown::Write);
+                    // Let the client finish reading and close its end before tearing down the socket:
+                    // closing immediately races with ureq 2's macOS setsockopt timeout reset (EINVAL).
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                    let mut drain = [0u8; 64];
+                    while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
                 });
             }
         });

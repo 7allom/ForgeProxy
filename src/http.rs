@@ -497,12 +497,25 @@ pub enum BodyError {
     Lost(String),
 }
 
+/// Run a `ureq` request (`req.call()`, `req.send_string(...)`, etc.) without letting a macOS
+/// teardown panic kill the calling worker thread.
+///
+/// ureq 2 (2.12.1, the last of its line) builds the response body reader inside `call`/`send_*`:
+/// for zero-length or already-buffered short bodies it immediately resets socket timeouts before
+/// returning the stream to the pool, which fails with `EINVAL` on macOS if the server has already
+/// closed the socket, triggering `.expect(...)` inside ureq. Turning that panic into a transport
+/// error lets callers (including [`crate::pool::ResourcePool`]) retry or report it cleanly.
+pub fn call_ureq(
+    call: impl FnOnce() -> Result<ureq::Response, ureq::Error>,
+) -> Result<Result<ureq::Response, ureq::Error>, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
+        .map_err(|_| "the connection closed while the response was being read".to_string())
+}
+
 /// Read a ureq response's body, at most `cap` bytes. `open` is `|| response.into_reader()`.
 ///
-/// ureq 2 (2.12.1, the last of its line) can panic inside `into_reader`: once a short body is
-/// read it hands the connection back by resetting its timeouts, and on macOS that call fails
-/// for a socket the server has already closed, which ureq treats as impossible. Every body is
-/// read through here so that comes back as an error instead of taking the thread down.
+/// Paired with [`call_ureq`] so that any ureq 2 panic while setting up or reading a body comes
+/// back as an error instead of taking the thread down.
 pub fn read_body<R: std::io::Read>(open: impl FnOnce() -> R, cap: u64) -> Result<Vec<u8>, BodyError> {
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let mut raw = Vec::new();
@@ -713,10 +726,9 @@ fn send_with_limit_untimed(
             req = req.set(k.trim(), v.trim());
         }
     }
-    let resp = if body.is_empty() {
-        req.call()
-    } else {
-        req.send_string(body)
+    let resp = match call_ureq(|| if body.is_empty() { req.call() } else { req.send_string(body) }) {
+        Ok(r) => r,
+        Err(note) => return SendResult::transport_error(&format!("Request failed: {note}")),
     };
     match resp {
         Ok(r) | Err(ureq::Error::Status(_, r)) => {
@@ -1303,6 +1315,8 @@ mod tests {
         }
         let panicked = read_body(|| -> std::io::Cursor<Vec<u8>> { panic!("returning stream to pool") }, 10);
         assert!(matches!(panicked, Err(BodyError::Lost(ref note)) if note.contains("closed")));
+        let call_panicked = call_ureq(|| panic!("failed to read exact buffer length from stream"));
+        assert!(matches!(call_panicked, Err(ref note) if note.contains("closed")));
         assert!(matches!(read_body(|| Broken(b"half".to_vec()), 10), Err(BodyError::Partial(ref got)) if got == b"half"));
         assert!(matches!(read_body(|| std::io::Cursor::new(b"0123456789abc".to_vec()), 10), Ok(ref got) if got == b"0123456789"));
     }

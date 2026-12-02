@@ -432,7 +432,10 @@ pub fn poll_payload(
 ) -> Result<Vec<InteractorInteraction>, String> {
     let id = payload_id(payload);
     let url = poll_url(server, id);
-    let resp = agent.get(&url).set("Accept", "application/json").call();
+    let resp = match crate::http::call_ureq(|| agent.get(&url).set("Accept", "application/json").call()) {
+        Ok(r) => r,
+        Err(note) => return Err(format!("Could not read Interactor response from {server}: {note}")),
+    };
     match resp {
         Ok(r) => {
             let raw = crate::http::read_body(move || r.into_reader(), crate::http::MAX_BODY).map_err(|e| match e {
@@ -731,7 +734,16 @@ pub fn register(session: &OastSession, token: &str, opts: &crate::http::SendOpti
     if let Some(auth) = authorization(token) {
         req = req.set("Authorization", &auth);
     }
-    match req.send_string(&body) {
+    let resp = match crate::http::call_ureq(|| req.send_string(&body)) {
+        Ok(r) => r,
+        Err(note) => {
+            return Err(RegisterError::Failed(format!(
+                "{} could not be reached: {note}",
+                server_host(&session.server)
+            )));
+        }
+    };
+    match resp {
         Ok(_) => Ok(()),
         // a relay that has no registration to offer is one of the plain ones
         Err(ureq::Error::Status(404 | 405 | 501, _)) => Err(RegisterError::NotSupported(format!(
@@ -894,7 +906,16 @@ pub fn poll_session(session: &OastSession, token: &str, opts: &crate::http::Send
     if let Some(auth) = authorization(token) {
         req = req.set("Authorization", &auth);
     }
-    match req.call() {
+    let resp = match crate::http::call_ureq(|| req.call()) {
+        Ok(r) => r,
+        Err(note) => {
+            return Err(PollError::Failed(format!(
+                "Could not read response from {}: {note}",
+                server_host(&session.server)
+            )));
+        }
+    };
+    match resp {
         Ok(r) => {
             let raw = crate::http::read_body(move || r.into_reader(), opts.max_body).map_err(|e| {
                 let why = match e {
@@ -1691,7 +1712,9 @@ mod tests {
                     format!("HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes(),
                 );
                 let _ = stream.flush();
-                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                let mut drain = [0u8; 64];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
         let server = format!("127.0.0.1:{port}");

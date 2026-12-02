@@ -440,6 +440,7 @@ pub struct UserIdentity {
 impl UserIdentity {
     /// Build a copy of `req` with the primary session's `Cookie` and `Authorization` headers
     /// replaced by this identity's credentials (or stripped completely for an anonymous identity).
+    #[allow(dead_code)] // wired up next by multi-user authorization differential checks
     pub fn apply_to(
         &self,
         req: &PreparedRequest,
@@ -555,7 +556,7 @@ pub type SharedSession = Arc<Mutex<SessionManager>>;
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{Shutdown, TcpListener};
+    use std::net::TcpListener;
 
     #[test]
     fn cookie_jar_scoping_and_deletion() {
@@ -633,7 +634,9 @@ mod tests {
                 let mut stream = stream;
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
-                let _ = stream.shutdown(Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                let mut drain = [0u8; 64];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
             }
         });
 
