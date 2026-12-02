@@ -9,109 +9,179 @@ use crate::state::{App, IntResult, Job, Task, TaskKind};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Snapshot of everything a worker needs to execute one Repeater tab's request.
+struct RepeaterSendSpec {
+    tab_id: usize,
+    gen: u64,
+    raw_request: String,
+    tab_url: String,
+    rules: Vec<rewrite::Rule>,
+    follow: bool,
+    unpack: bool,
+    opts: http::SendOptions,
+    tx: std::sync::mpsc::Sender<Job>,
+    rec: http::Recorder,
+    session: Arc<std::sync::Mutex<crate::session::SessionManager>>,
+    events: crate::proxy::Events,
+}
+
+fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> {
+    let tab = app.repeater_tabs.get_mut(idx)?;
+    if !tab.can_send() {
+        return None;
+    }
+    tab.waiting = true;
+    tab.send_gen = tab.send_gen.wrapping_add(1).max(1);
+    tab.status_text = "Sending...".into();
+    tab.url = repeater_target(&tab.request, &tab.url);
+    let tab_id = tab.id;
+    let gen = tab.send_gen;
+    let raw_request = tab.request.clone();
+    let tab_url = tab.url.clone();
+    Some(RepeaterSendSpec {
+        tab_id,
+        gen,
+        raw_request,
+        tab_url,
+        rules: rewrite::resolve(&app.mr_rules, &app.settings.external_tools),
+        follow: app.rep_follow,
+        unpack: app.rep_unpack,
+        opts: app.send_options(),
+        tx: app.tx.clone(),
+        rec: app.recorder(),
+        session: app.session.clone(),
+        events: app.proxy.events.clone(),
+    })
+}
+
+fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::Barrier>>) {
+    let RepeaterSendSpec { tab_id, gen, raw_request, tab_url, rules, follow, unpack, opts, tx, rec, session, events } = spec;
+    let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
+    let (method, _, mut headers, body) = parse_raw_request(&req_sent);
+    let url = repeater_target(&req_sent, &tab_url);
+    if let Some(host) = host_header(&req_sent) {
+        headers.insert(0, ("Host".to_string(), host));
+    }
+    let orig_htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
+    let (htext, body2) = rewrite::apply(&rules, true, &orig_htext, &body);
+    let mut hv = parse_headers(&htext);
+    let hv_before_session = hv.clone();
+    let (session_active, sent_gen) = {
+        let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
+            (true, mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))
+        } else {
+            (false, 0)
+        }
+    };
+    if let Some(b) = barrier {
+        b.wait();
+    }
+    let started = std::time::Instant::now();
+    let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+    if session_active {
+        let should_retry = match session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &opts)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                crate::proxy::log_error(&events, format!("Session rule: {e}"));
+                false
+            }
+        };
+        if should_retry {
+            session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
+            r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+        }
+    }
+    let logged_req = if htext == orig_htext && body2 == body && hv == hv_before_session {
+        req_sent
+    } else {
+        let first_line = req_sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
+        let mut wire = String::from(first_line);
+        if !hv.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            if let Some(host) = host_header(&req_sent) {
+                wire.push_str("\nHost: ");
+                wire.push_str(&host);
+            }
+        }
+        for (k, v) in &hv {
+            wire.push('\n');
+            wire.push_str(k);
+            wire.push_str(": ");
+            wire.push_str(v);
+        }
+        wire.push_str("\n\n");
+        wire.push_str(&body2);
+        wire
+    };
+    let elapsed = started.elapsed();
+    let elapsed_ms = elapsed.as_millis();
+    let (rh, rb) = rewrite::apply(&rules, false, &r.headers, &r.body);
+    r.headers = rh;
+    r.body = rb;
+    if r.error.is_none() {
+        r.length = r.body.len();
+    }
+    let _ = record_bg_full(&rec, "Repeater", &method, &url, logged_req.clone(), elapsed, &r);
+    let _ = tx.send(Job::Repeater {
+        tab: tab_id,
+        gen,
+        sent_method: method,
+        sent_url: url,
+        sent_request: logged_req,
+        result: r,
+        elapsed_ms,
+    });
+}
+
 /// Send the active Repeater tab's request; the response comes back to that tab (by id),
 /// whichever tab is showing by then.
 pub fn send_repeater(app: &mut App) {
-    if !app.rep().can_send() {
+    let idx = app.active_repeater_tab.min(app.repeater_tabs.len().saturating_sub(1));
+    send_repeater_tab(app, idx);
+}
+
+/// Send Repeater tab `idx`.
+pub fn send_repeater_tab(app: &mut App, idx: usize) {
+    let Some(spec) = prepare_repeater_spec(app, idx) else { return };
+    std::thread::spawn(move || execute_repeater_spec(spec, None));
+}
+
+/// Send every sendable tab in `group`, either sequentially (one worker thread in order) or
+/// in parallel (synchronized behind a barrier for race-condition testing) (A13).
+pub fn send_repeater_group(app: &mut App, group: &str, mode: crate::repeater::GroupSendMode) {
+    let indices = app.repeater_tabs_in_group(group);
+    let mut specs = Vec::new();
+    for idx in indices {
+        if let Some(spec) = prepare_repeater_spec(app, idx) {
+            specs.push(spec);
+        }
+    }
+    if specs.is_empty() {
         return;
     }
-    let tab = app.rep_mut();
-    tab.waiting = true;
-    tab.status_text = "Sending...".into();
-    let tab_id = tab.id;
-    // the address bar follows the user's own request; the rules then act on the copy that is
-    // sent, so a rewritten request line never writes itself back into the editor
-    tab.url = repeater_target(&tab.request, &tab.url);
-    let raw_request = tab.request.clone();
-    let tab_url = tab.url.clone();
-    // External command rules run the user's registered program of the name they give; execute
-    // them on the worker thread so subprocess transforms never stall the UI frame loop.
-    let rules = rewrite::resolve(&app.mr_rules, &app.settings.external_tools);
-    let follow = app.rep_follow;
-    let unpack = app.rep_unpack;
-    let opts = app.send_options();
-    let tx = app.tx.clone();
-    let rec = app.recorder();
-    let session = app.session.clone();
-    let events = app.proxy.events.clone();
-    std::thread::spawn(move || {
-        let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
-        let (method, _, mut headers, body) = parse_raw_request(&req_sent);
-        // and the send follows the rewritten line, so a rewritten path is the path asked for
-        let url = repeater_target(&req_sent, &tab_url);
-        // the Host header goes out as written: the connection follows the address bar, and the
-        // header is the user's to set to something else
-        if let Some(host) = host_header(&req_sent) {
-            headers.insert(0, ("Host".to_string(), host));
-        }
-        let orig_htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
-        let (htext, body2) = rewrite::apply(&rules, true, &orig_htext, &body);
-        let mut hv = parse_headers(&htext);
-        let hv_before_session = hv.clone();
-        let (session_active, sent_gen) = {
-            let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
-            if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
-                (true, mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))
-            } else {
-                (false, 0)
-            }
-        };
-        let started = std::time::Instant::now();
-        // Repeater reads the socket itself, so the response keeps the header names the
-        // server wrote them in -- the pane is labelled Raw and has to earn it.
-        let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
-        if session_active {
-            let should_retry = match session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &opts)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    crate::proxy::log_error(&events, format!("Session rule: {e}"));
-                    false
+    match mode {
+        crate::repeater::GroupSendMode::Sequential => {
+            std::thread::spawn(move || {
+                for spec in specs {
+                    execute_repeater_spec(spec, None);
                 }
-            };
-            if should_retry {
-                session
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
-                r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+            });
+        }
+        crate::repeater::GroupSendMode::Parallel => {
+            let barrier = Arc::new(std::sync::Barrier::new(specs.len()));
+            for spec in specs {
+                let b = barrier.clone();
+                std::thread::spawn(move || execute_repeater_spec(spec, Some(b)));
             }
         }
-        let logged_req = if htext == orig_htext && body2 == body && hv == hv_before_session {
-            req_sent
-        } else {
-            let first_line = req_sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
-            let mut wire = String::from(first_line);
-            if !hv.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
-                if let Some(host) = host_header(&req_sent) {
-                    wire.push_str("\nHost: ");
-                    wire.push_str(&host);
-                }
-            }
-            for (k, v) in &hv {
-                wire.push('\n');
-                wire.push_str(k);
-                wire.push_str(": ");
-                wire.push_str(v);
-            }
-            wire.push_str("\n\n");
-            wire.push_str(&body2);
-            wire
-        };
-        let elapsed = started.elapsed();
-        let elapsed_ms = elapsed.as_millis();
-        let (rh, rb) = rewrite::apply(&rules, false, &r.headers, &r.body);
-        r.headers = rh;
-        r.body = rb;
-        if r.error.is_none() {
-            r.length = r.body.len();
-        }
-        let _ = record_bg_full(&rec, "Repeater", &method, &url, logged_req, elapsed, &r);
-        let _ = tx.send(Job::Repeater { tab: tab_id, result: r, elapsed_ms });
-    });
+    }
 }
 
 /// "Send to Repeater": the request goes into a new tab (numbered after the others), which

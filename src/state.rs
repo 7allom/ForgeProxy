@@ -213,7 +213,15 @@ pub struct IntResult {
 /// Messages from background worker threads.
 pub enum Job {
     /// A Repeater response, for the tab with this id (which may have been closed since).
-    Repeater { tab: usize, result: crate::http::SendResult, elapsed_ms: u128 },
+    Repeater {
+        tab: usize,
+        gen: u64,
+        sent_method: String,
+        sent_url: String,
+        sent_request: String,
+        result: crate::http::SendResult,
+        elapsed_ms: u128,
+    },
     /// One finished Intruder request; `attack` is the attack it belongs to.
     Intruder { attack: u64, result: IntResult },
     IntruderDone { attack: u64 },
@@ -698,6 +706,8 @@ pub struct App {
     pub next_repeater_id: usize,
     /// The tab being renamed in the tab strip, and the name typed so far.
     pub rep_renaming: Option<(usize, String)>,
+    /// The tab being assigned to a new group in the tab strip, and the group name typed so far.
+    pub rep_grouping: Option<(usize, String)>,
 
     // intruder
     pub int_target: String,
@@ -1118,6 +1128,7 @@ impl App {
             active_repeater_tab: 0,
             next_repeater_id: 1,
             rep_renaming: None,
+            rep_grouping: None,
             int_target: DEFAULT_INT_TARGET.into(),
             int_template: DEFAULT_INT_TEMPLATE.into(),
             int_payloads: String::new(),
@@ -1715,15 +1726,31 @@ impl eframe::App for App {
         let mut intruder_dirty = false;
         while let Ok(job) = self.rx.try_recv() {
             match job {
-                Job::Repeater { tab, result: r, elapsed_ms } => {
+                Job::Repeater { tab, gen, sent_method, sent_url, sent_request, result: r, elapsed_ms } => {
                     if let Some(i) = self.repeater_tab_index(tab) {
                         let t = &mut self.repeater_tabs[i];
-                        t.status_text = r.error.clone().unwrap_or_else(|| r.status.clone());
-                        t.response = Some(r.raw_response());
-                        t.response_status = r.status.get(..3).and_then(|c| c.parse().ok()).filter(|_| r.error.is_none());
-                        t.response_time_ms = Some(elapsed_ms);
-                        t.response_bytes = Some(r.length);
-                        t.waiting = false;
+                        if gen == 0 || gen == t.send_gen {
+                            let status_text = r.error.clone().unwrap_or_else(|| r.status.clone());
+                            let raw_resp = r.raw_response();
+                            let resp_status = r.status.get(..3).and_then(|c| c.parse().ok()).filter(|_| r.error.is_none());
+                            t.status_text = status_text.clone();
+                            t.response = Some(raw_resp.clone());
+                            t.response_status = resp_status;
+                            t.response_time_ms = Some(elapsed_ms);
+                            t.response_bytes = Some(r.length);
+                            t.waiting = false;
+                            t.record_exchange(crate::repeater::RepeaterExchange {
+                                method: sent_method,
+                                url: sent_url,
+                                request: sent_request,
+                                response: Some(raw_resp),
+                                response_status: resp_status,
+                                response_time_ms: Some(elapsed_ms),
+                                response_bytes: Some(r.length),
+                                status_text,
+                                time_ms: crate::http::now_ms(),
+                            });
+                        }
                     }
                 }
                 Job::Intruder { attack, result } => {

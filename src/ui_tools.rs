@@ -1161,16 +1161,45 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
 // ---- Repeater (picture-17) ----------------------------------------------
 pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut send = false;
+    let mut cancel_active = false;
+    let mut send_group: Option<(String, crate::repeater::GroupSendMode)> = None;
     let mut to_sequencer: Option<(String, String)> = None;
-    repeater_tab_strip(app, ui, p);
+    repeater_tab_strip(app, ui, p, &mut send_group);
     ui.add_space(6.0);
     let i = app.active_repeater_tab.min(app.repeater_tabs.len() - 1);
     app.active_repeater_tab = i;
     let tab_id = app.repeater_tabs[i].id;
     let url_before = app.repeater_tabs[i].url.clone();
     let request_before = app.repeater_tabs[i].request.clone();
+    let active_group = app.repeater_tabs[i].group.clone();
     ui.horizontal(|ui| {
         let tab = &mut app.repeater_tabs[i];
+        // Per-tab history navigation (Back / Forward / History jump) (A13)
+        if theme::plain_button(ui, p, "<", tab.can_go_back()).on_hover_text("Previous exchange in tab history").clicked() {
+            tab.go_back();
+        }
+        if theme::plain_button(ui, p, ">", tab.can_go_forward()).on_hover_text("Next exchange in tab history").clicked() {
+            tab.go_forward();
+        }
+        if !tab.history.is_empty() {
+            let cur = tab.history_pos.map_or(tab.history.len(), |p| p + 1);
+            let hist_label = format!("{cur}/{}", tab.history.len());
+            ui.menu_button(RichText::new(&hist_label).size(theme::FONT_CAPTION).monospace().color(p.text), |ui| {
+                let mut jump = None;
+                for (hidx, ex) in tab.history.iter().enumerate().rev() {
+                    let mark = if tab.history_pos == Some(hidx) { "● " } else { "  " };
+                    let time = crate::history::time_of_day(ex.time_ms);
+                    let entry_lbl = format!("{mark}#{} {time} {} {} ({})", hidx + 1, ex.method, ex.status_text, ex.response_time_ms.unwrap_or(0));
+                    if ui.button(entry_lbl).clicked() {
+                        jump = Some(hidx);
+                        ui.close_menu();
+                    }
+                }
+                if let Some(hidx) = jump {
+                    tab.select_history(hidx);
+                }
+            }).response.on_hover_text("Tab send history");
+        }
         if let Some(m) = actions::request_method(&tab.request) { tab.method = m; }
         let shown = tab.method.clone();
         egui::ComboBox::from_id_salt(("rep_m", tab_id)).width(86.0).selected_text(&shown)
@@ -1186,11 +1215,28 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             if theme::plain_button(ui, p, "Copy cURL", tab.can_send()).on_hover_text("Copy request as curl").clicked() {
                 ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
             }
-            let can_send = tab.can_send();
-            let why = if tab.waiting { "Waiting for response" } else { "Write a request first" };
-            if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
-                .on_disabled_hover_text(why).clicked() {
-                send = true;
+            if let Some(grp) = &active_group {
+                ui.menu_button(RichText::new("Send group ▾").size(theme::FONT_UI).color(p.strong), |ui| {
+                    if ui.button("Send sequentially (in order)").clicked() {
+                        send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Sequential));
+                        ui.close_menu();
+                    }
+                    if ui.button("Send in parallel (race burst)").clicked() {
+                        send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Parallel));
+                        ui.close_menu();
+                    }
+                }).response.on_hover_text(format!("Send all tabs in group \"{grp}\""));
+            }
+            if tab.waiting {
+                if theme::plain_button(ui, p, "Cancel", true).on_hover_text("Cancel waiting for this response").clicked() {
+                    cancel_active = true;
+                }
+            } else {
+                let can_send = tab.can_send();
+                if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
+                    .on_disabled_hover_text("Write a request first").clicked() {
+                    send = true;
+                }
             }
             let room = (ui.available_width() - ui.spacing().item_spacing.x).max(80.0);
             let url_resp = ui.add(egui::TextEdit::singleline(&mut tab.url).id_salt(("rep_url", tab_id)).hint_text("https://target.example/").desired_width(room));
@@ -1275,7 +1321,11 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         actions::send_to_sequencer(app, &url, &template);
         return;
     }
-    if send {
+    if cancel_active {
+        app.rep_mut().cancel_send();
+    } else if let Some((grp, mode)) = send_group {
+        actions::send_repeater_group(app, &grp, mode);
+    } else if send {
         actions::send_repeater(app);
     }
 }
@@ -1301,14 +1351,24 @@ fn response_summary(tab: &crate::repeater::RepeaterTab) -> (String, Vec<String>)
 }
 
 /// What a click in the tab strip asks for (applied after drawing it).
-enum TabAction { Select(usize), New, Close(usize), CloseOthers(usize), Duplicate(usize), Rename(usize), Compare(usize, usize) }
+enum TabAction {
+    Select(usize),
+    New,
+    Close(usize),
+    CloseOthers(usize),
+    Duplicate(usize),
+    Rename(usize),
+    SetGroup(usize, Option<String>),
+    Compare(usize, usize),
+}
 
-/// The tab strip: one button per tab (active highlighted, "…" while sending), scrolling
-/// sideways when they don't fit, and "+" for a new tab. Middle-click closes a tab;
-/// right-click has Rename, Duplicate, Compare response with..., Close and Close others.
-fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
+/// The tab strip: one button per tab (active highlighted, "…" while sending, optional group tag),
+/// scrolling sideways when they don't fit, and "+" for a new tab. Middle-click closes a tab;
+/// right-click has Rename, Duplicate, Group, Send group, Compare response with..., Close and Close others.
+fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut Option<(String, crate::repeater::GroupSendMode)>) {
     let mut action = None;
     let active = app.active_repeater_tab;
+    let existing_groups = app.repeater_groups();
     ui.horizontal(|ui| {
         let room = (ui.available_width() - 34.0).max(60.0);
         egui::ScrollArea::horizontal().id_salt("rep_tab_strip").max_width(room).auto_shrink([true, true]).show(ui, |ui| {
@@ -1328,16 +1388,48 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
                         }
                         continue;
                     }
-                    let label = if t.waiting { format!("{} …", t.title) } else { t.title.clone() };
+                    // assigning a new group inline
+                    if let Some((id, grp)) = app.rep_grouping.as_mut().filter(|(id, _)| *id == t.id) {
+                        let r = ui.add(egui::TextEdit::singleline(grp).id_salt(("rep_group", *id)).hint_text("Group name").desired_width(100.0));
+                        if !r.has_focus() && !r.lost_focus() {
+                            r.request_focus();
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            app.rep_grouping = None;
+                        } else if r.lost_focus() {
+                            let chosen = grp.clone();
+                            app.rep_grouping = None;
+                            action = Some(TabAction::SetGroup(i, Some(chosen)));
+                        }
+                        continue;
+                    }
+                    let base_label = match &t.group {
+                        Some(g) => format!("[{g}] {}", t.title),
+                        None => t.title.clone(),
+                    };
+                    let label = if t.waiting { format!("{base_label} …") } else { base_label };
                     let is_act = i == active;
+                    let border_col = if is_act {
+                        p.accent
+                    } else if let Some(g) = &t.group {
+                        theme::HIGHLIGHTS[App::repeater_group_color_idx(g)].1
+                    } else {
+                        p.border_subtle
+                    };
+                    let hover = match (&t.group, t.url.is_empty()) {
+                        (Some(g), true) => format!("Group: {g} (empty tab)"),
+                        (Some(g), false) => format!("Group: {g} · {} {}", t.method, t.url),
+                        (None, true) => "Empty tab".to_string(),
+                        (None, false) => format!("{} {}", t.method, t.url),
+                    };
                     let r = ui.add(
                         egui::Button::new(RichText::new(label).size(theme::FONT_UI).color(if is_act { p.selection_text } else { p.text }))
                             .fill(if is_act { p.selection } else { p.header })
-                            .stroke(Stroke::new(1.0_f32, if is_act { p.accent } else { p.border_subtle }))
+                            .stroke(Stroke::new(if t.group.is_some() && !is_act { 1.5_f32 } else { 1.0_f32 }, border_col))
                             .corner_radius(egui::CornerRadius::same(p.corner))
                             .min_size(egui::vec2(34.0, theme::TOOLBAR_H)),
                     )
-                    .on_hover_text(if t.url.is_empty() { "Empty tab".to_string() } else { format!("{} {}", t.method, t.url) });
+                    .on_hover_text(hover);
                     if r.clicked() {
                         action = Some(TabAction::Select(i));
                     }
@@ -1352,6 +1444,36 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
                         if ui.button("Duplicate").clicked() {
                             action = Some(TabAction::Duplicate(i));
                             ui.close_menu();
+                        }
+                        ui.menu_button("Group", |ui| {
+                            for g in &existing_groups {
+                                let checked = t.group.as_deref() == Some(g.as_str());
+                                if ui.selectable_label(checked, g).clicked() {
+                                    action = Some(TabAction::SetGroup(i, Some(g.clone())));
+                                    ui.close_menu();
+                                }
+                            }
+                            if !existing_groups.is_empty() {
+                                ui.separator();
+                            }
+                            if ui.button("New group…").clicked() {
+                                app.rep_grouping = Some((t.id, t.group.clone().unwrap_or_default()));
+                                ui.close_menu();
+                            }
+                            if t.group.is_some() && ui.button("Remove from group").clicked() {
+                                action = Some(TabAction::SetGroup(i, None));
+                                ui.close_menu();
+                            }
+                        });
+                        if let Some(g) = &t.group {
+                            if ui.button(format!("Send group \"{g}\" sequentially")).clicked() {
+                                *send_group = Some((g.clone(), crate::repeater::GroupSendMode::Sequential));
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("Send group \"{g}\" in parallel")).clicked() {
+                                *send_group = Some((g.clone(), crate::repeater::GroupSendMode::Parallel));
+                                ui.close_menu();
+                            }
                         }
                         let others: Vec<(usize, &str)> = app.repeater_tabs.iter().enumerate()
                             .filter(|(j, o)| *j != i && o.response.is_some()).map(|(j, o)| (j, o.title.as_str())).collect();
@@ -1400,6 +1522,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette) {
                 app.rename_repeater_tab(i, &name);
             }
         }
+        Some(TabAction::SetGroup(i, g)) => app.set_repeater_tab_group(i, g),
         Some(TabAction::Compare(a, b)) => { app.compare_repeater_responses(a, b); }
         None => {}
     }

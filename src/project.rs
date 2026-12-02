@@ -578,6 +578,7 @@ pub fn reset(app: &mut App) {
     app.org_message.clear();
     app.reset_repeater();
     app.rep_renaming = None;
+    app.rep_grouping = None;
     app.int_target = DEFAULT_INT_TARGET.into();
     app.int_template = DEFAULT_INT_TEMPLATE.into();
     app.int_payloads.clear();
@@ -676,6 +677,7 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.org_message.clear();
     // the project's Repeater tabs replace the open ones
     app.rep_renaming = None;
+    app.rep_grouping = None;
     if !f.repeater_tabs.is_empty() {
         app.load_repeater_tabs(f.repeater_tabs, f.repeater_active);
     } else if !f.repeater_request.is_empty() {
