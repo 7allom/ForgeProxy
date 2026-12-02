@@ -964,6 +964,8 @@ fn start_scan_of(
     let login = scan::Login { username: app.scan_login_user.clone(), password: app.scan_login_password.clone() };
     let login = login.is_set().then_some(login);
     let session = app.session.clone();
+    let browser_crawl = crawl && app.new_scan_browser_crawl;
+    let browser_binary = app.settings.browser_binary.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         // Out-of-band wiring: built here on the worker so the relay key pair is made off the
@@ -985,7 +987,15 @@ fn start_scan_of(
         let limit = std::time::Duration::from_secs(rules::CRAWL_MAX_TIME_MIN * 60);
         let stop_clock = stop.clone();
         let mut requests = 0usize;
-        let ctx = scan::ScanContext { scope: scope.as_ref(), login, base, session: Some(session), ..Default::default() };
+        let ctx = scan::ScanContext {
+            scope: scope.as_ref(),
+            login,
+            base,
+            session: Some(session),
+            browser_crawl,
+            browser_binary,
+            ..Default::default()
+        };
         let outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
             let _ = record_bg_full(&rec, "Scanner", method, u, request.to_string(), elapsed, r);
             requests += 1;

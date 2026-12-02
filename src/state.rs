@@ -979,6 +979,7 @@ pub struct App {
     pub show_new_scan: bool,
     pub new_scan_urls: String,
     pub new_scan_crawl: bool,
+    pub new_scan_browser_crawl: bool,
     pub report_msg: String,
     /// Named scan profiles stored in the project (intensity, crawl bounds, per-check toggles).
     pub scan_profiles: Vec<crate::scan::ScanProfile>,
@@ -1357,6 +1358,7 @@ impl App {
             show_new_scan: false,
             new_scan_urls: String::new(),
             new_scan_crawl: true,
+            new_scan_browser_crawl: false,
             report_msg: String::new(),
             scan_profiles: crate::scan::ScanProfile::builtins(),
             active_scan_profile: 0,

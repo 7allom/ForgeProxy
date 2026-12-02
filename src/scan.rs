@@ -1593,6 +1593,14 @@ pub struct ScanContext<'a> {
     pub seeds: Vec<crate::insertion::BaseRequest>,
     /// Optional user-supplied candidate keys for offline HMAC JWT signature verification.
     pub jwt_keys: Vec<String>,
+    /// Enable headless Chromium CDP browser crawl before/alongside static crawling.
+    pub browser_crawl: bool,
+    /// Optional explicit path to a Chromium-family binary for CDP crawling.
+    pub browser_binary: String,
+    /// Optional recorded browser login steps replayed over CDP before crawling.
+    pub browser_login: Vec<crate::cdp::BrowserLoginStep>,
+    /// Maximum pages the CDP browser crawler may visit (0 defaults to `limits.max_pages.min(20)`).
+    pub browser_max_pages: usize,
 }
 
 // The scan engine's inputs are distinct runtime concerns -- where to start, how far to go, the
@@ -1677,6 +1685,79 @@ pub fn run_scan(
 
     let mut queue = std::collections::VecDeque::from([(start.to_string(), 0usize)]);
     let mut seen = std::collections::HashSet::from([start.to_string()]);
+    let mut cdp_seeds: Vec<crate::insertion::BaseRequest> = Vec::new();
+    // Optional browser-driven SPA crawl over Chrome DevTools Protocol (CDP):
+    // injects existing cookies, replays recorded browser login steps, captures rendered DOM
+    // links and XHR/fetch requests, syncs browser cookies back, and gathers runtime findings.
+    if ctx.browser_crawl && !stop.load(Ordering::Relaxed) {
+        let mut initial_cookies: Vec<(String, String)> = cookie_header
+            .iter()
+            .flat_map(|(_, v)| crate::cdp::parse_cookie_header(v))
+            .collect();
+        if let Some(sess) = ctx.session.as_ref() {
+            if let Some(jar_hdr) = sess.lock().unwrap_or_else(|e| e.into_inner()).cookie_jar.cookie_header_for(start) {
+                initial_cookies.extend(crate::cdp::parse_cookie_header(&jar_hdr));
+            }
+        }
+        let max_browser_pages = if ctx.browser_max_pages > 0 {
+            ctx.browser_max_pages
+        } else {
+            limits.max_pages.clamp(1, 20)
+        };
+        let cdp_cfg = crate::cdp::CdpCrawlConfig {
+            browser_binary: ctx.browser_binary.clone(),
+            max_pages: max_browser_pages,
+            login_steps: ctx.browser_login.clone(),
+            initial_cookies,
+            verify_runtime_dom: true,
+            ..Default::default()
+        };
+        let browser_in_scope = |u: &str| match ctx.scope {
+            Some(_) => in_scope(u),
+            None => origin_of_url(u) == start_origin,
+        };
+        match crate::cdp::crawl_spa(start, &cdp_cfg, &browser_in_scope, stop) {
+            Ok(cdp_out) => {
+                for note in cdp_out.notes {
+                    push_warning(note);
+                }
+                if !cdp_out.cookies.is_empty() {
+                    let set_block: String = cdp_out
+                        .cookies
+                        .iter()
+                        .map(|(k, v)| format!("Set-Cookie: {k}={v}; Path=/"))
+                        .collect::<Vec<_>>()
+                        .join("\r\n");
+                    merge_cookies(&mut cookie_header, &set_block);
+                    if let Some(sess) = ctx.session.as_ref() {
+                        sess.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .cookie_jar
+                            .ingest_set_cookie(start, &set_block);
+                    }
+                    if !ctx.browser_login.is_empty() {
+                        logged_in = true;
+                    }
+                }
+                if crawl && limits.depth > 0 {
+                    for u in cdp_out.discovered_urls {
+                        if !is_static_link(&u) && browser_in_scope(&u) && seen.insert(u.clone()) {
+                            queue.push_back((u, 1));
+                        }
+                    }
+                }
+                for f in cdp_out.findings {
+                    if !limits.disabled_checks.contains(&f.name) {
+                        findings.push(f);
+                    }
+                }
+                cdp_seeds.extend(cdp_out.captured_requests);
+            }
+            Err(e) => {
+                push_warning(format!("Browser crawl (CDP) unavailable, continuing with static crawl: {e}"));
+            }
+        }
+    }
     // Seed crawl discovery from /robots.txt and /sitemap.xml on the start origin when crawling.
     if crawl && limits.depth > 0 && limits.max_pages > 1 && !stop.load(Ordering::Relaxed) {
         if let Some((ref scheme, ref host, port)) = start_origin {
@@ -2008,7 +2089,7 @@ pub fn run_scan(
         // Seed requests from API importers (OpenAPI, Postman, HAR, GraphQL) and browser crawls
         let mut seed_targets: Vec<crate::insertion::BaseRequest> = Vec::new();
         let mut seed_sigs = std::collections::HashSet::new();
-        for s in &ctx.seeds {
+        for s in ctx.seeds.iter().chain(cdp_seeds.iter()) {
             if !in_scope(&s.url) {
                 continue;
             }

@@ -31,6 +31,7 @@ mod proxy;
 mod store;
 mod browser;
 mod ca;
+mod cdp;
 mod checks;
 mod crawler;
 mod cwe_catalog;
