@@ -196,7 +196,7 @@ fn har_entry(e: &HttpEntry) -> serde_json::Value {
     let mut request = serde_json::json!({
         "method": method,
         "url": url,
-        "httpVersion": "HTTP/1.1",
+        "httpVersion": e.protocol_label(),
         "cookies": [],
         "headers": har_headers(&req_headers),
         "queryString": [],
@@ -215,7 +215,7 @@ fn har_entry(e: &HttpEntry) -> serde_json::Value {
         "response": {
             "status": status,
             "statusText": status_text,
-            "httpVersion": "HTTP/1.1",
+            "httpVersion": e.protocol_label(),
             "cookies": [],
             "headers": har_headers(&resp_headers),
             "content": content,

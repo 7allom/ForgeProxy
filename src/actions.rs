@@ -15,6 +15,7 @@ struct RepeaterSendSpec {
     gen: u64,
     raw_request: String,
     tab_url: String,
+    http_version: crate::repeater::HttpVersion,
     rules: Vec<rewrite::Rule>,
     follow: bool,
     unpack: bool,
@@ -38,6 +39,7 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
     let gen = tab.send_gen;
     let raw_request = tab.request.clone();
     let tab_url = tab.url.clone();
+    let http_version = tab.http_version;
     let (rep_host, _) = http::split_url(&tab_url);
     let rep_in_scope = app.proxy.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(&tab_url);
     let resolved_rules = rewrite::resolve(&app.mr_rules, &app.settings.external_tools);
@@ -47,6 +49,7 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
         gen,
         raw_request,
         tab_url,
+        http_version,
         rules: scoped_rules,
         follow: app.rep_follow,
         unpack: app.rep_unpack,
@@ -59,7 +62,7 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
 }
 
 fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::Barrier>>) {
-    let RepeaterSendSpec { tab_id, gen, raw_request, tab_url, rules, follow, unpack, opts, tx, rec, session, events } = spec;
+    let RepeaterSendSpec { tab_id, gen, raw_request, tab_url, http_version, rules, follow, unpack, opts, tx, rec, session, events } = spec;
     let req_sent = rewrite::apply_first_line_of(&rules, &raw_request);
     let (method, _, mut headers, body) = parse_raw_request(&req_sent);
     let url = repeater_target(&req_sent, &tab_url);
@@ -81,8 +84,19 @@ fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::
     if let Some(b) = barrier {
         b.wait();
     }
+    let dispatch = |hv: &[(String, String)]| -> http::SendResult {
+        match http_version {
+            crate::repeater::HttpVersion::Http2 => {
+                crate::h2::send_http2_request(&method, &url, hv, &body2, unpack, false, &opts)
+            }
+            crate::repeater::HttpVersion::Auto if opts.net.enable_http2 && url.starts_with("https://") && !follow => {
+                crate::h2::send_http2_request(&method, &url, hv, &body2, unpack, true, &opts)
+            }
+            _ => http::send_raw(&method, &url, hv, &body2, follow, unpack, &opts),
+        }
+    };
     let started = std::time::Instant::now();
-    let mut r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+    let mut r = dispatch(&hv);
     if session_active {
         let should_retry = match session
             .lock()
@@ -100,7 +114,7 @@ fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
-            r = http::send_raw(&method, &url, &hv, &body2, follow, unpack, &opts);
+            r = dispatch(&hv);
         }
     }
     let logged_req = if htext == orig_htext && body2 == body && hv == hv_before_session {
@@ -1225,6 +1239,7 @@ pub fn record_bg_full(
             time: http::now_ms(),
             elapsed_ms: elapsed.as_millis() as u64,
             graphql,
+            protocol: if r.version.is_empty() { "HTTP/1.1".into() } else { r.version.clone() },
             ..Default::default()
         },
         request: request.into(),

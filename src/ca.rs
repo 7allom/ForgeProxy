@@ -308,7 +308,7 @@ impl ExpiryDate {
 /// first time a host is seen and reused until it nears expiry (signing is the slow part).
 pub struct TlsConfigCache {
     ca: Arc<CertificateAuthority>,
-    cache: Mutex<HashMap<String, (Arc<rustls::ServerConfig>, i64)>>,
+    cache: Mutex<HashMap<(String, bool), (Arc<rustls::ServerConfig>, i64)>>,
 }
 
 impl TlsConfigCache {
@@ -333,11 +333,18 @@ impl TlsConfigCache {
             .unwrap_or(0)
     }
 
-    /// The server config for `host` (case-insensitive), minting its certificate on first use
-    /// and rotating it before the 30-day leaf expires.
-    /// It offers ALPN "http/1.1" and presents the leaf certificate followed by the root.
+    /// The server config for `host` (case-insensitive), offering ALPN `http/1.1` only.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_server_config(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, CaError> {
-        let (key, _) = san_for(host)?;
+        self.get_server_config_alpn(host, false)
+    }
+
+    /// The server config for `host` (case-insensitive), minting its certificate on first use
+    /// and rotating it before the 30-day leaf expires. When `enable_h2` is true, advertises
+    /// ALPN `["h2", "http/1.1"]`; otherwise `["http/1.1"]`.
+    pub fn get_server_config_alpn(&self, host: &str, enable_h2: bool) -> Result<Arc<rustls::ServerConfig>, CaError> {
+        let (host_key, _) = san_for(host)?;
+        let key = (host_key, enable_h2);
         let now = Self::now_unix();
         if let Some((cfg, not_after)) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             if now + 86_400 < *not_after {
@@ -355,13 +362,17 @@ impl TlsConfigCache {
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(chain, private)?;
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.alpn_protocols = if enable_h2 {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            vec![b"http/1.1".to_vec()]
+        };
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= CACHE_LIMIT && !cache.contains_key(&key) {
             // Evict expired entries first; if still full, drop the oldest half rather than clearing everything.
             cache.retain(|_, (_, exp)| now + 86_400 < *exp);
             if cache.len() >= CACHE_LIMIT {
-                let mut entries: Vec<(String, i64)> = cache.iter().map(|(k, (_, exp))| (k.clone(), *exp)).collect();
+                let mut entries: Vec<((String, bool), i64)> = cache.iter().map(|(k, (_, exp))| (k.clone(), *exp)).collect();
                 entries.sort_by_key(|(_, exp)| *exp);
                 let drop_n = (cache.len() / 2).max(1);
                 for (k, _) in entries.into_iter().take(drop_n) {

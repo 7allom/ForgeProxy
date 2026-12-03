@@ -19,6 +19,7 @@ pub enum HistorySortColumn {
     Length,
     Mime,
     Operation,
+    Protocol,
     Note,
 }
 
@@ -226,6 +227,7 @@ pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: 
             HistorySortColumn::Host => e.host.to_lowercase(),
             HistorySortColumn::Path => e.path.to_lowercase(),
             HistorySortColumn::Mime => e.mime.to_lowercase(),
+            HistorySortColumn::Protocol => e.protocol_label().to_lowercase(),
             HistorySortColumn::Note => e.note_summary().to_lowercase(),
             _ => e.graphql.to_lowercase(),
         }
@@ -238,6 +240,7 @@ pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: 
             | HistorySortColumn::Path
             | HistorySortColumn::Mime
             | HistorySortColumn::Operation
+            | HistorySortColumn::Protocol
             | HistorySortColumn::Note
     );
     if text_column {
@@ -261,6 +264,7 @@ pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: 
             HistorySortColumn::Length => a.length.cmp(&b.length),
             HistorySortColumn::Mime => text(&a.mime, &b.mime),
             HistorySortColumn::Operation => text(&a.graphql, &b.graphql),
+            HistorySortColumn::Protocol => text(a.protocol_label(), b.protocol_label()),
             HistorySortColumn::Note => text(&a.note_summary(), &b.note_summary()),
             HistorySortColumn::Status => match (a.status_code(), b.status_code()) {
                 (Some(x), Some(y)) => x.cmp(&y),

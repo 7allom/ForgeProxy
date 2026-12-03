@@ -77,18 +77,29 @@ impl Default for UpstreamProxyConfig {
     }
 }
 
+fn default_enable_http2() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProtocolSettings {
     /// Check real servers' certificates against Mozilla's roots. Off (the default) accepts
     /// any certificate, for internal and self-signed test targets.
     pub verify_upstream_tls: bool,
+    /// Negotiate HTTP/2 (`h2`) over TLS ALPN in the proxy (both browser and upstream legs)
+    /// and in Auto mode for tools.
+    #[serde(default = "default_enable_http2")]
+    pub enable_http2: bool,
 }
 
 #[allow(clippy::derivable_impls)]
 impl Default for ProtocolSettings {
     fn default() -> Self {
-        ProtocolSettings { verify_upstream_tls: false }
+        ProtocolSettings {
+            verify_upstream_tls: false,
+            enable_http2: true,
+        }
     }
 }
 
@@ -187,12 +198,25 @@ impl UpstreamProxyConfig {
 }
 
 /// Everything about outgoing connections a request needs (copied into worker threads).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NetConfig {
     pub upstream: UpstreamProxyConfig,
     pub verify_tls: bool,
+    pub enable_http2: bool,
     pub platform_auth: Vec<crate::auth::PlatformAuthRule>,
     pub client_certs: Vec<crate::auth::ClientCertRule>,
+}
+
+impl Default for NetConfig {
+    fn default() -> Self {
+        NetConfig {
+            upstream: UpstreamProxyConfig::default(),
+            verify_tls: false,
+            enable_http2: true,
+            platform_auth: Vec::new(),
+            client_certs: Vec::new(),
+        }
+    }
 }
 
 /// "host:port", with IPv6 addresses in brackets.
@@ -413,18 +437,53 @@ pub fn insecure_client_config() -> Arc<rustls::ClientConfig> {
 /// TLS client configuration for `host`: honours server certificate verification (`verify`) and
 /// attaches a per-host client certificate when a matching enabled [`crate::auth::ClientCertRule`]
 /// is configured. Fast-paths to the shared cached configs when no client certificate matches.
+/// TLS client configuration for `host` with HTTP/1.1 ALPN.
 pub fn client_tls_config(
     verify: bool,
     certs: &[crate::auth::ClientCertRule],
     host: &str,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let Some(rule) = crate::auth::matching_cert(certs, host) else {
-        return Ok(if verify {
-            crate::proxy::upstream_client_config()
+    client_tls_config_with_alpn(verify, certs, host, &[b"http/1.1"])
+}
+
+/// TLS client configuration for `host` with custom ALPN protocol list (e.g. `&[b"h2", b"http/1.1"]`).
+/// Honours server certificate verification (`verify`) and attaches a per-host client certificate
+/// when a matching enabled [`crate::auth::ClientCertRule`] is configured.
+pub fn client_tls_config_with_alpn(
+    verify: bool,
+    certs: &[crate::auth::ClientCertRule],
+    host: &str,
+    alpn: &[&[u8]],
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let alpn_vec: Vec<Vec<u8>> = alpn.iter().map(|p| p.to_vec()).collect();
+    if crate::auth::matching_cert(certs, host).is_none() {
+        if alpn == [b"http/1.1"] {
+            return Ok(if verify {
+                crate::proxy::upstream_client_config()
+            } else {
+                insecure_client_config()
+            });
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = if verify {
+            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth()
         } else {
-            insecure_client_config()
-        });
-    };
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+                .with_no_client_auth()
+        };
+        cfg.alpn_protocols = alpn_vec;
+        return Ok(Arc::new(cfg));
+    }
+    let rule = crate::auth::matching_cert(certs, host).expect("checked above");
     let (chain, key) = crate::auth::load_client_cert(rule)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = if verify {
@@ -444,7 +503,7 @@ pub fn client_tls_config(
             .with_client_auth_cert(chain, key)
             .map_err(|e| format!("Client certificate for {host} failed: {e}"))?
     };
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.alpn_protocols = alpn_vec;
     Ok(Arc::new(cfg))
 }
 

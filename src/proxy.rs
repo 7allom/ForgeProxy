@@ -120,6 +120,9 @@ pub struct Shared {
     /// Settings > Network > TLS / Protocols: check real servers' certificates (`upstream_tls`)
     /// or accept any (kept current by the UI).
     pub verify_upstream_tls: Arc<AtomicBool>,
+    /// Settings > Network > TLS / Protocols: negotiate HTTP/2 (`h2`) via TLS ALPN on both
+    /// browser and upstream legs.
+    pub enable_http2: Arc<AtomicBool>,
     /// Per-host certificates from the root CA; None when no CA is loaded.
     pub tls: Arc<Mutex<Option<Arc<crate::ca::TlsConfigCache>>>>,
     /// How the proxy verifies real servers when it intercepts HTTPS.
@@ -438,6 +441,7 @@ impl Shared {
             platform_auth: Arc::new(Mutex::new(settings.platform_auth.clone())),
             client_certs: Arc::new(Mutex::new(settings.client_certs.clone())),
             verify_upstream_tls: Arc::new(AtomicBool::new(settings.protocol.verify_upstream_tls)),
+            enable_http2: Arc::new(AtomicBool::new(settings.protocol.enable_http2)),
             tls: Arc::new(Mutex::new(tls)),
             upstream_tls: upstream_client_config(),
         }
@@ -647,11 +651,19 @@ impl Shared {
         if self.verify_upstream_tls.load(Ordering::SeqCst) { self.upstream_tls.clone() } else { crate::upstream::insecure_client_config() }
     }
 
-    /// TLS settings for `host`, attaching any matching per-host client certificate (mTLS).
+    /// TLS settings for `host`, attaching any matching per-host client certificate (mTLS)
+    /// and offering ALPN `h2` when HTTP/2 is enabled.
     fn target_tls_for(&self, host: &str) -> Result<Arc<rustls::ClientConfig>, String> {
         let certs = self.client_certs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let verify = self.verify_upstream_tls.load(Ordering::SeqCst);
+        let h2 = self.enable_http2.load(Ordering::SeqCst);
         if crate::auth::matching_cert(&certs, host).is_some() {
-            crate::upstream::client_tls_config(self.verify_upstream_tls.load(Ordering::SeqCst), &certs, host)
+            let alpn: &[&[u8]] = if h2 { &[b"h2", b"http/1.1"] } else { &[b"http/1.1"] };
+            crate::upstream::client_tls_config_with_alpn(verify, &certs, host, alpn)
+        } else if h2 {
+            let mut cfg = (*self.target_tls()).clone();
+            cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            Ok(Arc::new(cfg))
         } else {
             Ok(self.target_tls())
         }
@@ -741,7 +753,8 @@ fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni:
         log_error(&sh.events, format!("Invisible TLS to {dest_host}:{dest_port} requires a loaded root CA."));
         return;
     };
-    let cfg = match cache.get_server_config(&cert_host) {
+    let enable_h2 = sh.enable_http2.load(Ordering::SeqCst);
+    let cfg = match cache.get_server_config_alpn(&cert_host, enable_h2) {
         Ok(c) => c,
         Err(e) => {
             log_error(&sh.events, format!("No certificate for invisible TLS host {cert_host}: {e}"));
@@ -756,6 +769,14 @@ fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni:
         }
     }
     let at = Target { https: true, host: dest_host, port: dest_port };
+    if conn.alpn_protocol() == Some(b"h2") {
+        let mut tls = rustls::StreamOwned::new(conn, client);
+        serve_h2_requests(&sh, &mut tls, &at);
+        let _ = tls.flush();
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        return;
+    }
     let mut io = BufReader::new(rustls::StreamOwned::new(conn, client));
     serve_requests(&sh, &mut io, &at);
     let _ = io.get_mut().flush();
@@ -851,7 +872,8 @@ fn split_authority(target: &str) -> (String, u16) {
 /// closes.
 fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String, cache: Arc<crate::ca::TlsConfigCache>) {
     let (host, port) = split_authority(&target);
-    let cfg = match cache.get_server_config(&host) {
+    let enable_h2 = sh.enable_http2.load(Ordering::SeqCst);
+    let cfg = match cache.get_server_config_alpn(&host, enable_h2) {
         Ok(c) => c,
         Err(e) => {
             log_error(&sh.events, format!("No certificate for {host}: {e}"));
@@ -879,7 +901,7 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
     let mut cfg = cfg;
     if let Some(sni) = extract_tls_sni(&early) {
         if !sni.eq_ignore_ascii_case(&host) {
-            if let Ok(sni_cfg) = cache.get_server_config(&sni) {
+            if let Ok(sni_cfg) = cache.get_server_config_alpn(&sni, enable_h2) {
                 cfg = sni_cfg;
             }
         }
@@ -897,11 +919,352 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
         }
     }
     let at = Target { https: true, host, port };
+    if conn.alpn_protocol() == Some(b"h2") {
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        serve_h2_requests(&sh, &mut tls, &at);
+        let _ = tls.flush();
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        return;
+    }
     let mut io = BufReader::new(rustls::StreamOwned::new(conn, sock));
     serve_requests(&sh, &mut io, &at);
     let _ = io.get_mut().flush();
     io.get_mut().conn.send_close_notify();
     let _ = io.get_mut().flush();
+}
+
+/// Split a raw HTTP/1.1 wire request (`METHOD /path HTTP/1.1\r\n...\r\n\r\n<body>`) into its
+/// components for forwarding over HTTP/2.
+fn parse_wire_request_bytes(wire: &[u8]) -> (String, String, Vec<(String, String)>, &[u8]) {
+    let sep = wire
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4usize))
+        .or_else(|| wire.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2usize)));
+    let (head_bytes, body) = match sep {
+        Some((i, s)) => (&wire[..i], &wire[i + s..]),
+        None => (wire, &[][..]),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+    let mut headers = Vec::new();
+    for l in lines {
+        let l = l.trim_end_matches('\r');
+        if let Some((k, v)) = l.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    (method, path, headers, body)
+}
+
+/// Serve decrypted HTTP/2 streams on a TLS connection whose ALPN negotiated `h2`.
+/// Applies Match & Replace, Request/Response Intercept, Platform Auth, upstream H2/H1.1
+/// routing, and history recording (tagged `HTTP/2`).
+fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at: &Target) {
+    let mut h2 = match crate::h2::H2ServerConn::accept(stream, MAX_REQUEST_BODY as usize) {
+        Ok(c) => c,
+        Err(e) => {
+            log_error(&sh.events, format!("HTTP/2 setup failed for {}: {e}", at.host));
+            return;
+        }
+    };
+    while !sh.stop.load(Ordering::SeqCst) {
+        let req = match h2.next_request() {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(e) => {
+                log_warning(&sh.events, format!("HTTP/2 connection closed for {}: {e}", at.host));
+                break;
+            }
+        };
+        let sid = req.stream_id;
+        let mut method = req.method;
+        let mut path = if req.path.is_empty() { "/".into() } else { req.path };
+        let authority = if req.authority.is_empty() {
+            if at.port == 443 { at.host.clone() } else { crate::upstream::authority(&at.host, at.port) }
+        } else {
+            req.authority
+        };
+        let mut lines = Vec::with_capacity(req.headers.len() + 2);
+        lines.push(format!("Host: {authority}"));
+        for (k, v) in &req.headers {
+            if !k.eq_ignore_ascii_case("host") {
+                lines.push(format!("{k}: {v}"));
+            }
+        }
+        lines.push("Connection: close".into());
+        let headers_text = lines.join("\n");
+        let text_body = std::str::from_utf8(&req.body).ok().map(String::from);
+        let placeholder = format!("[binary request body: {} bytes, forwarded unchanged; edits here are ignored]", req.body.len());
+
+        let req_url_for_scope = at.url(&path);
+        let in_scope = sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(&req_url_for_scope);
+        let rules_all = sh.rules.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rules_now = rewrite::filter_for_target(&rules_all, &at.host, in_scope);
+
+        let (headers_text, body_text, req_warnings) = match &text_body {
+            Some(t) => rewrite::apply_collecting(&rules_now, true, &headers_text, t),
+            None => {
+                let (h, _, w) = rewrite::apply_collecting(&rules_now, true, &headers_text, "");
+                (h, placeholder.clone(), w)
+            }
+        };
+        for w in &req_warnings {
+            log_warning(&sh.events, format!("Match & Replace: {w} on {method} {}", at.url(&path)));
+        }
+        let first_line = rewrite::apply_first_line(&rules_now, &format!("{method} {path} HTTP/2"));
+        let mut raw = format!("{first_line}\n{headers_text}\n\n{body_text}");
+        if let Some(f) = crate::http::request_facts(&raw) {
+            (method, path) = (f.method, f.path);
+        }
+
+        let mut intercept_this_response = false;
+        if should_hold(sh, &path, &at.url(&path)) {
+            let decision = hold_item(sh, HeldKind::Request, raw.clone(), at.url(&path), "HTTP/2".into());
+            let forwarded = match decision {
+                Some(Decision::Forward(edited)) => Some(edited),
+                Some(Decision::ForwardAndInterceptResponse(edited)) => {
+                    intercept_this_response = true;
+                    Some(edited)
+                }
+                _ => None,
+            };
+            match forwarded {
+                Some(edited) => {
+                    raw = edited;
+                    if let Some(f) = crate::http::request_facts(&raw) {
+                        (method, path) = (f.method, f.path);
+                    }
+                }
+                None => {
+                    log(&sh.events, format!("Dropped HTTP/2 {method} {}", at.url(&path)));
+                    let _ = h2.reset_stream(sid, 0x8); // CANCEL
+                    continue;
+                }
+            }
+        }
+
+        let (edited_head, edited_body_str) = match (raw.find("\r\n\r\n"), raw.find("\n\n")) {
+            (Some(a), Some(b)) if a <= b => (&raw[..a], &raw[a + 4..]),
+            (Some(_), Some(b)) => (&raw[..b], &raw[b + 2..]),
+            (Some(a), None) => (&raw[..a], &raw[a + 4..]),
+            (None, Some(b)) => (&raw[..b], &raw[b + 2..]),
+            (None, None) => (raw.as_str(), ""),
+        };
+        let out_body: Vec<u8> = if text_body.is_some() {
+            edited_body_str.as_bytes().to_vec()
+        } else {
+            req.body.clone()
+        };
+        let mut out_lines: Vec<String> = edited_head
+            .lines()
+            .skip(1)
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.to_ascii_lowercase().starts_with("content-length:"))
+            .filter_map(sanitize_header_line)
+            .collect();
+        if !out_body.is_empty() {
+            out_lines.push(format!("Content-Length: {}", out_body.len()));
+        }
+        let mut wire = format!("{method} {path} HTTP/1.1\r\n{}\r\n\r\n", out_lines.join("\r\n")).into_bytes();
+        wire.extend_from_slice(&out_body);
+
+        let host = header(edited_head, "host").map(str::to_string).unwrap_or_else(|| at.host.clone());
+        let (send_host_str, edited_port) = crate::http::split_authority(&host);
+        let send_at = Target { https: at.https, host: send_host_str.to_string(), port: edited_port.unwrap_or(at.port) };
+
+        let describe_head = |head_s: &str| -> (String, String) {
+            let line = head_s.lines().next().unwrap_or("");
+            let status = line.split_once(' ').map(|(_, r)| r.trim().to_string()).unwrap_or_else(|| line.trim().to_string());
+            let mime = header(head_s, "content-type").unwrap_or("").split(';').next().unwrap_or("").to_string();
+            (status, mime)
+        };
+
+        let sent_at = std::time::Instant::now();
+        let (mut status, resp_head, resp_body, mut mime, mut remainder) = match send_upstream_authed(
+            sh,
+            &send_at,
+            &wire,
+            &method,
+            &path,
+            method.eq_ignore_ascii_case("HEAD"),
+        ) {
+            Ok(Upstream::Complete(buf)) => {
+                let mut res = crate::codec::normalize_response(crate::codec::HttpResponse::parse(&buf));
+                let head_s0 = res.head_text();
+                let (_, mime0) = describe_head(&head_s0);
+                let body_rules = rules_now.iter().any(|r| r.enabled && !r.kind.is_request() && !r.kind.is_header() && !r.kind.is_first_line());
+                let will_intercept_resp = intercept_this_response || should_hold_response(sh, &mime0, &at.url(&path));
+                if body_rules || will_intercept_resp {
+                    if let Some(plain) = res.header("content-encoding").and_then(|ce| crate::http::unpack_body(ce, &res.body)) {
+                        res.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length"));
+                        res.headers.push(("Content-Length".into(), plain.len().to_string()));
+                        res.body = plain;
+                    }
+                }
+                let head_s = res.head_text();
+                let (st, m) = describe_head(&head_s);
+                (st, head_s, res.body, m, None)
+            }
+            Ok(Upstream::Large(buf, rest)) => {
+                let prefix = crate::codec::skip_interim(&buf).to_vec();
+                if let Some(i) = prefix.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let (head_s, _) = crate::codec::decode_header_bytes(&prefix[..i + 4]);
+                    let (st, m) = describe_head(&head_s);
+                    (st, head_s, prefix[i + 4..].to_vec(), m, Some(rest))
+                } else {
+                    let h = "HTTP/2 502 Bad Gateway\r\ncontent-type: text/plain\r\n".to_string();
+                    (crate::http::CONNECTION_FAILED.to_string(), h, b"Response head too large".to_vec(), "text/plain".to_string(), None)
+                }
+            }
+            Err(msg) => {
+                log_error(&sh.events, format!("Upstream error on HTTP/2 {method} {}: {msg}", at.url(&path)));
+                let h = "HTTP/2 502 Bad Gateway\r\ncontent-type: text/plain\r\n".to_string();
+                (crate::http::CONNECTION_FAILED.to_string(), h, msg.into_bytes(), "text/plain".to_string(), None)
+            }
+        };
+        // If upstream returned a streamed/large body, read up to body_limit into memory for H2 framing.
+        let mut resp_body = resp_body;
+        let truncated = if let Some(rem) = remainder.take() {
+            let cap = sh.body_limit.load(Ordering::Relaxed).max(MAX_BUFFERED as usize);
+            let mut extra = Vec::new();
+            let _ = rem.take(cap.saturating_sub(resp_body.len()) as u64).read_to_end(&mut extra);
+            resp_body.extend_from_slice(&extra);
+            resp_body.len() >= cap
+        } else {
+            false
+        };
+
+        let resp_head_lf = resp_head.replace("\r\n", "\n");
+        let (first_resp, rest_resp) = resp_head_lf.trim_end().split_once('\n').unwrap_or((resp_head_lf.trim_end(), ""));
+        let resp_is_text = !truncated && std::str::from_utf8(&resp_body).is_ok();
+        let (rest2, mut resp_body) = if resp_is_text {
+            let text = String::from_utf8(resp_body).expect("checked UTF-8");
+            let (h, b, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, &text);
+            for w in &warns {
+                log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
+            }
+            (h, b.into_bytes())
+        } else {
+            let (h, _, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, "");
+            for w in &warns {
+                log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
+            }
+            (h, resp_body)
+        };
+        let mut first = first_resp.to_string();
+        let mut kept_resp: Vec<String> = rest2
+            .lines()
+            .filter_map(|l| sanitize_header_line(l.trim_end_matches('\r')))
+            .collect();
+
+        if !truncated && (intercept_this_response || should_hold_response(sh, &mime, &at.url(&path))) {
+            let resp_text = std::str::from_utf8(&resp_body).ok().map(String::from);
+            let resp_placeholder = format!("[binary response body: {} bytes, forwarded unchanged; edits here are ignored]", resp_body.len());
+            let body_shown = resp_text.as_deref().unwrap_or(&resp_placeholder);
+            let resp_raw = if kept_resp.is_empty() {
+                format!("{}\n\n{body_shown}", strip_controls(&first))
+            } else {
+                format!("{}\n{}\n\n{body_shown}", strip_controls(&first), kept_resp.join("\n"))
+            };
+            match hold_item(sh, HeldKind::Response, resp_raw, at.url(&path), format!("HTTP/2 {method} {path}")) {
+                Some(Decision::Forward(edited)) | Some(Decision::ForwardAndInterceptResponse(edited)) => {
+                    let (ehead, ebody) = match (edited.find("\r\n\r\n"), edited.find("\n\n")) {
+                        (Some(a), Some(b)) if a <= b => (&edited[..a], &edited[a + 4..]),
+                        (Some(_), Some(b)) => (&edited[..b], &edited[b + 2..]),
+                        (Some(a), None) => (&edited[..a], &edited[a + 4..]),
+                        (None, Some(b)) => (&edited[..b], &edited[b + 2..]),
+                        (None, None) => (edited.as_str(), ""),
+                    };
+                    let mut elines = ehead.lines().map(|l| l.trim_end_matches('\r'));
+                    if let Some(nf) = elines.next().filter(|s| !s.trim().is_empty()) {
+                        first = strip_controls(nf);
+                    }
+                    if resp_text.is_some() {
+                        resp_body = ebody.as_bytes().to_vec();
+                    }
+                    kept_resp = elines.filter_map(sanitize_header_line).collect();
+                    let rebuilt = format!("{first}\n{}", kept_resp.join("\n"));
+                    let (ns, nm) = describe_head(&rebuilt);
+                    status = ns;
+                    mime = nm;
+                }
+                _ => {
+                    log(&sh.events, format!("Dropped HTTP/2 response to {method} {}", at.url(&path)));
+                    let _ = h2.reset_stream(sid, 0x8);
+                    continue;
+                }
+            }
+        }
+
+        let status_code: u16 = status
+            .split_whitespace()
+            .next()
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(502);
+        let h2_resp_headers: Vec<(String, String)> = kept_resp
+            .iter()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                Some((k.trim().to_string(), v.trim().to_string()))
+            })
+            .collect();
+        let send_body = if method.eq_ignore_ascii_case("HEAD") || status_code == 204 || status_code == 304 {
+            &[][..]
+        } else {
+            resp_body.as_slice()
+        };
+        let _ = h2.send_response(sid, status_code, &h2_resp_headers, send_body);
+
+        let final_head = if kept_resp.is_empty() {
+            format!("HTTP/2 {}\r\n\r\n", status)
+        } else {
+            format!("HTTP/2 {}\r\n{}\r\n\r\n", status, kept_resp.join("\r\n"))
+        };
+        let limit = sh.body_limit.load(Ordering::Relaxed).max(1);
+        let length = resp_body.len();
+        let (shown_head, shown_body) = recorded_response(&final_head, &resp_body, truncated, length, limit);
+        let url = if host == at.host && edited_port.is_none() {
+            at.url(&path)
+        } else {
+            Target { https: at.https, host: host.clone(), port: edited_port.unwrap_or(at.port) }.url(&path)
+        };
+        let elapsed_ms = sent_at.elapsed().as_millis() as u64;
+        let graphql = crate::graphql::operation_label(&raw);
+        let recorded_request: crate::http::Message = match &text_body {
+            Some(_) => raw.into(),
+            None => match raw.strip_suffix(placeholder.as_str()) {
+                Some(h) => [h.as_bytes(), &req.body].concat().into(),
+                None => raw.into(),
+            },
+        };
+        sh.recorder().record(|id| HttpEntry {
+            row: EntryRow {
+                id,
+                tool: "Proxy".into(),
+                method,
+                host,
+                path,
+                status,
+                length,
+                mime,
+                url,
+                truncated,
+                time: crate::http::now_ms(),
+                elapsed_ms,
+                graphql,
+                protocol: "HTTP/2".into(),
+                ..Default::default()
+            },
+            request: recorded_request,
+            response: [format!("{shown_head}\n\n").into_bytes(), shown_body].concat().into(),
+        });
+    }
 }
 
 /// Each request arriving on a connection the proxy has taken over (a decrypted TLS session, or
@@ -1174,9 +1537,48 @@ fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request: bool) -> R
     if at.https {
         let tls_cfg = sh.target_tls_for(&at.host)?;
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
-        let conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
+        let mut conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
+        let mut tcp = tcp;
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp)
+                .map_err(|e| format!("TLS connection to {}:{} failed: {e}", at.host, at.port))?;
+        }
+        if conn.alpn_protocol() == Some(b"h2") {
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let (method, path, headers, body_bytes) = parse_wire_request_bytes(wire);
+            let authority = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    if at.port == 443 { at.host.clone() } else { crate::upstream::authority(&at.host, at.port) }
+                });
+            let max_body = sh.body_limit.load(Ordering::Relaxed).max(MAX_BUFFERED as usize);
+            let resp = crate::h2::exchange_client_stream(
+                &mut tls,
+                &method,
+                "https",
+                &authority,
+                &path,
+                &headers,
+                body_bytes,
+                max_body,
+            )?;
+            let mut buf = format!("HTTP/2 {}\r\n", resp.status_line()).into_bytes();
+            for (k, v) in &resp.headers {
+                buf.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+            }
+            if !head_request && !resp.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length")) {
+                buf.extend_from_slice(format!("content-length: {}\r\n", resp.body.len()).as_bytes());
+            }
+            buf.extend_from_slice(b"\r\n");
+            if !head_request {
+                buf.extend_from_slice(&resp.body);
+            }
+            return Ok(Upstream::Complete(buf));
+        }
         let mut tls = rustls::StreamOwned::new(conn, tcp);
-        // the handshake happens here, under the connection's own timeout
         tls.write_all(wire).map_err(|e| format!("TLS connection to {}:{} failed: {e}", at.host, at.port))?;
         poll_reads(&tls.sock)?;
         read_response(tls, at, idle, head_request)
@@ -2539,10 +2941,16 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     } else if truncated && intercept_this_response {
         log_warning(&sh.events, format!("Response to {method} {} was streamed (too large to buffer for Intercept).", at.url(&path)));
     }
-    let final_head = if kept_resp.is_empty() {
-        format!("{}\r\n\r\n", strip_controls(&first))
+    let upstream_h2 = first.starts_with("HTTP/2 ");
+    let client_first = if let Some(rest) = first.strip_prefix("HTTP/2 ") {
+        format!("HTTP/1.1 {rest}")
     } else {
-        format!("{}\r\n{}\r\n\r\n", strip_controls(&first), kept_resp.join("\r\n"))
+        first.clone()
+    };
+    let final_head = if kept_resp.is_empty() {
+        format!("{}\r\n\r\n", strip_controls(&client_first))
+    } else {
+        format!("{}\r\n{}\r\n\r\n", strip_controls(&client_first), kept_resp.join("\r\n"))
     };
     let client = io.get_mut();
     let written = client.write_all(&crate::codec::encode_header_text(&final_head, resp_latin1)).is_ok()
@@ -2592,6 +3000,7 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
             time: crate::http::now_ms(),
             elapsed_ms,
             graphql,
+            protocol: if upstream_h2 { "HTTP/2".into() } else { "HTTP/1.1".into() },
             ..Default::default()
         },
         request: recorded_request,
@@ -2640,6 +3049,7 @@ mod tests {
             client_certs: Arc::new(Mutex::new(Vec::new())),
             // strict in tests, so certificate failures stay visible (the app's default is off)
             verify_upstream_tls: Arc::new(AtomicBool::new(true)),
+            enable_http2: Arc::new(AtomicBool::new(true)),
             tls: Arc::new(Mutex::new(None)),
             upstream_tls: upstream_client_config(),
             ws_messages: Arc::new(Mutex::new(Vec::new())),
@@ -5298,5 +5708,153 @@ mod tests {
         assert!(through_proxy(p1, &format!("http://127.0.0.1:{up2}/three")).contains("got GET /three"));
         assert_eq!(sh.history.len(), 3);
         assert_eq!(l1.shutdown(Duration::from_secs(2)), 0);
+    }
+
+    #[test]
+    fn http2_proxy_both_directions_and_direct_client_end_to_end() {
+        use crate::ca::{CertificateAuthority, TlsConfigCache};
+        let server_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let server_tls = TlsConfigCache::new(server_ca.clone())
+            .get_server_config_alpn("127.0.0.1", true)
+            .unwrap();
+
+        // Spawn a real TLS + ALPN h2 upstream server handling 2 connections (1 proxied, 1 direct).
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut tcp, _)) = up_listener.accept() else { break };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut conn = rustls::ServerConnection::new(server_tls.clone()).unwrap();
+                while conn.is_handshaking() {
+                    conn.complete_io(&mut tcp).unwrap();
+                }
+                assert_eq!(conn.alpn_protocol(), Some(b"h2".as_slice()), "upstream must negotiate ALPN h2");
+                let tls = rustls::StreamOwned::new(conn, tcp);
+                let mut h2 = crate::h2::H2ServerConn::accept(tls, 1024 * 1024).unwrap();
+                if let Ok(Some(req)) = h2.next_request() {
+                    let injected = req
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-mr-h2"))
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("none");
+                    let body = format!("h2-ok method={} path={} mr={} body={}", req.method, req.path, injected, String::from_utf8_lossy(&req.body));
+                    h2.send_response(
+                        req.stream_id,
+                        200,
+                        &[("content-type".into(), "text/plain".into()), ("x-upstream-proto".into(), "h2".into())],
+                        body.as_bytes(),
+                    )
+                    .unwrap();
+                }
+                let mut tls = h2.into_inner();
+                let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+                let mut drain = [0u8; 256];
+                while tls.sock.read(&mut drain).unwrap_or(0) > 0 {}
+            }
+        });
+
+        // 1. Start MITM proxy with HTTP/2 enabled and a Match & Replace rule adding X-MR-H2.
+        let proxy_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let sh = shared();
+        *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(proxy_ca.clone())));
+        sh.verify_upstream_tls.store(false, Ordering::SeqCst);
+        sh.enable_http2.store(true, Ordering::SeqCst);
+        let mut mr = crate::rewrite::Rule::new(crate::rewrite::RuleType::RequestHeader);
+        mr.replace_text = "X-MR-H2: rewritten".into();
+        sh.rules.lock().unwrap().push(mr);
+
+        let pp = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let running = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = listen_with(sh.clone(), format!("127.0.0.1:{pp}"), ListenerOptions::default(), running, stop).unwrap();
+
+        // Client CONNECTs through proxy and negotiates ALPN h2 with the MITM proxy.
+        let mut sock = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
+        sock.write_all(format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut connect_head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !connect_head.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut byte).unwrap();
+            connect_head.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&connect_head).starts_with("HTTP/1.1 200"), "CONNECT succeeded");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls_pki_types::CertificateDer::from(proxy_ca.ca_cert_der.clone())).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut ccfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        ccfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let sni = rustls_pki_types::ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let mut cconn = rustls::ClientConnection::new(Arc::new(ccfg), sni).unwrap();
+        while cconn.is_handshaking() {
+            cconn.complete_io(&mut sock).unwrap();
+        }
+        assert_eq!(cconn.alpn_protocol(), Some(b"h2".as_slice()), "browser leg negotiated ALPN h2 with proxy");
+
+        let mut ctls = rustls::StreamOwned::new(cconn, sock);
+        let resp = crate::h2::exchange_client_stream(
+            &mut ctls,
+            "POST",
+            "https",
+            &format!("127.0.0.1:{up_port}"),
+            "/h2-test",
+            &[("content-type".into(), "application/json".into())],
+            b"{\"v\":2}",
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.header_value("x-upstream-proto"), Some("h2"));
+        assert_eq!(
+            String::from_utf8_lossy(&resp.body),
+            "h2-ok method=POST path=/h2-test mr=rewritten body={\"v\":2}"
+        );
+        drop(ctls);
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+
+        let entries = sh.history.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].protocol_label(), "HTTP/2");
+        assert_eq!(entries[0].protocol_short(), "H2");
+        // Filter expression matches `protocol == HTTP/2`
+        let expr = crate::filter::Expr::parse("protocol == HTTP/2").unwrap();
+        assert!(expr.matches_row(&entries[0]));
+        let expr_h1 = crate::filter::Expr::parse("protocol == HTTP/1.1").unwrap();
+        assert!(!expr_h1.matches_row(&entries[0]));
+
+        // 2. Direct client (`h2::send_http2_request`, used by Repeater HTTP/2 & CLI --http2)
+        let mut opts = crate::http::SendOptions::default();
+        opts.net.verify_tls = false;
+        let direct = crate::h2::send_http2_request(
+            "GET",
+            &format!("https://127.0.0.1:{up_port}/direct-h2"),
+            &[],
+            "",
+            true,
+            false,
+            &opts,
+        );
+        assert!(direct.error.is_none(), "{:?}", direct.error);
+        assert_eq!(direct.version, "HTTP/2");
+        assert_eq!(direct.status, "200 OK");
+        assert!(direct.body.contains("h2-ok method=GET path=/direct-h2"), "{}", direct.body);
+
+        up_handle.join().unwrap();
     }
 }

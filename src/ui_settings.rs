@@ -663,8 +663,15 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 ("Any certificate is accepted so internal/self-signed targets work (no upstream MITM verification).", p.medium)
             };
             ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_CAPTION).color(col)).wrap());
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new("Protocol: HTTP/1.1 (ALPN advertises HTTP/1.1 to browsers).").size(theme::FONT_CAPTION).color(p.disabled)).wrap());
+            ui.add_space(8.0);
+            ui.checkbox(&mut app.settings.protocol.enable_http2, "Enable HTTP/2 (ALPN h2)")
+                .on_hover_text("Negotiate HTTP/2 over TLS ALPN with browsers and upstream servers, and in Repeater Auto mode.");
+            let h2_note = if app.settings.protocol.enable_http2 {
+                "ALPN advertises h2 and http/1.1 on both browser and upstream TLS connections."
+            } else {
+                "HTTP/2 disabled; all TLS connections advertise http/1.1 only."
+            };
+            ui.add(egui::Label::new(RichText::new(h2_note).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
         }
         (SettingsPage::Display, "Display scaling") => {
             let zoom = ui.ctx().zoom_factor();
