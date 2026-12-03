@@ -775,6 +775,18 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
             ui.checkbox(&mut r.case_sensitive, "")
                 .on_hover_text("Off ignores case (e.g. user-agent matches User-Agent)");
             ui.end_row();
+            theme::grid_label(ui, p, "In scope only:");
+            ui.checkbox(&mut r.in_scope_only, "")
+                .on_hover_text("Only apply this rule to requests matching Target Scope");
+            ui.end_row();
+            theme::grid_label(ui, p, "Host filter:");
+            ui.add(
+                egui::TextEdit::singleline(&mut r.host_pattern)
+                    .desired_width(field_w)
+                    .font(FontId::monospace(theme::FONT_CODE))
+                    .hint_text("Any host (or e.g. api.example.com / *.example.com)"),
+            );
+            ui.end_row();
             theme::grid_label(ui, p, "Comment:"); ui.add(egui::TextEdit::singleline(&mut r.comment).desired_width(field_w)); ui.end_row();
         });
     }

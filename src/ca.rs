@@ -26,6 +26,8 @@ pub struct CertificateAuthority {
     /// Never shown or exported; written only to `ca.key`.
     pub ca_key_pem: String,
     pub ca_cert_der: Vec<u8>,
+    /// Cached parsed issuer so leaf minting does not re-parse `ca_key_pem` on every host.
+    issuer: std::sync::OnceLock<Result<rcgen::Issuer<'static, rcgen::KeyPair>, String>>,
 }
 
 #[derive(Debug)]
@@ -123,7 +125,12 @@ impl CertificateAuthority {
         params.not_before = rcgen::date_time_ymd(py as i32, pm as u8, pd as u8);
         params.not_after = rcgen::date_time_ymd(y as i32 + VALID_YEARS, m as u8, d.min(28) as u8);
         let cert = params.self_signed(&key)?;
-        Ok(CertificateAuthority { ca_cert_pem: cert.pem(), ca_key_pem: key.serialize_pem(), ca_cert_der: cert.der().to_vec() })
+        Ok(CertificateAuthority {
+            ca_cert_pem: cert.pem(),
+            ca_key_pem: key.serialize_pem(),
+            ca_cert_der: cert.der().to_vec(),
+            issuer: std::sync::OnceLock::new(),
+        })
     }
 
     /// Load `ca.crt` and `ca.key` from `dir`, or generate and save a new CA when neither
@@ -171,7 +178,19 @@ impl CertificateAuthority {
         if parsed.tbs_certificate.subject_pki.subject_public_key.data.as_ref() != public {
             return Err(CaError::Invalid(format!("{} and {} don't belong together", cert_path.display(), key_path.display())));
         }
-        Ok(CertificateAuthority { ca_cert_pem, ca_key_pem, ca_cert_der })
+        Ok(CertificateAuthority {
+            ca_cert_pem,
+            ca_key_pem,
+            ca_cert_der,
+            issuer: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Validate and import an existing CA certificate + private key PEM pair, saving them into `dir`.
+    pub fn import_from(cert_path: &Path, key_path: &Path, save_dir: &Path) -> Result<Self, CaError> {
+        let ca = Self::load(cert_path, key_path)?;
+        ca.save(save_dir)?;
+        Ok(ca)
     }
 
     /// Write `ca.crt` and `ca.key` into `dir` (created 0700); the key is 0600 on Unix.
@@ -196,8 +215,15 @@ impl CertificateAuthority {
     pub fn mint_leaf_cert(&self, host: &str) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), CaError> {
         use rcgen::{CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
         let (name, san) = san_for(host)?;
-        let ca_key = KeyPair::from_pem(&self.ca_key_pem)?;
-        let issuer = rcgen::Issuer::from_ca_cert_der(&CertificateDer::from(self.ca_cert_der.as_slice()), ca_key)?;
+        let issuer = self
+            .issuer
+            .get_or_init(|| {
+                let ca_key = KeyPair::from_pem(&self.ca_key_pem).map_err(|e| e.to_string())?;
+                rcgen::Issuer::from_ca_cert_der(&CertificateDer::from(self.ca_cert_der.as_slice()), ca_key)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| CaError::Invalid(e.clone()))?;
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, name);
@@ -213,7 +239,7 @@ impl CertificateAuthority {
         params.not_before = date(now - 86_400);
         params.not_after = date(now + LEAF_DAYS * 86_400);
         let key = KeyPair::generate()?;
-        let cert = params.signed_by(&key, &issuer)?;
+        let cert = params.signed_by(&key, issuer)?;
         Ok((cert.der().clone(), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()))))
     }
 
@@ -611,7 +637,7 @@ mod tests {
         assert_eq!(crate::codec::base64_encode(&sha2::Sha256::digest(&spki), false, true), pin);
         // a regenerated CA has a new key, so a new pin
         assert_ne!(CertificateAuthority::generate().unwrap().spki_sha256_base64().unwrap(), pin);
-        let broken = CertificateAuthority { ca_cert_pem: String::new(), ca_key_pem: String::new(), ca_cert_der: vec![1, 2, 3] };
+        let broken = CertificateAuthority { ca_cert_pem: String::new(), ca_key_pem: String::new(), ca_cert_der: vec![1, 2, 3], issuer: std::sync::OnceLock::new() };
         assert!(broken.spki_sha256_base64().is_err());
     }
 
@@ -652,5 +678,30 @@ mod tests {
         assert!(!Arc::ptr_eq(&a, &c));
         assert_eq!(cache.len(), 2);
         assert_eq!(a.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn import_ca_validates_pair_and_mints_with_cached_issuer() {
+        let src = CertificateAuthority::generate().unwrap();
+        let dir = std::env::temp_dir().join(format!("fp-ca-import-{}", std::process::id()));
+        let save_dir = dir.join("saved");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("org.crt");
+        let key_path = dir.join("org.key");
+        std::fs::write(&cert_path, &src.ca_cert_pem).unwrap();
+        std::fs::write(&key_path, &src.ca_key_pem).unwrap();
+
+        let imported = CertificateAuthority::import_from(&cert_path, &key_path, &save_dir).unwrap();
+        assert_eq!(imported.fingerprint(), src.fingerprint());
+        assert!(imported.mint_leaf_cert("a.example.test").is_ok());
+        assert!(imported.mint_leaf_cert("b.example.test").is_ok());
+
+        // Mismatched cert + key is refused cleanly
+        let other = CertificateAuthority::generate().unwrap();
+        let bad_key = dir.join("wrong.key");
+        std::fs::write(&bad_key, &other.ca_key_pem).unwrap();
+        assert!(CertificateAuthority::import_from(&cert_path, &bad_key, &save_dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -146,6 +146,11 @@ pub struct SequencerAnalysis {
     pub fips_applicable: bool,
     /// The resolved token format used during analysis (`Hex`, `Base64`, or `Ascii`).
     pub detected_format: TokenFormat,
+    /// Deflate compressed-to-raw byte ratio across the concatenated token sample (`0.0..=1.2`).
+    /// Very low values relative to the observed alphabet signal repeating structure or prefixes.
+    pub compression_ratio: f64,
+    /// Consecutive-token character transition correlation warning, when a predictable pattern is detected.
+    pub correlation_warning: Option<String>,
 }
 
 /// Shannon entropy (bits) of a set of counts summing to `total`.
@@ -303,6 +308,9 @@ pub fn analyze_tokens_with_format(tokens: &[String], format: TokenFormat) -> Opt
         None => (0.0, false, false),
     };
 
+    let compression_ratio = token_compression_ratio(tokens);
+    let correlation_warning = sequence_warning(tokens).or_else(|| transition_warning(tokens));
+
     Some(SequencerAnalysis {
         sample_count: tokens.len(),
         min_len,
@@ -315,7 +323,75 @@ pub fn analyze_tokens_with_format(tokens: &[String], format: TokenFormat) -> Opt
         fips_monobit_passed,
         fips_applicable,
         detected_format,
+        compression_ratio,
+        correlation_warning,
     })
+}
+
+/// Deflate compression ratio (`compressed_bytes / raw_bytes`) over the sample tokens.
+pub fn token_compression_ratio(tokens: &[String]) -> f64 {
+    use std::io::Write;
+    let raw: Vec<u8> = tokens.iter().flat_map(|t| t.as_bytes().iter().copied()).collect();
+    if raw.is_empty() {
+        return 1.0;
+    }
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    if enc.write_all(&raw).is_err() {
+        return 1.0;
+    }
+    match enc.finish() {
+        Ok(compressed) => compressed.len() as f64 / raw.len() as f64,
+        Err(_) => 1.0,
+    }
+}
+
+/// Detect predictable consecutive-sample transitions (e.g., cycling characters, step-1 ASCII
+/// progressions, or tokens that share almost all character transitions across adjacent samples)
+/// that can evade independent per-position frequency tests.
+pub fn transition_warning(tokens: &[String]) -> Option<String> {
+    if tokens.len() < MIN_TOKENS {
+        return None;
+    }
+    let rows: Vec<Vec<char>> = tokens.iter().map(|t| t.chars().collect()).collect();
+    let min_len = rows.iter().map(|r| r.len()).min().unwrap_or(0);
+    if min_len == 0 {
+        return None;
+    }
+    let pairs = rows.len() - 1;
+    let mut deterministic_positions = 0usize;
+    let mut varying_positions = 0usize;
+    for pos in 0..min_len {
+        let mut distinct = std::collections::HashSet::new();
+        let mut by_prev: std::collections::HashMap<char, std::collections::HashMap<char, usize>> =
+            std::collections::HashMap::new();
+        for w in rows.windows(2) {
+            distinct.insert(w[0][pos]);
+            distinct.insert(w[1][pos]);
+            *by_prev.entry(w[0][pos]).or_default().entry(w[1][pos]).or_insert(0) += 1;
+        }
+        if distinct.len() < 4 {
+            continue;
+        }
+        varying_positions += 1;
+        // Measure how often the most-common successor predicts the next token's character at `pos`.
+        let predictable: usize = by_prev
+            .values()
+            .map(|nexts| nexts.values().copied().max().unwrap_or(0))
+            .sum();
+        let expected_random = 1.0 / distinct.len() as f64;
+        let hit_rate = predictable as f64 / pairs as f64;
+        if hit_rate >= (expected_random * 3.0).max(0.75) {
+            deterministic_positions += 1;
+        }
+    }
+    if varying_positions > 0 && deterministic_positions * 2 >= varying_positions {
+        return Some(format!(
+            "Warning: {deterministic_positions} of {varying_positions} varying character position(s) \
+             exhibit strongly deterministic transitions between consecutive tokens (e.g., cycling or \
+             step-correlated output)."
+        ));
+    }
+    None
 }
 
 /// A one-word rating of a Shannon entropy value (bits per character) against the most the
@@ -475,10 +551,14 @@ pub fn analyse_with_format(raw: &[String], format: TokenFormat) -> String {
     // per-position tests judge each character on its own; a counter's low digits pass them
     // while the token is wholly predictable, so the order the tokens came in is looked at too
     let sequence = sequence_warning(&kept);
+    let transition = if sequence.is_none() { transition_warning(&kept) } else { None };
+    let comp_ratio = token_compression_ratio(&kept);
     let quality = if duplicates > 0 {
         "poor (tokens repeat)"
     } else if sequence.is_some() {
         "extremely poor (tokens follow a sequence)"
+    } else if transition.is_some() {
+        "poor (correlated consecutive transitions)"
     } else if effective >= 64 {
         "excellent"
     } else if effective >= 48 {
@@ -517,13 +597,17 @@ pub fn analyse_with_format(raw: &[String], format: TokenFormat) -> String {
         None => "Bit-level FIPS tests: N/A (ASCII text - rely on Shannon entropy)".to_string(),
     };
 
+    let extra_warn = sequence
+        .or(transition)
+        .map(|w| format!("\n{w}"))
+        .unwrap_or_default();
     format!(
-        "Tokens analysed: {} ({} ignored for abnormal length)\nToken length: {width} characters (short tokens padded at the start with 0)\nRepeated tokens: {duplicates}\n\n\
-         Overall quality of randomness: {quality}\nEffective entropy at a significance level of 1%: {effective} bits (of {possible} possible){}\n\n\
+        "Tokens analysed: {} ({} ignored for abnormal length)\nToken length: {width} characters (short tokens padded at the start with 0)\nRepeated tokens: {duplicates}\nDeflate compression ratio: {:.2} (higher = less compressible)\n\n\
+         Overall quality of randomness: {quality}\nEffective entropy at a significance level of 1%: {effective} bits (of {possible} possible){extra_warn}\n\n\
          {fips_section}",
         kept.len(),
         tokens.len() - kept.len(),
-        sequence.map(|w| format!("\n{w}")).unwrap_or_default(),
+        comp_ratio,
     )
 }
 
@@ -1035,5 +1119,33 @@ mod tests {
             })
             .collect();
         assert!(sequence_warning(&random).is_none());
+    }
+
+    #[test]
+    fn transition_correlation_and_compression_catch_structured_generators() {
+        // Non-numeric cycling alphabet with two coprime cycle periods (13 and 17 -> 221 unique
+        // tokens): zero repeats and uniform per-position counts, yet deterministic transitions!
+        let a1 = b"ghijklmnopqrs"; // 13 chars
+        let a2 = b"ijklmnopqrstuvwxy"; // 17 chars
+        let cyclic: Vec<String> = (0..160)
+            .map(|i| {
+                let mut s = String::with_capacity(12);
+                for p in 0..6 {
+                    s.push(a1[(i + p * 2) % a1.len()] as char);
+                }
+                for p in 0..6 {
+                    s.push(a2[(i + p * 3) % a2.len()] as char);
+                }
+                s
+            })
+            .collect();
+        assert!(sequence_warning(&cyclic).is_none(), "not a numeric counter");
+        assert!(transition_warning(&cyclic).is_some(), "cycling transitions must be detected");
+        assert!(analyse(&cyclic).contains("correlated consecutive transitions"), "{}", analyse(&cyclic));
+        assert!(token_compression_ratio(&cyclic) < 0.25, "cyclic tokens compress heavily");
+
+        let random = prng_tokens(200, 16, b"abcdefghijklmnopqrstuvwxyz012345", 0xCAFE_BABE_1234_5678);
+        assert!(transition_warning(&random).is_none());
+        assert!(token_compression_ratio(&random) > 0.55, "random tokens resist compression: {}", token_compression_ratio(&random));
     }
 }

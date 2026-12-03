@@ -38,12 +38,16 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
     let gen = tab.send_gen;
     let raw_request = tab.request.clone();
     let tab_url = tab.url.clone();
+    let (rep_host, _) = http::split_url(&tab_url);
+    let rep_in_scope = app.proxy.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(&tab_url);
+    let resolved_rules = rewrite::resolve(&app.mr_rules, &app.settings.external_tools);
+    let scoped_rules = rewrite::filter_for_target(&resolved_rules, &rep_host, rep_in_scope);
     Some(RepeaterSendSpec {
         tab_id,
         gen,
         raw_request,
         tab_url,
-        rules: rewrite::resolve(&app.mr_rules, &app.settings.external_tools),
+        rules: scoped_rules,
         follow: app.rep_follow,
         unpack: app.rep_unpack,
         opts: app.send_options(),

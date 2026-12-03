@@ -119,6 +119,12 @@ pub struct Rule {
     /// bytes are kept. Rules saved before this setting existed read back at the default.
     #[serde(default = "transform_timeout_default")]
     pub timeout_ms: u64,
+    /// When true, apply this rule only to targets matching the project's Target Scope.
+    #[serde(default)]
+    pub in_scope_only: bool,
+    /// Optional destination host filter (`api.example.com`, `*.example.com`, or empty for any host).
+    #[serde(default)]
+    pub host_pattern: String,
     /// What [`program`](Rule::program) resolves to among the user's registered programs, filled
     /// in by [`resolve`] when rules are handed to whatever applies them. Never read from or
     /// written to a file, so nothing loaded from disk can set it.
@@ -205,7 +211,30 @@ impl Rule {
             action: RuleAction::Replace,
             program: String::new(),
             timeout_ms: DEFAULT_TRANSFORM_TIMEOUT_MS,
+            in_scope_only: false,
+            host_pattern: String::new(),
             transform: None,
+        }
+    }
+
+    /// True when this rule applies to `host` given whether the request URL is in Target Scope.
+    pub fn applies_to(&self, host: &str, in_scope: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.in_scope_only && !in_scope {
+            return false;
+        }
+        let pat = self.host_pattern.trim();
+        if pat.is_empty() || pat == "*" {
+            return true;
+        }
+        let h = host.trim().split(':').next().unwrap_or(host).to_ascii_lowercase();
+        let p = pat.to_ascii_lowercase();
+        if let Some(suffix) = p.strip_prefix("*.") {
+            h == suffix || h.ends_with(&format!(".{suffix}"))
+        } else {
+            h == p
         }
     }
 
@@ -223,6 +252,11 @@ impl Rule {
         }
         matcher(self).is_some_and(|re| re.is_match(slice))
     }
+}
+
+/// Subset of `rules` whose scope and host filter match `(host, in_scope)`.
+pub fn filter_for_target(rules: &[Rule], host: &str, in_scope: bool) -> Vec<Rule> {
+    rules.iter().filter(|r| r.applies_to(host, in_scope)).cloned().collect()
 }
 
 /// Run `t` as a child process, write `input` to its stdin, and return what it writes to
@@ -1050,5 +1084,22 @@ mod tests {
         assert!(resolve(&[replace], &tools)[0].transform.is_none());
         assert!(registered(&tools, "  ").is_none(), "a blank name is never a program");
         assert!(registered(&[tool("upper", "")], "upper").is_none(), "a program with no command is not runnable");
+    }
+
+    #[test]
+    fn rule_scoping_gates_by_target_scope_and_host_pattern() {
+        let mut r_scope = Rule::new(RuleType::RequestHeader);
+        r_scope.in_scope_only = true;
+        r_scope.replace_text = "X-Test: 1".into();
+
+        let mut r_host = Rule::new(RuleType::RequestHeader);
+        r_host.host_pattern = "*.internal.test".into();
+        r_host.replace_text = "X-Int: 1".into();
+
+        let rules = vec![r_scope, r_host];
+        assert_eq!(filter_for_target(&rules, "api.internal.test:8443", true).len(), 2);
+        assert_eq!(filter_for_target(&rules, "api.internal.test", false).len(), 1);
+        assert_eq!(filter_for_target(&rules, "evil-internal.test", true).len(), 1);
+        assert_eq!(filter_for_target(&rules, "other.example", false).len(), 0);
     }
 }

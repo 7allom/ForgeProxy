@@ -981,6 +981,7 @@ pub struct App {
     pub new_scan_crawl: bool,
     pub new_scan_browser_crawl: bool,
     pub report_msg: String,
+    pub report_filter: crate::export::ReportFilter,
     /// Named scan profiles stored in the project (intensity, crawl bounds, per-check toggles).
     pub scan_profiles: Vec<crate::scan::ScanProfile>,
     /// Index into `scan_profiles` used by "New scan" and Settings > Scanner > Scan profiles.
@@ -1360,6 +1361,7 @@ impl App {
             new_scan_crawl: true,
             new_scan_browser_crawl: false,
             report_msg: String::new(),
+            report_filter: crate::export::ReportFilter::deliverable(),
             scan_profiles: crate::scan::ScanProfile::builtins(),
             active_scan_profile: 0,
             new_profile_name: String::new(),
@@ -1698,6 +1700,27 @@ impl App {
             }
             Err(e) => {
                 let msg = format!("Couldn't regenerate the root CA: {e}");
+                crate::proxy::log_error(&self.proxy.events, msg.clone());
+                self.ca_msg = msg;
+            }
+        }
+    }
+
+    /// Import an existing PEM CA certificate and private key pair into ForgeProxy's config directory.
+    pub fn import_ca(&mut self, cert_path: &std::path::Path, key_path: &std::path::Path) {
+        let dir = crate::ca::config_dir();
+        match crate::ca::CertificateAuthority::import_from(cert_path, key_path, &dir) {
+            Ok(ca) => {
+                let msg = format!(
+                    "Imported root CA certificate (SHA-256 {}…).",
+                    &ca.fingerprint()[..23]
+                );
+                crate::proxy::log(&self.proxy.events, msg.clone());
+                self.set_ca(ca);
+                self.ca_msg = msg;
+            }
+            Err(e) => {
+                let msg = format!("Couldn't import the root CA: {e}");
                 crate::proxy::log_error(&self.proxy.events, msg.clone());
                 self.ca_msg = msg;
             }

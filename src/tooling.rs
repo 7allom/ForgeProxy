@@ -489,6 +489,40 @@ fn temp_file(tag: &str, contents: &str) -> std::io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// Remove orphaned Automation temp files older than 24 hours left behind by an interrupted run.
+pub fn sweep_stale_temp_files() -> usize {
+    let dir = crate::paths::data_dir().join("tmp");
+    sweep_stale_temp_files_in(&dir, std::time::Duration::from_secs(24 * 60 * 60))
+}
+
+/// Testable implementation of [`sweep_stale_temp_files`].
+pub fn sweep_stale_temp_files_in(dir: &std::path::Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // Leave temporary SQLite project files (`tmp-*.forge*`) alone; sweep only automation handoffs.
+        if !(name.starts_with("req-") || name.starts_with("res-") || name.starts_with("out-") || name.starts_with("prev-")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// A unique, monotonically increasing suffix, so two files made in the same nanosecond on two
 /// threads cannot land on the same name.
 fn unique_tag() -> u64 {
@@ -3573,5 +3607,21 @@ mod bundle_tests {
             fill(&tokenize("--plain value"), &ctx, None, None),
             ["--plain", "value"]
         );
+    }
+
+    #[test]
+    fn sweep_stale_temp_files_removes_only_automation_handoffs() {
+        let dir = std::env::temp_dir().join(format!("fp-sweep-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let req = dir.join("req-123-0-0");
+        let proj = dir.join("tmp-123.forge");
+        std::fs::write(&req, b"GET / HTTP/1.1").unwrap();
+        std::fs::write(&proj, b"sqlite").unwrap();
+        let removed = sweep_stale_temp_files_in(&dir, std::time::Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(!req.exists(), "automation handoff removed");
+        assert!(proj.exists(), "temporary project file preserved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

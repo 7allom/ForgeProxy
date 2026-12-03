@@ -277,15 +277,30 @@ pub enum ReportFormat {
     Html,
     Xml,
     Json,
+    Sarif,
+    Markdown,
 }
 
 impl ReportFormat {
-    /// The format a path asks for: `.xml` writes XML, `.json` writes JSON, and anything else --
-    /// `.html`, another extension, or none at all -- writes HTML.
+    /// The format a path asks for: `.xml` writes XML, `.sarif` or `.sarif.json` writes
+    /// SARIF 2.1.0, `.json` writes JSON, `.md` / `.markdown` writes Markdown, and anything else
+    /// -- `.html`, another extension, or none at all -- writes HTML.
     pub fn of_path(path: &Path) -> Self {
+        let lower_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower_name.ends_with(".sarif.json") {
+            return ReportFormat::Sarif;
+        }
         match path.extension().and_then(|e| e.to_str()) {
             Some(e) if e.eq_ignore_ascii_case("xml") => ReportFormat::Xml,
+            Some(e) if e.eq_ignore_ascii_case("sarif") => ReportFormat::Sarif,
             Some(e) if e.eq_ignore_ascii_case("json") => ReportFormat::Json,
+            Some(e) if e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown") => {
+                ReportFormat::Markdown
+            }
             _ => ReportFormat::Html,
         }
     }
@@ -296,8 +311,208 @@ impl ReportFormat {
             ReportFormat::Html => "html",
             ReportFormat::Xml => "xml",
             ReportFormat::Json => "json",
+            ReportFormat::Sarif => "sarif",
+            ReportFormat::Markdown => "md",
         }
     }
+
+    /// Human-readable label for UI buttons and status lines.
+    pub fn label(self) -> &'static str {
+        match self {
+            ReportFormat::Html => "HTML",
+            ReportFormat::Xml => "XML",
+            ReportFormat::Json => "JSON",
+            ReportFormat::Sarif => "SARIF",
+            ReportFormat::Markdown => "Markdown",
+        }
+    }
+}
+
+/// Criteria selecting which findings enter an exported report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportFilter {
+    /// Lowest severity included (`Info` includes High/Medium/Low/Info).
+    pub min_severity: crate::scan::Severity,
+    /// Lowest confidence included (`Tentative` includes Certain/Firm/Tentative).
+    pub min_confidence: crate::scan::Confidence,
+    /// Include findings marked as `Severity::FalsePositive` or `FindingStatus::FalsePositive`.
+    pub include_false_positives: bool,
+    /// If non-empty, only findings whose `status` appears here are kept.
+    pub statuses: Vec<crate::scan::FindingStatus>,
+}
+
+impl Default for ReportFilter {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl ReportFilter {
+    /// Keep every finding unchanged (including false positives and all statuses).
+    pub fn all() -> Self {
+        Self {
+            min_severity: crate::scan::Severity::FalsePositive,
+            min_confidence: crate::scan::Confidence::Tentative,
+            include_false_positives: true,
+            statuses: Vec::new(),
+        }
+    }
+
+    /// Default deliverable filter: excludes false positives while keeping all real severities.
+    pub fn deliverable() -> Self {
+        Self {
+            min_severity: crate::scan::Severity::Info,
+            min_confidence: crate::scan::Confidence::Tentative,
+            include_false_positives: false,
+            statuses: Vec::new(),
+        }
+    }
+
+    /// True when `f` passes this filter.
+    pub fn matches(&self, f: &Finding) -> bool {
+        let is_fp = f.severity == crate::scan::Severity::FalsePositive
+            || f.status == crate::scan::FindingStatus::FalsePositive;
+        if is_fp && !self.include_false_positives {
+            return false;
+        }
+        if !is_fp && f.severity < self.min_severity {
+            return false;
+        }
+        if f.confidence.rank() < self.min_confidence.rank() {
+            return false;
+        }
+        if !self.statuses.is_empty() && !self.statuses.contains(&f.status) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Optional scan context metadata rendered in executive report headers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReportMeta {
+    pub title: String,
+    pub target: String,
+    pub intensity: String,
+    pub scope_summary: String,
+    pub generated_at: String,
+}
+
+impl ReportMeta {
+    fn effective_title(&self) -> &str {
+        if self.title.trim().is_empty() { "Scan report" } else { self.title.trim() }
+    }
+
+    fn effective_timestamp(&self) -> String {
+        if self.generated_at.trim().is_empty() {
+            crate::codec::format_unix_utc((crate::http::now_ms() / 1000) as i64)
+        } else {
+            self.generated_at.trim().to_string()
+        }
+    }
+}
+
+/// Filter `findings` according to `filter`, preserving order.
+pub fn filter_findings(findings: &[Finding], filter: &ReportFilter) -> Vec<Finding> {
+    findings.iter().filter(|f| filter.matches(f)).cloned().collect()
+}
+
+/// Stable fingerprint for baseline comparison and SARIF `partialFingerprints`.
+/// Combines CWE, check name, normalized host, path, and insertion point.
+pub fn finding_fingerprint(f: &Finding) -> String {
+    let host = f.host.trim().to_ascii_lowercase();
+    let path = f.path.trim();
+    let point = f.point.trim();
+    format!("cwe:{}|name:{}|host:{}|path:{}|point:{}", f.cwe, f.name.trim(), host, path, point)
+}
+
+/// Extract baseline finding fingerprints from a previously written ForgeProxy JSON report
+/// (`{"issues":[...]}`), CLI `--json` output (`{"findings":[...]}`), or SARIF 2.1.0 file.
+pub fn parse_baseline_keys(raw: &str) -> Result<std::collections::HashSet<String>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Baseline is not valid JSON/SARIF: {e}"))?;
+    let mut keys = std::collections::HashSet::new();
+
+    // 1. SARIF 2.1.0: runs[].results[]
+    if let Some(runs) = val.get("runs").and_then(|v| v.as_array()) {
+        for run in runs {
+            if let Some(results) = run.get("results").and_then(|v| v.as_array()) {
+                for r in results {
+                    if let Some(fp) = r
+                        .get("partialFingerprints")
+                        .and_then(|p| p.get("primaryLocationLineHash"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        keys.insert(fp.to_string());
+                        continue;
+                    }
+                    // Fallback if a third-party/trimmed SARIF omitted partialFingerprints
+                    let props = r.get("properties");
+                    let cwe = props.and_then(|p| p.get("cwe")).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let name = props
+                        .and_then(|p| p.get("name"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| r.get("ruleId").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    let host = props.and_then(|p| p.get("host")).and_then(|v| v.as_str()).unwrap_or("");
+                    let path = props.and_then(|p| p.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+                    let point = props.and_then(|p| p.get("point")).and_then(|v| v.as_str()).unwrap_or("");
+                    if !name.is_empty() {
+                        keys.insert(format!(
+                            "cwe:{cwe}|name:{}|host:{}|path:{}|point:{}",
+                            name.trim(),
+                            host.trim().to_ascii_lowercase(),
+                            path.trim(),
+                            point.trim()
+                        ));
+                    }
+                }
+            }
+        }
+        return Ok(keys);
+    }
+
+    // 2. ForgeProxy JSON report (`issues`) or CLI `--json` (`findings`)
+    let arr = val
+        .get("issues")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.get("findings").and_then(|v| v.as_array()))
+        .or_else(|| val.as_array())
+        .ok_or_else(|| "Baseline JSON contains neither SARIF 'runs', 'issues', nor 'findings'.".to_string())?;
+    for item in arr {
+        let cwe = item.get("cwe").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let host = item.get("host").and_then(|v| v.as_str()).unwrap_or("");
+        let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let point = item.get("point").and_then(|v| v.as_str()).unwrap_or("");
+        if !name.is_empty() {
+            keys.insert(format!(
+                "cwe:{cwe}|name:{}|host:{}|path:{}|point:{}",
+                name.trim(),
+                host.trim().to_ascii_lowercase(),
+                path.trim(),
+                point.trim()
+            ));
+        }
+    }
+    Ok(keys)
+}
+
+/// Read baseline fingerprints from a JSON or SARIF file on disk.
+pub fn load_baseline_keys(path: &Path) -> Result<std::collections::HashSet<String>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Couldn't read baseline {}: {e}", path.display()))?;
+    parse_baseline_keys(&raw)
+}
+
+/// Return only findings whose fingerprint is absent from `baseline`.
+pub fn diff_baseline(findings: &[Finding], baseline: &std::collections::HashSet<String>) -> Vec<Finding> {
+    findings
+        .iter()
+        .filter(|f| !baseline.contains(&finding_fingerprint(f)))
+        .cloned()
+        .collect()
 }
 
 /// Text that cannot be mistaken for markup or break XML 1.0 well-formedness.
@@ -413,7 +628,57 @@ fn group_remediations(findings: &[Finding]) -> Vec<RemediationGroup> {
     groups
 }
 
+/// Render a finding's stable SARIF rule identifier, e.g. `FP-CWE-79-reflected-cross-site-scripting`.
+fn sarif_rule_id(f: &Finding) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in f.name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if f.cwe == crate::scan::NO_CWE {
+        format!("FP-{slug}")
+    } else {
+        format!("FP-CWE-{}-{slug}", f.cwe)
+    }
+}
+
+/// Escape pipes and newlines for Markdown table cells.
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace('\r', "").replace('\n', " ")
+}
+
+/// Safe fenced Markdown code block that cannot be broken by triple backticks in `text`.
+fn md_code_block(lang: &str, text: &str) -> String {
+    let mut fence = String::from("```");
+    while text.contains(&fence) {
+        fence.push('`');
+    }
+    format!("{fence}{lang}\n{text}\n{fence}\n")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
+    report_with_options(findings, fmt, &ReportFilter::all(), &ReportMeta::default())
+}
+
+pub fn report_with_options(
+    findings: &[Finding],
+    fmt: ReportFormat,
+    filter: &ReportFilter,
+    meta: &ReportMeta,
+) -> String {
+    let filtered = filter_findings(findings, filter);
+    let findings = filtered.as_slice();
     let esc = markup_escape;
     match fmt {
         ReportFormat::Xml => {
@@ -471,6 +736,7 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                         "response": evidence(&f.response),
                         "req_highlights": f.req_highlights,
                         "resp_highlights": f.resp_highlights,
+                        "fingerprint": finding_fingerprint(f),
                     })
                 })
                 .collect();
@@ -488,23 +754,303 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                     })
                 })
                 .collect();
-            serde_json::to_string_pretty(&serde_json::json!({ "issues": items, "remediation_groups": groups }))
-                .unwrap_or_else(|_| "{\"issues\":[]}".into())
+            serde_json::to_string_pretty(&serde_json::json!({
+                "metadata": {
+                    "title": meta.effective_title(),
+                    "target": meta.target,
+                    "intensity": meta.intensity,
+                    "scope": meta.scope_summary,
+                    "generated_at": meta.effective_timestamp(),
+                },
+                "issues": items,
+                "remediation_groups": groups,
+            }))
+            .unwrap_or_else(|_| "{\"issues\":[]}".into())
                 + "\n"
+        }
+        ReportFormat::Sarif => {
+            let mut rules: Vec<serde_json::Value> = Vec::new();
+            let mut seen_rules = std::collections::HashSet::new();
+            let mut results: Vec<serde_json::Value> = Vec::new();
+            for f in findings {
+                let rule_id = sarif_rule_id(f);
+                let st = crate::issue_defs::standards(f.cwe, f.severity);
+                let background = crate::cwe_catalog::lookup(f.cwe)
+                    .map(|w| w.description.clone())
+                    .unwrap_or_default();
+                let remediation = if f.remediation.trim().is_empty() {
+                    crate::cwe_catalog::remediation(f.cwe).unwrap_or_default()
+                } else {
+                    f.remediation.clone()
+                };
+                if seen_rules.insert(rule_id.clone()) {
+                    let mut tags = vec!["security".to_string(), st.owasp_top10.to_string(), format!("ASVS-{}", st.asvs)];
+                    if f.cwe != crate::scan::NO_CWE {
+                        tags.push(format!("external/cwe/cwe-{}", f.cwe));
+                    }
+                    let mut rule_obj = serde_json::json!({
+                        "id": rule_id,
+                        "name": f.name,
+                        "shortDescription": { "text": f.name },
+                        "fullDescription": { "text": if background.is_empty() { f.detail.clone() } else { background } },
+                        "help": {
+                            "text": if remediation.is_empty() { st.root_cause.to_string() } else { remediation.clone() },
+                            "markdown": if remediation.is_empty() { st.root_cause.to_string() } else { remediation }
+                        },
+                        "properties": {
+                            "tags": tags,
+                            "security-severity": format!("{:.1}", st.cvss_score),
+                            "precision": match f.confidence {
+                                crate::scan::Confidence::Certain => "very-high",
+                                crate::scan::Confidence::Firm => "high",
+                                crate::scan::Confidence::Tentative => "medium",
+                            },
+                            "cvssVector": st.cvss_vector,
+                            "owaspTop10": st.owasp_top10,
+                            "asvs": st.asvs,
+                            "rootCause": st.root_cause,
+                        }
+                    });
+                    if let Some(help_uri) = crate::issue_defs::cwe_url(f.cwe) {
+                        if let Some(obj) = rule_obj.as_object_mut() {
+                            obj.insert("helpUri".into(), serde_json::Value::String(help_uri));
+                        }
+                    }
+                    rules.push(rule_obj);
+                }
+                let level = match f.severity {
+                    crate::scan::Severity::High => "error",
+                    crate::scan::Severity::Medium => "warning",
+                    crate::scan::Severity::Low
+                    | crate::scan::Severity::Info
+                    | crate::scan::Severity::FalsePositive => "note",
+                };
+                let uri = if f.host.is_empty() {
+                    if f.path.is_empty() { "/".to_string() } else { f.path.clone() }
+                } else {
+                    format!("{}{}", f.host, f.path)
+                };
+                let mut msg = f.detail.clone();
+                if !f.point.is_empty() {
+                    msg.push_str(&format!(" (point: {})", f.point));
+                }
+                if !f.payload.is_empty() {
+                    msg.push_str(&format!(" [value: {}]", f.payload));
+                }
+                let fp = finding_fingerprint(f);
+                results.push(serde_json::json!({
+                    "ruleId": rule_id,
+                    "level": level,
+                    "message": { "text": msg },
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": uri }
+                        },
+                        "logicalLocations": [{
+                            "name": if f.point.is_empty() { uri.clone() } else { f.point.clone() },
+                            "fullyQualifiedName": uri,
+                            "kind": "endpoint"
+                        }]
+                    }],
+                    "partialFingerprints": {
+                        "primaryLocationLineHash": fp
+                    },
+                    "properties": {
+                        "cwe": f.cwe,
+                        "name": f.name,
+                        "severity": f.severity.label(),
+                        "confidence": f.confidence.label(),
+                        "status": f.status.label(),
+                        "host": f.host,
+                        "path": f.path,
+                        "point": f.point,
+                        "payload": f.payload,
+                        "notes": f.notes,
+                        "cvss_score": st.cvss_score,
+                        "cvss_vector": st.cvss_vector,
+                        "owasp_top10": st.owasp_top10,
+                        "asvs": st.asvs,
+                        "root_cause": st.root_cause,
+                        "request": evidence(&f.request),
+                        "response": evidence(&f.response),
+                    }
+                }));
+            }
+            let doc = serde_json::json!({
+                "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+                "version": "2.1.0",
+                "runs": [{
+                    "tool": {
+                        "driver": {
+                            "name": "ForgeProxy",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "informationUri": "https://github.com/7allom/ForgeProxy",
+                            "rules": rules,
+                        }
+                    },
+                    "properties": {
+                        "title": meta.effective_title(),
+                        "target": meta.target,
+                        "intensity": meta.intensity,
+                        "scope": meta.scope_summary,
+                        "generatedAt": meta.effective_timestamp(),
+                    },
+                    "results": results,
+                }]
+            });
+            serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()) + "\n"
+        }
+        ReportFormat::Markdown => {
+            let mut sorted: Vec<&Finding> = findings.iter().collect();
+            sorted.sort_by(|a, b| {
+                b.severity
+                    .cmp(&a.severity)
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.host.cmp(&b.host))
+            });
+            let mut s = format!("# {}\n\n", meta.effective_title());
+            s.push_str(&format!("- **Generated:** {}\n", meta.effective_timestamp()));
+            if !meta.target.trim().is_empty() {
+                s.push_str(&format!("- **Target:** `{}`\n", meta.target.trim()));
+            }
+            if !meta.intensity.trim().is_empty() {
+                s.push_str(&format!("- **Intensity:** {}\n", meta.intensity.trim()));
+            }
+            if !meta.scope_summary.trim().is_empty() {
+                s.push_str(&format!("- **Scope:** {}\n", meta.scope_summary.trim()));
+            }
+            s.push_str("\n## Executive Summary\n\n| Severity | Issues |\n|---|---:|\n");
+            for sev in [
+                crate::scan::Severity::High,
+                crate::scan::Severity::Medium,
+                crate::scan::Severity::Low,
+                crate::scan::Severity::Info,
+            ] {
+                let n = findings.iter().filter(|f| f.severity == sev).count();
+                s.push_str(&format!("| {} | {n} |\n", sev.label()));
+            }
+            s.push_str(&format!("| **Total** | **{}** |\n", findings.len()));
+
+            let groups = group_remediations(findings);
+            if !groups.is_empty() {
+                s.push_str("\n## Remediation Grouped by Root Cause\n\n");
+                s.push_str("| Root Cause | Highest | Issues | OWASP / ASVS | Guidance |\n|---|---|---:|---|---|\n");
+                for g in &groups {
+                    let advice = g.advice.first().map(String::as_str).unwrap_or("");
+                    s.push_str(&format!(
+                        "| {} | {} | {} | {} · {} | {} |\n",
+                        md_cell(g.root_cause),
+                        g.highest.label(),
+                        g.count,
+                        md_cell(g.owasp),
+                        md_cell(g.asvs),
+                        md_cell(advice)
+                    ));
+                }
+            }
+
+            if !sorted.is_empty() {
+                s.push_str("\n## Detailed Findings\n");
+            }
+            for (i, f) in sorted.iter().enumerate() {
+                let st = crate::issue_defs::standards(f.cwe, f.severity);
+                s.push_str(&format!(
+                    "\n### {}. [{}] {} — `{}{}`\n\n",
+                    i + 1,
+                    f.severity.label(),
+                    f.name,
+                    f.host,
+                    f.path
+                ));
+                s.push_str(&format!(
+                    "- **Confidence:** {} · **Status:** {}\n- **Weakness:** {}\n- **Standards:** CVSS {:.1} (`{}`) · {} · ASVS {}\n- **Root cause:** {}\n",
+                    f.confidence.label(),
+                    f.status.label(),
+                    crate::cwe_catalog::title(f.cwe),
+                    st.cvss_score,
+                    st.cvss_vector,
+                    st.owasp_top10,
+                    st.asvs,
+                    st.root_cause
+                ));
+                if !f.point.is_empty() {
+                    s.push_str(&format!("- **Insertion point:** `{}`\n", f.point));
+                }
+                if !f.payload.is_empty() {
+                    s.push_str(&format!("- **Value sent:** `{}`\n", f.payload));
+                }
+                if !f.notes.trim().is_empty() {
+                    s.push_str(&format!("- **Analyst notes:** {}\n", f.notes.trim()));
+                }
+                if !f.detail.trim().is_empty() {
+                    s.push_str(&format!("\n{}\n", f.detail.trim()));
+                }
+                if !f.request.is_empty() {
+                    s.push_str("\n#### Request\n\n");
+                    s.push_str(&md_code_block("http", &evidence(&f.request)));
+                }
+                if !f.response.is_empty() {
+                    s.push_str("\n#### Response\n\n");
+                    s.push_str(&md_code_block("http", &evidence(&f.response)));
+                }
+                if let Some(w) = crate::cwe_catalog::lookup(f.cwe) {
+                    s.push_str(&format!("\n#### Issue Background\n\n{}\n", w.description));
+                }
+                let remediation = if f.remediation.trim().is_empty() {
+                    crate::cwe_catalog::remediation(f.cwe).unwrap_or_default()
+                } else {
+                    f.remediation.clone()
+                };
+                if !remediation.trim().is_empty() {
+                    s.push_str(&format!("\n#### Remediation\n\n{}\n", remediation.trim()));
+                }
+            }
+            s
         }
         ReportFormat::Html => {
             let mut sorted: Vec<&Finding> = findings.iter().collect();
             sorted.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.name.cmp(&b.name)).then_with(|| a.host.cmp(&b.host)));
-            let mut s = String::from(
-                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Scan report</title>\
-                 <style>body{font-family:sans-serif;max-width:60em;margin:2em auto;padding:0 1em}\
-                 pre{white-space:pre-wrap;word-break:break-all;background:#f4f4f4;padding:.6em;max-height:24em;overflow:auto}\
-                 mark{background:#fcd34d;color:#111;padding:0 2px;border-radius:2px}\
-                 table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.2em .6em;text-align:left}</style>\
-                 </head><body><h1>Scan report</h1>\n",
+            let title = esc(meta.effective_title());
+            let mut s = format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title>\
+                 <style>body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:64em;margin:2em auto;padding:0 1.2em;color:#1f2937;line-height:1.5}}\
+                 .exec-meta{{background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:.8em 1em;margin:1em 0;font-size:.92em}}\
+                 .summary-grid{{display:flex;gap:.8em;flex-wrap:wrap;margin:1em 0}}\
+                 .card{{border:1px solid #d1d5db;border-radius:6px;padding:.6em 1em;min-width:7em;text-align:center}}\
+                 .card b{{display:block;font-size:1.4em}}\
+                 .finding{{border-top:1px solid #e5e7eb;padding-top:1em;margin-top:1.4em;break-inside:avoid}}\
+                 pre{{white-space:pre-wrap;word-break:break-all;background:#f4f4f4;padding:.6em;max-height:24em;overflow:auto;border:1px solid #e5e7eb;border-radius:4px;font-size:.86em}}\
+                 mark{{background:#fcd34d;color:#111;padding:0 2px;border-radius:2px}}\
+                 table{{border-collapse:collapse;width:100%;margin:.6em 0}}td,th{{border:1px solid #ccc;padding:.35em .6em;text-align:left}}th{{background:#f8fafc}}\
+                 @media print{{body{{max-width:none;margin:0;padding:0}}pre{{max-height:none;overflow:visible}}.finding{{page-break-inside:avoid}}a{{color:inherit;text-decoration:none}}}}</style>\
+                 </head><body><h1>{title}</h1>\n",
             );
-            // the summary: how many of each severity, then an index of every issue
-            s.push_str("<table><tr><th>Severity</th><th>Issues</th></tr>");
+            // Executive summary header and metadata
+            s.push_str("<div class=\"exec-meta\">");
+            s.push_str(&format!("<b>Generated:</b> {}", esc(&meta.effective_timestamp())));
+            if !meta.target.trim().is_empty() {
+                s.push_str(&format!(" &middot; <b>Target:</b> <code>{}</code>", esc(meta.target.trim())));
+            }
+            if !meta.intensity.trim().is_empty() {
+                s.push_str(&format!(" &middot; <b>Intensity:</b> {}", esc(meta.intensity.trim())));
+            }
+            if !meta.scope_summary.trim().is_empty() {
+                s.push_str(&format!(" &middot; <b>Scope:</b> {}", esc(meta.scope_summary.trim())));
+            }
+            s.push_str(&format!(" &middot; <b>Total issues:</b> {}", findings.len()));
+            s.push_str("</div>\n");
+
+            // Executive severity summary
+            s.push_str("<h2>Executive summary</h2>\n<div class=\"summary-grid\">");
+            for sev in [crate::scan::Severity::High, crate::scan::Severity::Medium, crate::scan::Severity::Low, crate::scan::Severity::Info] {
+                let n = findings.iter().filter(|f| f.severity == sev).count();
+                let (r, g, b) = sev.rgb();
+                s.push_str(&format!(
+                    "<div class=\"card\" style=\"border-top:3px solid #{r:02x}{g:02x}{b:02x}\"><b>{n}</b><span>{}</span></div>",
+                    sev.label()
+                ));
+            }
+            s.push_str("</div>\n<table><tr><th>Severity</th><th>Issues</th></tr>");
             for sev in [crate::scan::Severity::High, crate::scan::Severity::Medium, crate::scan::Severity::Low, crate::scan::Severity::Info] {
                 let n = findings.iter().filter(|f| f.severity == sev).count();
                 s.push_str(&format!("<tr><td>{}</td><td>{n}</td></tr>", sev.label()));
@@ -535,7 +1081,7 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                 let st = crate::issue_defs::standards(f.cwe, f.severity);
                 let (r, g, b) = f.severity.rgb();
                 s.push_str(&format!(
-                    "<h2 id=\"issue-{i}\" style=\"color:#{r:02x}{g:02x}{b:02x}\">{} — {}</h2><p><b>Host:</b> {}{}<br><b>Confidence:</b> {} · <b>Status:</b> {}<br><b>Weakness:</b> {}<br><b>Standards:</b> CVSS {:.1} (<code>{}</code>) · {} · ASVS {}<br><b>Root cause:</b> {}</p><p>{}</p>\n",
+                    "<section class=\"finding\"><h2 id=\"issue-{i}\" style=\"color:#{r:02x}{g:02x}{b:02x}\">{} — {}</h2><p><b>Host:</b> {}{}<br><b>Confidence:</b> {} · <b>Status:</b> {}<br><b>Weakness:</b> {}<br><b>Standards:</b> CVSS {:.1} (<code>{}</code>) · {} · ASVS {}<br><b>Root cause:</b> {}</p><p>{}</p>\n",
                     esc(&f.name), f.severity.label(), esc(&f.host), esc(&f.path), f.confidence.label(), f.status.label(),
                     esc(&crate::cwe_catalog::title(f.cwe)), st.cvss_score, esc(st.cvss_vector), esc(st.owasp_top10), esc(st.asvs),
                     esc(st.root_cause), esc(&f.detail)));
@@ -570,6 +1116,7 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
                         s.push_str(&format!("<p>{}</p>\n", esc(para)));
                     }
                 }
+                s.push_str("</section>\n");
             }
             s.push_str("</body></html>\n");
             s
@@ -580,12 +1127,25 @@ pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
 /// Write `findings` to `path` in whichever format its extension asks for, making the folder
 /// above it if it is not there yet. Returns the format written, for the line that says so.
 pub fn write_report(findings: &[Finding], path: &Path) -> std::io::Result<ReportFormat> {
+    let (fmt, _) = write_report_with_options(findings, path, &ReportFilter::all(), &ReportMeta::default())?;
+    Ok(fmt)
+}
+
+/// Write filtered `findings` with executive metadata to `path`, returning `(format, written_count)`.
+pub fn write_report_with_options(
+    findings: &[Finding],
+    path: &Path,
+    filter: &ReportFilter,
+    meta: &ReportMeta,
+) -> std::io::Result<(ReportFormat, usize)> {
     let fmt = ReportFormat::of_path(path);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    crate::paths::write_private(path, report(findings, fmt).as_bytes())?;
-    Ok(fmt)
+    let filtered = filter_findings(findings, filter);
+    let doc = report_with_options(&filtered, fmt, &ReportFilter::all(), meta);
+    crate::paths::write_private(path, doc.as_bytes())?;
+    Ok((fmt, filtered.len()))
 }
 
 #[cfg(test)]
@@ -972,5 +1532,85 @@ mod tests {
 
         let xml = report(&[f1], ReportFormat::Xml);
         assert!(xml.contains("<cvss>6.1</cvss>") && xml.contains("<owasp>A03:2021 Injection</owasp>") && xml.contains("<asvs>V5.3.3</asvs>"));
+    }
+
+    #[test]
+    fn sarif_markdown_filtering_and_baseline_diff_work() {
+        use crate::scan::{Confidence, Severity};
+        assert_eq!(ReportFormat::of_path(Path::new("/tmp/out.sarif")), ReportFormat::Sarif);
+        assert_eq!(ReportFormat::of_path(Path::new("/tmp/out.sarif.json")), ReportFormat::Sarif);
+        assert_eq!(ReportFormat::of_path(Path::new("/tmp/out.md")), ReportFormat::Markdown);
+        assert_eq!(ReportFormat::of_path(Path::new("/tmp/out.markdown")), ReportFormat::Markdown);
+
+        let mut f_high = Finding::new(crate::scan::SQL_INJECTION, Confidence::Certain, "api.test", "/v1/items", "db error");
+        f_high.point = "query parameter \"id\"".into();
+        f_high.payload = "probe1".into();
+        f_high.request = "GET /v1/items?id=probe1 HTTP/1.1\nHost: api.test\n\n".into();
+        f_high.response = "HTTP/1.1 500 Internal Server Error\n\nsyntax error".into();
+        f_high.status = crate::scan::FindingStatus::Confirmed;
+
+        let mut f_low = Finding::new(crate::scan::HSTS_NOT_ENFORCED, Confidence::Tentative, "api.test", "/", "no hsts");
+        f_low.status = crate::scan::FindingStatus::New;
+
+        let mut f_fp = Finding::new(crate::scan::CSP_NOT_ENFORCED, Confidence::Certain, "api.test", "/", "dismissed");
+        f_fp.severity = Severity::FalsePositive;
+        f_fp.status = crate::scan::FindingStatus::FalsePositive;
+
+        let all = [f_high.clone(), f_low.clone(), f_fp.clone()];
+        let meta = ReportMeta {
+            title: "CI Security Report".into(),
+            target: "https://api.test".into(),
+            intensity: "Standard".into(),
+            scope_summary: "api.test".into(),
+            generated_at: "2026-01-01 00:00:00 UTC".into(),
+        };
+
+        // ReportFilter: min Medium + min Firm + Confirmed only
+        let filt = ReportFilter {
+            min_severity: Severity::Medium,
+            min_confidence: Confidence::Firm,
+            include_false_positives: false,
+            statuses: vec![crate::scan::FindingStatus::Confirmed],
+        };
+        let kept = filter_findings(&all, &filt);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, f_high.name);
+
+        // SARIF 2.1.0 structure + baseline round-trip
+        let sarif_str = report_with_options(&all, ReportFormat::Sarif, &ReportFilter::deliverable(), &meta);
+        let sarif: serde_json::Value = serde_json::from_str(&sarif_str).expect("valid sarif json");
+        assert_eq!(sarif["version"], "2.1.0");
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "deliverable excludes false positives");
+        assert_eq!(results[0]["level"], "error");
+        let rules = sarif["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0]["properties"]["security-severity"], "9.8");
+
+        // Markdown structure
+        let md = report_with_options(&all, ReportFormat::Markdown, &ReportFilter::deliverable(), &meta);
+        assert!(md.contains("# CI Security Report"));
+        assert!(md.contains("## Executive Summary"));
+        assert!(md.contains("## Remediation Grouped by Root Cause"));
+        assert!(md.contains("```http\nGET /v1/items?id=probe1"));
+
+        // Printable HTML executive summary
+        let html = report_with_options(&all, ReportFormat::Html, &ReportFilter::deliverable(), &meta);
+        assert!(html.contains("@media print"));
+        assert!(html.contains("Executive summary"));
+        assert!(html.contains("https://api.test"));
+
+        // Baseline diffing from both SARIF and JSON reports
+        let sarif_keys = parse_baseline_keys(&sarif_str).expect("parse sarif baseline");
+        let f_new = Finding::new(crate::scan::OPEN_REDIRECT, Confidence::Firm, "api.test", "/go", "redirects");
+        let current = [f_high.clone(), f_low.clone(), f_new.clone()];
+        let new_only = diff_baseline(&current, &sarif_keys);
+        assert_eq!(new_only.len(), 1);
+        assert_eq!(new_only[0].name, f_new.name);
+
+        let json_str = report(&[f_high], ReportFormat::Json);
+        let json_keys = parse_baseline_keys(&json_str).expect("parse json baseline");
+        let new_from_json = diff_baseline(&current, &json_keys);
+        assert_eq!(new_from_json.len(), 2);
     }
 }

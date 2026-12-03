@@ -350,7 +350,7 @@ fn rail_overlay(app: &mut App, ctx: &egui::Context, p: &Palette) {
         .fixed_pos(body.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_rect(body, egui::Sense::click());
-            ui.painter().rect_filled(body, 0.0, Color32::from_black_alpha(120));
+            ui.painter().rect_filled(body, 0.0, p.scrim);
             if resp.clicked() {
                 app.rail_overlay = false;
             }

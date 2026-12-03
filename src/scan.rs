@@ -34,15 +34,9 @@ impl Severity {
         }
     }
 
-    /// The color each severity is drawn in.
+    /// The color each severity is drawn in (sourced from `theme.rs` palette tokens).
     pub fn rgb(&self) -> (u8, u8, u8) {
-        match self {
-            Severity::High => (0xD6, 0x21, 0x3F),   // @red[0]
-            Severity::Medium => (0xFF, 0x66, 0x33), // @orange[0]
-            Severity::Low => (0x26, 0x64, 0x9D),    // @blue[0]
-            Severity::Info => (0x81, 0x81, 0x81),   // $mono[6]
-            Severity::FalsePositive => (0xB0, 0xAF, 0xAF),
-        }
+        crate::theme::severity_rgb(*self)
     }
 }
 
@@ -62,6 +56,25 @@ impl Confidence {
             "certain" => Confidence::Certain,
             "tentative" => Confidence::Tentative,
             _ => Confidence::Firm,
+        }
+    }
+
+    /// Parse a confidence name strictly (`None` for unrecognized values).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "certain" => Some(Confidence::Certain),
+            "firm" => Some(Confidence::Firm),
+            "tentative" => Some(Confidence::Tentative),
+            _ => None,
+        }
+    }
+
+    /// Confidence rank ordered least-to-most sure (`Tentative = 1`, `Firm = 2`, `Certain = 3`).
+    pub fn rank(self) -> u8 {
+        match self {
+            Confidence::Tentative => 1,
+            Confidence::Firm => 2,
+            Confidence::Certain => 3,
         }
     }
 
@@ -143,6 +156,8 @@ pub const JWT_SIG_NOT_VERIFIED: IssueDef = (347, "Web token signature not verifi
 pub const JWT_WEAK_SECRET: IssueDef = (347, "Web token verified with candidate HMAC key", Severity::High);
 pub const CORS_ORIGIN_REFLECTED: IssueDef = (942, "Cross-origin resource sharing: arbitrary origin reflected", Severity::High);
 pub const HTTP_VERB_TAMPERING: IssueDef = (16, "HTTP method override or unexpected verb accepted", Severity::Medium);
+pub const TLS_LEGACY_PROTOCOL: IssueDef = (327, "Legacy TLS protocol version accepted", Severity::Medium);
+pub const TLS_CERT_ISSUE: IssueDef = (319, "TLS certificate validation issue", Severity::Low);
 // Time-based variants (Thorough intensity only): confirmed by a response delay the probe caused.
 pub const TIMED_SQL_INJECTION: IssueDef = (89, "SQL injection (time-based)", Severity::High);
 pub const TIMED_COMMAND_INJECTION: IssueDef = (78, "OS command injection (time-based)", Severity::High);
@@ -181,6 +196,8 @@ pub const ALL_CHECKS: &[IssueDef] = &[
     JWT_WEAK_SECRET,
     CORS_ORIGIN_REFLECTED,
     HTTP_VERB_TAMPERING,
+    TLS_LEGACY_PROTOCOL,
+    TLS_CERT_ISSUE,
     TIMED_SQL_INJECTION,
     TIMED_COMMAND_INJECTION,
     CSRF_MISSING,
@@ -2078,7 +2095,20 @@ pub fn run_scan(
         let mut host_wide_done = std::collections::HashSet::new();
         findings.extend(crate::checks::active::audit_in_band_with_stop(&base, &host, &path, limits.intensity, stop, &mut host_wide_done, &mut send));
         findings.extend(crate::checks::active::apis::jwt_active(&base, &extra, &ctx.jwt_keys, &mut send));
+        findings.extend(crate::checks::active::tls::audit_websocket_origin(&base, opts));
         findings.extend(crate::checks::active::audit_endpoint_scoped(start, &host, &path, limits.intensity, &in_scope, stop, &mut send));
+        // Inspect TLS certificates on HTTPS origins discovered during the scan.
+        let mut tls_audited = std::collections::HashSet::new();
+        for origin_url in std::iter::once(start).chain(other_origins.iter().map(String::as_str)) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some((scheme, h, p)) = origin_of_url(origin_url) {
+                if scheme == "https" && tls_audited.insert((h.clone(), p)) {
+                    findings.extend(crate::checks::active::tls::audit_tls_origin(&h, p, opts));
+                }
+            }
+        }
         // the other origins the scope let the crawl reach get the same exposed-file check
         for root in &other_origins {
             if stop.load(Ordering::Relaxed) {
@@ -2118,6 +2148,7 @@ pub fn run_scan(
             let (fh, fp) = crate::http::split_url(&ft.url);
             findings.extend(crate::checks::active::audit_in_band_with_stop(ft, &fh, &fp, limits.intensity, stop, &mut host_wide_done, &mut send));
             findings.extend(crate::checks::active::apis::jwt_active(ft, &extra, &ctx.jwt_keys, &mut send));
+            findings.extend(crate::checks::active::tls::audit_websocket_origin(ft, opts));
         }
         drop(send);
         for w in session_warnings {

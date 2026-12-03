@@ -68,8 +68,8 @@ Running without a window:
   --res <path>           The same for the raw response, and for {res_file}.
   --var KEY=VALUE        A value the templates reach as {var:KEY}. May be given more than
                          once, and applies to --run-plan, --run-file and --tool alike.
-  --report <path>        Write the issues the run ends with to this file. A .xml path writes
-                         the XML report; anything else writes HTML.
+  --report <path>        Write the issues the run ends with to this file (.xml, .json,
+                         .sarif, .md, or HTML by default).
   --fail-on-findings     Exit 2 when the run finishes having reported one issue or more.
 
 Sharing programs and pipelines:
@@ -1046,13 +1046,21 @@ Options:
   --req <path>           Audit this raw request rather than a GET of the URL. It is sent to
                          the URL's origin when one is given, else to the request's own Host.
   --crawl                Follow same-site links, not just the one page.
+  --profile <name>       Apply a named scan profile from --project or built-ins (Standard,
+                         Quick Passive, Thorough Audit). Explicit flags override profile values.
   --intensity <level>    How hard to probe: passive, light, standard (default) or thorough.
   --login-user <name>    Submit these credentials to the first login form found, then crawl
   --login-password <pw>    authenticated (checks that the session id is rotated on login).
-                         The password can come from FORGEPROXY_LOGIN_PASSWORD instead, which
-                         keeps it out of the process list and the shell history.
+                         The password can come from FORGEPROXY_LOGIN_PASSWORD or
+                         --login-password-file instead to keep it out of argv/shell history.
+  --login-password-file <p> Read the login password from this file (trailing newline trimmed).
   --header \"Name: value\" Send this header with every request (repeatable), e.g. an API token.
   --cookie <cookies>     Start the scan with these cookies (\"a=1; b=2\"), e.g. a session.
+  --include <prefix>     Add a scope include prefix rule (repeatable), e.g. https://api.test.
+  --exclude <prefix>     Add a scope exclude prefix rule (repeatable), e.g. /logout.
+  --proxy <url>          Route scan traffic through an upstream proxy (http:// or socks5://).
+  --insecure             Skip upstream TLS certificate verification for this run.
+  --timeout <secs>       Per-request timeout in seconds (default 15).
   --session-file <path>  Load a JSON SessionManager (cookie jar, login macros, session rules,
                          and user identities) for automatic session refresh and access checks.
   --compare-cookie <c>   Replay authenticated endpoints with this secondary Cookie header to
@@ -1063,9 +1071,12 @@ Options:
   --depth <n>            How far to follow links when crawling (default 4).
   --max-pages <n>        Stop after this many pages (default 1500).
   --project <path>       Keep the findings and the traffic in this .forge file.
-  --report <path>        Write the issues to this file (.xml for XML, .json for JSON, else HTML).
+  --report <path>        Write issues to this file (.sarif, .md, .json, .xml, else HTML).
+  --baseline <path>      Compare against a previous JSON or SARIF report and surface/gate only
+                         new findings absent from the baseline.
   --fail-on-findings     Exit 2 when the scan reports one issue or more.
   --fail-on <severity>   Exit 2 only for issues of this severity or worse: low, medium or high.
+  --min-confidence <c>   Minimum confidence for --report and --fail-on: tentative, firm, certain.
   --json                 Print the findings as JSON instead of a table.
   --interactor <server>  Interactor relay for out-of-band (blind) checks. Defaults to the one
                          set in settings.json.
@@ -1105,19 +1116,64 @@ fn pool_options(parsed: &SubArgs, settings: &crate::state::UserSettings, concurr
     Ok(pool.clamped())
 }
 
+/// Parse a CLI upstream proxy URL (`http://[user:pass@]host:port` or `socks5://[user:pass@]host:port`).
+fn parse_cli_proxy(raw: &str) -> Result<crate::upstream::UpstreamProxyConfig, String> {
+    let trimmed = raw.trim();
+    let (proxy_type, rest) = if let Some(r) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) {
+        (crate::upstream::UpstreamProxyType::HttpConnect, r)
+    } else if let Some(r) = trimmed.strip_prefix("socks5://").or_else(|| trimmed.strip_prefix("socks5h://")) {
+        (crate::upstream::UpstreamProxyType::Socks5, r)
+    } else {
+        return Err(format!("--proxy expects http://host:port or socks5://host:port, not {raw:?}."));
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, authority),
+    };
+    let (host, port_opt) = crate::http::split_authority(hostport);
+    if host.is_empty() {
+        return Err(format!("--proxy has no host: {raw:?}."));
+    }
+    let port = port_opt.unwrap_or(match proxy_type {
+        crate::upstream::UpstreamProxyType::Socks5 => 1080,
+        _ => 8080,
+    });
+    let (username, password) = match userinfo {
+        Some(u) => match u.split_once(':') {
+            Some((user, pass)) => (user.to_string(), pass.to_string()),
+            None => (u.to_string(), String::new()),
+        },
+        None => (String::new(), String::new()),
+    };
+    Ok(crate::upstream::UpstreamProxyConfig {
+        enabled: true,
+        proxy_type,
+        host: host.to_string(),
+        port,
+        username,
+        password,
+        rules: Vec::new(),
+    })
+}
+
 fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
         &[
             "--depth", "--max-pages", "--project", "--report", "--config", "--interactor",
             "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user",
-            "--login-password", "--fail-on", "--cookie", "--delay-ms", "--retries", "--req",
-            "--session-file", "--compare-cookie", "--compare-auth",
+            "--login-password", "--login-password-file", "--fail-on", "--min-confidence",
+            "--profile", "--baseline", "--proxy", "--timeout", "--cookie", "--delay-ms",
+            "--retries", "--req", "--session-file", "--compare-cookie", "--compare-auth",
             "--from-openapi", "--from-postman", "--from-har", "--from-graphql", "--jwt-keys",
             "--browser-binary", "--browser-login",
         ],
-        &["--crawl", "--fail-on-findings", "--json", "--no-backoff", "--compare-anonymous", "--browser-crawl"],
-        &["--header"],
+        &[
+            "--crawl", "--fail-on-findings", "--json", "--no-backoff", "--compare-anonymous",
+            "--browser-crawl", "--insecure",
+        ],
+        &["--header", "--include", "--exclude"],
     ) {
         Ok(p) => p,
         Err(e) => return refuse(err, &e),
@@ -1187,32 +1243,22 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         },
     };
     let url = &url;
-    let intensity = match parsed.value("--intensity") {
-        None => crate::checks::Intensity::default(),
-        Some(v) => match crate::checks::Intensity::parse(v) {
-            Some(level) => level,
-            None => return refuse(err, &format!("--intensity wants passive, light, standard or thorough, not {v:?}.")),
+    let min_confidence = match parsed.value("--min-confidence") {
+        None => crate::scan::Confidence::Tentative,
+        Some(v) => match crate::scan::Confidence::parse(v) {
+            Some(c) => c,
+            None => return refuse(err, &format!("--min-confidence wants tentative, firm or certain, not {v:?}.")),
         },
     };
-    let mut limits = crate::scan::ScanLimits {
-        depth: match parsed.number("--depth", crate::scan::ScanLimits::default().depth) {
-            Ok(n) => n,
+    let baseline_keys = match parsed.value("--baseline") {
+        Some(path) => match crate::export::load_baseline_keys(Path::new(path)) {
+            Ok(keys) => Some(keys),
             Err(e) => return refuse(err, &e),
         },
-        max_pages: match parsed.number("--max-pages", crate::scan::ScanLimits::default().max_pages) {
-            Ok(n) => n.max(1),
-            Err(e) => return refuse(err, &e),
-        },
-        oast_settle: match parsed.number("--oast-settle-ms", crate::scan::ScanLimits::default().oast_settle.as_millis() as usize) {
-            Ok(n) => std::time::Duration::from_millis(n as u64),
-            Err(e) => return refuse(err, &e),
-        },
-        intensity,
-        pool: Default::default(),
-        ..Default::default()
+        None => None,
     };
-    // Open `--project` before running the scan so its scope gates the crawl/probes and unreadable
-    // project paths fail immediately rather than after the scan finishes.
+    // Open `--project` before running the scan so its scope and profiles are available and
+    // unreadable project paths fail immediately rather than after the scan finishes.
     let mut project = match parsed.value("--project") {
         Some(path) => match open_or_new_project(path, url) {
             Ok(f) => Some((path.to_string(), f)),
@@ -1220,13 +1266,112 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         },
         None => None,
     };
-    let project_scope = project.as_ref().map(|(_, f)| f.scope());
+    let selected_profile: Option<crate::scan::ScanProfile> = match parsed.value("--profile") {
+        Some(wanted) => {
+            let mut candidates = project
+                .as_ref()
+                .map(|(_, f)| f.scan_profiles.clone())
+                .unwrap_or_default();
+            for builtin in crate::scan::ScanProfile::builtins() {
+                if !candidates.iter().any(|p| p.name.eq_ignore_ascii_case(&builtin.name)) {
+                    candidates.push(builtin);
+                }
+            }
+            let found = candidates
+                .iter()
+                .find(|p| p.name == wanted)
+                .or_else(|| candidates.iter().find(|p| p.name.eq_ignore_ascii_case(wanted)))
+                .cloned();
+            match found {
+                Some(p) => Some(p),
+                None => {
+                    let names: Vec<&str> = candidates.iter().map(|p| p.name.as_str()).collect();
+                    return refuse(
+                        err,
+                        &format!("Unknown scan profile {wanted:?}. Available: {}.", names.join(", ")),
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+    let default_limits = crate::scan::ScanLimits::default();
+    let intensity = match parsed.value("--intensity") {
+        None => selected_profile
+            .as_ref()
+            .map(|p| p.intensity)
+            .unwrap_or_else(crate::checks::Intensity::default),
+        Some(v) => match crate::checks::Intensity::parse(v) {
+            Some(level) => level,
+            None => return refuse(err, &format!("--intensity wants passive, light, standard or thorough, not {v:?}.")),
+        },
+    };
+    let default_depth = selected_profile.as_ref().map(|p| p.depth).unwrap_or(default_limits.depth);
+    let default_max_pages = selected_profile.as_ref().map(|p| p.max_pages).unwrap_or(default_limits.max_pages);
+    let disabled_checks: std::collections::HashSet<String> = selected_profile
+        .as_ref()
+        .map(|p| p.disabled_checks.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut limits = crate::scan::ScanLimits {
+        depth: match parsed.number("--depth", default_depth) {
+            Ok(n) => n,
+            Err(e) => return refuse(err, &e),
+        },
+        max_pages: match parsed.number("--max-pages", default_max_pages) {
+            Ok(n) => n.max(1),
+            Err(e) => return refuse(err, &e),
+        },
+        oast_settle: match parsed.number("--oast-settle-ms", default_limits.oast_settle.as_millis() as usize) {
+            Ok(n) => std::time::Duration::from_millis(n as u64),
+            Err(e) => return refuse(err, &e),
+        },
+        intensity,
+        pool: Default::default(),
+        disabled_checks,
+        ..Default::default()
+    };
+    // Build effective scope from --project plus any CLI --include / --exclude rules.
+    let cli_includes = parsed.multi.get("--include").cloned().unwrap_or_default();
+    let cli_excludes = parsed.multi.get("--exclude").cloned().unwrap_or_default();
+    let effective_scope: Option<crate::scope::TargetScope> =
+        if project.is_some() || !cli_includes.is_empty() || !cli_excludes.is_empty() {
+            let mut sc = project.as_ref().map(|(_, f)| f.scope()).unwrap_or_default();
+            for inc in &cli_includes {
+                sc.include.push(crate::scope::ScopeRule::new(inc.clone()));
+            }
+            for exc in &cli_excludes {
+                sc.exclude.push(crate::scope::ScopeRule::new(exc.clone()));
+            }
+            Some(sc)
+        } else {
+            None
+        };
     let settings = settings_of_config(&parsed, err);
-    limits.pool = match pool_options(&parsed, &settings, 1, settings.scan_delay_ms) {
+    let base_delay = selected_profile
+        .as_ref()
+        .map(|p| p.delay_ms)
+        .unwrap_or(settings.scan_delay_ms);
+    limits.pool = match pool_options(&parsed, &settings, 1, base_delay) {
         Ok(p) => p,
         Err(e) => return refuse(err, &e),
     };
-    let opts = settings.send_options();
+    let mut opts = settings.send_options();
+    if let Some(proxy_str) = parsed.value("--proxy") {
+        match parse_cli_proxy(proxy_str) {
+            Ok(cfg) => opts.net.upstream = cfg,
+            Err(e) => return refuse(err, &e),
+        }
+    }
+    if parsed.has("--insecure") {
+        opts.net.verify_tls = false;
+    }
+    if parsed.value("--timeout").is_some() {
+        let secs = match parsed.number("--timeout", 15) {
+            Ok(n) => n.max(1) as u64,
+            Err(e) => return refuse(err, &e),
+        };
+        opts.timeout = std::time::Duration::from_secs(secs);
+    }
     let crawl = parsed.has("--crawl");
     // An Interactor relay from the flag, else the one settings name; absent means no out-of-band
     // probing at all.
@@ -1242,7 +1387,13 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let stop = std::sync::atomic::AtomicBool::new(false);
     let password = match parsed.value("--login-password") {
         Some(p) => p.to_string(),
-        None => std::env::var("FORGEPROXY_LOGIN_PASSWORD").unwrap_or_default(),
+        None => match parsed.value("--login-password-file") {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(s) => s.trim_end_matches(['\r', '\n']).to_string(),
+                Err(e) => return refuse(err, &format!("Couldn't read --login-password-file {path}: {e}")),
+            },
+            None => std::env::var("FORGEPROXY_LOGIN_PASSWORD").unwrap_or_default(),
+        },
     };
     let login = crate::scan::Login { username: parsed.value("--login-user").unwrap_or("").to_string(), password };
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -1297,7 +1448,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         .map(str::to_string)
         .unwrap_or_else(|| settings.browser_binary.clone());
     let ctx = crate::scan::ScanContext {
-        scope: project_scope.as_ref(),
+        scope: effective_scope.as_ref(),
         login: login.is_set().then_some(login),
         headers,
         base: req_raw.as_deref().map(|raw| crate::insertion::BaseRequest::from_raw(url, raw)),
@@ -1326,10 +1477,30 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(err, "Warning: {w}");
     }
 
+    // Apply baseline comparison when --baseline was given so CI output/reports/gating focus on
+    // newly introduced findings.
+    let reported_findings: Vec<crate::scan::Finding> = match &baseline_keys {
+        Some(keys) => {
+            let new_only = crate::export::diff_baseline(&outcome.findings, keys);
+            let suppressed = outcome.findings.len().saturating_sub(new_only.len());
+            if suppressed > 0 {
+                let _ = writeln!(err, "Baseline suppressed {suppressed} existing finding(s); {} new.", new_only.len());
+            }
+            new_only
+        }
+        None => outcome.findings.clone(),
+    };
+    let report_filter = crate::export::ReportFilter {
+        min_severity: crate::scan::Severity::Info,
+        min_confidence,
+        include_false_positives: false,
+        statuses: Vec::new(),
+    };
+
     if parsed.has("--json") {
-        let _ = writeln!(out, "{}", findings_json(&outcome.findings));
+        let _ = writeln!(out, "{}", findings_json(&reported_findings));
     } else {
-        print_findings(out, &outcome.findings);
+        print_findings(out, &reported_findings);
     }
 
     if let Some((path, file)) = project.as_mut() {
@@ -1346,27 +1517,50 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(err, "Saved {path}.");
     }
     if let Some(path) = parsed.value("--report") {
-        match crate::export::write_report(&outcome.findings, Path::new(path)) {
-            Ok(fmt) => {
-                let _ = writeln!(err, "Wrote the {} report to {path}.", fmt.extension().to_ascii_uppercase());
+        let scope_summary = effective_scope
+            .as_ref()
+            .filter(|s| !s.include.is_empty())
+            .map(|s| {
+                s.include
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| r.prefix.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_else(|| "Default (same-origin)".into());
+        let meta = crate::export::ReportMeta {
+            title: "Scan report".into(),
+            target: url.clone(),
+            intensity: intensity.label().into(),
+            scope_summary,
+            generated_at: String::new(),
+        };
+        match crate::export::write_report_with_options(&reported_findings, Path::new(path), &report_filter, &meta) {
+            Ok((fmt, count)) => {
+                let _ = writeln!(err, "Wrote {} issue(s) to the {} report at {path}.", count, fmt.label());
             }
             Err(e) => return refuse(err, &format!("Couldn't write {path}: {e}")),
         }
     }
 
+    let gate_matches = |threshold: crate::scan::Severity| -> bool {
+        reported_findings.iter().any(|f| {
+            f.severity >= threshold
+                && f.severity != crate::scan::Severity::FalsePositive
+                && f.confidence.rank() >= min_confidence.rank()
+        })
+    };
+
     if !any_ok {
         EXIT_FAILED
-    } else if parsed.has("--fail-on-findings") && !outcome.findings.is_empty() {
+    } else if parsed.has("--fail-on-findings") && gate_matches(crate::scan::Severity::Info) {
         EXIT_FINDINGS
     } else if let Some(level) = parsed.value("--fail-on") {
         // informational header findings turn up on nearly every site: a CI gate names the
         // severity that should fail the build
         let threshold = crate::scan::Severity::from_name(level);
-        if outcome.findings.iter().any(|f| f.severity >= threshold && f.severity != crate::scan::Severity::FalsePositive) {
-            EXIT_FINDINGS
-        } else {
-            EXIT_OK
-        }
+        if gate_matches(threshold) { EXIT_FINDINGS } else { EXIT_OK }
     } else {
         EXIT_OK
     }
@@ -4376,6 +4570,81 @@ mod subcommand_tests {
         );
         assert_eq!(code, EXIT_OK, "{err}");
         assert!(err.contains("Browser crawl (CDP) unavailable"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_ci_profile_sarif_markdown_and_baseline_gating() {
+        // Proxy URL parser validation
+        let http_p = parse_cli_proxy("http://alice:secret@127.0.0.1:8081").unwrap();
+        assert_eq!(http_p.proxy_type, crate::upstream::UpstreamProxyType::HttpConnect);
+        assert_eq!(http_p.host, "127.0.0.1");
+        assert_eq!(http_p.port, 8081);
+        assert_eq!(http_p.username, "alice");
+        assert_eq!(http_p.password, "secret");
+        let socks_p = parse_cli_proxy("socks5://127.0.0.1:1085").unwrap();
+        assert_eq!(socks_p.proxy_type, crate::upstream::UpstreamProxyType::Socks5);
+        assert_eq!(socks_p.port, 1085);
+        assert!(parse_cli_proxy("ftp://127.0.0.1:21").is_err());
+
+        let origin = serve(|_path, _| {
+            (200, "<html><body><form method=\"POST\" action=\"/submit\"><input name=\"x\"></form></body></html>".into())
+        });
+        let dir = work_dir("cli-ci-mode");
+        let sarif_path = dir.join("scan.sarif");
+        let md_path = dir.join("scan.md");
+        let sarif_s = sarif_path.display().to_string();
+        let md_s = md_path.display().to_string();
+
+        // Unknown profile fails fast.
+        let (code, _, err) = run(sub_scan, &[&origin, "--profile", "NoSuchProfile"]);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("Unknown scan profile"), "{err}");
+
+        // Built-in Quick Passive profile + SARIF report + --fail-on-findings exits 2.
+        let (code, _out, err) = run(
+            sub_scan,
+            &[
+                &origin,
+                "--profile",
+                "Quick Passive",
+                "--include",
+                &origin,
+                "--exclude",
+                "/logout",
+                "--insecure",
+                "--timeout",
+                "5",
+                "--report",
+                &sarif_s,
+                "--fail-on-findings",
+            ],
+        );
+        assert_eq!(code, EXIT_FINDINGS, "{err}");
+        let sarif_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sarif_path).unwrap()).unwrap();
+        assert_eq!(sarif_doc["version"], "2.1.0");
+        assert!(!sarif_doc["runs"][0]["results"].as_array().unwrap().is_empty());
+
+        // Re-scanning the exact same target with that SARIF report as --baseline suppresses all
+        // existing findings and passes --fail-on-findings with EXIT_OK!
+        let (code, out, err) = run(
+            sub_scan,
+            &[
+                &origin,
+                "--profile",
+                "Quick Passive",
+                "--baseline",
+                &sarif_s,
+                "--report",
+                &md_s,
+                "--fail-on-findings",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "baseline should suppress existing issues: out={out} err={err}");
+        assert!(err.contains("Baseline suppressed"), "{err}");
+        let md = std::fs::read_to_string(&md_path).unwrap();
+        assert!(md.contains("## Executive Summary"), "{md}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
