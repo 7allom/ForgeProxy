@@ -64,7 +64,7 @@ The compiled binary is at `target/release/forgeproxy` (`forgeproxy.exe` on Windo
 3. **Scope and intercept** — Add your target under **Target > Scope**, enable **Only in scope** in **Proxy > Intercept**, and review captured traffic in **Proxy > HTTP history**.
 
 > [!TIP]
-> To proxy a different browser, mobile device, or CLI client, point its HTTP/HTTPS proxy to `127.0.0.1:8080` and download the root CA certificate from `http://forgeproxy/` (or export it from **Settings > Tools > Proxy**).
+> To proxy a different browser or CLI client, point its HTTP/HTTPS proxy to `127.0.0.1:8080` and download the root CA certificate from `http://forgeproxy/` (or export it from **Settings > Tools > Proxy**).
 
 ---
 
