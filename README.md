@@ -41,7 +41,7 @@ Download the latest release from [GitHub Releases](https://github.com/7allom/For
 
 ### Building from source
 
-Requires a stable Rust toolchain ([rustup.rs](https://rustup.rs)). On Debian/Ubuntu, install the windowing libraries first (Windows and macOS require no extra packages):
+Requires a stable Rust toolchain ([rustup.rs](https://rustup.rs)). On Debian/Ubuntu, install the windowing libraries first (Windows requires no extra packages):
 
 ```bash
 sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
@@ -167,11 +167,11 @@ forgeproxy discover https://staging.example.com/api --wordlist routes.txt --ext 
 
 ## Storage & Security
 
-| Data | Linux | macOS | Windows |
-| --- | --- | --- | --- |
-| Settings & Root CA (`settings.json`, `ca.crt`, `ca.key`) | `~/.config/forgeproxy` | `~/Library/Application Support/ForgeProxy` | `%APPDATA%\ForgeProxy` |
-| Browser profiles & temporary capture data | `~/.local/share/forgeproxy` | `~/Library/Application Support/ForgeProxy` | `%LOCALAPPDATA%\ForgeProxy` |
-| Projects & reports (default) | `~/Documents` | `~/Documents` | `%USERPROFILE%\Documents` |
+| Data | Linux | Windows |
+| --- | --- | --- |
+| Settings & Root CA (`settings.json`, `ca.crt`, `ca.key`) | `~/.config/forgeproxy` | `%APPDATA%\ForgeProxy` |
+| Browser profiles & temporary capture data | `~/.local/share/forgeproxy` | `%LOCALAPPDATA%\ForgeProxy` |
+| Projects & reports (default) | `~/Documents` | `%USERPROFILE%\Documents` |
 
 Override the config directory with `FORGEPROXY_CONFIG_DIR` or `--config <dir>`.
 
