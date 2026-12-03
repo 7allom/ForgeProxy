@@ -39,6 +39,8 @@ brotli-decompressor = { version = "6", default-features = false, features = ["st
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 dirs = "6"  # the platform's known folders (Documents may be redirected or localised)
 rusqlite = { version = "0.37", features = ["bundled"] }  # the project store: traffic on disk, bodies read when opened
+# pure-Rust embedded sandboxed scripting engine (traffic hooks, custom checks, filters, generators)
+rhai = { version = "1.21", default-features = false, features = ["std", "sync", "only_i64"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }

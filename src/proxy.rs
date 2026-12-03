@@ -123,6 +123,8 @@ pub struct Shared {
     /// Settings > Network > TLS / Protocols: negotiate HTTP/2 (`h2`) via TLS ALPN on both
     /// browser and upstream legs.
     pub enable_http2: Arc<AtomicBool>,
+    /// Embedded sandboxed Rhai traffic hooks synced from Automation > Scripts.
+    pub scripts: Arc<Mutex<Vec<crate::script::UserScript>>>,
     /// Per-host certificates from the root CA; None when no CA is loaded.
     pub tls: Arc<Mutex<Option<Arc<crate::ca::TlsConfigCache>>>>,
     /// How the proxy verifies real servers when it intercepts HTTPS.
@@ -442,6 +444,7 @@ impl Shared {
             client_certs: Arc::new(Mutex::new(settings.client_certs.clone())),
             verify_upstream_tls: Arc::new(AtomicBool::new(settings.protocol.verify_upstream_tls)),
             enable_http2: Arc::new(AtomicBool::new(settings.protocol.enable_http2)),
+            scripts: Arc::new(Mutex::new(settings.scripts.clone())),
             tls: Arc::new(Mutex::new(tls)),
             upstream_tls: upstream_client_config(),
         }
@@ -1017,6 +1020,38 @@ fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at: &Target) 
         for w in &req_warnings {
             log_warning(&sh.events, format!("Match & Replace: {w} on {method} {}", at.url(&path)));
         }
+        let scripts_now = sh.scripts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (headers_text, body_text) = if scripts_now.is_empty() {
+            (headers_text, body_text)
+        } else {
+            let (h, b, script_msgs) = match &text_body {
+                Some(_) => crate::script::run_request_hooks(
+                    &scripts_now,
+                    &req_url_for_scope,
+                    in_scope,
+                    &method,
+                    &path,
+                    &headers_text,
+                    &body_text,
+                ),
+                None => {
+                    let (h, _, m) = crate::script::run_request_hooks(
+                        &scripts_now,
+                        &req_url_for_scope,
+                        in_scope,
+                        &method,
+                        &path,
+                        &headers_text,
+                        "",
+                    );
+                    (h, body_text, m)
+                }
+            };
+            for msg in script_msgs {
+                log(&sh.events, msg);
+            }
+            (h, b)
+        };
         let first_line = rewrite::apply_first_line(&rules_now, &format!("{method} {path} HTTP/2"));
         let mut raw = format!("{first_line}\n{headers_text}\n\n{body_text}");
         if let Some(f) = crate::http::request_facts(&raw) {
@@ -1149,12 +1184,44 @@ fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at: &Target) 
             for w in &warns {
                 log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
             }
+            let (h, b) = if scripts_now.is_empty() {
+                (h, b)
+            } else {
+                let (sh_h, sh_b, script_msgs) = crate::script::run_response_hooks(
+                    &scripts_now,
+                    &req_url_for_scope,
+                    in_scope,
+                    first_resp,
+                    &h,
+                    &b,
+                );
+                for msg in script_msgs {
+                    log(&sh.events, msg);
+                }
+                (sh_h, sh_b)
+            };
             (h, b.into_bytes())
         } else {
             let (h, _, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, "");
             for w in &warns {
                 log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
             }
+            let h = if scripts_now.is_empty() {
+                h
+            } else {
+                let (sh_h, _, script_msgs) = crate::script::run_response_hooks(
+                    &scripts_now,
+                    &req_url_for_scope,
+                    in_scope,
+                    first_resp,
+                    &h,
+                    "",
+                );
+                for msg in script_msgs {
+                    log(&sh.events, msg);
+                }
+                sh_h
+            };
             (h, resp_body)
         };
         let mut first = first_resp.to_string();
@@ -2708,6 +2775,38 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
     for w in &req_warnings {
         log_warning(&sh.events, format!("Match & Replace: {w} on {method} {}", at.url(&path)));
     }
+    let scripts_now = sh.scripts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (headers_text, body_text) = if scripts_now.is_empty() {
+        (headers_text, body_text)
+    } else {
+        let (h, b, script_msgs) = match &text_body {
+            Some(_) => crate::script::run_request_hooks(
+                &scripts_now,
+                &req_url_for_scope,
+                in_scope,
+                &method,
+                &path,
+                &headers_text,
+                &body_text,
+            ),
+            None => {
+                let (h, _, m) = crate::script::run_request_hooks(
+                    &scripts_now,
+                    &req_url_for_scope,
+                    in_scope,
+                    &method,
+                    &path,
+                    &headers_text,
+                    "",
+                );
+                (h, body_text, m)
+            }
+        };
+        for msg in script_msgs {
+            log(&sh.events, msg);
+        }
+        (h, b)
+    };
     // the request line gets its own rules, so a path or a method can be rewritten without a
     // rule reaching the same text in a header; history then follows what the rule produced
     let first_line = rewrite::apply_first_line(&rules_now, &format!("{method} {path} HTTP/1.1"));
@@ -2861,12 +2960,44 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
         for w in &warns {
             log_warning(&sh.events, format!("Match & Replace: {w} on the response to {method} {}", at.url(&path)));
         }
+        let (h, b) = if scripts_now.is_empty() {
+            (h, b)
+        } else {
+            let (sh_h, sh_b, script_msgs) = crate::script::run_response_hooks(
+                &scripts_now,
+                &req_url_for_scope,
+                in_scope,
+                first,
+                &h,
+                &b,
+            );
+            for msg in script_msgs {
+                log(&sh.events, msg);
+            }
+            (sh_h, sh_b)
+        };
         (h, b.into_bytes())
     } else {
         let (h, _, warns) = rewrite::apply_collecting(&rules_now, false, rest, "");
         for w in &warns {
             log_warning(&sh.events, format!("Match & Replace: {w} on the response to {method} {}", at.url(&path)));
         }
+        let h = if scripts_now.is_empty() {
+            h
+        } else {
+            let (sh_h, _, script_msgs) = crate::script::run_response_hooks(
+                &scripts_now,
+                &req_url_for_scope,
+                in_scope,
+                first,
+                &h,
+                "",
+            );
+            for msg in script_msgs {
+                log(&sh.events, msg);
+            }
+            sh_h
+        };
         (h, resp_body)
     };
     // Sanitize response headers after Match & Replace so rules cannot inject malformed/CRLF headers.
@@ -3050,6 +3181,7 @@ mod tests {
             // strict in tests, so certificate failures stay visible (the app's default is off)
             verify_upstream_tls: Arc::new(AtomicBool::new(true)),
             enable_http2: Arc::new(AtomicBool::new(true)),
+            scripts: Arc::new(Mutex::new(Vec::new())),
             tls: Arc::new(Mutex::new(None)),
             upstream_tls: upstream_client_config(),
             ws_messages: Arc::new(Mutex::new(Vec::new())),

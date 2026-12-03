@@ -467,7 +467,7 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.label(RichText::new("Base URL").size(theme::FONT_CAPTION).color(p.disabled));
                 ui.add(egui::TextEdit::singleline(&mut app.disc_base_url).id_salt("disc_base_url").desired_width(ui.available_width()).hint_text("https://target.example/"));
                 ui.add_space(6.0);
-                if input_source_picker(ui, p, &mut app.disc_source, "disc") {
+                if input_source_picker(ui, p, &mut app.disc_source, &app.settings.scripts, "disc") {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                         let w = ui.available_width();
                         egui::ScrollArea::vertical().id_salt("disc_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -710,13 +710,13 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
                 let positions = intruder::count_positions(&app.int_template);
                 let mut counts = Vec::with_capacity(set_count);
-                counts.push(input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads).unwrap_or(0));
+                counts.push(input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads, &app.settings.scripts).unwrap_or(0));
                 if set_count >= 2 {
-                    counts.push(input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b).unwrap_or(0));
+                    counts.push(input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b, &app.settings.scripts).unwrap_or(0));
                 }
                 for k in 2..set_count {
                     let cfg = &app.int_extra_sets[k - 2];
-                    counts.push(input_set_len(ui.ctx(), &cfg.source, &cfg.list).unwrap_or(0));
+                    counts.push(input_set_len(ui.ctx(), &cfg.source, &cfg.list, &app.settings.scripts).unwrap_or(0));
                 }
                 let active_count = counts.get(app.int_active_set).copied().unwrap_or(0);
                 let total = intruder::request_count_sets(app.int_attack, positions, &counts);
@@ -761,6 +761,7 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 };
                 let set_idx = app.int_active_set;
                 let salt = format!("set_{set_idx}");
+                let scripts_ref = &app.settings.scripts;
                 let msg = &mut app.int_msg;
                 let (source, list, rules): (&mut intruder::InputSource, &mut String, &mut Vec<intruder::ProcessingRule>) = match set_idx {
                     0 => (&mut app.int_source_a, &mut app.int_payloads, &mut app.int_rules_a),
@@ -770,7 +771,7 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                         (&mut cfg.source, &mut cfg.list, &mut cfg.rules)
                     }
                 };
-                if input_source_picker(ui, p, source, &salt) {
+                if input_source_picker(ui, p, source, scripts_ref, &salt) {
                     payload_box(ui, list, 6, &format!("int_payloads_{salt}"));
                     ui.add_space(4.0);
                     payload_controls(ui, p, list, msg, &salt);
@@ -986,7 +987,12 @@ fn append_payloads(target: &mut String, lines: &str) {
 
 /// How many values an input iteration set holds, or why it can't be read. A file is counted once
 /// per path and modification time, not every frame.
-fn input_set_len(ctx: &egui::Context, source: &intruder::InputSource, list: &str) -> Result<usize, String> {
+fn input_set_len(
+    ctx: &egui::Context,
+    source: &intruder::InputSource,
+    list: &str,
+    scripts: &[crate::script::UserScript],
+) -> Result<usize, String> {
     match source {
         intruder::InputSource::List => Ok(actions::payload_lines(list).len()),
         intruder::InputSource::File { path } => {
@@ -1000,11 +1006,11 @@ fn input_set_len(ctx: &egui::Context, source: &intruder::InputSource, list: &str
                     return n;
                 }
             }
-            let n = source.build("").map(|s| s.len());
+            let n = source.build_with_scripts("", scripts).map(|s| s.len());
             ctx.data_mut(|d| d.insert_temp(key, (modified, n.clone())));
             n
         }
-        _ => source.build(list).map(|s| s.len()),
+        _ => source.build_with_scripts(list, scripts).map(|s| s.len()),
     }
 }
 
@@ -1015,7 +1021,13 @@ fn count_label(n: usize) -> String {
 
 /// An input iteration set's source: a choice of kind, and the settings of a generated one or a
 /// file. Returns true for a list, whose text box the caller draws.
-fn input_source_picker(ui: &mut Ui, p: &Palette, source: &mut intruder::InputSource, salt: &str) -> bool {
+fn input_source_picker(
+    ui: &mut Ui,
+    p: &Palette,
+    source: &mut intruder::InputSource,
+    scripts: &[crate::script::UserScript],
+    salt: &str,
+) -> bool {
     use intruder::InputSource as S;
     let mut kind = source.kind_index();
     ui.horizontal(|ui| {
@@ -1097,7 +1109,34 @@ fn input_source_picker(ui: &mut Ui, p: &Palette, source: &mut intruder::InputSou
                 }
             });
             caption(ui, "Read a line at a time while the attack runs, so a large list is never loaded whole.");
-            if let Err(e) = input_set_len(ui.ctx(), source, "") {
+            if let Err(e) = input_set_len(ui.ctx(), source, "", scripts) {
+                ui.label(RichText::new(e).size(theme::FONT_CAPTION).color(p.error));
+            }
+        }
+        S::Script { script_name, count } => {
+            let generators: Vec<&crate::script::UserScript> = scripts
+                .iter()
+                .filter(|s| s.kind == crate::script::ScriptKind::InputGenerator)
+                .collect();
+            egui::Grid::new(("int_script", salt)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                caption(ui, "Generator script");
+                let sel = if script_name.trim().is_empty() { "(select script)" } else { script_name.as_str() };
+                egui::ComboBox::from_id_salt(("int_script_pick", salt)).selected_text(sel).width(190.0).show_ui(ui, |ui| {
+                    if generators.is_empty() {
+                        ui.label(RichText::new("No Input generator scripts in Automation > Scripts").size(theme::FONT_CAPTION).color(p.disabled));
+                    }
+                    for g in &generators {
+                        let label = if g.enabled { g.name.clone() } else { format!("{} (disabled)", g.name) };
+                        ui.selectable_value(script_name, g.name.clone(), label);
+                    }
+                });
+                ui.end_row();
+                caption(ui, "Count");
+                ui.add(egui::DragValue::new(count).range(1..=1_000_000));
+                ui.end_row();
+            });
+            caption(ui, "Evaluates fn item_at(index) lazily on demand from Automation > Scripts.");
+            if let Err(e) = input_set_len(ui.ctx(), source, "", scripts) {
                 ui.label(RichText::new(e).size(theme::FONT_CAPTION).color(p.error));
             }
         }
@@ -1824,7 +1863,7 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 let pos = intruder::count_positions(&app.ws_rep_draft);
                 ui.label(RichText::new(intruder::positions_label(pos)).size(theme::FONT_CAPTION).monospace().color(p.text));
                 ui.add_space(4.0);
-                if input_source_picker(ui, p, &mut app.ws_iter_source, "ws_iter") {
+                if input_source_picker(ui, p, &mut app.ws_iter_source, &app.settings.scripts, "ws_iter") {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                         let w = ui.available_width();
                         egui::ScrollArea::vertical().id_salt("ws_iter_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -3388,6 +3427,8 @@ struct TrafficKey {
     /// The workers' results as of this build (their addresses: a new set each time one finds
     /// more): the message search, and a filter expression that reads the messages.
     hits: (usize, usize),
+    /// Invalidates the cache whenever user TrafficFilter scripts change.
+    script_revision: u64,
 }
 
 #[derive(Clone)]
@@ -3416,14 +3457,24 @@ fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<V
             hits.messages.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
             hits.expression.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
         ),
+        script_revision: app.script_revision,
     };
     if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
         return (c.rows, c.in_view, searching);
     }
     let in_view: Vec<&std::sync::Arc<crate::http::EntryRow>> = all.iter().filter(|e| view != View::ProxyHistory || e.tool == "Proxy").collect();
+    let use_script_filters = crate::script::has_active_traffic_filters(&app.settings.scripts);
     let mut rows: Vec<std::sync::Arc<crate::http::EntryRow>> = in_view
         .iter()
-        .filter(|e| app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, &hits))
+        .filter(|e| {
+            app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, &hits)
+                && (!use_script_filters
+                    || crate::script::run_traffic_filters(
+                        &app.settings.scripts,
+                        e,
+                        app.target_scope.is_in_scope(&e.url),
+                    ))
+        })
         .map(|e| (*e).clone())
         .collect();
     let in_view_len = in_view.len();

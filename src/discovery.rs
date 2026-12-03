@@ -32,6 +32,7 @@ pub struct DiscoveryConfig {
     pub concurrency: usize,
     pub delay_ms: u64,
     pub respect_scope: bool,
+    pub scripts: Vec<crate::script::UserScript>,
 }
 
 impl Default for DiscoveryConfig {
@@ -47,6 +48,7 @@ impl Default for DiscoveryConfig {
             concurrency: 8,
             delay_ms: 0,
             respect_scope: true,
+            scripts: Vec::new(),
         }
     }
 }
@@ -242,7 +244,7 @@ where
     FProg: Fn(usize, usize, String) + Send + Sync + 'static,
 {
     let root_dir = normalize_dir_url(&cfg.base_url)?;
-    let primary = match cfg.source.build(&cfg.list) {
+    let primary = match cfg.source.build_with_scripts(&cfg.list, &cfg.scripts) {
         Ok(set) if !set.is_empty() => Some(set),
         Ok(_) => None,
         Err(e) => return Err(e),
@@ -541,6 +543,7 @@ mod tests {
             concurrency: 2,
             delay_ms: 0,
             respect_scope: false,
+            scripts: Vec::new(),
         };
         let hits = run_discovery(
             &cfg,

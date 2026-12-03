@@ -1460,6 +1460,7 @@ fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         browser_binary,
         browser_login,
         browser_max_pages: 0,
+        scripts: settings.scripts.clone(),
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
@@ -2302,6 +2303,7 @@ fn sub_discover(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         concurrency: threads,
         delay_ms: pool_opts.delay_ms,
         respect_scope: false,
+        scripts: settings.scripts.clone(),
     };
     let opts = settings.send_options();
     let hits = match crate::discovery::run_discovery(

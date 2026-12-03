@@ -657,7 +657,17 @@ pub fn passive_audit_history<'a>(entries: impl IntoIterator<Item = &'a crate::ht
 
 /// The passive findings in one recorded exchange, before they are consolidated with the rest:
 /// what an audit that reads the store one entry at a time collects.
+#[cfg(test)]
 pub fn passive_audit_entry(e: &crate::http::HttpEntry) -> Vec<Finding> {
+    passive_audit_entry_with_scripts(e, &[], None)
+}
+
+/// Passive audit of one recorded exchange, also running any enabled user `PassiveCheck` scripts.
+pub fn passive_audit_entry_with_scripts(
+    e: &crate::http::HttpEntry,
+    scripts: &[crate::script::UserScript],
+    scope: Option<&crate::scope::TargetScope>,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     {
         // A cookie-authenticated WebSocket handshake: the browser attaches the cookie across
@@ -680,8 +690,32 @@ pub fn passive_audit_entry(e: &crate::http::HttpEntry) -> Vec<Finding> {
         let secure = e.url.starts_with("https");
         let (headers, body) = split_recorded_response(&response);
         out.extend(passive_checks(&e.host, &e.path, secure, headers, body));
+        if !scripts.is_empty() {
+            let hdr_pairs = parse_header_lines(headers);
+            let in_scope = scope.map_or(true, |s| s.is_in_scope(&e.url));
+            let (script_findings, _) = crate::script::run_passive_checks(
+                scripts,
+                &e.host,
+                &e.path,
+                secure,
+                &hdr_pairs,
+                body,
+                in_scope,
+            );
+            out.extend(script_findings);
+        }
     }
     out
+}
+
+fn parse_header_lines(headers: &str) -> Vec<(String, String)> {
+    headers
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            Some((k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect()
 }
 
 /// Whether a recorded request is a WebSocket upgrade handshake.
@@ -1618,6 +1652,8 @@ pub struct ScanContext<'a> {
     pub browser_login: Vec<crate::cdp::BrowserLoginStep>,
     /// Maximum pages the CDP browser crawler may visit (0 defaults to `limits.max_pages.min(20)`).
     pub browser_max_pages: usize,
+    /// User-authored Rhai scripts (passive and active checks) enabled for this scan.
+    pub scripts: Vec<crate::script::UserScript>,
 }
 
 // The scan engine's inputs are distinct runtime concerns -- where to start, how far to go, the
@@ -1897,6 +1933,22 @@ pub fn run_scan(
         record_exchange(&mut history, &mut next_id, &method, &page, &raw, elapsed, &r);
         let (host, path) = crate::http::split_url(&page);
         findings.extend(passive_checks_filtered(&host, &path, page.starts_with("https"), &r.headers, &r.body, &limits.disabled_checks));
+        if !ctx.scripts.is_empty() {
+            let hdr_pairs = parse_header_lines(&r.headers);
+            let (script_findings, script_msgs) = crate::script::run_passive_checks(
+                &ctx.scripts,
+                &host,
+                &path,
+                page.starts_with("https"),
+                &hdr_pairs,
+                &r.body,
+                in_scope(&page),
+            );
+            findings.extend(script_findings);
+            for m in script_msgs {
+                push_warning(m);
+            }
+        }
         sink(&method, &page, &raw, elapsed, &r);
         if active
             && r.error.is_none()
@@ -2153,6 +2205,66 @@ pub fn run_scan(
         drop(send);
         for w in session_warnings {
             push_warning(w);
+        }
+        if !ctx.scripts.is_empty() && !stop.load(Ordering::Relaxed) {
+            let scope_owned = ctx.scope.cloned();
+            let origin_owned = start_origin.clone();
+            let opts_owned = opts.clone();
+            let extra_owned = extra.clone();
+            let cookie_owned = cookie_header.clone();
+            let sent_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+                String,
+                String,
+                Vec<(String, String)>,
+                String,
+                crate::http::SendResult,
+            )>::new()));
+            let sent_log_cb = std::sync::Arc::clone(&sent_log);
+            let (script_findings, script_msgs) = crate::script::run_active_checks(
+                &ctx.scripts,
+                start,
+                &host,
+                &path,
+                move |u| match &scope_owned {
+                    Some(sc) => sc.is_in_scope(u),
+                    None => origin_of_url(u) == origin_owned,
+                },
+                move |method, url, mut hdrs, body| {
+                    if !cookie_owned.is_empty() && !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+                        hdrs.extend(cookie_owned.iter().cloned());
+                    }
+                    for (k, v) in &extra_owned {
+                        if !hdrs.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
+                            hdrs.push((k.clone(), v.clone()));
+                        }
+                    }
+                    let res = crate::http::send(method, url, &hdrs, body, false, true, &opts_owned);
+                    let code = crate::http::status_code(&res.status).unwrap_or(0);
+                    let out = crate::script::ActiveResponse {
+                        status: code,
+                        headers: res.headers.clone(),
+                        body: res.body.clone(),
+                    };
+                    let err = res.error.clone();
+                    sent_log_cb
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((method.to_string(), url.to_string(), hdrs, body.to_string(), res));
+                    match err {
+                        Some(e) => Err(e),
+                        None => Ok(out),
+                    }
+                },
+            );
+            findings.extend(script_findings);
+            for (m, u, hdrs, b, res) in sent_log.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                let raw = crate::insertion::PreparedRequest { method: m.clone(), url: u.clone(), headers: hdrs, body: b }.to_raw();
+                record_exchange(&mut history, &mut next_id, &m, &u, &raw, res.elapsed, &res);
+                sink(&m, &u, &raw, res.elapsed, &res);
+            }
+            for msg in script_msgs {
+                push_warning(msg);
+            }
         }
 
         // Multi-identity request replay & response comparison (roadmap B3 / C3):

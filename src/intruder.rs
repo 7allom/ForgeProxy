@@ -510,10 +510,12 @@ pub enum InputSource {
     Combinations { slots: String, separator: String },
     /// A text file read a line at a time while the attack runs, never loaded whole.
     File { path: String },
+    /// An embedded Rhai `InputGenerator` script evaluated lazily by index.
+    Script { script_name: String, count: usize },
 }
 
 impl InputSource {
-    pub const KINDS: [&'static str; 5] = ["List", "Numbers", "Characters", "Combinations", "File"];
+    pub const KINDS: [&'static str; 6] = ["List", "Numbers", "Characters", "Combinations", "File", "Script"];
 
     /// Which of [`InputSource::KINDS`] this is.
     pub fn kind_index(&self) -> usize {
@@ -523,6 +525,7 @@ impl InputSource {
             InputSource::Characters { .. } => 2,
             InputSource::Combinations { .. } => 3,
             InputSource::File { .. } => 4,
+            InputSource::Script { .. } => 5,
         }
     }
 
@@ -533,12 +536,18 @@ impl InputSource {
             2 => InputSource::Characters { charset: "abcdefghijklmnopqrstuvwxyz0123456789".into(), min_len: 1, max_len: 3, prefix: String::new() },
             3 => InputSource::Combinations { slots: String::new(), separator: String::new() },
             4 => InputSource::File { path: String::new() },
+            5 => InputSource::Script { script_name: String::new(), count: 100 },
             _ => InputSource::List,
         }
     }
 
     /// The set an attack reads. `list` is the panel's list, used by [`InputSource::List`].
     pub fn build(&self, list: &str) -> Result<InputSet, String> {
+        self.build_with_scripts(list, &[])
+    }
+
+    /// Build an [`InputSet`], resolving [`InputSource::Script`] against registered user scripts.
+    pub fn build_with_scripts(&self, list: &str, scripts: &[crate::script::UserScript]) -> Result<InputSet, String> {
         Ok(match self {
             InputSource::List => InputSet::List(crate::actions::payload_lines(list)),
             InputSource::Numbers { from, to, step, pad, prefix } => InputSet::numbers(*from, *to, *step, *pad, prefix),
@@ -548,6 +557,23 @@ impl InputSource {
                 separator,
             ),
             InputSource::File { path } => InputSet::File(WordFile::open(std::path::Path::new(path))?),
+            InputSource::Script { script_name, count } => {
+                let wanted = script_name.trim();
+                if wanted.is_empty() {
+                    return Err("Select an Input generator script (Automation > Scripts)".into());
+                }
+                let script = scripts
+                    .iter()
+                    .find(|s| s.kind == crate::script::ScriptKind::InputGenerator && s.name.trim() == wanted)
+                    .cloned()
+                    .ok_or_else(|| format!("Input generator script '{wanted}' not found"))?;
+                if !script.enabled {
+                    return Err(format!("Input generator script '{wanted}' is disabled"));
+                }
+                crate::script::compile_check(&script.source)
+                    .map_err(|e| format!("Script '{wanted}' compile error: {e}"))?;
+                InputSet::Script { script, count: *count }
+            }
         })
     }
 }
@@ -562,6 +588,7 @@ pub enum InputSet {
     Characters { chars: Vec<char>, min_len: usize, max_len: usize, prefix: String, count: usize },
     Combinations { slots: Vec<Vec<String>>, separator: String, count: usize },
     File(WordFile),
+    Script { script: crate::script::UserScript, count: usize },
 }
 
 impl InputSet {
@@ -605,7 +632,10 @@ impl InputSet {
     pub fn len(&self) -> usize {
         match self {
             InputSet::List(v) => v.len(),
-            InputSet::Numbers { count, .. } | InputSet::Characters { count, .. } | InputSet::Combinations { count, .. } => *count,
+            InputSet::Numbers { count, .. }
+            | InputSet::Characters { count, .. }
+            | InputSet::Combinations { count, .. }
+            | InputSet::Script { count, .. } => *count,
             InputSet::File(f) => f.len(),
         }
     }
@@ -655,6 +685,9 @@ impl InputSet {
                 Some(picks.join(separator))
             }
             InputSet::File(f) => f.get(i),
+            InputSet::Script { script, count } => {
+                crate::script::run_input_generator_item(script, i, *count).ok().flatten()
+            }
         }
     }
 }
