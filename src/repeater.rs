@@ -11,6 +11,31 @@ pub const MAX_TAB_HISTORY: usize = 50;
 /// Cap stored history response snapshots so multi-MB responses don't accumulate across 50 sends.
 const MAX_HISTORY_TEXT_BYTES: usize = 256 * 1024;
 
+/// HTTP protocol version preference for a Repeater tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpVersion {
+    /// Negotiate HTTP/2 over ALPN when HTTP/2 is enabled on HTTPS targets, falling back to HTTP/1.1.
+    #[default]
+    Auto,
+    /// Force HTTP/1.1.
+    Http11,
+    /// Require HTTP/2 (ALPN `h2`); fails if the server does not negotiate `h2`.
+    Http2,
+}
+
+impl HttpVersion {
+    pub const ALL: [HttpVersion; 3] = [HttpVersion::Auto, HttpVersion::Http11, HttpVersion::Http2];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HttpVersion::Auto => "Auto",
+            HttpVersion::Http11 => "HTTP/1.1",
+            HttpVersion::Http2 => "HTTP/2",
+        }
+    }
+}
+
 /// How a Repeater tab group is dispatched (A13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupSendMode {
@@ -56,6 +81,9 @@ pub struct RepeaterTab {
     /// Optional tab group name for organizing tabs and sending groups (A13).
     #[serde(default)]
     pub group: Option<String>,
+    /// Preferred HTTP protocol version (Auto / HTTP/1.1 / HTTP/2).
+    #[serde(default)]
+    pub http_version: HttpVersion,
     /// Per-tab send history for back/forward navigation (A13).
     #[serde(default)]
     pub history: Vec<RepeaterExchange>,
@@ -93,6 +121,7 @@ impl RepeaterTab {
             view_mode: MessageViewMode::Raw,
             status_text: String::new(),
             group: None,
+            http_version: HttpVersion::Auto,
             history: Vec::new(),
             history_pos: None,
             waiting: false,

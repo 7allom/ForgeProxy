@@ -17,6 +17,7 @@ mod editor;
 mod export;
 mod filter;
 mod graphql;
+mod h2;
 mod http;
 mod intruder;
 mod organizer;

@@ -1400,6 +1400,16 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         if tab.method != shown {
             tab.request = actions::set_request_method(&tab.request, &tab.method);
         }
+        egui::ComboBox::from_id_salt(("rep_hver", tab_id))
+            .width(78.0)
+            .selected_text(tab.http_version.label())
+            .show_ui(ui, |ui| {
+                for v in crate::repeater::HttpVersion::ALL {
+                    ui.selectable_value(&mut tab.http_version, v, v.label());
+                }
+            })
+            .response
+            .on_hover_text("HTTP protocol version: Auto negotiates HTTP/2 over ALPN on HTTPS when enabled, or choose HTTP/1.1 / HTTP/2 explicitly");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             crate::ui_inspector::toggle_button(ui, &mut app.inspector);
             if theme::plain_button(ui, p, "Sequencer", tab.can_send()).on_hover_text("Send to Sequencer").clicked() {
@@ -3514,7 +3524,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
             use crate::history::HistorySortColumn as C;
             let cols: &[(&str, f32, C)] = &[("#", w[0], C::Id), ("Time", w[1], C::Time), ("Tool", w[2], C::Tool), ("Method", w[3], C::Method), ("Host", w[4], C::Host),
                 ("Path", w[5], C::Path), ("Operation", w[6], C::Operation), ("Status code", w[7], C::Status),
-                ("Length", w[8], C::Length), ("MIME type", w[9], C::Mime), ("Note", w[10], C::Note)];
+                ("Length", w[8], C::Length), ("MIME type", w[9], C::Mime), ("Proto", w[10], C::Protocol), ("Note", w[11], C::Note)];
             if let Some(col) = theme::sort_header(ui, p, cols, app.history_filter.sort_column, app.history_filter.sort_ascending) {
                 app.history_filter.click_column(col);
             }
@@ -3540,7 +3550,16 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                     theme::cell_text(ui, cells[7], &e.status, crate::ui_core::status_color(p, &e.status));
                     theme::cell_text(ui, cells[8], &e.length.to_string(), fg);
                     theme::cell_text(ui, cells[9], &e.mime, fg);
-                    theme::cell_text(ui, cells[10], &e.note_summary(), fg);
+                    let proto_short = e.protocol_short();
+                    let proto_col = if selected {
+                        p.selection_text
+                    } else if proto_short == "H2" {
+                        p.badge_info
+                    } else {
+                        p.disabled
+                    };
+                    theme::cell_text(ui, cells[10], proto_short, proto_col);
+                    theme::cell_text(ui, cells[11], &e.note_summary(), fg);
                     if row.clicked() { clicked = Some(e.id); }
                     if row.secondary_clicked() { clicked = Some(e.id); }
                     let prefix = actions::scope_prefix(e);
@@ -3558,10 +3577,10 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
 }
 
 /// HTTP history columns: Host, Path, MIME, and Note share spare width cleanly while keeping
-/// minimums within the default 1162px budget (Status at [7], MIME at [9]).
-const HISTORY_COLS: [(f32, f32); 11] = [
-    (50.0, 0.0), (72.0, 0.0), (70.0, 0.0), (64.0, 0.0), (140.0, 0.15),
-    (130.0, 0.50), (100.0, 0.0), (170.0, 0.0), (64.0, 0.0), (150.0, 0.15), (98.0, 0.20),
+/// minimums within the default 1162px budget (Status at [7], MIME at [9], Proto at [10]).
+const HISTORY_COLS: [(f32, f32); 12] = [
+    (46.0, 0.0), (68.0, 0.0), (66.0, 0.0), (60.0, 0.0), (136.0, 0.15),
+    (124.0, 0.50), (92.0, 0.0), (170.0, 0.0), (60.0, 0.0), (150.0, 0.15), (46.0, 0.0), (90.0, 0.20),
 ];
 
 

@@ -562,6 +562,7 @@ impl UserSettings {
             net: crate::upstream::NetConfig {
                 upstream: self.upstream_proxy.clone(),
                 verify_tls: self.protocol.verify_upstream_tls,
+                enable_http2: self.protocol.enable_http2,
                 platform_auth: self.platform_auth.clone(),
                 client_certs: self.client_certs.clone(),
             },
@@ -1162,6 +1163,7 @@ impl App {
                 platform_auth: Arc::new(Mutex::new(Vec::new())),
                 client_certs: Arc::new(Mutex::new(Vec::new())),
                 verify_upstream_tls: Arc::new(std::sync::atomic::AtomicBool::new(ProtocolSettings::default().verify_upstream_tls)),
+                enable_http2: Arc::new(std::sync::atomic::AtomicBool::new(ProtocolSettings::default().enable_http2)),
                 tls: Arc::new(Mutex::new(None)),
                 upstream_tls: crate::proxy::upstream_client_config(),
             },
@@ -1589,6 +1591,7 @@ impl App {
             net: crate::upstream::NetConfig {
                 upstream: s.upstream_proxy.clone(),
                 verify_tls: s.protocol.verify_upstream_tls,
+                enable_http2: s.protocol.enable_http2,
                 platform_auth: s.platform_auth.clone(),
                 client_certs: s.client_certs.clone(),
             },
@@ -2070,6 +2073,7 @@ impl eframe::App for App {
         self.proxy.body_limit.store(self.settings.max_body_kib.saturating_mul(1024), std::sync::atomic::Ordering::Relaxed);
         self.pause_when_full.store(self.settings.pause_when_full, std::sync::atomic::Ordering::Relaxed);
         self.proxy.verify_upstream_tls.store(eff.protocol.verify_upstream_tls, std::sync::atomic::Ordering::SeqCst);
+        self.proxy.enable_http2.store(eff.protocol.enable_http2, std::sync::atomic::Ordering::SeqCst);
         {
             let mut up = self.proxy.upstream_proxy.lock().unwrap_or_else(|e| e.into_inner());
             if *up != eff.upstream_proxy { *up = eff.upstream_proxy.clone(); }
@@ -2469,7 +2473,7 @@ mod settings_tests {
         let s = UserSettings {
             theme: ThemeMode::LightWorkstation, editor_font_size: 15.5, http_timeout_secs: 45, proxy_read_timeout_secs: 300,
             upstream_proxy: UpstreamProxyConfig { enabled: true, proxy_type: UpstreamProxyType::Socks5, host: "10.1.2.3".into(), port: 1080, ..Default::default() },
-            protocol: ProtocolSettings { verify_upstream_tls: true },
+            protocol: ProtocolSettings { verify_upstream_tls: true, ..Default::default() },
             ..Default::default()
         };
         s.save(&dir).unwrap();

@@ -135,6 +135,10 @@ pub struct EntryRow {
     /// User tags attached to this entry (e.g. `["auth", "idor"]`), saved with the project.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Negotiated HTTP protocol version (`"HTTP/2"`, `"HTTP/1.1"`, etc.). Empty in older
+    /// projects, treated as `"HTTP/1.1"`.
+    #[serde(default)]
+    pub protocol: String,
 }
 
 /// A recorded exchange whole: its row, and the request and response themselves. It reads as
@@ -177,6 +181,27 @@ pub const USER_AGENT: &str = concat!("ForgeProxy/", env!("CARGO_PKG_VERSION"));
 pub const CONNECTION_FAILED: &str = "— (connection failed)";
 
 impl EntryRow {
+    /// Full protocol label (`"HTTP/2"`, `"HTTP/1.1"`, etc.), defaulting to `"HTTP/1.1"`.
+    pub fn protocol_label(&self) -> &str {
+        if self.protocol.trim().is_empty() {
+            "HTTP/1.1"
+        } else {
+            self.protocol.trim()
+        }
+    }
+
+    /// Compact protocol badge for traffic tables (`"H2"` vs `"H1.1"`).
+    pub fn protocol_short(&self) -> &str {
+        let p = self.protocol_label();
+        if p.eq_ignore_ascii_case("http/2") || p.eq_ignore_ascii_case("h2") || p.eq_ignore_ascii_case("http/2.0") {
+            "H2"
+        } else if p.eq_ignore_ascii_case("http/1.0") {
+            "H1.0"
+        } else {
+            "H1.1"
+        }
+    }
+
     /// The HTTP status code, or None when no response came back (connection or transport
     /// failure, or still pending). HTTPS tunnels count as 200: the proxy answered the
     /// CONNECT with "200 Connection established".

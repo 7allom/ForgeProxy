@@ -1026,6 +1026,7 @@ fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::htt
             time: crate::http::now_ms(),
             elapsed_ms,
             graphql,
+            protocol: if r.version.is_empty() { "HTTP/1.1".into() } else { r.version.clone() },
             ..Default::default()
         },
         request: request.into(),
@@ -1617,6 +1618,7 @@ Options:
   --target <url>         Where to send it; its path comes from the request line. Without
                          this the request's Host header is used, over plain HTTP.
   --follow-redirects     Follow 3xx responses to where they point.
+  --http2                Send the request over HTTP/2 (ALPN h2 over HTTPS).
   --project <path>       Apply the project's Match & Replace rules, and keep the exchange in it.
   --json                 Print a JSON envelope instead of the raw response.
   --config <dir>         Read settings.json from here.
@@ -1626,7 +1628,7 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     let parsed = match SubArgs::parse(
         argv,
         &["--req", "--target", "--project", "--config"],
-        &["--follow-redirects", "--json"],
+        &["--follow-redirects", "--http2", "--json"],
         &[],
     ) {
         Ok(p) => p,
@@ -1685,13 +1687,22 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
     });
     let _ = writeln!(err, "{method} {url}");
     let started = std::time::Instant::now();
-    let mut r = crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &send_opts);
+    let use_h2 = parsed.has("--http2");
+    let mut r = if use_h2 {
+        crate::h2::send_http2_request(&method, &url, &hv, &body, true, false, &send_opts)
+    } else {
+        crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &send_opts)
+    };
     if session_active {
         if let Some((_, f)) = project.as_mut() {
             match f.session.on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &send_opts) {
                 Ok(true) => {
                     f.session.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
-                    r = crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &send_opts);
+                    r = if use_h2 {
+                        crate::h2::send_http2_request(&method, &url, &hv, &body, true, false, &send_opts)
+                    } else {
+                        crate::http::send_raw(&method, &url, &hv, &body, parsed.has("--follow-redirects"), true, &send_opts)
+                    };
                 }
                 Ok(false) => {}
                 Err(e) => {
