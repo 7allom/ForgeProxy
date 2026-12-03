@@ -93,6 +93,11 @@ const IMPORT_WARNING: &str = "This file came from somewhere else and names progr
 pub fn automation(app: &mut App, ui: &mut Ui, p: &Palette) {
     header(app, ui, p);
 
+    if app.automation_subtab == 1 {
+        scripts_view(app, ui, p);
+        return;
+    }
+
     let avail_w = ui.available_width().max(0.0);
     let widest = (avail_w * SIDEBAR_SHARE).max(0.0);
     let narrowest = SIDEBAR_MIN.min(widest);
@@ -353,22 +358,527 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
 fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.horizontal(|ui| {
         ui.label(bold("Automation", theme::FONT_TITLE).color(p.strong));
-        theme::icon_help(ui, p).on_hover_text(
-            "Register a program, or chain several into a pipeline, and run it on a recorded \
-             exchange. Programs run directly with their arguments (no shell), and JSON findings \
-             written to stdout can be imported into the issue store.",
-        );
+        ui.add_space(6.0);
+        theme::segmented(ui, p, &["External tools", "Scripts"], &mut app.automation_subtab);
+        if app.automation_subtab == 0 {
+            theme::icon_help(ui, p).on_hover_text(
+                "Register a program, or chain several into a pipeline, and run it on a recorded \
+                 exchange. Programs run directly with their arguments (no shell), and JSON findings \
+                 written to stdout can be imported into the issue store.",
+            );
+        } else {
+            theme::icon_help(ui, p).on_hover_text(
+                "Author sandboxed Rhai scripts for live proxy hooks, custom passive/active scanner \
+                 checks, traffic filters, and lazy Intruder input generators. Scripts have no \
+                 filesystem, environment, or process access and require explicit per-script permissions.",
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let going = app.runs.running();
-            let (badge, colour) = match going {
-                0 => ("Idle".to_string(), p.disabled),
-                1 => ("1 run in progress".to_string(), p.badge_info),
-                n => (format!("{n} runs in progress"), p.badge_info),
-            };
-            theme::status_badge(ui, p, &badge, colour);
+            if app.automation_subtab == 0 {
+                let going = app.runs.running();
+                let (badge, colour) = match going {
+                    0 => ("Idle".to_string(), p.disabled),
+                    1 => ("1 run in progress".to_string(), p.badge_info),
+                    n => (format!("{n} runs in progress"), p.badge_info),
+                };
+                theme::status_badge(ui, p, &badge, colour);
+            } else {
+                let active = app.settings.scripts.iter().filter(|s| s.enabled).count();
+                let (badge, colour) = match active {
+                    0 => ("0 scripts active".to_string(), p.disabled),
+                    1 => ("1 script active".to_string(), p.success),
+                    n => (format!("{n} scripts active"), p.success),
+                };
+                theme::status_badge(ui, p, &badge, colour);
+            }
         });
     });
     ui.add_space(4.0);
+}
+
+// ---------------------------------------------------------------- embedded scripts manager
+
+fn next_script_id(scripts: &[crate::script::UserScript]) -> u64 {
+    scripts.iter().map(|s| s.id).max().unwrap_or(0).saturating_add(1)
+}
+
+fn script_kind_color(kind: crate::script::ScriptKind, p: &Palette) -> egui::Color32 {
+    use crate::script::ScriptKind as K;
+    match kind {
+        K::TrafficHook => p.warning,
+        K::PassiveCheck => p.badge_info,
+        K::ActiveCheck => p.error,
+        K::TrafficFilter => p.success,
+        K::InputGenerator => p.accent,
+    }
+}
+
+fn add_script_from_template(app: &mut App, kind: crate::script::ScriptKind) {
+    let id = next_script_id(&app.settings.scripts);
+    let script = crate::script::UserScript::template(id, kind);
+    app.settings.scripts.push(script);
+    app.script_sel = Some(app.settings.scripts.len() - 1);
+    app.script_test_outcome = None;
+    app.script_msg = format!("Created {} script from template.", kind.label());
+    app.script_revision = app.script_revision.wrapping_add(1);
+}
+
+fn scripts_view(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let avail_w = ui.available_width().max(0.0);
+    let widest = (avail_w * SIDEBAR_SHARE).max(0.0);
+    let narrowest = SIDEBAR_MIN.min(widest);
+
+    egui::SidePanel::left("scripts_sidebar")
+        .resizable(true)
+        .default_width(SIDEBAR_DEFAULT)
+        .width_range(narrowest..=widest.max(narrowest))
+        .frame(egui::Frame::new().fill(p.deep).inner_margin(egui::Margin::same(6)))
+        .show_inside(ui, |ui| scripts_sidebar(app, ui, p));
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(8)))
+        .show_inside(ui, |ui| scripts_editor(app, ui, p));
+}
+
+fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let mut create_kind: Option<crate::script::ScriptKind> = None;
+    let mut delete_sel = false;
+    let mut import_file = false;
+    let mut export_file = false;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.menu_button("+ New script", |ui| {
+            for kind in crate::script::ScriptKind::ALL {
+                if ui.button(kind.label()).clicked() {
+                    create_kind = Some(kind);
+                    ui.close_menu();
+                }
+            }
+        });
+        let has_sel = app.script_sel.is_some_and(|i| i < app.settings.scripts.len());
+        if theme::plain_button(ui, p, "Delete", has_sel).clicked() {
+            delete_sel = true;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if theme::plain_button(ui, p, "Import .rhai…", true)
+            .on_hover_text("Load a .rhai source file as a new disabled script with read-only permissions.")
+            .clicked()
+        {
+            import_file = true;
+        }
+        let has_sel = app.script_sel.is_some_and(|i| i < app.settings.scripts.len());
+        if theme::plain_button(ui, p, "Export .rhai…", has_sel)
+            .on_hover_text("Save the selected script source to a .rhai file.")
+            .clicked()
+        {
+            export_file = true;
+        }
+    });
+    ui.add_space(6.0);
+
+    let mut changed = false;
+    let mut pick = app.script_sel;
+    egui::ScrollArea::vertical()
+        .id_salt("scripts_list_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if app.settings.scripts.is_empty() {
+                ui.label(
+                    RichText::new("No scripts yet. Use '+ New script' to add a starter template.")
+                        .size(theme::FONT_CAPTION)
+                        .color(p.disabled),
+                );
+                return;
+            }
+            for (idx, script) in app.settings.scripts.iter_mut().enumerate() {
+                let selected = pick == Some(idx);
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut script.enabled, "").on_hover_text("Enable or disable this script").changed() {
+                        changed = true;
+                    }
+                    let badge_col = script_kind_color(script.kind, p);
+                    ui.label(
+                        RichText::new(script.kind.short_badge())
+                            .size(theme::FONT_CAPTION)
+                            .monospace()
+                            .color(badge_col),
+                    );
+                    let title = if script.name.trim().is_empty() { "(unnamed)" } else { script.name.as_str() };
+                    let resp = ui.selectable_label(selected, RichText::new(title).size(theme::FONT_UI));
+                    if resp.clicked() {
+                        pick = Some(idx);
+                    }
+                });
+            }
+        });
+
+    if pick != app.script_sel {
+        app.script_sel = pick;
+        app.script_test_outcome = None;
+    }
+    if changed {
+        app.script_revision = app.script_revision.wrapping_add(1);
+    }
+
+    if let Some(kind) = create_kind {
+        add_script_from_template(app, kind);
+    }
+    if delete_sel {
+        if let Some(idx) = app.script_sel.filter(|&i| i < app.settings.scripts.len()) {
+            let removed = app.settings.scripts.remove(idx);
+            app.script_sel = if app.settings.scripts.is_empty() {
+                None
+            } else {
+                Some(idx.min(app.settings.scripts.len() - 1))
+            };
+            app.script_test_outcome = None;
+            app.script_msg = format!("Deleted script '{}'.", removed.name);
+            app.script_revision = app.script_revision.wrapping_add(1);
+        }
+    }
+    if import_file {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Rhai script", &["rhai"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(source) => {
+                    let id = next_script_id(&app.settings.scripts);
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Imported script")
+                        .to_string();
+                    // Imported scripts always start disabled with least-privilege read-only permissions.
+                    let script = crate::script::UserScript {
+                        id,
+                        name: name.clone(),
+                        enabled: false,
+                        kind: crate::script::ScriptKind::TrafficHook,
+                        permissions: crate::script::ScriptPermissions::default(),
+                        in_scope_only: true,
+                        description: format!("Imported from {}", path.display()),
+                        source,
+                    };
+                    app.settings.scripts.push(script);
+                    app.script_sel = Some(app.settings.scripts.len() - 1);
+                    app.script_test_outcome = None;
+                    app.script_msg = format!(
+                        "Imported '{name}' (disabled, read-only). Review the code and permissions before enabling."
+                    );
+                    app.script_revision = app.script_revision.wrapping_add(1);
+                }
+                Err(e) => {
+                    app.script_msg = format!("Failed to read {}: {e}", path.display());
+                }
+            }
+        }
+    }
+    if export_file {
+        if let Some(script) = app.script_sel.and_then(|i| app.settings.scripts.get(i)) {
+            let default_name = format!(
+                "{}.rhai",
+                script
+                    .name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect::<String>()
+            );
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Rhai script", &["rhai"])
+                .set_file_name(&default_name)
+                .save_file()
+            {
+                match std::fs::write(&path, &script.source) {
+                    Ok(()) => app.script_msg = format!("Exported script to {}.", path.display()),
+                    Err(e) => app.script_msg = format!("Failed to write {}: {e}", path.display()),
+                }
+            }
+        }
+    }
+}
+
+fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let Some(sel) = app.script_sel.filter(|&i| i < app.settings.scripts.len()) else {
+        ui.vertical(|ui| {
+            ui.label(bold("Embedded Scripting (Rhai)", theme::FONT_TITLE).color(p.strong));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Write lightweight, sandboxed Rhai scripts that hook live proxy traffic, run custom \
+                     passive or active scanner checks, filter HTTP history rows, or generate lazy \
+                     indexed test vectors for Intruder.",
+                )
+                .size(theme::FONT_UI)
+                .color(p.text),
+            );
+            ui.add_space(10.0);
+            ui.label(bold("Start from a template", theme::FONT_UI).color(p.strong));
+            ui.add_space(4.0);
+            let mut pick_kind: Option<crate::script::ScriptKind> = None;
+            ui.horizontal_wrapped(|ui| {
+                for kind in crate::script::ScriptKind::ALL {
+                    if theme::plain_button(ui, p, &format!("+ {}", kind.label()), true).clicked() {
+                        pick_kind = Some(kind);
+                    }
+                }
+            });
+            if let Some(kind) = pick_kind {
+                add_script_from_template(app, kind);
+            }
+            if !app.script_msg.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(p.disabled));
+            }
+        });
+        return;
+    };
+
+    let font_size = app.eff().editor_font_size;
+    let mut edited = false;
+    let mut run_test = false;
+    let mut reset_tpl = false;
+
+    egui::ScrollArea::vertical()
+        .id_salt("script_editor_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let script = &mut app.settings.scripts[sel];
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Name").size(theme::FONT_CAPTION).color(p.disabled));
+                if ui
+                    .add(egui::TextEdit::singleline(&mut script.name).id_salt("script_name").desired_width(210.0))
+                    .changed()
+                {
+                    edited = true;
+                }
+                ui.label(RichText::new("Kind").size(theme::FONT_CAPTION).color(p.disabled));
+                let prev_kind = script.kind;
+                egui::ComboBox::from_id_salt("script_kind")
+                    .selected_text(script.kind.label())
+                    .width(135.0)
+                    .show_ui(ui, |ui| {
+                        for kind in crate::script::ScriptKind::ALL {
+                            ui.selectable_value(&mut script.kind, kind, kind.label());
+                        }
+                    });
+                if script.kind != prev_kind {
+                    edited = true;
+                }
+                if ui.checkbox(&mut script.enabled, "Enabled").changed() {
+                    edited = true;
+                }
+                if ui
+                    .checkbox(&mut script.in_scope_only, "In scope only")
+                    .on_hover_text("Restrict hooks, checks, and filters to URLs inside Target > Scope.")
+                    .changed()
+                {
+                    edited = true;
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Description").size(theme::FONT_CAPTION).color(p.disabled));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut script.description)
+                            .id_salt("script_desc")
+                            .desired_width(ui.available_width())
+                            .hint_text("Optional note explaining what this script does"),
+                    )
+                    .changed()
+                {
+                    edited = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            theme::input_frame(p).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold("Permissions", theme::FONT_CAPTION).color(p.strong));
+                    if ui.checkbox(&mut script.permissions.read_traffic, "Read traffic").changed() {
+                        edited = true;
+                    }
+                    if ui
+                        .checkbox(&mut script.permissions.modify_traffic, "Modify traffic")
+                        .on_hover_text("Allows TrafficHook scripts to mutate live proxied headers and bodies.")
+                        .changed()
+                    {
+                        edited = true;
+                    }
+                    if ui
+                        .checkbox(&mut script.permissions.report_findings, "Report findings")
+                        .on_hover_text("Allows PassiveCheck and ActiveCheck scripts to record scanner findings.")
+                        .changed()
+                    {
+                        edited = true;
+                    }
+                    if ui
+                        .checkbox(&mut script.permissions.network_send, "Send network requests")
+                        .on_hover_text("Allows ActiveCheck scripts to send up to 16 scoped HTTP requests per target.")
+                        .changed()
+                    {
+                        edited = true;
+                    }
+                });
+                if script.permissions.network_send || script.permissions.modify_traffic {
+                    ui.label(
+                        RichText::new(
+                            "Least-privilege notice: this script can mutate traffic or issue scoped HTTP requests. \
+                             Sandbox caps remain enforced (50k ops, no filesystem/env/shell access).",
+                        )
+                        .size(theme::FONT_CAPTION)
+                        .color(p.warning),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(ui, p, "Compile & Test").clicked() {
+                    run_test = true;
+                }
+                if theme::plain_button(ui, p, "Reset template", true)
+                    .on_hover_text("Replace the script source with the starter template for the current kind.")
+                    .clicked()
+                {
+                    reset_tpl = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(script.kind.entry_hint())
+                            .size(theme::FONT_CAPTION)
+                            .monospace()
+                            .color(p.disabled),
+                    );
+                });
+            });
+
+            ui.add_space(4.0);
+            theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                let w = ui.available_width();
+                egui::ScrollArea::vertical()
+                    .id_salt("script_source_scroll")
+                    .max_height(280.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let te = egui::TextEdit::multiline(&mut script.source)
+                            .id_salt(("script_source", script.id))
+                            .code_editor()
+                            .desired_rows(14)
+                            .desired_width(w)
+                            .font(egui::FontId::monospace(font_size))
+                            .frame(false);
+                        if ui.add(te).changed() {
+                            edited = true;
+                        }
+                    });
+            });
+
+            if !app.script_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(p.disabled));
+            }
+
+            if let Some(outcome) = &app.script_test_outcome {
+                ui.add_space(6.0);
+                let border = if outcome.ok { p.success } else { p.error };
+                egui::Frame::new()
+                    .fill(p.deep)
+                    .stroke(egui::Stroke::new(1.0_f32, border))
+                    .corner_radius(p.corner)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(bold(&outcome.summary, theme::FONT_CAPTION).color(border));
+                        for line in &outcome.logs {
+                            ui.label(
+                                RichText::new(format!("log: {line}"))
+                                    .size(theme::FONT_CAPTION)
+                                    .monospace()
+                                    .color(p.text),
+                            );
+                        }
+                        for f in &outcome.findings {
+                            ui.label(
+                                RichText::new(format!(
+                                    "finding: [{} / {}] {} — {}",
+                                    f.severity.label(),
+                                    f.confidence.label(),
+                                    f.name,
+                                    f.detail
+                                ))
+                                .size(theme::FONT_CAPTION)
+                                .monospace()
+                                .color(p.badge_info),
+                            );
+                        }
+                        if !outcome.preview_items.is_empty() {
+                            ui.label(
+                                RichText::new(format!("Preview: {}", outcome.preview_items.join(" | ")))
+                                    .size(theme::FONT_CAPTION)
+                                    .monospace()
+                                    .color(p.text),
+                            );
+                        }
+                    });
+            }
+
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(
+                RichText::new("API reference & sandbox limits").size(theme::FONT_CAPTION).color(p.strong),
+            )
+            .id_salt("script_api_ref")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Helpers: header_get(headers, name), header_set(headers, name, val), header_remove(headers, name), \
+                         url_encode(s), url_decode(s), base64_encode(s), base64_decode(s), hex_encode(s), hex_decode(s), \
+                         sha256(s), md5(s), regex_match(pat, text), json_parse(text), log(msg).",
+                    )
+                    .size(theme::FONT_CAPTION)
+                    .monospace()
+                    .color(p.text),
+                );
+                ui.label(
+                    RichText::new(
+                        "Scanner checks: report(name, severity, confidence, detail), report_cwe(cwe, name, severity, confidence, detail). \
+                         Active checks (requires 'Send network requests'): send_request(method, url, headers_text, body) -> #{ ok, status, headers, body, error }.",
+                    )
+                    .size(theme::FONT_CAPTION)
+                    .monospace()
+                    .color(p.text),
+                );
+                ui.label(
+                    RichText::new(
+                        "Sandbox caps: max 50,000 operations, max call depth 16, max string 256 KiB, max 16 active requests/target, no filesystem/env/shell access.",
+                    )
+                    .size(theme::FONT_CAPTION)
+                    .color(p.disabled),
+                );
+            });
+        });
+
+    if reset_tpl {
+        let kind = app.settings.scripts[sel].kind;
+        let tpl = crate::script::UserScript::template(app.settings.scripts[sel].id, kind);
+        app.settings.scripts[sel].source = tpl.source;
+        app.script_test_outcome = None;
+        app.script_msg = format!("Reset source to {} template.", kind.label());
+        edited = true;
+    }
+    if run_test {
+        let outcome = crate::script::test_script_dry_run(&app.settings.scripts[sel]);
+        app.script_test_outcome = Some(outcome);
+    }
+    if edited {
+        app.script_revision = app.script_revision.wrapping_add(1);
+    }
 }
 
 // ---------------------------------------------------------------- sidebar
@@ -1740,5 +2250,22 @@ mod tests {
         app.automation_sel = AutomationSel::Pipeline(0);
         apply_sidebar_edit(&mut app, SidebarEdit::Delete);
         assert!(app.settings.automation_plans.is_empty());
+    }
+
+    #[test]
+    fn script_manager_creates_renders_and_tests_script() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        app.automation_subtab = 1;
+        add_script_from_template(&mut app, crate::script::ScriptKind::PassiveCheck);
+        assert_eq!(app.settings.scripts.len(), 1);
+        assert_eq!(app.script_sel, Some(0));
+
+        // Render the Scripts sub-tab cleanly without panics.
+        frame(&ctx, &mut app);
+        let outcome = crate::script::test_script_dry_run(&app.settings.scripts[0]);
+        assert!(outcome.ok, "starter passive check should pass dry run: {}", outcome.summary);
+        assert_eq!(outcome.findings.len(), 1, "starter passive check flags synthetic API response");
+        app.script_test_outcome = Some(outcome);
+        frame(&ctx, &mut app);
     }
 }

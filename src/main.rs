@@ -43,6 +43,7 @@ mod rewrite;
 mod rules;
 mod scan;
 mod scope;
+mod script;
 mod sequencer;
 mod session;
 mod state;

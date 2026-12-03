@@ -156,7 +156,7 @@ fn key_from_name(name: &str) -> Option<Key> {
     }
     let mut chars = name.chars();
     let titled: String = match chars.next() {
-        Some(first) => first.to_ascii_uppercase().to_string() + &chars.as_str().to_ascii_lowercase(),
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str().to_ascii_lowercase()),
         None => return None,
     };
     Key::from_name(&titled)

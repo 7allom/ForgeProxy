@@ -384,6 +384,9 @@ pub struct UserSettings {
     pub external_tools: Vec<crate::tooling::ExternalTool>,
     /// Pipelines: registered programs run one after another, from the Automation tab.
     pub automation_plans: Vec<crate::tooling::AutomationPlan>,
+    /// Embedded sandboxed Rhai scripts managed in Automation > Scripts.
+    #[serde(default)]
+    pub scripts: Vec<crate::script::UserScript>,
     /// Settings > Proxy > Browser: how the proxy browser is launched. Empty fields mean
     /// "work it out", which is what the app did before any of this was configurable.
     pub browser_binary: String,
@@ -453,6 +456,7 @@ impl Default for UserSettings {
             pause_when_full: false,
             external_tools: Vec::new(),
             automation_plans: Vec::new(),
+            scripts: Vec::new(),
             browser_binary: String::new(),
             browser_profile_dir: String::new(),
             browser_extra_args: String::new(),
@@ -925,6 +929,17 @@ pub struct App {
     pub automation_run_sel: Option<u64>,
     /// The line under the run bar: what was started, or why nothing was.
     pub automation_msg: String,
+    /// Active Automation sub-view (`0` = External tools, `1` = Scripts).
+    pub automation_subtab: u8,
+    /// Currently selected script index in `settings.scripts`.
+    pub script_sel: Option<usize>,
+    /// Last Compile & Test result shown in the Script Manager console.
+    pub script_test_outcome: Option<crate::script::ScriptTestOutcome>,
+    /// Status banner message in the Script Manager (import/export/delete feedback).
+    pub script_msg: String,
+    /// Monotonic counter bumped whenever `settings.scripts` is edited so cached traffic
+    /// filters rebuild immediately.
+    pub script_revision: u64,
     /// Every program and pipeline run this session, newest last, bounded.
     pub runs: crate::tooling::RunLog,
     /// Issues reported by a program, through the Automation tab. Kept beside the scan tasks'
@@ -1164,6 +1179,7 @@ impl App {
                 client_certs: Arc::new(Mutex::new(Vec::new())),
                 verify_upstream_tls: Arc::new(std::sync::atomic::AtomicBool::new(ProtocolSettings::default().verify_upstream_tls)),
                 enable_http2: Arc::new(std::sync::atomic::AtomicBool::new(ProtocolSettings::default().enable_http2)),
+                scripts: Arc::new(Mutex::new(Vec::new())),
                 tls: Arc::new(Mutex::new(None)),
                 upstream_tls: crate::proxy::upstream_client_config(),
             },
@@ -1332,6 +1348,11 @@ impl App {
             automation_console: crate::ui_automation::ConsoleTab::Stdout,
             automation_run_sel: None,
             automation_msg: String::new(),
+            automation_subtab: 0,
+            script_sel: None,
+            script_test_outcome: None,
+            script_msg: String::new(),
+            script_revision: 0,
             runs: crate::tooling::RunLog::new(Some(cc.egui_ctx.clone())),
             findings: Vec::new(),
             hotkey_capturing: None,
@@ -2085,6 +2106,10 @@ impl eframe::App for App {
         {
             let mut certs = self.proxy.client_certs.lock().unwrap_or_else(|e| e.into_inner());
             if *certs != eff.client_certs { *certs = eff.client_certs.clone(); }
+        }
+        {
+            let mut scripts = self.proxy.scripts.lock().unwrap_or_else(|e| e.into_inner());
+            if *scripts != self.settings.scripts { *scripts = self.settings.scripts.clone(); }
         }
         // findings a background run parsed reach the issue store here, on the one thread
         // that may touch it

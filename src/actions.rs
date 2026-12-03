@@ -229,6 +229,7 @@ pub fn start_discovery(app: &mut App) {
         concurrency: app.disc_concurrency.clamp(1, 32),
         delay_ms: app.disc_delay_ms,
         respect_scope: app.disc_respect_scope,
+        scripts: app.settings.scripts.clone(),
     };
     if let Err(e) = crate::discovery::normalize_dir_url(&cfg.base_url) {
         app.disc_msg = e;
@@ -239,7 +240,7 @@ pub fn start_discovery(app: &mut App) {
     } else {
         Vec::new()
     };
-    let primary_empty = match cfg.source.build(&cfg.list) {
+    let primary_empty = match cfg.source.build_with_scripts(&cfg.list, &cfg.scripts) {
         Ok(set) => set.is_empty(),
         Err(e) => {
             app.disc_msg = e;
@@ -382,7 +383,7 @@ pub fn ws_iterator_start(app: &mut App) {
         app.ws_iter_msg = "Mark at least one §position§ in the message draft".into();
         return;
     }
-    let set = match app.ws_iter_source.build(&app.ws_iter_list) {
+    let set = match app.ws_iter_source.build_with_scripts(&app.ws_iter_list, &app.settings.scripts) {
         Ok(s) if !s.is_empty() => s,
         Ok(_) => {
             app.ws_iter_msg = "Input iteration set is empty".into();
@@ -553,7 +554,7 @@ pub fn attack_problem(app: &App) -> Option<String> {
     if positions == 0 {
         return Some("Mark at least one payload position with § (Add § or Auto §)".into());
     }
-    let set_problem = |source: &intruder::InputSource, list: &str, which: &str| match source.build(list) {
+    let set_problem = |source: &intruder::InputSource, list: &str, which: &str| match source.build_with_scripts(list, &app.settings.scripts) {
         Err(e) => Some(e),
         Ok(set) if set.is_empty() => Some(match source {
             intruder::InputSource::List => format!("Enter at least one payload{which}"),
@@ -613,7 +614,7 @@ pub fn start_attack(app: &mut App) {
     let mut built_sets = Vec::with_capacity(configs.len());
     let mut built_rules = Vec::with_capacity(configs.len());
     for (idx, cfg) in configs.into_iter().enumerate() {
-        match cfg.source.build(&cfg.list) {
+        match cfg.source.build_with_scripts(&cfg.list, &app.settings.scripts) {
             Ok(set) => {
                 built_sets.push(set);
                 built_rules.push(cfg.rules);
@@ -845,9 +846,11 @@ pub fn audit_traffic_passively(app: &mut App) {
     app.task_sub = 0;
     app.tab = crate::state::Tab::Dashboard;
     let tx = app.tx.clone();
+    let scripts = app.settings.scripts.clone();
+    let scope = (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone());
     std::thread::spawn(move || {
         let mut found = Vec::new();
-        store.for_each(|e| found.extend(scan::passive_audit_entry(&e)));
+        store.for_each(|e| found.extend(scan::passive_audit_entry_with_scripts(&e, &scripts, scope.as_ref())));
         let findings = scan::consolidate(found);
         let _ = tx.send(Job::ScanDone { task: id, findings });
     });
@@ -984,6 +987,7 @@ fn start_scan_of(
     let session = app.session.clone();
     let browser_crawl = crawl && app.new_scan_browser_crawl;
     let browser_binary = app.settings.browser_binary.clone();
+    let scripts = app.settings.scripts.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         // Out-of-band wiring: built here on the worker so the relay key pair is made off the
@@ -1012,6 +1016,7 @@ fn start_scan_of(
             session: Some(session),
             browser_crawl,
             browser_binary,
+            scripts,
             ..Default::default()
         };
         let outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
