@@ -183,11 +183,11 @@ Override the config directory with `FORGEPROXY_CONFIG_DIR` or `--config <dir>`.
 ## Development
 
 ```bash
-# Verify zero compiler warnings across all targets
-RUSTFLAGS="-D warnings" cargo check --all-targets --locked
+# Type-check all targets (bin and tests)
+cargo check --all-targets
 
 # Run the unit and integration test suites
-cargo test --locked
+cargo test
 
 # Refresh bundled CWE descriptions after adding a check with a new CWE
 python3 tools/update_cwe.py
