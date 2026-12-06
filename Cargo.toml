@@ -8,6 +8,21 @@ members = [
     "crates/forgeproxy-scanner",
     "crates/forgeproxy-tools",
     "crates/forgeproxy-project",
+    "crates/forgeproxy-cli",
+    "crates/forgeproxy-ui",
+]
+default-members = [
+    ".",
+    "crates/forgeproxy-core",
+    "crates/forgeproxy-net",
+    "crates/forgeproxy-store",
+    "crates/forgeproxy-script",
+    "crates/forgeproxy-proxy",
+    "crates/forgeproxy-scanner",
+    "crates/forgeproxy-tools",
+    "crates/forgeproxy-project",
+    "crates/forgeproxy-cli",
+    "crates/forgeproxy-ui",
 ]
 resolver = "2"
 
@@ -24,6 +39,8 @@ forgeproxy-proxy = { path = "crates/forgeproxy-proxy" }
 forgeproxy-scanner = { path = "crates/forgeproxy-scanner" }
 forgeproxy-tools = { path = "crates/forgeproxy-tools" }
 forgeproxy-project = { path = "crates/forgeproxy-project" }
+forgeproxy-cli = { path = "crates/forgeproxy-cli" }
+forgeproxy-ui = { path = "crates/forgeproxy-ui" }
 eframe = { version = "0.31", default-features = true }
 egui = "0.31"
 egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }
@@ -69,48 +86,15 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-forgeproxy-core.workspace = true
-forgeproxy-net.workspace = true
-forgeproxy-store.workspace = true
-forgeproxy-script.workspace = true
-forgeproxy-proxy.workspace = true
-forgeproxy-scanner.workspace = true
-forgeproxy-tools.workspace = true
-forgeproxy-project.workspace = true
 eframe.workspace = true
-egui.workspace = true
+forgeproxy-cli.workspace = true
+forgeproxy-tools.workspace = true
+forgeproxy-ui.workspace = true
 image.workspace = true
-ureq.workspace = true
-regex.workspace = true
-sha1.workspace = true
-sha2.workspace = true
-md-5.workspace = true
-flate2.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-rcgen.workspace = true
-rustls.workspace = true
-rustls-pki-types.workspace = true
-webpki-roots.workspace = true
-x509-parser.workspace = true
-rfd.workspace = true
-similar.workspace = true
-rsa.workspace = true
-aes.workspace = true
-ctr.workspace = true
-rand.workspace = true
-ctrlc.workspace = true
-brotli-decompressor.workspace = true
-ruzstd.workspace = true
-dirs.workspace = true
-rusqlite.workspace = true
-rhai.workspace = true
 
 [dev-dependencies]
-egui_kittest.workspace = true
-forgeproxy-net = { path = "crates/forgeproxy-net", features = ["test-support"] }
-forgeproxy-store = { path = "crates/forgeproxy-store", features = ["test-support"] }
-forgeproxy-project = { path = "crates/forgeproxy-project", features = ["test-support"] }
+rusqlite.workspace = true
+serde_json.workspace = true
 
 [profile.dev]
 opt-level = 1

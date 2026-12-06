@@ -1,53 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! ForgeProxy: a desktop web-testing workbench in Rust + egui.
-//! Layout and colours follow the reference screenshots; see MECHANICS.md for sources.
-
-pub use forgeproxy_core::{
-    browser, codec, cwe_catalog, events, findings, graphql, highlights, issue_defs, paths,
-    regex_cache, rules, scope, tokenize, view_mode,
-};
-pub use forgeproxy_net::{
-    api_import, auth, autodecode, ca, decoder_ops, h2, http, insertion, interactor, pool,
-    upstream, websocket,
-};
-pub use forgeproxy_project::{project, settings};
-pub use forgeproxy_proxy::proxy;
-pub use forgeproxy_scanner::{cdp, checks, crawler, scan, session};
-pub use forgeproxy_script::{rewrite, script};
-pub use forgeproxy_store::{export, filter, history, store, target};
-pub use forgeproxy_tools::{
-    comparer, discovery, intruder, organizer, repeater, sequencer, tooling,
-};
-
-mod actions;
-mod cli;
-mod editor;
-mod project_app;
-mod hotkeys;
-mod menus;
-mod windows;
-mod state;
-mod theme;
-mod ui_automation;
-mod ui_core;
-mod ui_comparer;
-mod ui_dash;
-mod ui_inspector;
-mod ui_organizer;
-mod ui_palette;
-mod ui_sequencer;
-mod ui_settings;
-mod ui_proxy;
-mod ui_target;
-mod ui_tools;
-mod viewer;
-#[cfg(test)]
-pub use forgeproxy_core::assert_table;
-#[cfg(test)]
-pub mod test_utils;
+//! ForgeProxy: a native desktop and headless CLI web-testing workbench in Rust + egui.
 
 use eframe::egui;
-use state::{App, Tab};
+use forgeproxy_cli::cli;
+use forgeproxy_tools::tooling;
+use forgeproxy_ui::state::{App, Tab};
 
 /// The window icon: the bundled logo when it decodes, otherwise a drawn fallback in the
 /// theme's own colours — a cyan square on dark slate.
@@ -90,8 +47,6 @@ fn main() -> eframe::Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     // a subcommand (scan, intruder, repeat, proxy, sequence, decode) runs its own engine and
     // ends the process; anything else is the flat flags, exactly as before
-    // Output goes through a writer that ends on a newline when a person is reading it, and
-    // leaves the bytes untouched when they are being piped or redirected into a file.
     {
         let mut stdout = std::io::stdout();
         let mut out = cli::TerminalOut::stdout(&mut stdout);

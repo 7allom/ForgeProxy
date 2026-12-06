@@ -1534,15 +1534,20 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 name = "forgeproxy"
 version = "1.3.0"
 dependencies = [
- "aes",
- "brotli-decompressor",
- "ctr",
- "ctrlc",
- "dirs",
  "eframe",
- "egui",
- "egui_kittest",
- "flate2",
+ "forgeproxy-cli",
+ "forgeproxy-tools",
+ "forgeproxy-ui",
+ "image",
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
+name = "forgeproxy-cli"
+version = "1.3.0"
+dependencies = [
+ "ctrlc",
  "forgeproxy-core",
  "forgeproxy-net",
  "forgeproxy-project",
@@ -1551,26 +1556,10 @@ dependencies = [
  "forgeproxy-script",
  "forgeproxy-store",
  "forgeproxy-tools",
- "image",
  "md-5",
- "rand 0.10.3",
- "rcgen",
  "regex",
- "rfd",
- "rhai",
- "rsa",
- "rusqlite",
- "rustls",
- "rustls-pki-types",
- "ruzstd",
- "serde",
  "serde_json",
  "sha1",
- "sha2 0.10.9",
- "similar",
- "ureq",
- "webpki-roots 1.0.11",
- "x509-parser",
 ]
 
 [[package]]
@@ -1703,6 +1692,30 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "similar",
+]
+
+[[package]]
+name = "forgeproxy-ui"
+version = "1.3.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui_kittest",
+ "forgeproxy-core",
+ "forgeproxy-net",
+ "forgeproxy-project",
+ "forgeproxy-proxy",
+ "forgeproxy-scanner",
+ "forgeproxy-script",
+ "forgeproxy-store",
+ "forgeproxy-tools",
+ "image",
+ "md-5",
+ "regex",
+ "rfd",
+ "rhai",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
