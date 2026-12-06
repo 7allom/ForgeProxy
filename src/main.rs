@@ -10,6 +10,8 @@ pub use forgeproxy_net::{
     api_import, auth, autodecode, ca, decoder_ops, h2, http, insertion, interactor, pool,
     upstream, websocket,
 };
+pub use forgeproxy_proxy::proxy;
+pub use forgeproxy_scanner::{cdp, checks, crawler, scan, session};
 pub use forgeproxy_script::{rewrite, script};
 pub use forgeproxy_store::{export, filter, history, store, target};
 
@@ -25,14 +27,8 @@ mod project_app;
 mod hotkeys;
 mod menus;
 mod windows;
-mod proxy;
-mod cdp;
-mod checks;
-mod crawler;
 mod repeater;
-mod scan;
 mod sequencer;
-mod session;
 mod settings;
 mod state;
 mod theme;
