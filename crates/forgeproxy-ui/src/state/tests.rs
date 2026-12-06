@@ -1,0 +1,767 @@
+use super::*;
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    fn new_app() -> (egui::Context, App) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        // a screenshot path keeps the proxy listener off; then behave like a normal run
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+        app.force_exit = false;
+        (ctx, app)
+    }
+
+    /// Run one frame (with a close request if `close`), returning the viewport commands sent.
+    fn frame(ctx: &egui::Context, app: &mut App, close: bool) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        if close {
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        }
+        let out = ctx.run(input, |ctx| app.handle_close(ctx));
+        out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
+    }
+
+    fn entry() -> crate::http::HttpEntry {
+        crate::http::HttpEntry {
+            row: crate::http::EntryRow { id: 1, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/".into(), status: "200 OK".into(),
+                length: 0, mime: String::new(), url: "http://a.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
+            }, request: Default::default(), response: Default::default(),
+        }
+    }
+
+    #[test]
+    fn https_interception_is_on_by_default() {
+        let (_, app) = new_app();
+        assert!(app.proxy.decrypt_https.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn what_counts_as_unsaved() {
+        let (_, mut app) = new_app();
+        assert!(!app.has_unsaved_data(), "a fresh temporary project has nothing to lose");
+        app.history.push(entry());
+        assert!(app.has_unsaved_data());
+        app.project_path = Some("/tmp/x.forge".into());
+        assert!(!app.has_unsaved_data(), "saved projects are written on exit anyway");
+        let (_, mut app) = new_app();
+        app.rep_mut().request = "GET /edited HTTP/1.1\n\n".into();
+        assert!(app.has_unsaved_data(), "a Repeater request");
+        let (_, mut app) = new_app();
+        app.target_scope.include.push(crate::scope::ScopeRule::new("a.test"));
+        assert!(app.has_unsaved_data(), "scope rules");
+    }
+
+    #[test]
+    fn closing_asks_only_when_there_is_something_to_lose() {
+        let (ctx, mut app) = new_app();
+        // nothing to lose: the close goes ahead
+        assert!(!frame(&ctx, &mut app, true).contains(&egui::ViewportCommand::CancelClose));
+        assert!(!app.show_exit_save_dialog);
+        // history in a temporary project: cancelled, and the dialog shows
+        app.history.push(entry());
+        assert!(frame(&ctx, &mut app, true).contains(&egui::ViewportCommand::CancelClose));
+        assert!(app.show_exit_save_dialog);
+        // "Discard & Exit" sets force_exit: the next close goes through
+        app.show_exit_save_dialog = false;
+        app.force_exit = true;
+        assert!(!frame(&ctx, &mut app, true).contains(&egui::ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn save_then_exit() {
+        let (ctx, mut app) = new_app();
+        app.history.push(entry());
+        // "Save Project": the Save As dialog is open, nothing happens yet
+        app.exit_after_save = true;
+        app.project_dialog = Some(ProjectDialog::SaveAs);
+        assert!(frame(&ctx, &mut app, false).is_empty());
+        // the save worked (dialog closed, project has a path): close
+        app.project_dialog = None;
+        app.project_path = Some("/tmp/x.forge".into());
+        assert!(frame(&ctx, &mut app, false).contains(&egui::ViewportCommand::Close));
+        assert!(app.force_exit && !app.exit_after_save);
+        // the Save As dialog was cancelled instead: stay in the app
+        let (ctx, mut app) = new_app();
+        app.history.push(entry());
+        app.exit_after_save = true;
+        assert!(frame(&ctx, &mut app, false).is_empty());
+        assert!(!app.force_exit && !app.exit_after_save);
+    }
+
+    #[test]
+    fn interactor_poll_updates_interactions_and_logs_errors() {
+        let (_ctx, mut app) = new_app();
+        let hit = crate::interactor::InteractorInteraction {
+            interaction_type: "DNS".into(),
+            client_ip: "192.0.2.10".into(),
+            timestamp: "18:55:00".into(),
+            protocol_details: "A query".into(),
+            comment: "Custom data: test1".into(),
+            payload: "abc.interactor.test".into(),
+            ..Default::default()
+        };
+        app.apply_interactor_poll(Ok(crate::interactor::PollRun { session: None, hits: vec![hit.clone()], note: String::new() }));
+        assert_eq!(app.interactor_interactions.len(), 1);
+        assert!(app.interactor_msg.contains("Received 1 new interaction(s)"));
+
+        // Unreachable server logs an error to event_log and sets a failure notice
+        app.apply_interactor_poll(Err("Interactor server 127.0.0.1:1 is unreachable: connection refused".into()));
+        assert!(app.interactor_msg.starts_with("Poll failed:"));
+        let log = app.event_log.lock().unwrap();
+        assert!(log.iter().any(|e| e.level == crate::proxy::Level::Error && e.message.contains("Interactor poll failed")));
+    }
+
+    #[test]
+    fn decoder_cascading_delete_and_modal_messages() {
+        let (_ctx, mut app) = new_app();
+        app.dec_blocks = vec![
+            DecBlock { text: "root".into(), hex: false, label: None },
+            DecBlock { text: "stage1".into(), hex: false, label: Some("Encoded as Base64".into()) },
+            DecBlock { text: "stage2".into(), hex: false, label: Some("Encoded as URL".into()) },
+            DecBlock { text: "stage3".into(), hex: false, label: Some("SHA-256 hash".into()) },
+        ];
+        assert_eq!(
+            crate::ui_tools::decoder_delete_message(0, 4),
+            "Reset Decoder? This will clear all input and remove all transformation stages."
+        );
+        assert_eq!(
+            crate::ui_tools::decoder_delete_message(1, 4),
+            "Delete this stage? This will also remove the 2 subsequent transformation(s) below it."
+        );
+        assert_eq!(
+            crate::ui_tools::decoder_delete_message(3, 4),
+            "Remove this transformation stage?"
+        );
+
+        // Delete last stage (count == 1)
+        app.decoder_pending_delete = Some(3);
+        app.confirm_decoder_delete(3);
+        assert_eq!(app.dec_blocks.len(), 3);
+        assert!(app.decoder_pending_delete.is_none());
+
+        // Cascade delete stage 1 (removes stage 1 and stage 2)
+        app.decoder_pending_delete = Some(1);
+        app.confirm_decoder_delete(1);
+        assert_eq!(app.dec_blocks.len(), 1);
+        assert_eq!(app.dec_blocks[0].text, "root");
+
+        // Reset root stage 0
+        app.decoder_pending_delete = Some(0);
+        app.confirm_decoder_delete(0);
+        assert_eq!(app.dec_blocks.len(), 1);
+        assert!(app.dec_blocks[0].text.is_empty());
+        assert!(app.decoder_pending_delete.is_none());
+    }
+
+    #[test]
+    fn decoder_box1_hex_edit_updates_downstream_and_handles_invalid_hex() {
+        let (_ctx, mut app) = new_app();
+        app.dec_blocks = vec![
+            DecBlock { text: String::new(), hex: true, label: None },
+            DecBlock { text: String::new(), hex: false, label: Some("Encoded as Base64".into()) },
+        ];
+        app.dec_raw = vec![Vec::new(), Vec::new()];
+
+        // Formatted hex "61 64 6d" -> "adm" -> Base64 "YWRt"
+        app.dec_hex_input = "61 64 6d".into();
+        crate::ui_tools::apply_box1_hex_edit(&mut app);
+        assert!(app.dec_hex_error.is_none());
+        assert_eq!(app.dec_raw[0], b"adm");
+        assert_eq!(app.dec_blocks[0].text, "adm");
+        assert_eq!(app.dec_blocks[1].text, "YWRt");
+
+        // Unformatted hex "61646d696e" -> "admin" -> Base64 "YWRtaW4="
+        app.dec_hex_input = "61646d696e".into();
+        crate::ui_tools::apply_box1_hex_edit(&mut app);
+        assert!(app.dec_hex_error.is_none());
+        assert_eq!(app.dec_raw[0], b"admin");
+        assert_eq!(app.dec_blocks[1].text, "YWRtaW4=");
+
+        // Odd-length or invalid hex while typing sets warning without clearing buffer or panicking
+        app.dec_hex_input = "61 64 6".into();
+        crate::ui_tools::apply_box1_hex_edit(&mut app);
+        assert!(app.dec_hex_error.as_deref().unwrap_or("").contains("Invalid hex sequence"));
+        assert_eq!(app.dec_hex_input, "61 64 6");
+        assert_eq!(app.dec_raw[0], b"admin");
+    }
+
+    #[test]
+    fn comparer_remove_selected_respects_active_pane_and_fallback() {
+        let (_ctx, mut app) = new_app();
+        crate::ui_comparer::add_text(&mut app, "first", "one");
+        crate::ui_comparer::add_text(&mut app, "second", "two");
+        crate::ui_comparer::add_text(&mut app, "third", "three");
+        assert_eq!(app.comparer_items.len(), 3);
+
+        // Select row 0 in Item 1, row 2 in Item 2 with pane 1 active -> removes row 2
+        app.comparer_sel_a = Some(0);
+        app.comparer_sel_b = Some(2);
+        app.comparer_active_pane = 1;
+        crate::ui_comparer::remove_selected(&mut app);
+        assert_eq!(app.comparer_items.len(), 2);
+        assert_eq!(app.comparer_sel_a, Some(0));
+        assert_eq!(app.comparer_sel_b, None);
+
+        // Fallback: pane 0 is active, but only Item 2 has a selection -> removes Item 2's selection
+        app.comparer_sel_a = None;
+        app.comparer_sel_b = Some(1);
+        app.comparer_active_pane = 0;
+        crate::ui_comparer::remove_selected(&mut app);
+        assert_eq!(app.comparer_items.len(), 1);
+        assert_eq!(app.comparer_items[0].label, "first");
+        assert_eq!(app.comparer_sel_b, None);
+
+        // Out-of-bounds selection is safely clamped without panicking
+        app.comparer_sel_a = Some(99);
+        crate::ui_comparer::remove_selected(&mut app);
+        assert_eq!(app.comparer_sel_a, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::App;
+    use crate::settings::Startup;
+    use eframe::egui;
+
+    /// An app built as a run started from the command line would build it, with the proxy
+    /// listener kept off (a screenshot path does that) so the test binds nothing.
+    fn launched(startup: &Startup) -> App {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        App::new_with(&cc, Some("/dev/null".into()), None, false, startup)
+    }
+
+    /// `--bind` and `--port` reach the live listener address, and `--target` the Automation
+    /// tab's target bar, before anything is drawn or started.
+    #[test]
+    fn the_command_line_has_the_last_word_over_the_saved_settings() {
+        let plain = launched(&Startup::default());
+        let (saved_host, saved_port) = (plain.proxy_host.clone(), plain.proxy_port.clone());
+        assert!(plain.automation_target.is_empty(), "and nothing is filled in that was not asked for");
+
+        let app = launched(&Startup {
+            bind: Some("0.0.0.0".into()),
+            port: Some(8081),
+            target: Some("  http://shop.test/account  ".into()),
+            project: None,
+        });
+        assert_eq!(app.proxy_host, "0.0.0.0");
+        assert_eq!(app.proxy_port, "8081");
+        assert_eq!(app.automation_target, "http://shop.test/account", "trimmed, as a typed one would be");
+        assert_ne!((saved_host.as_str(), saved_port.as_str()), ("0.0.0.0", "8081"), "which is not what was saved");
+
+        // an address given as nothing but spaces is not an address, and the saved one stands
+        let blank = launched(&Startup { bind: Some("   ".into()), ..Default::default() });
+        assert_eq!(blank.proxy_host, saved_host);
+    }
+
+    /// A project named on the command line is open before the window is, and one that cannot
+    /// be read leaves the app open without it rather than refusing to start.
+    #[test]
+    fn a_project_named_on_the_command_line_is_open_from_the_start() {
+        let dir = std::env::temp_dir().join(format!("forge-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a place to work");
+        let path = dir.join("triage.forge").display().to_string();
+        let mut file = crate::project::ProjectFile::fresh("Saved triage");
+        file.imported_findings = vec![crate::scan::Finding {
+            cwe: crate::scan::NO_CWE,
+            name: "Folder contents listed".into(),
+            severity: crate::scan::Severity::Low,
+            confidence: crate::scan::Confidence::Firm,
+            host: "shop.test".into(),
+            path: "/files/".into(),
+            detail: String::new(),
+            remediation: String::new(),
+            request: String::new(),
+            response: String::new(),
+            point: String::new(),
+            payload: String::new(),
+            ..Default::default()
+        }];
+        crate::project::write(&file, &path).expect("the project");
+
+        let app = launched(&Startup { project: Some(path.clone()), ..Default::default() });
+        assert_eq!(app.project_name, "Saved triage");
+        assert_eq!(app.project_path.as_deref(), Some(path.as_str()), "and it saves back over itself");
+        let names: Vec<&str> = app.findings.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Folder contents listed"], "with what it was holding");
+
+        // a path that is not a project: the app opens, the Event log says why it is empty
+        let not_a_project = dir.join("notes.txt").display().to_string();
+        std::fs::write(&not_a_project, b"nothing like a project").expect("a file");
+        let app = launched(&Startup { project: Some(not_a_project), ..Default::default() });
+        assert_eq!(app.project_path, None, "nothing was opened");
+        let log = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(log.iter().any(|e| e.message.contains("Not a project file")), "the Event log says why: {log:?}");
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use crate::settings::SETTINGS_FILE;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("forgeproxy-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = temp_dir("missing");
+        let s = UserSettings::load(&dir).unwrap();
+        assert_eq!(s, UserSettings::default());
+        assert_eq!((s.http_timeout_secs, s.proxy_read_timeout_secs), (15, 120));
+    }
+
+    #[test]
+    fn settings_round_trip_owner_only() {
+        let dir = temp_dir("round");
+        let s = UserSettings {
+            theme: ThemeMode::LightWorkstation, editor_font_size: 15.5, http_timeout_secs: 45, proxy_read_timeout_secs: 300,
+            upstream_proxy: UpstreamProxyConfig { enabled: true, proxy_type: UpstreamProxyType::Socks5, host: "10.1.2.3".into(), port: 1080, ..Default::default() },
+            protocol: ProtocolSettings { verify_upstream_tls: true, ..Default::default() },
+            ..Default::default()
+        };
+        s.save(&dir).unwrap();
+        assert_eq!(UserSettings::load(&dir).unwrap(), s);
+        let text = std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap();
+        assert!(text.contains("\"proxy_type\": \"socks5\"") && text.contains("\"verify_upstream_tls\": true"), "{text}");
+        assert!(text.contains("\"theme\": \"light_workstation\""), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join(SETTINGS_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Intruder payload encoding is remembered between sessions, and a settings file
+    /// written before the setting existed opens with payloads encoded rather than raw.
+    ///
+    /// The default matters: a file from an older build must not silently reinstate the
+    /// behaviour where a payload with a space is cut short on the wire.
+    #[test]
+    fn the_payload_encoding_is_remembered_and_defaults_to_encoding() {
+        let dir = temp_dir("payload-encoding");
+        let s = UserSettings { int_payload_encoding: crate::intruder::PayloadEncoding::Raw, ..Default::default() };
+        s.save(&dir).unwrap();
+        assert_eq!(UserSettings::load(&dir).unwrap().int_payload_encoding, crate::intruder::PayloadEncoding::Raw);
+
+        // a file written before the setting existed
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"http_timeout_secs": 30}"#).unwrap();
+        assert_eq!(
+            UserSettings::load(&dir).unwrap().int_payload_encoding,
+            crate::intruder::PayloadEncoding::Auto,
+            "an older settings file opens with payloads encoded for their positions"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_and_out_of_range_files_are_fixed_up() {
+        let dir = temp_dir("partial");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"http_timeout_secs": 9999, "editor_font_size": 2.0, "unknown": 1}"#).unwrap();
+        let s = UserSettings::load(&dir).unwrap();
+        assert_eq!(s.http_timeout_secs, 120);
+        assert_eq!(s.editor_font_size, 9.0);
+        assert_eq!(s.theme, ThemeMode::default(), "missing fields take the defaults");
+        assert_eq!(s.proxy_read_timeout_secs, DEFAULT_PROXY_READ_TIMEOUT);
+        // files from before the network settings: off, and certificates not checked
+        assert_eq!(s.upstream_proxy, UpstreamProxyConfig::default());
+        assert!(!s.upstream_proxy.enabled && !s.protocol.verify_upstream_tls);
+        std::fs::write(dir.join(SETTINGS_FILE), "not json").unwrap();
+        assert!(UserSettings::load(&dir).unwrap_err().contains("Using default settings"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The newer workstation settings survive a write and a read, and a hand-written file with
+    /// a nonsense interval in it is brought back into range rather than used as written.
+    #[test]
+    fn the_newer_settings_round_trip_and_are_clamped() {
+        let dir = temp_dir("newer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = UserSettings::default();
+        s.interactor_default_server = "relay.example.com".into();
+        s.interactor_poll_secs = 45;
+        s.default_message_view = crate::viewer::MessageViewMode::Pretty;
+        s.ca_export_dir = "/tmp/forge-export".into();
+        s.hotkeys.insert("send_to_repeater".into(), "Ctrl+Alt+R".into());
+        s.save(&dir).unwrap();
+
+        let back = UserSettings::load(&dir).unwrap();
+        assert_eq!(back, s, "everything came back as written");
+
+        // a file edited by hand, with an interval nobody wants and an action that is not real
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"interactor_poll_secs": 99999, "hotkeys": {"nonsense_action": "Ctrl+Q", "send_to_repeater": "not a shortcut"}}"#,
+        )
+        .unwrap();
+        let fixed = UserSettings::load(&dir).expect("a hand-edited file still loads");
+        assert_eq!(fixed.interactor_poll_secs, *UserSettings::INTERACTOR_POLL_RANGE.end(), "brought into range");
+        assert_eq!(fixed.interactor_default_server, "", "and the missing fields take their defaults");
+        assert_eq!(fixed.default_message_view, crate::viewer::MessageViewMode::Raw);
+        // the unusable shortcut entries are kept in the file but cost nothing: every action
+        // still answers to a key
+        let live = crate::hotkeys::bindings(&fixed.hotkeys);
+        assert_eq!(live.len(), crate::hotkeys::ACTIONS.len());
+        let repeater = live.iter().find(|(a, _)| a.id == "send_to_repeater").expect("the action");
+        assert_eq!(repeater.1, crate::hotkeys::Binding::ctrl(eframe::egui::Key::R), "back to its default");
+
+        // a file written before any of these fields existed
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"theme":"classic98"}"#).unwrap();
+        let older = UserSettings::load(&dir).unwrap();
+        assert_eq!(older.theme, ThemeMode::LightWorkstation, "what it did say");
+        assert_eq!(older.interactor_poll_secs, DEFAULT_INTERACTOR_POLL_SECS, "and defaults for what it did not");
+        assert!(older.hotkeys.is_empty() && older.ca_export_dir.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The storage budget, the registry and the browser profile survive a write and a read,
+    /// and a hand-written file with impossible figures in it is brought into range.
+    #[test]
+    fn the_workstation_settings_round_trip_and_are_clamped() {
+        let dir = temp_dir("workstation");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = UserSettings::default();
+        s.max_entries = 120_000;
+        s.max_body_kib = 2048;
+        s.display_limit_kib = 512;
+        s.pause_when_full = true;
+        s.browser_binary = "/opt/browser/run".into();
+        s.browser_profile_dir = "/home/a/profile".into();
+        s.browser_extra_args = "--window-size=1280,900".into();
+        s.browser_start_url = "http://shop.test/".into();
+        s.external_tools = vec![crate::tooling::ExternalTool {
+            name: "Inspect in script".into(),
+            command: "python3".into(),
+            args: "-u check.py {url} {req_file}".into(),
+            stdin_mode: crate::tooling::ToolStdinMode::JsonEnvelope,
+            timeout_secs: 120,
+            import_findings: true,
+            // off, so the round trip proves the flag is written and read back rather than
+            // landing on its default either way
+            show_in_menu: false,
+            description: "Reads the response and reports what it finds.".into(),
+        }];
+        s.automation_plans = vec![crate::tooling::AutomationPlan {
+            name: "Collect and report".into(),
+            description: "One step, for the round trip.".into(),
+            steps: vec![crate::tooling::PipelineStep {
+                tool_index: 0,
+                tool_name: "Inspect in script".into(),
+                args_override: "--from {prev_out_file}".into(),
+                on_failure: crate::tooling::StepFailurePolicy::Continue,
+                import_findings: true,
+            }],
+        }];
+        s.save(&dir).unwrap();
+        assert_eq!(UserSettings::load(&dir).unwrap(), s, "everything came back as written");
+
+        // figures nobody wants, from a file edited by hand
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"max_entries": 1, "max_body_kib": 99999999, "display_limit_kib": 1}"#,
+        )
+        .unwrap();
+        let fixed = UserSettings::load(&dir).expect("it still loads");
+        assert_eq!(fixed.max_entries, *crate::rules::ENTRY_LIMIT_RANGE.start());
+        assert_eq!(fixed.max_body_kib, *crate::rules::BODY_LIMIT_KIB_RANGE.end());
+        assert_eq!(fixed.display_limit_kib, *crate::rules::DISPLAY_LIMIT_KIB_RANGE.start());
+
+        // a file from before any of this: the defaults, and no tools offered
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"theme":"dark_workstation"}"#).unwrap();
+        let older = UserSettings::load(&dir).unwrap();
+        assert_eq!(older.max_entries, crate::rules::MAX_RECORDED_REQUESTS);
+        assert_eq!(older.max_body_kib, crate::rules::DEFAULT_BODY_LIMIT_KIB);
+        assert_eq!(older.display_limit_kib, crate::rules::DEFAULT_DISPLAY_LIMIT_KIB);
+        assert!(!older.pause_when_full, "the oldest entries give way, as they always did");
+        assert!(older.external_tools.is_empty(), "no program is offered that was not set up");
+        assert!(older.automation_plans.is_empty(), "and no pipeline that was not built");
+        assert!(older.browser_binary.is_empty() && older.browser_profile_dir.is_empty());
+        assert_eq!(older.browser_start_url, crate::browser::DEFAULT_START_URL);
+
+        // a tool entry missing its fields is read as an unfinished one, not a failure
+        std::fs::write(dir.join(SETTINGS_FILE), r#"{"external_tools":[{"name":"half"}]}"#).unwrap();
+        let partial = UserSettings::load(&dir).expect("a partial tool still loads");
+        assert_eq!(partial.external_tools.len(), 1);
+        assert!(!partial.external_tools[0].is_runnable(), "and it is not offered on a menu");
+        assert_eq!(partial.external_tools[0].stdin_mode, crate::tooling::ToolStdinMode::None);
+        assert_eq!(
+            partial.external_tools[0].timeout_secs,
+            crate::tokenize::DEFAULT_TIMEOUT_SECS,
+            "and it is given the usual amount of time, not none at all"
+        );
+        assert!(!partial.external_tools[0].import_findings);
+        assert!(
+            partial.external_tools[0].show_in_menu,
+            "a file written before the menus could be turned off had every program on them"
+        );
+
+        // and the flag is honoured when the file does carry it, either way round
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"external_tools":[{"name":"a","command":"b","show_in_menu":false},{"name":"c","command":"d","show_in_menu":true}]}"#,
+        )
+        .unwrap();
+        let hidden = UserSettings::load(&dir).expect("it still loads");
+        assert!(!hidden.external_tools[0].show_in_menu);
+        assert!(!hidden.external_tools[0].on_menus(), "runnable, but kept off the menus");
+        assert!(hidden.external_tools[1].on_menus(), "while the one beside it is offered");
+
+        // a timeout nobody wants, from a file edited by hand, is brought into range on load
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"external_tools":[{"name":"a","command":"b","timeout_secs":0},{"name":"c","command":"d","timeout_secs":999999}]}"#,
+        )
+        .unwrap();
+        let clamped = UserSettings::load(&dir).expect("it still loads");
+        let range = crate::tooling::TIMEOUT_RANGE;
+        assert_eq!(clamped.external_tools[0].timeout_secs, *range.start());
+        assert_eq!(clamped.external_tools[1].timeout_secs, *range.end());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod repeater_tests {
+    use crate::repeater::*;
+    use crate::state::App;
+    use crate::view_mode::MessageViewMode;
+
+    fn app() -> App {
+        app_ctx().1
+    }
+
+    /// An app and the context it was made with (its fonts are installed there).
+    fn app_ctx() -> (egui::Context, App) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        // a screenshot path keeps the proxy listener off
+        let app = App::new(&cc, Some("/dev/null".into()), None, false);
+        (ctx, app)
+    }
+
+    fn titles(app: &App) -> Vec<&str> {
+        app.repeater_tabs.iter().map(|t| t.title.as_str()).collect()
+    }
+
+    #[test]
+    fn starts_with_the_example_tab() {
+        let app = app();
+        assert_eq!(titles(&app), ["1"]);
+        assert_eq!(app.rep().url, "https://example.com/");
+        assert!(app.rep().request.starts_with("GET / HTTP/1.1"));
+        assert!(!app.has_project_data(), "the example tab alone isn't data");
+    }
+
+    #[test]
+    fn titles_fill_the_first_free_number() {
+        let mut tabs = default_tabs();
+        assert_eq!(next_title(&tabs), "2");
+        tabs.push(RepeaterTab::blank(5, "3".into()));
+        assert_eq!(next_title(&tabs), "2");
+        tabs[0].title = "login".into();
+        assert_eq!(next_title(&tabs), "1");
+    }
+
+    #[test]
+    fn create_duplicate_and_close() {
+        let mut app = app();
+        app.add_blank_repeater_tab();
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["1", "2"], 1));
+        assert!(app.rep().request.is_empty() && !app.rep().can_send(), "a blank tab can't be sent");
+        app.repeater_tabs[0].response = Some("200 OK\n\nhi".into());
+        app.duplicate_repeater_tab(0);
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["1", "3", "2"], 1));
+        assert_eq!(app.rep().response.as_deref(), Some("200 OK\n\nhi"), "the copy has the response too");
+        let ids: std::collections::HashSet<usize> = app.repeater_tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 3, "ids are unique");
+        // closing a tab left of the active one keeps the same tab active
+        app.active_repeater_tab = 2;
+        app.close_repeater_tab(0);
+        assert_eq!((titles(&app), app.rep().title.as_str()), (vec!["3", "2"], "2"));
+        // closing the active last tab moves left
+        app.close_repeater_tab(1);
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["3"], 0));
+        // closing the final tab leaves a single blank tab 1
+        app.close_repeater_tab(0);
+        assert_eq!(titles(&app), ["1"]);
+        assert!(app.rep().request.is_empty() && app.rep().response.is_none());
+        assert_eq!(app.active_repeater_tab, 0);
+        // out-of-range requests are ignored
+        app.close_repeater_tab(9);
+        app.duplicate_repeater_tab(9);
+        assert_eq!(titles(&app), ["1"]);
+    }
+
+    #[test]
+    fn close_others_and_rename() {
+        let mut app = app();
+        app.add_blank_repeater_tab();
+        app.add_blank_repeater_tab();
+        app.rename_repeater_tab(1, "  login  ");
+        app.rename_repeater_tab(2, "   ");
+        assert_eq!(titles(&app), ["1", "login", "3"], "trimmed; blank names are ignored");
+        app.close_other_repeater_tabs(1);
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["login"], 0));
+    }
+
+    #[test]
+    fn send_to_repeater_appends_and_focuses() {
+        let mut app = app();
+        app.rep_mut().request = "GET /mine HTTP/1.1\nHost: keep.test\n\n".into();
+        app.tab = crate::state::Tab::Proxy;
+        crate::actions::send_to_repeater(&mut app, "POST", "https://shop.test/cart", "POST /cart HTTP/1.1\nHost: shop.test\n\nqty=1");
+        assert_eq!(titles(&app), ["1", "2"]);
+        assert_eq!(app.active_repeater_tab, 1);
+        assert!(app.tab == crate::state::Tab::Repeater);
+        assert_eq!(app.rep().method, "POST");
+        assert_eq!(app.rep().url, "https://shop.test/cart");
+        assert!(app.rep().response.is_none());
+        assert!(app.repeater_tabs[0].request.contains("/mine"), "the existing tab is untouched");
+        // from history: the same path
+        let e = crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id: 7, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/x".into(), status: "200 OK".into(),
+                length: 0, mime: String::new(),
+                url: "http://a.test/x".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
+            }, request: "GET /x HTTP/1.1\nHost: a.test\n\n".into(), response: Default::default(),
+        };
+        crate::actions::send_to(&mut app, &e, crate::actions::SendTo::Repeater);
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["1", "2", "3"], 2));
+        assert_eq!(app.rep().url, "http://a.test/x");
+    }
+
+    #[test]
+    fn responses_land_in_the_tab_that_sent_them() {
+        let (ctx, mut app) = app_ctx();
+        app.add_blank_repeater_tab();
+        let first = app.repeater_tabs[0].id;
+        app.active_repeater_tab = 1;
+        let r = crate::http::SendResult { status: "404 Not Found".into(), version: "HTTP/1.1".into(), body: "nope".into(), raw_body: None, elapsed: Default::default(), headers: "Server: x\n".into(), length: 4, mime: String::new(), error: None };
+        app.tx.send(crate::state::Job::Repeater { tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://example.com/".into(), sent_request: "GET / HTTP/1.1\n\n".into(), result: r, elapsed_ms: 12 }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        let t = &app.repeater_tabs[0];
+        assert_eq!(t.response.as_deref(), Some("HTTP/1.1 404 Not Found\nServer: x\n\nnope"));
+        assert_eq!((t.response_status, t.response_time_ms, t.response_bytes), (Some(404), Some(12), Some(4)));
+        assert!(app.repeater_tabs[1].response.is_none(), "the shown tab is untouched");
+        // a response for a tab closed meanwhile is dropped
+        app.tx.send(crate::state::Job::Repeater { tab: 999, gen: 0, sent_method: "GET".into(), sent_url: String::new(), sent_request: String::new(), result: crate::http::SendResult { status: String::new(), version: String::new(), body: String::new(), raw_body: None, elapsed: Default::default(), headers: String::new(), length: 0, mime: String::new(), error: Some("x".into()) }, elapsed_ms: 1 }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        assert_eq!(app.repeater_tabs.len(), 2);
+    }
+
+    #[test]
+    fn compare_two_tabs() {
+        let mut app = app();
+        app.repeater_tabs[0].response = Some("200 OK\n\nalpha beta".into());
+        app.add_blank_repeater_tab();
+        assert!(!app.compare_repeater_responses(0, 1), "tab 2 has no response");
+        app.repeater_tabs[1].response = Some("200 OK\n\nalpha gamma".into());
+        assert!(app.compare_repeater_responses(0, 1));
+        let view = app.comparer_active_diff.as_ref().expect("the diff window opens");
+        assert_eq!((view.a.label.as_str(), view.b.label.as_str()), ("Repeater tab 1 response", "Repeater tab 2 response"));
+        assert_eq!(app.comparer_items.len(), 2);
+    }
+
+    #[test]
+    fn project_round_trip_with_tabs() {
+        let mut app = app();
+        crate::actions::send_to_repeater(&mut app, "POST", "https://shop.test/a", "POST /a HTTP/1.1\nHost: shop.test\n\nx=1");
+        app.rep_mut().response = Some("200 OK\n\n{}".into());
+        app.rep_mut().response_status = Some(200);
+        app.rep_mut().view_mode = MessageViewMode::Pretty;
+        app.rep_mut().waiting = true;
+        app.rename_repeater_tab(1, "api");
+        let file = crate::project_app::snapshot(&app);
+        let json = serde_json::to_string(&file).unwrap();
+        let back: crate::project::ProjectFile = serde_json::from_str(&json).unwrap();
+        let mut other = self::app();
+        crate::project_app::apply_all(&mut other, back);
+        assert_eq!(titles(&other), ["1", "api"]);
+        assert_eq!(other.active_repeater_tab, 1);
+        let t = other.rep();
+        assert_eq!((t.method.as_str(), t.response_status, t.view_mode), ("POST", Some(200), MessageViewMode::Pretty));
+        assert!(!t.waiting, "nothing is in flight in a reopened project");
+        // a new tab after loading gets a fresh id
+        let ids: Vec<usize> = other.repeater_tabs.iter().map(|t| t.id).collect();
+        other.add_blank_repeater_tab();
+        assert!(!ids.contains(&other.rep().id));
+    }
+
+    #[test]
+    fn older_projects_open_their_one_request_as_tab_1() {
+        let old: crate::project::ProjectFile = serde_json::from_str(r#"{"version":1,"name":"o","scope_include":[],"scope_exclude":[],"scope_advanced":false,"match_replace":[],"history":[],"tasks":[],"organizer":[],
+            "repeater_url":"https://old.test/","repeater_request":"PUT /old HTTP/1.1\nHost: old.test\n\n","intruder_target":"","intruder_template":"","intruder_payloads":"","intruder_payloads_b":"","interactor_server":""}"#).unwrap();
+        let mut app = app();
+        app.add_blank_repeater_tab();
+        crate::project_app::apply_all(&mut app, old);
+        assert_eq!(titles(&app), ["1"]);
+        assert_eq!((app.rep().method.as_str(), app.rep().url.as_str()), ("PUT", "https://old.test/"));
+    }
+
+    #[test]
+    fn tab_history_back_forward_cancel_and_groups() {
+        let (ctx, mut app) = app_ctx();
+        let first = app.repeater_tabs[0].id;
+        app.set_repeater_tab_group(0, Some("Race".into()));
+        app.add_blank_repeater_tab();
+        app.set_repeater_tab_group(1, Some("Race".into()));
+        assert_eq!(app.repeater_groups(), vec!["Race"]);
+        assert_eq!(app.repeater_tabs_in_group("Race"), vec![0, 1]);
+
+        let mk = |body: &str| crate::http::SendResult {
+            status: "200 OK".into(), version: "HTTP/1.1".into(), body: body.into(), raw_body: None,
+            elapsed: Default::default(), headers: String::new(), length: body.len(), mime: String::new(), error: None,
+        };
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://a.test/1".into(),
+            sent_request: "GET /1 HTTP/1.1\nHost: a.test\n\n".into(), result: mk("first"), elapsed_ms: 5,
+        }).unwrap();
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 0, sent_method: "POST".into(), sent_url: "https://a.test/2".into(),
+            sent_request: "POST /2 HTTP/1.1\nHost: a.test\n\nx=1".into(), result: mk("second"), elapsed_ms: 9,
+        }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+
+        let t = &mut app.repeater_tabs[0];
+        assert_eq!(t.history.len(), 2);
+        assert_eq!(t.history_pos, Some(1));
+        assert!(t.can_go_back());
+        assert!(!t.can_go_forward());
+        assert!(t.go_back());
+        assert_eq!(t.history_pos, Some(0));
+        assert!(t.response.as_deref().unwrap().contains("first"));
+        assert_eq!(t.method, "GET");
+        assert!(t.go_forward());
+        assert_eq!(t.history_pos, Some(1));
+        assert!(t.response.as_deref().unwrap().contains("second"));
+        assert_eq!(t.method, "POST");
+
+        // Cancelling bumps send_gen so a stale reply for the cancelled generation is ignored
+        t.waiting = true;
+        t.send_gen = 7;
+        t.cancel_send();
+        assert!(!t.waiting);
+        assert_eq!(t.status_text, "Cancelled");
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 7, sent_method: "GET".into(), sent_url: "https://a.test/stale".into(),
+            sent_request: "GET /stale HTTP/1.1\n\n".into(), result: mk("stale"), elapsed_ms: 1,
+        }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        assert_eq!(app.repeater_tabs[0].history.len(), 2, "cancelled response was dropped");
+        assert_eq!(app.repeater_tabs[0].status_text, "Cancelled");
+    }
+}

@@ -1,11 +1,49 @@
-[package]
-name = "forgeproxy"
+[workspace]
+members = [
+    "crates/forgeproxy-core",
+    "crates/forgeproxy-net",
+    "crates/forgeproxy-store",
+    "crates/forgeproxy-script",
+    "crates/forgeproxy-proxy",
+    "crates/forgeproxy-scanner",
+    "crates/forgeproxy-tools",
+    "crates/forgeproxy-project",
+    "crates/forgeproxy-cli",
+    "crates/forgeproxy-ui",
+]
+default-members = [
+    ".",
+    "crates/forgeproxy-core",
+    "crates/forgeproxy-net",
+    "crates/forgeproxy-store",
+    "crates/forgeproxy-script",
+    "crates/forgeproxy-proxy",
+    "crates/forgeproxy-scanner",
+    "crates/forgeproxy-tools",
+    "crates/forgeproxy-project",
+    "crates/forgeproxy-cli",
+    "crates/forgeproxy-ui",
+]
+resolver = "2"
+
+[workspace.package]
 version = "1.3.0"
 edition = "2021"
 
-[dependencies]
+[workspace.dependencies]
+forgeproxy-core = { path = "crates/forgeproxy-core" }
+forgeproxy-net = { path = "crates/forgeproxy-net" }
+forgeproxy-store = { path = "crates/forgeproxy-store" }
+forgeproxy-script = { path = "crates/forgeproxy-script" }
+forgeproxy-proxy = { path = "crates/forgeproxy-proxy" }
+forgeproxy-scanner = { path = "crates/forgeproxy-scanner" }
+forgeproxy-tools = { path = "crates/forgeproxy-tools" }
+forgeproxy-project = { path = "crates/forgeproxy-project" }
+forgeproxy-cli = { path = "crates/forgeproxy-cli" }
+forgeproxy-ui = { path = "crates/forgeproxy-ui" }
 eframe = { version = "0.31", default-features = true }
 egui = "0.31"
+egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ureq = { version = "2.12", default-features = false, features = ["tls", "socks-proxy"] }  # socks-proxy: Settings > Network > Upstream proxy (SOCKS5)
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
@@ -42,8 +80,21 @@ rusqlite = { version = "0.37", features = ["bundled"] }  # the project store: tr
 # pure-Rust embedded sandboxed scripting engine (traffic hooks, custom checks, filters, generators)
 rhai = { version = "1.21", default-features = false, features = ["std", "sync", "only_i64"] }
 
+[package]
+name = "forgeproxy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+eframe.workspace = true
+forgeproxy-cli.workspace = true
+forgeproxy-tools.workspace = true
+forgeproxy-ui.workspace = true
+image.workspace = true
+
 [dev-dependencies]
-egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }
+rusqlite.workspace = true
+serde_json.workspace = true
 
 [profile.dev]
 opt-level = 1

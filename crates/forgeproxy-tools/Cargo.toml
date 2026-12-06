@@ -1,0 +1,23 @@
+[package]
+name = "forgeproxy-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flate2.workspace = true
+forgeproxy-core.workspace = true
+forgeproxy-net.workspace = true
+forgeproxy-scanner.workspace = true
+forgeproxy-script.workspace = true
+forgeproxy-store.workspace = true
+md-5.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+similar.workspace = true
+
+[dev-dependencies]
+forgeproxy-net = { path = "../forgeproxy-net", features = ["test-support"] }
+forgeproxy-store = { path = "../forgeproxy-store", features = ["test-support"] }

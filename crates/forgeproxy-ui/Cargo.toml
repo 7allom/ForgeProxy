@@ -1,0 +1,29 @@
+[package]
+name = "forgeproxy-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+forgeproxy-core.workspace = true
+forgeproxy-net.workspace = true
+forgeproxy-project.workspace = true
+forgeproxy-proxy.workspace = true
+forgeproxy-scanner.workspace = true
+forgeproxy-script.workspace = true
+forgeproxy-store.workspace = true
+forgeproxy-tools.workspace = true
+image.workspace = true
+md-5.workspace = true
+regex.workspace = true
+rfd.workspace = true
+rhai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true
+forgeproxy-net = { path = "../forgeproxy-net", features = ["test-support"] }
+forgeproxy-project = { path = "../forgeproxy-project", features = ["test-support"] }
+forgeproxy-store = { path = "../forgeproxy-store", features = ["test-support"] }

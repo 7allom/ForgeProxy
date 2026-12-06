@@ -1,0 +1,20 @@
+[package]
+name = "forgeproxy-proxy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+forgeproxy-core.workspace = true
+forgeproxy-net.workspace = true
+forgeproxy-script.workspace = true
+forgeproxy-store.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+forgeproxy-net = { path = "../forgeproxy-net", features = ["test-support"] }
+forgeproxy-store = { path = "../forgeproxy-store", features = ["test-support"] }
+serde_json.workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "forgeproxy-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ctrlc.workspace = true
+forgeproxy-core.workspace = true
+forgeproxy-net.workspace = true
+forgeproxy-project.workspace = true
+forgeproxy-proxy.workspace = true
+forgeproxy-scanner.workspace = true
+forgeproxy-script.workspace = true
+forgeproxy-store.workspace = true
+forgeproxy-tools.workspace = true
+md-5.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+
+[dev-dependencies]
+forgeproxy-net = { path = "../forgeproxy-net", features = ["test-support"] }
+forgeproxy-project = { path = "../forgeproxy-project", features = ["test-support"] }
+forgeproxy-store = { path = "../forgeproxy-store", features = ["test-support"] }
