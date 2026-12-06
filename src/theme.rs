@@ -450,10 +450,12 @@ pub fn action_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool, min_s
         }
     };
     let stroke = if enabled { Stroke::NONE } else { Stroke::new(1.0_f32, p.border_subtle) };
+    // `ui.add_enabled(false, ...)` already multiplies colours by `disabled_alpha`, so pass
+    // `p.text` rather than `p.disabled` to avoid double-dimming disabled buttons in Dark mode.
     let text = if enabled {
         bold(label, FONT_UI).color(p.accent_text)
     } else {
-        RichText::new(label).size(FONT_UI).color(p.disabled)
+        RichText::new(label).size(FONT_UI).color(p.text)
     };
     ui.add_enabled(
         enabled,
@@ -467,7 +469,7 @@ pub fn action_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool, min_s
 
 /// Secondary button ("Add", "Edit", "Cancel"): regular weight so primary actions stand apart.
 pub fn plain_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
-    let txt = RichText::new(label).size(FONT_UI).color(if enabled { p.text } else { p.disabled });
+    let txt = RichText::new(label).size(FONT_UI).color(p.text);
     ui.add_enabled(
         enabled,
         egui::Button::new(txt)
@@ -478,9 +480,74 @@ pub fn plain_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egu
     )
 }
 
+/// Compact inline button for dense list rows and tight tool strips (18px tall, themed stroke/fill).
+pub fn compact_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
+    let txt = RichText::new(label).size(FONT_CAPTION).color(p.text);
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(txt)
+            .fill(p.header)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .corner_radius(egui::CornerRadius::same(p.corner))
+            .min_size(egui::vec2(0.0, 18.0)),
+    )
+}
+
+/// Framed menu trigger matching [`plain_button`] with a painted downward chevron (avoiding
+/// missing-glyph Unicode triangles) and a click-to-toggle [`bar_popup`].
+pub fn menu_button(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl std::hash::Hash,
+    label: &str,
+    add: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    menu_button_aligned(ui, p, id, label, PopupEdge::Left, add)
+}
+
+/// Like [`menu_button`], aligning the popup to `edge` (`PopupEdge::Right` for triggers near the
+/// right edge of a bar or modal so the menu opens inward).
+pub fn menu_button_aligned(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl std::hash::Hash,
+    label: &str,
+    edge: PopupEdge,
+    add: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let popup_id = ui.id().with(id);
+    let open = ui.memory(|m| m.is_popup_open(popup_id));
+    const PAD_L: f32 = 10.0;
+    const PAD_R: f32 = 8.0;
+    const CHEVRON: f32 = 14.0;
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_UI), p.text);
+    let w = PAD_L + galley.size().x + CHEVRON + PAD_R;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, CONTROL_H), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let fill = if resp.hovered() || open { p.hover } else { p.header };
+    let stroke = if open { p.border_focus } else { p.border_subtle };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(p.corner),
+        Stroke::new(1.0_f32, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let mid = rect.center().y;
+    let gw = galley.size().x;
+    ui.painter().galley(
+        egui::Align2::LEFT_CENTER.anchor_size(egui::pos2(rect.left() + PAD_L, mid), galley.size()).min,
+        galley,
+        p.text,
+    );
+    paint_chevron_down(ui.painter(), egui::pos2(rect.left() + PAD_L + gw + CHEVRON / 2.0 + 1.0, mid), p.disabled);
+    bar_popup(ui, popup_id, &resp, edge, add);
+    resp
+}
+
 /// Fixed-width stacked button for the left-of-table button columns.
 pub fn side_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
-    let txt = RichText::new(label).size(FONT_UI).color(if enabled { p.text } else { p.disabled });
+    let txt = RichText::new(label).size(FONT_UI).color(p.text);
     ui.add_enabled(
         enabled,
         egui::Button::new(txt)
@@ -1021,12 +1088,13 @@ pub fn sort_header_optional<C: Copy + PartialEq>(
     clicked
 }
 
-/// The colour a table cell's text takes. A cell given a colour of its own keeps it, selected or
-/// not: in the severity column the colour *is* the information, and flattening it to the
-/// selection's text colour threw that away exactly when the row was being read. Cells with no
-/// colour of their own follow the row.
+/// The colour a table cell's text takes. A cell given a semantic colour of its own keeps it,
+/// selected or not: in the severity column the colour *is* the information, and flattening it to
+/// the selection's text colour threw that away exactly when the row was being read. Muted
+/// metadata (`p.disabled`) promotes to `p.selection_text` on a selected row so it stays legible.
 fn cell_color(p: &Palette, col: Option<Color32>, selected: bool) -> Color32 {
     match col {
+        Some(c) if selected && c == p.disabled => p.selection_text,
         Some(c) => c,
         None if selected => p.selection_text,
         None => p.text,
@@ -1577,6 +1645,8 @@ mod tests {
         let p = &DARK_WORKSTATION;
         assert_eq!(cell_color(p, Some(p.high), true), p.high, "a severity keeps its colour when selected");
         assert_eq!(cell_color(p, Some(p.high), false), p.high, "and when it is not");
+        assert_eq!(cell_color(p, Some(p.disabled), true), p.selection_text, "muted metadata stays legible when selected");
+        assert_eq!(cell_color(p, Some(p.disabled), false), p.disabled, "and stays muted otherwise");
         assert_eq!(cell_color(p, None, true), p.selection_text, "a plain cell reads as selected");
         assert_eq!(cell_color(p, None, false), p.text, "and as ordinary text otherwise");
     }

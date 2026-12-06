@@ -83,6 +83,7 @@ const PAGES: &[PageInfo] = &[
     ]},
     PageInfo { page: SettingsPage::NetworkTls, group: Some("Network"), name: "TLS / Protocols", cards: &[
         card("Upstream TLS", "How ForgeProxy treats the certificates of the servers it connects to.", Home::Override),
+        card("HTTP/2", "Negotiate HTTP/2 (ALPN h2) on browser and upstream TLS connections.", Home::User),
         card("Client TLS certificates", "Per-host PEM client certificates and private keys presented during mutual TLS (mTLS) handshakes.", Home::Override),
     ]},
     PageInfo { page: SettingsPage::Display, group: Some("User interface"), name: "Display", cards: &[
@@ -260,25 +261,27 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette) {
     let info = info(app.settings_page);
     ui.horizontal(|ui| {
         let crumb = match info.group { Some(g) => format!("{g}  >  {}", info.name), None => info.name.to_string() };
-        ui.label(bold(crumb, theme::FONT_TITLE).color(p.strong));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            ui.menu_button(RichText::new("Manage settings").size(theme::FONT_UI).color(p.text), |ui| {
+            theme::menu_button_aligned(ui, p, "settings_manage", "Manage settings", theme::PopupEdge::Right, |ui| {
                 if ui.button("Load settings from a configuration file…").clicked() {
-                    ui.close_menu();
+                    theme::close_bar_popup(ui);
                     crate::ui_core::load_config_native(app);
                 }
                 if ui.button("Save project (includes project settings)").clicked() {
-                    ui.close_menu();
+                    theme::close_bar_popup(ui);
                     crate::ui_core::save_project(app);
                 }
+            });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(bold(&crumb, theme::FONT_TITLE).color(p.strong)).truncate());
             });
         });
     });
     ui.separator();
     let focus = app.settings_focus.take();
     // vertical only: cards fit the pane's width (wide tables scroll inside their own area)
-    egui::ScrollArea::vertical().hscroll(false).auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt(("settings_page_scroll", info.group, info.name)).hscroll(false).auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 12, top: 0, bottom: 12 }).show(ui, |ui| {
             ui.set_max_width(ui.available_width());
             let last = info.cards.len().saturating_sub(1);
@@ -421,11 +424,11 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             }
             ui.add_space(4.0);
             let mut ws_c2s = app.proxy.intercept_ws_c2s.load(Ordering::SeqCst);
-            if ui.checkbox(&mut ws_c2s, "Intercept WebSocket client → server messages").changed() {
+            if ui.checkbox(&mut ws_c2s, "Intercept WebSocket client -> server messages").changed() {
                 app.proxy.intercept_ws_c2s.store(ws_c2s, Ordering::SeqCst);
             }
             let mut ws_s2c = app.proxy.intercept_ws_s2c.load(Ordering::SeqCst);
-            if ui.checkbox(&mut ws_s2c, "Intercept WebSocket server → client messages").changed() {
+            if ui.checkbox(&mut ws_s2c, "Intercept WebSocket server -> client messages").changed() {
                 app.proxy.intercept_ws_s2c.store(ws_s2c, Ordering::SeqCst);
             }
             ui.add_space(4.0);
@@ -528,7 +531,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 ui.end_row();
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Enabled checks:").size(theme::FONT_CAPTION).color(p.disabled));
                 ui.add(egui::TextEdit::singleline(&mut app.scan_check_filter).desired_width(180.0).hint_text("Filter checks…"));
                 let disabled_count = prof.disabled_checks.len();
@@ -536,20 +539,28 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             });
             ui.add_space(4.0);
             let needle = app.scan_check_filter.trim().to_ascii_lowercase();
-            egui::ScrollArea::vertical().id_salt("settings_check_toggles").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-                for &(cwe, name, _) in crate::scan::ALL_CHECKS {
-                    if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) && !format!("cwe-{cwe}").contains(&needle) {
-                        continue;
-                    }
-                    let mut enabled = !prof.disabled_checks.iter().any(|d| d == name);
-                    if ui.checkbox(&mut enabled, format!("{name} (CWE-{cwe})")).changed() {
-                        if enabled {
-                            prof.disabled_checks.retain(|d| d != name);
-                        } else if !prof.disabled_checks.iter().any(|d| d == name) {
-                            prof.disabled_checks.push(name.to_string());
+            theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_check_toggles")
+                    .max_height(150.0)
+                    .min_scrolled_height(120.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for &(cwe, name, _) in crate::scan::ALL_CHECKS {
+                            if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) && !format!("cwe-{cwe}").contains(&needle) {
+                                continue;
+                            }
+                            let mut enabled = !prof.disabled_checks.iter().any(|d| d == name);
+                            if ui.checkbox(&mut enabled, format!("{name} (CWE-{cwe})")).changed() {
+                                if enabled {
+                                    prof.disabled_checks.retain(|d| d != name);
+                                } else if !prof.disabled_checks.iter().any(|d| d == name) {
+                                    prof.disabled_checks.push(name.to_string());
+                                }
+                            }
                         }
-                    }
-                }
+                    });
             });
         }
         (SettingsPage::Scanner, "Login credentials") => {
@@ -663,7 +674,8 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 ("Any certificate is accepted so internal/self-signed targets work (no upstream MITM verification).", p.medium)
             };
             ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_CAPTION).color(col)).wrap());
-            ui.add_space(8.0);
+        }
+        (SettingsPage::NetworkTls, "HTTP/2") => {
             ui.checkbox(&mut app.settings.protocol.enable_http2, "Enable HTTP/2 (ALPN h2)")
                 .on_hover_text("Negotiate HTTP/2 over TLS ALPN with browsers and upstream servers, and in Repeater Auto mode.");
             let h2_note = if app.settings.protocol.enable_http2 {
@@ -843,7 +855,12 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
         const ECOLS: [(f32, f32); 5] = [(64.0, 0.0), (140.0, 0.4), (78.0, 0.0), (130.0, 0.4), (80.0, 0.2)];
         theme::fitted_table(ui, p, "extra_listeners_table", 120.0, &ECOLS, |ui, w| {
             theme::table_header(ui, p, &[("Running", w[0]), ("Interface", w[1]), ("Mode", w[2]), ("Redirect", w[3]), ("Status", w[4])]);
-            egui::ScrollArea::vertical().id_salt("extra_listeners_rows").auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("extra_listeners_rows").max_height(96.0).min_scrolled_height(96.0).auto_shrink([false, false]).show(ui, |ui| {
+                if app.settings.extra_listeners.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        ui.label(RichText::new("No additional listeners configured.").size(theme::FONT_CAPTION).color(p.disabled));
+                    });
+                }
                 for (i, cfg) in app.settings.extra_listeners.iter().enumerate() {
                     let rt_running = app.extra_listeners.iter().find(|r| r.id == cfg.id).is_some_and(|r| r.running.load(Ordering::SeqCst));
                     let (row, cells) = theme::table_row_cells(ui, p, ("extra_l", cfg.id), w, theme::WIDGET_ROW_HEIGHT, sel == Some(i), i % 2 == 1, None);
@@ -865,7 +882,8 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
                     theme::cell_text(ui, cells[1], &iface, fg);
                     theme::cell_text(ui, cells[2], mode, if sel == Some(i) { p.selection_text } else { p.disabled });
                     theme::cell_text(ui, cells[3], &redir, fg);
-                    theme::cell_text(ui, cells[4], if rt_running { "Running" } else { "Stopped" }, if rt_running { p.st_done } else { p.disabled });
+                    let st_col = if rt_running { p.st_done } else if sel == Some(i) { p.selection_text } else { p.disabled };
+                    theme::cell_text(ui, cells[4], if rt_running { "Running" } else { "Stopped" }, st_col);
                     if row.clicked() {
                         sel = Some(i);
                     }
@@ -886,6 +904,10 @@ fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
         let rt_err = app.extra_listeners.iter().find(|r| r.id == id).map(|r| r.error.clone()).unwrap_or_default();
         let cfg = &mut app.settings.extra_listeners[i];
         ui.add_space(6.0);
+        if rt_running {
+            ui.label(RichText::new("Stop this listener to edit its interface, port, or redirect settings.").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.add_space(2.0);
+        }
         ui.add_enabled_ui(!rt_running, |ui| {
             egui::Grid::new("extra_listener_edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 theme::grid_label(ui, p, "Interface / Port:");
@@ -1002,7 +1024,12 @@ fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
         const COLS: [(f32, f32); 4] = [(56.0, 0.0), (160.0, 0.45), (105.0, 0.0), (160.0, 0.55)];
         theme::fitted_table(ui, p, "upstream_rules_table", 140.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("On", w[0]), ("Destination", w[1]), ("Route", w[2]), ("Upstream", w[3])]);
-            egui::ScrollArea::vertical().id_salt("upstream_rules_rows").auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("upstream_rules_rows").max_height(116.0).min_scrolled_height(116.0).auto_shrink([false, false]).show(ui, |ui| {
+                if up.rules.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        ui.label(RichText::new("No per-host routing rules — all traffic uses the default route above.").size(theme::FONT_CAPTION).color(p.disabled));
+                    });
+                }
                 for (i, r) in up.rules.iter().enumerate() {
                     let kind = match r.proxy_type {
                         UpstreamProxyType::Direct => "Direct",
@@ -1079,23 +1106,26 @@ fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     if !mgr.cookie_jar.entries.is_empty() {
         ui.add_space(4.0);
-        egui::ScrollArea::vertical().id_salt("settings_cookie_jar").max_height(100.0).auto_shrink([false, true]).show(ui, |ui| {
-            for c in &mgr.cookie_jar.entries {
-                ui.label(
-                    RichText::new(format!(
-                        "{} = {} ({}{}){}{}",
-                        c.name,
-                        if c.value.len() > 28 { format!("{}…", &c.value[..c.value.floor_char_boundary(28)]) } else { c.value.clone() },
-                        c.domain,
-                        c.path,
-                        if c.secure { " [Secure]" } else { "" },
-                        if c.http_only { " [HttpOnly]" } else { "" },
-                    ))
-                    .size(theme::FONT_CAPTION)
-                    .monospace()
-                    .color(p.text),
-                );
-            }
+        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("settings_cookie_jar").max_height(100.0).min_scrolled_height(80.0).auto_shrink([false, true]).show(ui, |ui| {
+                for c in &mgr.cookie_jar.entries {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} = {} ({}{}){}{}",
+                            c.name,
+                            if c.value.len() > 28 { format!("{}…", &c.value[..c.value.floor_char_boundary(28)]) } else { c.value.clone() },
+                            c.domain,
+                            c.path,
+                            if c.secure { " [Secure]" } else { "" },
+                            if c.http_only { " [HttpOnly]" } else { "" },
+                        ))
+                        .size(theme::FONT_CAPTION)
+                        .monospace()
+                        .color(p.text),
+                    );
+                }
+            });
         });
     }
     if !mgr.vars.is_empty() {
@@ -1108,17 +1138,22 @@ fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         let mut pairs: Vec<(&String, &String)> = mgr.vars.iter().collect();
         pairs.sort_by_key(|(k, _)| *k);
-        for (k, v) in pairs {
-            ui.label(
-                RichText::new(format!(
-                    "{{{{{k}}}}} = {}",
-                    if v.len() > 36 { format!("{}…", &v[..v.floor_char_boundary(36)]) } else { v.clone() },
-                ))
-                .size(theme::FONT_CAPTION)
-                .monospace()
-                .color(p.text),
-            );
-        }
+        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("settings_extracted_vars").max_height(100.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (k, v) in pairs {
+                    ui.label(
+                        RichText::new(format!(
+                            "{{{{{k}}}}} = {}",
+                            if v.len() > 36 { format!("{}…", &v[..v.floor_char_boundary(36)]) } else { v.clone() },
+                        ))
+                        .size(theme::FONT_CAPTION)
+                        .monospace()
+                        .color(p.text),
+                    );
+                }
+            });
+        });
     }
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -1131,53 +1166,77 @@ fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut remove_idx = None;
     for (idx, rule) in mgr.rules.iter_mut().enumerate() {
         ui.add_space(4.0);
-        egui::Frame::new()
-            .fill(p.deep)
-            .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(egui::CornerRadius::same(p.corner))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut rule.enabled, "");
-                    ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(130.0).hint_text("Rule name"));
-                    ui.label(RichText::new("Host:").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.add(egui::TextEdit::singleline(&mut rule.host_pattern).desired_width(110.0).hint_text("* or *.host"));
-                    egui::ComboBox::from_id_salt(("sess_rule_macro", idx))
-                        .selected_text(if rule.macro_name.is_empty() { "No macro" } else { &rule.macro_name })
-                        .width(130.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut rule.macro_name, String::new(), "No macro");
-                            for mn in &macro_names {
-                                ui.selectable_value(&mut rule.macro_name, mn.clone(), mn);
-                            }
-                        });
-                    if theme::plain_button(ui, p, "Remove", true).clicked() {
-                        remove_idx = Some(idx);
-                    }
+        ui.push_id(("sess_rule_card", idx), |ui| {
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut rule.enabled, "");
+                        ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(130.0).hint_text("Rule name"));
+                        ui.label(RichText::new("Host:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut rule.host_pattern).desired_width(110.0).hint_text("* or *.host"));
+                        egui::ComboBox::from_id_salt(("sess_rule_macro", idx))
+                            .selected_text(if rule.macro_name.is_empty() { "No macro" } else { &rule.macro_name })
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut rule.macro_name, String::new(), "No macro");
+                                for mn in &macro_names {
+                                    ui.selectable_value(&mut rule.macro_name, mn.clone(), mn);
+                                }
+                            });
+                        if theme::plain_button(ui, p, "Remove", true).clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut rule.use_cookie_jar, "Cookie jar");
+                        ui.checkbox(&mut rule.apply_scanner, "Scanner");
+                        ui.checkbox(&mut rule.apply_repeater, "Repeater");
+                        ui.checkbox(&mut rule.apply_intruder, "Intruder");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Status codes:").size(theme::FONT_CAPTION).color(p.disabled));
+                        // Keep a raw draft in ctx.data so typing partial numbers or trailing commas
+                        // isn't wiped on the next frame before a valid 3-digit code is finished.
+                        let draft_id = egui::Id::new(("sess_rule_codes_draft", idx));
+                        let canonical = crate::session::format_status_codes(&rule.invalid_status_codes);
+                        let mut draft: (String, String) = ui
+                            .data(|d| d.get_temp(draft_id))
+                            .unwrap_or((canonical.clone(), canonical.clone()));
+                        if draft.1 != canonical {
+                            draft = (canonical.clone(), canonical.clone());
+                        }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut draft.0)
+                                .id_salt(("sess_rule_codes_edit", idx))
+                                .desired_width(96.0)
+                                .hint_text("401, 403"),
+                        );
+                        if resp.changed() {
+                            let parsed = crate::session::parse_status_codes(&draft.0);
+                            draft.1 = crate::session::format_status_codes(&parsed);
+                            rule.invalid_status_codes = parsed;
+                        }
+                        if resp.lost_focus() {
+                            draft.0 = draft.1.clone();
+                        }
+                        ui.data_mut(|d| d.insert_temp(draft_id, draft));
+                        ui.label(RichText::new("Location:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut rule.invalid_location_contains).desired_width(90.0).hint_text("/login"));
+                        ui.label(RichText::new("Body:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut rule.invalid_body_contains).desired_width(100.0).hint_text("Sign in"));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Inject header:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut rule.inject_header_name).desired_width(100.0).hint_text("Authorization"));
+                        ui.add(egui::TextEdit::singleline(&mut rule.inject_header_template).desired_width(150.0).hint_text("Bearer {{token}}"));
+                    });
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut rule.use_cookie_jar, "Cookie jar");
-                    ui.checkbox(&mut rule.apply_scanner, "Scanner");
-                    ui.checkbox(&mut rule.apply_repeater, "Repeater");
-                    ui.checkbox(&mut rule.apply_intruder, "Intruder");
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Status codes:").size(theme::FONT_CAPTION).color(p.disabled));
-                    let mut codes_buf = crate::session::format_status_codes(&rule.invalid_status_codes);
-                    if ui.add(egui::TextEdit::singleline(&mut codes_buf).desired_width(80.0).hint_text("401, 403")).changed() {
-                        rule.invalid_status_codes = crate::session::parse_status_codes(&codes_buf);
-                    }
-                    ui.label(RichText::new("Location:").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.add(egui::TextEdit::singleline(&mut rule.invalid_location_contains).desired_width(90.0).hint_text("/login"));
-                    ui.label(RichText::new("Body:").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.add(egui::TextEdit::singleline(&mut rule.invalid_body_contains).desired_width(100.0).hint_text("Sign in"));
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Inject header:").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.add(egui::TextEdit::singleline(&mut rule.inject_header_name).desired_width(100.0).hint_text("Authorization"));
-                    ui.add(egui::TextEdit::singleline(&mut rule.inject_header_template).desired_width(150.0).hint_text("Bearer {{token}}"));
-                });
-            });
+        });
     }
     if let Some(i) = remove_idx {
         mgr.rules.remove(i);
@@ -1241,64 +1300,86 @@ fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
             let mut rem_step = None;
             for (si, step) in m.steps.iter_mut().enumerate() {
                 ui.add_space(4.0);
-                egui::Frame::new()
-                    .fill(p.deep)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(egui::CornerRadius::same(p.corner))
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut step.method).desired_width(54.0).hint_text("POST"));
-                            ui.add(egui::TextEdit::singleline(&mut step.url).desired_width(240.0).hint_text("https://target/login"));
-                            if theme::plain_button(ui, p, "×", true).clicked() {
-                                rem_step = Some(si);
+                ui.push_id(("macro_step_card", app.sess_macro_sel, si), |ui| {
+                    egui::Frame::new()
+                        .fill(p.deep)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(egui::CornerRadius::same(p.corner))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut step.method).desired_width(54.0).hint_text("POST"));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if theme::plain_button(ui, p, "×", true).on_hover_text("Remove step").clicked() {
+                                        rem_step = Some(si);
+                                    }
+                                    let url_w = (ui.available_width() - 4.0).max(80.0);
+                                    ui.add(egui::TextEdit::singleline(&mut step.url).desired_width(url_w).hint_text("https://target/login"));
+                                });
+                            });
+                            // Preserve raw header draft while typing so partial header names and trailing
+                            // newlines are not stripped on the next frame before `:` is entered.
+                            let hdr_draft_id = egui::Id::new(("macro_step_hdr_draft", app.sess_macro_sel, si));
+                            let canonical_hdr = crate::session::format_header_lines(&step.headers);
+                            let mut hdr_draft: (String, String) = ui
+                                .data(|d| d.get_temp(hdr_draft_id))
+                                .unwrap_or((canonical_hdr.clone(), canonical_hdr.clone()));
+                            if hdr_draft.1 != canonical_hdr {
+                                hdr_draft = (canonical_hdr.clone(), canonical_hdr.clone());
                             }
-                        });
-                        let mut hdr_buf = crate::session::format_header_lines(&step.headers);
-                        if ui
-                            .add(
-                                egui::TextEdit::multiline(&mut hdr_buf)
+                            let hdr_resp = ui.add(
+                                egui::TextEdit::multiline(&mut hdr_draft.0)
+                                    .id_salt(("macro_step_hdr_edit", app.sess_macro_sel, si))
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
                                     .hint_text("Headers (one Name: value per line, e.g. Content-Type: application/json)"),
-                            )
-                            .changed()
-                        {
-                            step.headers = crate::session::parse_header_lines(&hdr_buf);
-                        }
-                        ui.add(egui::TextEdit::singleline(&mut step.body).desired_width(f32::INFINITY).hint_text("Body (may use {{var}} from earlier steps)"));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Extractors:").size(theme::FONT_CAPTION).color(p.disabled));
-                            if theme::plain_button(ui, p, "+ Extractor", true).clicked() {
-                                step.extractors.push(crate::session::MacroExtractor::default());
+                            );
+                            if hdr_resp.changed() {
+                                let parsed = crate::session::parse_header_lines(&hdr_draft.0);
+                                hdr_draft.1 = crate::session::format_header_lines(&parsed);
+                                step.headers = parsed;
                             }
-                        });
-                        let mut rem_ext = None;
-                        for (ei, ext) in step.extractors.iter_mut().enumerate() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut ext.var_name).desired_width(78.0).hint_text("var"));
-                                egui::ComboBox::from_id_salt(("macro_ext_tgt", si, ei))
-                                    .selected_text(ext.target.label())
-                                    .width(105.0)
-                                    .show_ui(ui, |ui| {
-                                        for t in [
-                                            crate::session::ExtractorTarget::BodyRegex,
+                            if hdr_resp.lost_focus() {
+                                hdr_draft.0 = hdr_draft.1.clone();
+                            }
+                            ui.data_mut(|d| d.insert_temp(hdr_draft_id, hdr_draft));
+                            ui.add(egui::TextEdit::singleline(&mut step.body).desired_width(f32::INFINITY).hint_text("Body (may use {{var}} from earlier steps)"));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Extractors:").size(theme::FONT_CAPTION).color(p.disabled));
+                                if theme::plain_button(ui, p, "+ Extractor", true).clicked() {
+                                    step.extractors.push(crate::session::MacroExtractor::default());
+                                }
+                            });
+                            let mut rem_ext = None;
+                            for (ei, ext) in step.extractors.iter_mut().enumerate() {
+                                ui.push_id(("macro_ext_row", si, ei), |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut ext.var_name).desired_width(78.0).hint_text("var"));
+                                        egui::ComboBox::from_id_salt(("macro_ext_tgt", si, ei))
+                                            .selected_text(ext.target.label())
+                                            .width(105.0)
+                                            .show_ui(ui, |ui| {
+                                                for t in [
+                                                    crate::session::ExtractorTarget::BodyRegex,
                                             crate::session::ExtractorTarget::Header,
                                             crate::session::ExtractorTarget::JsonPointer,
                                         ] {
                                             ui.selectable_value(&mut ext.target, t, t.label());
                                         }
                                     });
-                                ui.add(egui::TextEdit::singleline(&mut ext.pattern).desired_width(140.0).hint_text("regex / header / /ptr"));
-                                if theme::plain_button(ui, p, "×", true).clicked() {
-                                    rem_ext = Some(ei);
-                                }
-                            });
-                        }
-                        if let Some(ei) = rem_ext {
-                            step.extractors.remove(ei);
-                        }
-                    });
+                                        ui.add(egui::TextEdit::singleline(&mut ext.pattern).desired_width(140.0).hint_text("regex / header / /ptr"));
+                                        if theme::plain_button(ui, p, "×", true).clicked() {
+                                            rem_ext = Some(ei);
+                                        }
+                                    });
+                                });
+                            }
+                            if let Some(ei) = rem_ext {
+                                step.extractors.remove(ei);
+                            }
+                        });
+                });
             }
             if let Some(si) = rem_step {
                 m.steps.remove(si);
@@ -1357,36 +1438,39 @@ fn user_identities(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut rem = None;
     for (idx, id) in mgr.identities.iter_mut().enumerate() {
         ui.add_space(4.0);
-        egui::Frame::new()
-            .fill(p.deep)
-            .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(egui::CornerRadius::same(p.corner))
-            .inner_margin(egui::Margin::same(6))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut id.enabled, "");
-                    ui.add(egui::TextEdit::singleline(&mut id.name).desired_width(110.0).hint_text("Name"));
-                    ui.add(egui::TextEdit::singleline(&mut id.role).desired_width(85.0).hint_text("role"));
-                    egui::ComboBox::from_id_salt(("user_id_macro", idx))
-                        .selected_text(if id.macro_name.is_empty() { "Static creds" } else { &id.macro_name })
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut id.macro_name, String::new(), "Static creds");
-                            for mn in &macro_names {
-                                ui.selectable_value(&mut id.macro_name, mn.clone(), mn);
-                            }
-                        });
-                    if theme::plain_button(ui, p, "Remove", true).clicked() {
-                        rem = Some(idx);
-                    }
+        ui.push_id(("user_identity_card", idx), |ui| {
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut id.enabled, "");
+                        ui.add(egui::TextEdit::singleline(&mut id.name).desired_width(110.0).hint_text("Name"));
+                        ui.add(egui::TextEdit::singleline(&mut id.role).desired_width(85.0).hint_text("role"));
+                        egui::ComboBox::from_id_salt(("user_id_macro", idx))
+                            .selected_text(if id.macro_name.is_empty() { "Static creds" } else { &id.macro_name })
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut id.macro_name, String::new(), "Static creds");
+                                for mn in &macro_names {
+                                    ui.selectable_value(&mut id.macro_name, mn.clone(), mn);
+                                }
+                            });
+                        if theme::plain_button(ui, p, "Remove", true).clicked() {
+                            rem = Some(idx);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Cookie:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut id.cookie_header).desired_width(140.0).hint_text("sid=user_b"));
+                        ui.label(RichText::new("Auth:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut id.auth_header).desired_width(140.0).hint_text("Bearer ..."));
+                    });
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Cookie:").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.add(egui::TextEdit::singleline(&mut id.cookie_header).desired_width(140.0).hint_text("sid=user_b"));
-                    ui.label(RichText::new("Auth:").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.add(egui::TextEdit::singleline(&mut id.auth_header).desired_width(140.0).hint_text("Bearer ..."));
-                });
-            });
+        });
     }
     if let Some(i) = rem {
         mgr.identities.remove(i);
@@ -1431,7 +1515,12 @@ fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
         const COLS: [(f32, f32); 4] = [(56.0, 0.0), (160.0, 0.5), (90.0, 0.0), (140.0, 0.5)];
         theme::fitted_table(ui, p, "platform_auth_table", 140.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("On", w[0]), ("Host", w[1]), ("Scheme", w[2]), ("Identity", w[3])]);
-            egui::ScrollArea::vertical().id_salt("platform_auth_rows").auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("platform_auth_rows").max_height(116.0).min_scrolled_height(116.0).auto_shrink([false, false]).show(ui, |ui| {
+                if rules.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        ui.label(RichText::new("No platform authentication rules configured.").size(theme::FONT_CAPTION).color(p.disabled));
+                    });
+                }
                 for (i, r) in rules.iter().enumerate() {
                     let ident = match r.scheme {
                         AuthScheme::Bearer => if r.token.trim().is_empty() { "(unset)".into() } else { "Bearer token".into() },
@@ -1518,7 +1607,12 @@ fn client_certs(app: &mut App, ui: &mut Ui, p: &Palette) {
         const COLS: [(f32, f32); 3] = [(56.0, 0.0), (160.0, 0.4), (220.0, 0.6)];
         theme::fitted_table(ui, p, "client_certs_table", 130.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("On", w[0]), ("Host", w[1]), ("Certificate PEM", w[2])]);
-            egui::ScrollArea::vertical().id_salt("client_certs_rows").auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("client_certs_rows").max_height(106.0).min_scrolled_height(106.0).auto_shrink([false, false]).show(ui, |ui| {
+                if certs.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        ui.label(RichText::new("No client TLS certificates configured.").size(theme::FONT_CAPTION).color(p.disabled));
+                    });
+                }
                 for (i, c) in certs.iter().enumerate() {
                     let cells = [
                         (if c.enabled { "Yes" } else { "" }.to_string(), w[0], None),
@@ -1535,39 +1629,65 @@ fn client_certs(app: &mut App, ui: &mut Ui, p: &Palette) {
     if let Some(i) = sel.filter(|&i| i < certs.len()) {
         let c = &mut certs[i];
         ui.add_space(6.0);
+        let path_w = (ui.available_width() - 240.0).clamp(130.0, 260.0);
+        let mut revalidate = false;
         egui::Grid::new("client_cert_edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             theme::grid_label(ui, p, "Enabled:");
             ui.checkbox(&mut c.enabled, "");
             ui.end_row();
             theme::grid_label(ui, p, "Destination host:");
-            ui.add(egui::TextEdit::singleline(&mut c.host).desired_width(220.0).hint_text("mtls.internal, *.corp.local, or *"));
+            ui.add(egui::TextEdit::singleline(&mut c.host).desired_width(path_w).hint_text("mtls.internal, *.corp.local, or *"));
             ui.end_row();
             theme::grid_label(ui, p, "Certificate (PEM):");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut c.cert_path).desired_width(220.0).hint_text("client.pem or cert.crt"));
+                if ui.add(egui::TextEdit::singleline(&mut c.cert_path).desired_width(path_w).hint_text("client.pem or cert.crt")).changed() {
+                    revalidate = true;
+                }
                 if theme::plain_button(ui, p, "Browse…", true).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("PEM", &["pem", "crt", "cer"]).pick_file() {
                         c.cert_path = path.to_string_lossy().into_owned();
+                        revalidate = true;
                     }
                 }
             });
             ui.end_row();
             theme::grid_label(ui, p, "Private key (PEM):");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut c.key_path).desired_width(220.0).hint_text("leave empty if inside cert file"));
+                if ui.add(egui::TextEdit::singleline(&mut c.key_path).desired_width(path_w).hint_text("leave empty if inside cert file")).changed() {
+                    revalidate = true;
+                }
                 if theme::plain_button(ui, p, "Browse…", true).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("PEM key", &["pem", "key"]).pick_file() {
                         c.key_path = path.to_string_lossy().into_owned();
+                        revalidate = true;
                     }
                 }
             });
             ui.end_row();
         });
         if !c.cert_path.trim().is_empty() {
-            match crate::auth::validate_client_cert(c) {
-                Ok(msg) => { ui.label(RichText::new(msg).size(theme::FONT_CAPTION).color(p.success)); }
-                Err(e) => { ui.label(RichText::new(e).size(theme::FONT_CAPTION).color(p.error)); }
-            }
+            // Cache disk + rustls PEM validation by (cert_path, key_path) so we do not hit the
+            // filesystem and X.509 parser on every 60 Hz frame.
+            let cache_id = egui::Id::new("client_cert_validation_cache");
+            let key = (c.cert_path.clone(), c.key_path.clone());
+            let cached: Option<(String, String, Result<String, String>)> = ui.ctx().data(|d| d.get_temp(cache_id));
+            let result = match cached {
+                Some((cp, kp, res)) if !revalidate && cp == key.0 && kp == key.1 => res,
+                _ => {
+                    let res = crate::auth::validate_client_cert(c);
+                    ui.ctx().data_mut(|d| d.insert_temp(cache_id, (key.0, key.1, res.clone())));
+                    res
+                }
+            };
+            ui.horizontal(|ui| {
+                match &result {
+                    Ok(msg) => { ui.label(RichText::new(msg).size(theme::FONT_CAPTION).color(p.success)); }
+                    Err(e) => { ui.label(RichText::new(e).size(theme::FONT_CAPTION).color(p.error)); }
+                }
+                if theme::compact_button(ui, p, "Re-check", true).clicked() {
+                    ui.ctx().data_mut(|d| d.remove::<(String, String, Result<String, String>)>(cache_id));
+                }
+            });
         }
     }
     ui.data_mut(|d| d.insert_temp(sel_id, sel));
@@ -1596,9 +1716,10 @@ fn skip_extensions(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
         const COLS: [(f32, f32); 1] = [(200.0, 1.0)];
-        theme::fitted_table(ui, p, "skip_extensions_table", 22.0 + theme::ROW_HEIGHT * 6.0 + 2.0, &COLS, |ui, w| {
+        let rows_h = theme::ROW_HEIGHT * 6.0;
+        theme::fitted_table(ui, p, "skip_extensions_table", 22.0 + rows_h + 2.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Extension", w[0])]);
-            egui::ScrollArea::vertical().id_salt("skip_extensions_rows").auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("skip_extensions_rows").max_height(rows_h).min_scrolled_height(rows_h).auto_shrink([false, false]).show(ui, |ui| {
                 if app.skip_extensions.is_empty() {
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                         ui.label(RichText::new("No extensions — Intercept holds every request.").size(theme::FONT_CAPTION).color(p.disabled));
@@ -1658,9 +1779,10 @@ fn tls_passthrough(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
         const COLS: [(f32, f32); 1] = [(200.0, 1.0)];
-        theme::fitted_table(ui, p, "tls_passthrough_table", 22.0 + theme::ROW_HEIGHT * 5.0 + 2.0, &COLS, |ui, w| {
+        let rows_h = theme::ROW_HEIGHT * 5.0;
+        theme::fitted_table(ui, p, "tls_passthrough_table", 22.0 + rows_h + 2.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Host pattern", w[0])]);
-            egui::ScrollArea::vertical().id_salt("tls_passthrough_rows").auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("tls_passthrough_rows").max_height(rows_h).min_scrolled_height(rows_h).auto_shrink([false, false]).show(ui, |ui| {
                 if app.tls_passthrough.is_empty() {
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                         ui.label(RichText::new("No hosts — all HTTPS hosts are decrypted while Intercept HTTPS is on.").size(theme::FONT_CAPTION).color(p.disabled));
@@ -1704,8 +1826,8 @@ fn tls_passthrough(app: &mut App, ui: &mut Ui, p: &Palette) {
 fn storage_limits(app: &mut App, ui: &mut Ui, p: &Palette) {
     let s = &mut app.settings;
     egui::Grid::new("storage_limits").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-        ui.label("Keep at most:");
-        ui.horizontal(|ui| {
+        theme::grid_label(ui, p, "Keep at most:");
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::DragValue::new(&mut s.max_entries)
                     .range(crate::rules::ENTRY_LIMIT_RANGE)
@@ -1718,8 +1840,8 @@ fn storage_limits(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.end_row();
 
-        ui.label("When that is reached:");
-        ui.horizontal(|ui| {
+        theme::grid_label(ui, p, "When that is reached:");
+        ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut s.pause_when_full, false, "Evict oldest")
                 .on_hover_text("Keep recording; the oldest entries are dropped as new ones arrive.");
             ui.radio_value(&mut s.pause_when_full, true, "Pause capture")
@@ -1727,34 +1849,34 @@ fn storage_limits(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.end_row();
 
-        ui.label("Read at most, per body:");
-        ui.horizontal(|ui| {
+        theme::grid_label(ui, p, "Read at most, per body:");
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::DragValue::new(&mut s.max_body_kib)
                     .range(crate::rules::BODY_LIMIT_KIB_RANGE)
                     .speed(64.0)
                     .suffix(" KiB"),
             );
-            ui.label(RichText::new(format!("≈ {:.1} MiB", s.max_body_kib as f32 / 1024.0)).size(11.0).color(p.disabled));
+            ui.label(RichText::new(format!("~ {:.1} MiB", s.max_body_kib as f32 / 1024.0)).size(theme::FONT_CAPTION).color(p.disabled));
         });
         ui.end_row();
 
-        ui.label("Show at most, per message:");
-        ui.horizontal(|ui| {
+        theme::grid_label(ui, p, "Show at most, per message:");
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::DragValue::new(&mut s.display_limit_kib)
                     .range(crate::rules::DISPLAY_LIMIT_KIB_RANGE)
                     .speed(32.0)
                     .suffix(" KiB"),
             );
-            ui.label(RichText::new("a longer message opens cut short, and read-only").size(11.0).color(p.disabled));
+            ui.label(RichText::new("a longer message opens cut short, and read-only").size(theme::FONT_CAPTION).color(p.disabled));
         });
         ui.end_row();
     });
     ui.add_space(2.0);
     ui.label(
         RichText::new("Applies to everything recording from now on, including senders already running.")
-            .size(11.5)
+            .size(theme::FONT_CAPTION)
             .color(p.disabled),
     );
 }
@@ -1803,7 +1925,7 @@ fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
         theme::grid_label(ui, p, "Extra arguments:");
         ui.add(
             egui::TextEdit::singleline(&mut s.browser_extra_args)
-                .desired_width((field_w + 80.0).min(ui.available_width() - 120.0).max(140.0))
+                .desired_width((field_w + 80.0).min(ui.available_width() - 8.0).max(140.0))
                 .hint_text("--window-size=1280,900"),
         );
         ui.end_row();
@@ -1978,7 +2100,11 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             if changed {
                 let r = ui.put(
                     cells[2].shrink2(egui::vec2(2.0, 2.0)),
-                    egui::Button::new(RichText::new("Reset").size(theme::FONT_CAPTION)).corner_radius(p.corner),
+                    egui::Button::new(RichText::new("Reset").size(theme::FONT_CAPTION).color(p.text))
+                        .fill(p.header)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(p.corner)
+                        .min_size(egui::vec2(0.0, 18.0)),
                 );
                 if r.on_hover_text(format!("Back to {}", meta.default.display_label())).clicked() {
                     reset = Some(meta.id.to_string());
@@ -2000,9 +2126,9 @@ fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                     if binding.key == egui::Key::Escape {
                         // gave up: the binding is left as it was
                     } else if let Some(reason) = binding.refusal() {
-                        note = format!("{} cannot be used. {reason}", binding.label());
+                        note = format!("{} cannot be used. {reason}", binding.display_label());
                     } else if let Some(taken) = rows.iter().find(|(o, b)| o.id != meta.id && *b == binding) {
-                        note = format!("{} is already {}.", binding.label(), taken.0.label);
+                        note = format!("{} is already {}.", binding.display_label(), taken.0.label);
                     } else {
                         set = Some((meta.id.to_string(), binding));
                         note.clear();

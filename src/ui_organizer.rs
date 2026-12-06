@@ -318,7 +318,8 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
         if let Some(col) = theme::sort_header_optional(ui, p, cols, app.org_view.sort_column, app.org_view.sort_ascending) {
             sort_click = Some(col);
         }
-        egui::ScrollArea::vertical().id_salt("org_rows").show_rows(ui, theme::WIDGET_ROW_HEIGHT, rows.len(), |ui, range| {
+        let rows_max_h = (ui.available_height()).max(20.0);
+        egui::ScrollArea::vertical().id_salt("org_rows").max_height(rows_max_h).show_rows(ui, theme::WIDGET_ROW_HEIGHT, rows.len(), |ui, range| {
             for (nth, &i) in rows.iter().enumerate().skip(range.start).take(range.len()) {
                 // Read only the lightweight cell metadata for visible rows instead of cloning
                 // the full request/response bodies of every Organizer item on every frame.
@@ -609,11 +610,18 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
         .max_height(max_h)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
         .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let headline = format!("{} {}{}", it.method, it.host, it.path);
+                        ui.add(egui::Label::new(bold(&headline, theme::FONT_UI).color(p.strong)).truncate())
+                            .on_hover_text(&headline);
+                    });
+                });
+            });
+            ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::Label::new(bold(format!("{} {}{}", it.method, it.host, it.path), theme::FONT_UI).color(p.strong))
-                        .truncate(),
-                );
                 if theme::plain_button(ui, p, "Send to Repeater", true).clicked() {
                     actions::send_to_repeater(app, &it.method, &url, &request);
                 }
@@ -634,14 +642,13 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                 if theme::plain_button(ui, p, "Send to Decoder", true).clicked() {
                     actions::send_text_to_decoder(app, request.clone());
                 }
-                theme::chrome_divider(ui, p);
-                ui.menu_button("Move to", |ui| {
+                theme::menu_button(ui, p, "org_move_to", "Move to", |ui| {
                     let mut any = false;
                     for c in collections.iter().filter(|c| c.id != it.collection) {
                         any = true;
                         if ui.button(&c.name).clicked() {
                             *action = Some(RowAction::MoveTo(it.id, c.id));
-                            ui.close_menu();
+                            theme::close_bar_popup(ui);
                         }
                     }
                     if !any {
@@ -651,65 +658,66 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                 if theme::plain_button(ui, p, "Remove", true).clicked() {
                     *action = Some(RowAction::Remove(it.id));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    crate::ui_inspector::toggle_button(ui, &mut app.inspector);
-                });
             });
             ui.add_space(4.0);
             crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "organizer", &it.id.to_string(), &request, Some(&response));
-            egui::ScrollArea::vertical().id_salt("org_detail_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                let avail = ui.available_size();
-                let gap = 8.0;
-                let notes_w = (avail.x * 0.22).clamp(150.0, 260.0).min((avail.x * 0.35).max(80.0));
-                let msg_w = ((avail.x - notes_w - gap * 2.0) * 0.5).max(60.0);
-                let h = (avail.y - 22.0).max(60.0);
-                let mut note_change = None;
-                let mut out_req = None;
-                let mut out_resp = None;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.allocate_ui_with_layout(egui::vec2(msg_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.label(bold("Request", theme::FONT_UI).color(p.strong));
-                        out_req = Some(editor::message_view(ui, p, "org_req", &request, h));
-                    });
-                    ui.allocate_ui_with_layout(egui::vec2(msg_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.label(bold("Response", theme::FONT_UI).color(p.strong));
-                        out_resp = Some(editor::message_view(ui, p, "org_resp", &response, h));
-                    });
-                    ui.allocate_ui_with_layout(egui::vec2(notes_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.label(bold("Notes", theme::FONT_UI).color(p.strong));
-                        let mut note = it.note.clone();
-                        theme::input_frame(p).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::ScrollArea::vertical()
-                                .id_salt(("org_notes_scroll", it.id))
-                                .max_height((h - 10.0).max(32.0))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    let edit = ui.add(
-                                        egui::TextEdit::multiline(&mut note)
-                                            .id_salt(("org_notes", it.id))
-                                            .frame(false)
-                                            .desired_width(f32::INFINITY)
-                                            .hint_text("Notes"),
-                                    );
-                                    if edit.changed() {
-                                        note_change = Some(note);
-                                    }
-                                });
+            egui::ScrollArea::vertical()
+                .id_salt("org_detail_scroll")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let avail = ui.available_size();
+                    let gap = 8.0;
+                    let notes_w = (avail.x * 0.22).clamp(150.0, 260.0).min((avail.x * 0.35).max(80.0));
+                    let msg_w = ((avail.x - notes_w - gap * 2.0) * 0.5).max(60.0);
+                    let h = (avail.y - 22.0).max(60.0);
+                    let mut note_change = None;
+                    let mut out_req = None;
+                    let mut out_resp = None;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(egui::vec2(msg_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.label(bold("Request", theme::FONT_UI).color(p.strong));
+                            out_req = Some(editor::message_view(ui, p, "org_req", &request, h));
+                        });
+                        ui.allocate_ui_with_layout(egui::vec2(msg_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.label(bold("Response", theme::FONT_UI).color(p.strong));
+                            out_resp = Some(editor::message_view(ui, p, "org_resp", &response, h));
+                        });
+                        ui.allocate_ui_with_layout(egui::vec2(notes_w, avail.y), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.label(bold("Notes", theme::FONT_UI).color(p.strong));
+                            let mut note = it.note.clone();
+                            theme::input_frame(p).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("org_notes_scroll", it.id))
+                                    .max_height((h - 10.0).max(32.0))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let edit = ui.add(
+                                            egui::TextEdit::multiline(&mut note)
+                                                .id_salt(("org_notes", it.id))
+                                                .frame(false)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("Notes"),
+                                        );
+                                        if edit.changed() {
+                                            note_change = Some(note);
+                                        }
+                                    });
+                            });
                         });
                     });
+                    if let Some(note) = note_change {
+                        *action = Some(RowAction::Note(it.id, note));
+                    }
+                    if let Some(out) = out_req {
+                        crate::ui_tools::attach_view_context_menu(&out, &request, app, Tab::Organizer, &url, &request, Some(&response), &format!("{name} request"));
+                    }
+                    if let Some(out) = out_resp {
+                        crate::ui_tools::attach_view_context_menu(&out, &response, app, Tab::Organizer, &url, &request, Some(&response), &format!("{name} response"));
+                    }
                 });
-                if let Some(note) = note_change {
-                    *action = Some(RowAction::Note(it.id, note));
-                }
-                if let Some(out) = out_req {
-                    crate::ui_tools::attach_view_context_menu(&out, &request, app, Tab::Organizer, &url, &request, Some(&response), &format!("{name} request"));
-                }
-                if let Some(out) = out_resp {
-                    crate::ui_tools::attach_view_context_menu(&out, &response, app, Tab::Organizer, &url, &request, Some(&response), &format!("{name} response"));
-                }
-            });
         });
 }
 
@@ -820,11 +828,23 @@ mod tests {
         frame(ctx, app, vec![]);
     }
 
-    /// Click the widget labelled `label`, settling the layout first.
+    /// Click the widget labelled `label`, settling the layout first. Prefers a widget whose
+    /// accessible `label` matches (e.g. a button or sortable column header) over a plain text
+    /// `Label` node carrying the same `value` (such as `"Host"` inside the Inspector).
     fn click(ctx: &egui::Context, app: &mut App, label: &str) {
         frame(ctx, app, vec![]);
-        let at = find(&frame(ctx, app, vec![]), label).center();
-        click_at(ctx, app, at, false);
+        let update = frame(ctx, app, vec![]);
+        let rect = update
+            .as_ref()
+            .and_then(|u| {
+                u.nodes
+                    .iter()
+                    .find(|(_, n)| n.label().as_deref() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .map(|r| egui::Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32)))
+            })
+            .unwrap_or_else(|| find(&update, label));
+        click_at(ctx, app, rect.center(), false);
     }
 
     /// The row of the item with this id, as the table announces it.

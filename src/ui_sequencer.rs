@@ -75,8 +75,8 @@ fn manual_load(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
 
     ui.add_space(6.0);
-    // the box fills what is left above the buttons (and any status message), and scrolls once the text outgrows it
-    let reserve = if app.seq_message.is_empty() { 44.0 } else { 70.0 };
+    // the box fills what is left above the buttons (and any status message), including frame padding
+    let reserve = if app.seq_message.is_empty() { 68.0 } else { 94.0 };
     let box_height = (ui.available_height() - reserve).max(60.0);
     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -97,7 +97,8 @@ fn manual_load(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(6.0);
     let have = app.seq_paste.lines().any(|l| !l.trim().is_empty()) && !running;
     ui.horizontal_wrapped(|ui| {
-        let analyse = ui.add_enabled_ui(have, |ui| theme::primary_button(ui, p, "Analyse now")).inner;
+        let analyse = theme::action_button(ui, p, "Analyse now", have, egui::vec2(96.0, theme::CONTROL_H))
+            .on_disabled_hover_text("Paste at least one token first");
         if analyse.on_hover_text("Replace the sample with these tokens, analyse them and show the result").clicked() {
             app.seq_samples = sequencer::tokens_from_text(&app.seq_paste);
             app.seq_analysis = sequencer::analyze_tokens_with_format(&app.seq_samples, app.seq_format);
@@ -131,6 +132,7 @@ fn seq_is_error(msg: &str) -> bool {
 }
 
 fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let outer_h = ui.available_height();
     egui::ScrollArea::vertical().id_salt("seq_capture_scroll").auto_shrink([false, false]).show(ui, |ui| {
         theme::section_title(ui, p, "Live capture request", "Send a request here from HTTP history, the site map or Repeater (\"Send to Sequencer\"), then edit it directly below before capturing.");
         ui.add_space(6.0);
@@ -229,9 +231,7 @@ fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
         let has_req = !app.seq_template.trim().is_empty();
         ui.horizontal(|ui| {
             if !running {
-                let start = ui
-                    .add_enabled_ui(has_req, |ui| theme::primary_button(ui, p, "Start"))
-                    .inner
+                let start = theme::action_button(ui, p, "Start", has_req, egui::vec2(64.0, theme::CONTROL_H))
                     .on_disabled_hover_text("Load a request first via \"Send to Sequencer\"");
                 if start.clicked() {
                     crate::actions::start_sequencer(app);
@@ -263,11 +263,12 @@ fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
 
         ui.add_space(8.0);
         ui.label(bold("Captured tokens", theme::FONT_UI).color(p.strong));
-        let table_h = (ui.available_height() - 4.0).max(160.0);
+        let table_h = (outer_h * 0.42).clamp(180.0, 420.0);
+        let rows_h = (table_h - 24.0).max(80.0);
         const COLS: [(f32, f32); 2] = [(60.0, 0.0), (260.0, 1.0)];
         theme::fitted_table(ui, p, "seq_tokens_table", table_h, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("#", w[0]), ("Token", w[1])]);
-            egui::ScrollArea::vertical().id_salt("seq_tokens").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, collected, |ui, range| {
+            egui::ScrollArea::vertical().id_salt("seq_tokens").max_height(rows_h).min_scrolled_height(rows_h).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, collected, |ui, range| {
                 for i in range {
                     let cells = [((i + 1).to_string(), w[0], None), (app.seq_samples[i].clone(), w[1], None)];
                     theme::table_row(ui, p, &cells, false, i % 2 == 1);
@@ -293,6 +294,7 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
         return;
     };
 
+    let outer_h = ui.available_height();
     egui::ScrollArea::vertical().id_salt("seq_analysis_scroll").auto_shrink([false, false]).show(ui, |ui| {
         // scorecard
         let rating = sequencer::entropy_rating(a.overall_entropy, a.max_possible_entropy);
@@ -362,7 +364,9 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(10.0);
         let has_fips = app.seq_samples.len() >= sequencer::MIN_TOKENS;
         let footer_reserve = if has_fips { 42.0 } else { 8.0 };
-        let panel_h = (ui.available_height() - footer_reserve - 26.0).max(MIN_ANALYSIS_PANEL_H);
+        let panel_h = (outer_h - 140.0 - footer_reserve).max(MIN_ANALYSIS_PANEL_H);
+        let inner_pos_h = (panel_h - 4.0).max(80.0);
+        let inner_chars_h = (panel_h - 24.0).max(80.0);
         theme::columns(ui, 2, |cols| {
             // per-position entropy
             cols[0].horizontal(|ui| {
@@ -372,7 +376,7 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
             cols[0].add_space(4.0);
             let max_bits = a.per_char_entropy.iter().cloned().fold(0.0_f64, f64::max).max(1.0);
             theme::table_well(&mut cols[0], p, panel_h, |ui| {
-                egui::ScrollArea::vertical().id_salt("seq_pos").auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("seq_pos").max_height(inner_pos_h).min_scrolled_height(inner_pos_h).auto_shrink([false, false]).show(ui, |ui| {
                     egui::Frame::new().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                         for (i, &e) in a.per_char_entropy.iter().enumerate() {
                             // avoid "-0.00": a zero entropy can arrive as a negative zero from the sum
@@ -397,7 +401,7 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
             const DIST_COLS: [(f32, f32); 3] = [(72.0, 0.3), (80.0, 0.35), (64.0, 0.35)];
             theme::fitted_table(&mut cols[1], p, "seq_chars_table", panel_h, &DIST_COLS, |ui, w| {
                 theme::table_header(ui, p, &[("Char", w[0]), ("Count", w[1]), ("%", w[2])]);
-                egui::ScrollArea::vertical().id_salt("seq_chars").auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("seq_chars").max_height(inner_chars_h).min_scrolled_height(inner_chars_h).auto_shrink([false, false]).show(ui, |ui| {
                     for (i, (c, n)) in a.char_distribution.iter().enumerate() {
                         let shown = match c {
                             ' ' => "· (space)".to_string(),
@@ -441,12 +445,15 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     theme::input_frame(p).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        egui::ScrollArea::both().id_salt("seq_fips_scroll").max_height(260.0).show(ui, |ui| {
-                            ui.label(
-                                RichText::new(report)
-                                    .monospace()
-                                    .size(theme::FONT_CODE)
-                                    .color(p.text),
+                        egui::ScrollArea::both().id_salt("seq_fips_scroll").max_height(260.0).min_scrolled_height(220.0).auto_shrink([false, false]).show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(report)
+                                        .monospace()
+                                        .size(theme::FONT_CODE)
+                                        .color(p.text),
+                                )
+                                .extend(),
                             );
                         });
                     });
@@ -460,7 +467,7 @@ fn scorecard(ui: &mut Ui, p: &Palette, label: &str, value: &str, value_col: egui
     let resp = ui
         .vertical(|ui| {
             ui.label(RichText::new(label).size(theme::FONT_CAPTION).color(p.disabled));
-            ui.label(RichText::new(value).font(FontId::proportional(13.5)).color(value_col));
+            ui.label(RichText::new(value).font(FontId::proportional(theme::FONT_TITLE)).color(value_col));
         })
         .response;
     if let Some(tip) = tip {

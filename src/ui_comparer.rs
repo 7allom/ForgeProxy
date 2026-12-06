@@ -19,8 +19,10 @@ fn background(change: Change, colors: [Color32; 3]) -> Color32 {
 pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
     theme::section_title(ui, p, "Comparer", "Compare two items word by word or byte by byte. Send requests, responses or selections here from Proxy history, Repeater or Intruder, or paste text below.");
     ui.add_space(6.0);
+    // Measure available height before entering the outer ScrollArea so scrolling down does not
+    // dynamically shrink the tables mid-scroll.
+    let list_h = (ui.available_height() * 0.48).clamp(130.0, 340.0);
     egui::ScrollArea::vertical().id_salt("cmp_main_scroll").auto_shrink([false, false]).show(ui, |ui| {
-        let list_h = (ui.available_height() * 0.48).clamp(130.0, 340.0);
         theme::columns(ui, 2, |cols| {
             item_list(app, &mut cols[0], p, false, list_h);
             item_list(app, &mut cols[1], p, true, list_h);
@@ -54,7 +56,7 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(3.0);
         theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().id_salt("cmp_paste").max_height(110.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("cmp_paste").max_height(110.0).min_scrolled_height(90.0).auto_shrink([false, false]).show(ui, |ui| {
                 ui.add(egui::TextEdit::multiline(&mut app.comparer_paste).font(FontId::monospace(theme::FONT_CODE)).frame(false)
                     .desired_width(f32::INFINITY).desired_rows(4).hint_text("Paste text to compare"));
             });
@@ -75,9 +77,10 @@ fn item_list(app: &mut App, ui: &mut Ui, p: &Palette, second: bool, h: f32) {
     ui.label(bold(if second { "Item 2" } else { "Item 1" }, theme::FONT_UI).color(p.strong));
     ui.add_space(2.0);
     const COLS: [(f32, f32); 3] = [(40.0, 0.0), (160.0, 1.0), (70.0, 0.0)];
+    let rows_h = (h - 24.0).max(40.0);
     theme::fitted_table(ui, p, ("cmp_items", second), h, &COLS, |ui, w| {
         theme::table_header(ui, p, &[("#", w[0]), ("Label", w[1]), ("Length", w[2])]);
-        egui::ScrollArea::vertical().id_salt(("cmp_rows", second)).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("cmp_rows", second)).max_height(rows_h).min_scrolled_height(rows_h).auto_shrink([false, false]).show(ui, |ui| {
             if app.comparer_items.is_empty() {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                     ui.label(RichText::new("No items yet.").size(theme::FONT_CAPTION).color(p.disabled));
@@ -270,7 +273,7 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         let mark = active.map(|i| targets[i]);
                         let (a, b) = (&w.a, &w.b);
                         debug_assert_eq!(a.len(), b.len(), "the panes show the same number of rows");
-                        let cache_sig = (view.a.id, view.b.id, view.a.length, view.b.length);
+                        let cache_sig = (view.a.id, view.b.id, view.a.length, view.b.length, view.ignore_dynamic);
                         theme::columns(ui, 2, |cols| {
                             offsets[0] = word_pane(&mut cols[0], p, "cmp_pane_a", "Item A", a, &st, active, mark, shared, cache_sig);
                             offsets[1] = word_pane(&mut cols[1], p, "cmp_pane_b", "Item B", b, &st, active, mark, shared, cache_sig);
@@ -306,9 +309,13 @@ pub fn diff_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
         ctx.data_mut(|d| {
             d.remove::<f32>(egui::Id::new("comparer_scroll_y"));
             d.remove::<Option<(bool, usize)>>(egui::Id::new("comparer_jumped"));
+            d.remove::<(WordJobKey, egui::text::LayoutJob, egui::text::LayoutJob)>(egui::Id::new(("cmp_word_jobs", "cmp_pane_a")));
+            d.remove::<(WordJobKey, egui::text::LayoutJob, egui::text::LayoutJob)>(egui::Id::new(("cmp_word_jobs", "cmp_pane_b")));
         });
     }
 }
+
+type WordJobKey = ((usize, usize, usize, usize, bool), usize, Option<usize>, Option<usize>, egui::Color32, u32);
 
 /// Line numbers and the highlighted text of one side: one row of the pane per entry of `rows`,
 /// a filler row drawing blank so the line facing it in the other pane sits on the same plane.
@@ -325,7 +332,7 @@ fn word_pane(
     active: Option<usize>,
     mark: Option<usize>,
     offset: f32,
-    cache_sig: (usize, usize, usize, usize),
+    cache_sig: (usize, usize, usize, usize, bool),
 ) -> f32 {
     // no gap under the title: the pane's box then starts exactly PANE_TITLE_H down, in both
     // panes, which is what the jump arithmetic assumes when it centres a difference
@@ -334,7 +341,6 @@ fn word_pane(
         ui.label(bold(title, theme::FONT_UI).color(p.strong));
     });
     // Cache both LayoutJobs across idle/scroll frames so large diffs are not rebuilt at 60 FPS.
-    type WordJobKey = ((usize, usize, usize, usize), usize, Option<usize>, Option<usize>, egui::Color32, u32);
     let cache_id = egui::Id::new(("cmp_word_jobs", id));
     let key: WordJobKey = (cache_sig, rows.len(), active, mark, p.text, st.font.size.to_bits());
     let (numbers, text) = ui

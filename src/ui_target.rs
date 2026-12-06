@@ -69,14 +69,10 @@ fn node_menu(ui: &mut Ui, p: &Palette, node: &SiteMapNode, tools: &[(usize, Stri
     if ui.button("Copy URL").clicked() {
         pick = Some(NodeAction::CopyUrl(node.full_url.clone()));
     }
-    if ui.button("Scan this branch").clicked() {
-        pick = Some(NodeAction::ScanBranch(node.full_url.clone()));
-    }
-    if ui.button("Discover content under branch…").clicked() {
-        pick = Some(NodeAction::DiscoverBranch(node.full_url.clone()));
-    }
-    ui.separator();
     if let Some(id) = first_id(node) {
+        if !tools.is_empty() {
+            ui.separator();
+        }
         if let Some(t) = crate::ui_tools::external_tools_menu_pick(ui, tools) {
             pick = Some(NodeAction::Send(id, actions::SendTo::External(t)));
         }
@@ -426,33 +422,32 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                     // pinned header bar: URL, concise actions, and Inspector toggle
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
-                        if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() {
-                            actions::send_to(app, &e, actions::SendTo::Repeater);
-                        }
-                        if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() {
-                            actions::send_to(app, &e, actions::SendTo::Intruder);
-                        }
-                        ui.menu_button("Send to…", |ui| {
-                            if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); ui.close_menu(); }
-                            if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); ui.close_menu(); }
-                            if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); ui.close_menu(); }
-                            if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); ui.close_menu(); }
-                            if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); ui.close_menu(); }
-                        });
-                        if theme::plain_button(ui, p, "Copy cURL", true).clicked() {
-                            ui.ctx().copy_text(actions::entry_as_curl(&e));
-                        }
                         let url = actions::entry_url(&e);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             crate::ui_inspector::toggle_button(ui, &mut app.inspector);
-                            let room = (ui.available_width() - 8.0).max(0.0);
-                            if room > 40.0 {
-                                ui.allocate_ui_with_layout(egui::vec2(room, theme::TOOLBAR_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
+                                if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() {
+                                    actions::send_to(app, &e, actions::SendTo::Repeater);
+                                }
+                                if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() {
+                                    actions::send_to(app, &e, actions::SendTo::Intruder);
+                                }
+                                theme::menu_button(ui, p, "sm_send_to", "Send to", |ui| {
+                                    if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); theme::close_bar_popup(ui); }
+                                    if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); theme::close_bar_popup(ui); }
+                                    if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); theme::close_bar_popup(ui); }
+                                    if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); theme::close_bar_popup(ui); }
+                                    if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); theme::close_bar_popup(ui); }
+                                });
+                                if theme::plain_button(ui, p, "Copy cURL", true).clicked() {
+                                    ui.ctx().copy_text(actions::entry_as_curl(&e));
+                                }
+                                if ui.available_width() > 40.0 {
                                     ui.add(egui::Label::new(RichText::new(&url).monospace().size(theme::FONT_CAPTION).color(p.disabled)).truncate())
                                         .on_hover_text(&url);
-                                });
-                            }
+                                }
+                            });
                         });
                     });
                     ui.add_space(4.0);
@@ -463,7 +458,11 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                     let name = format!("{} #{}", actions::history_name(&e), e.id);
                     // Bound the message columns inside a vertical ScrollArea so the TopBottomPanel
                     // holds whatever height it was dragged to without content-driven drift.
-                    egui::ScrollArea::vertical().id_salt("site_map_detail_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("site_map_detail_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                         let view_h = (ui.available_height() - 24.0).max(60.0);
                         let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
                             cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
@@ -492,25 +491,21 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                 });
                 ui.add_space(4.0);
             } else if let Some(branch_url) = app.target_selected_node.clone() {
-                let ins_counts = branch_insights.as_ref().map(|i| {
-                    format!(
-                        "Insights ({} params · {} issues · {} scripts)",
-                        i.parameters.len(),
-                        i.issues.len(),
-                        i.scripts.len() + i.js_endpoints.len()
-                    )
-                }).unwrap_or_else(|| "Insights".into());
+                let ins_total = branch_insights
+                    .as_ref()
+                    .map(|i| i.parameters.len() + i.issues.len() + i.comments.len() + i.scripts.len() + i.js_endpoints.len())
+                    .unwrap_or(0);
+                let ins_lbl = format!("Insights ({ins_total})");
                 let req_lbl = format!("Requests ({})", rows.len());
-                ui.horizontal(|ui| {
-                    theme::segmented(ui, p, &[req_lbl.as_str(), ins_counts.as_str()], &mut app.site_map_panel_tab);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::plain_button(ui, p, "Scan branch", true).on_hover_text("Crawl and audit strictly under this branch").clicked() {
-                            menu = Some(NodeAction::ScanBranch(branch_url.clone()));
-                        }
-                        if theme::plain_button(ui, p, "Discover…", true).on_hover_text("Run route discovery under this branch").clicked() {
-                            menu = Some(NodeAction::DiscoverBranch(branch_url.clone()));
-                        }
-                    });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    theme::segmented(ui, p, &[req_lbl.as_str(), ins_lbl.as_str()], &mut app.site_map_panel_tab);
+                    if theme::plain_button(ui, p, "Scan branch", true).on_hover_text("Crawl and audit strictly under this branch").clicked() {
+                        menu = Some(NodeAction::ScanBranch(branch_url.clone()));
+                    }
+                    if theme::plain_button(ui, p, "Discover…", true).on_hover_text("Run route discovery under this branch").clicked() {
+                        menu = Some(NodeAction::DiscoverBranch(branch_url.clone()));
+                    }
                 });
                 ui.add_space(4.0);
             } else {
@@ -544,8 +539,9 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
                         let (row, cells) = theme::table_row_cells(ui, p, ("sm_row", e.id), w, theme::ROW_HEIGHT, sel == Some(e.id), i % 2 == 1, tint);
                         let text_col = if sel == Some(e.id) { p.selection_text } else { p.text };
+                        let time_col = if sel == Some(e.id) { p.selection_text } else { p.disabled };
                         theme::cell_text(ui, cells[0], &e.id.to_string(), text_col);
-                        theme::cell_text(ui, cells[1], &time_of_day(e.time), p.disabled);
+                        theme::cell_text(ui, cells[1], &time_of_day(e.time), time_col);
                         theme::cell_text(ui, cells[2], &e.method, method_color(p, &e.method));
                         theme::cell_text(ui, cells[3], &e.host, text_col);
                         theme::cell_text(ui, cells[4], &e.path, text_col);
@@ -663,8 +659,10 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
                     for f in &ins.issues {
                         ui.horizontal(|ui| {
                             theme::status_badge(ui, p, f.severity.label(), sev_color(p, f.severity));
-                            ui.label(RichText::new(&f.name).size(theme::FONT_UI).color(p.text));
-                            ui.label(RichText::new(&f.path).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                            ui.add(egui::Label::new(RichText::new(&f.name).size(theme::FONT_UI).color(p.text)).truncate())
+                                .on_hover_text(&f.name);
+                            ui.add(egui::Label::new(RichText::new(&f.path).size(theme::FONT_CAPTION).monospace().color(p.disabled)).truncate())
+                                .on_hover_text(&f.path);
                         });
                     }
                 }
@@ -684,8 +682,10 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
                             if ui.link(format!("#{id}")).clicked() {
                                 open_history_id = Some(*id);
                             }
-                            ui.label(RichText::new(note).size(theme::FONT_UI).color(p.text));
-                            ui.label(RichText::new(url).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                            ui.add(egui::Label::new(RichText::new(note).size(theme::FONT_UI).color(p.text)).truncate())
+                                .on_hover_text(note);
+                            ui.add(egui::Label::new(RichText::new(url).size(theme::FONT_CAPTION).monospace().color(p.disabled)).truncate())
+                                .on_hover_text(url);
                         });
                     }
                 }
@@ -702,10 +702,15 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
                 } else {
                     for s in &ins.scripts {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(s).size(theme::FONT_CAPTION).monospace().color(p.text));
-                            if ui.small_button("Copy").clicked() {
-                                ui.ctx().copy_text(s.clone());
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::compact_button(ui, p, "Copy", true).clicked() {
+                                    ui.ctx().copy_text(s.clone());
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(s).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate())
+                                        .on_hover_text(s);
+                                });
+                            });
                         });
                     }
                 }
@@ -722,13 +727,18 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
                 } else {
                     for ep in &ins.js_endpoints {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(ep).size(theme::FONT_CAPTION).monospace().color(p.text));
-                            if ui.small_button("Repeater").clicked() {
-                                send_url_to_repeater = Some(ep.clone());
-                            }
-                            if ui.small_button("Copy").clicked() {
-                                ui.ctx().copy_text(ep.clone());
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::compact_button(ui, p, "Copy", true).clicked() {
+                                    ui.ctx().copy_text(ep.clone());
+                                }
+                                if theme::compact_button(ui, p, "Repeater", true).clicked() {
+                                    send_url_to_repeater = Some(ep.clone());
+                                }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(ep).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate())
+                                        .on_hover_text(ep);
+                                });
+                            });
                         });
                     }
                 }
@@ -740,7 +750,7 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
     }
     if let Some(url) = send_url_to_repeater {
         let (host, path) = crate::http::split_url(&url);
-        let raw = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ForgeProxy/1.2\r\nAccept: */*\r\n\r\n");
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ForgeProxy/{}\r\nAccept: */*\r\n\r\n", env!("CARGO_PKG_VERSION"));
         actions::send_to_repeater(app, "GET", &url, &raw);
     }
 }

@@ -160,16 +160,19 @@ fn advanced_scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                             let shown = if text.is_empty() && fallback.is_none() && idx > 0 { "any" } else { text.as_str() };
                             let colour = match field {
                                 Some(name) if bad.contains(name) => p.error,
-                                _ if shown == "any" => p.disabled,
+                                _ if shown == "any" => if sel == Some(i) { p.selection_text } else { p.disabled },
                                 _ => base_fg,
                             };
-                            ui.painter().with_clip_rect(clip).text(
-                                egui::pos2(clip.left(), clip.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                shown,
-                                egui::FontId::monospace(theme::FONT_UI),
-                                colour,
-                            );
+                            let clip = clip.intersect(ui.clip_rect());
+                            if clip.is_positive() {
+                                ui.painter().with_clip_rect(clip).text(
+                                    egui::pos2(clip.left(), clip.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    shown,
+                                    egui::FontId::monospace(theme::FONT_UI),
+                                    colour,
+                                );
+                            }
                         }
                         if resp.clicked() { app.scope_sel = Some((exclude, i)); }
                         if resp.double_clicked() { edit = Some(AdvancedScopeEdit { index: Some(i), ..of(&list[i]) }); }
@@ -302,13 +305,16 @@ fn scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                         let mut en = list[i].enabled;
                         if ui.put(cells[0], egui::Checkbox::without_text(&mut en)).changed() { list[i].enabled = en; }
                         let fg = if sel == Some(i) { p.selection_text } else { p.text };
-                        ui.painter().with_clip_rect(cells[1]).text(
-                            egui::pos2(cells[1].left(), cells[1].center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &list[i].prefix,
-                            egui::FontId::monospace(theme::FONT_UI),
-                            fg,
-                        );
+                        let clip = cells[1].intersect(ui.clip_rect());
+                        if clip.is_positive() {
+                            ui.painter().with_clip_rect(clip).text(
+                                egui::pos2(cells[1].left(), cells[1].center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &list[i].prefix,
+                                egui::FontId::monospace(theme::FONT_UI),
+                                fg,
+                            );
+                        }
                         let mut sub = list[i].subdomains;
                         if ui.put(cells[2], egui::Checkbox::without_text(&mut sub)).changed() { list[i].subdomains = sub; }
                         if resp.clicked() { app.scope_sel = Some((exclude, i)); }
@@ -469,13 +475,12 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add_space(6.0);
                 if input_source_picker(ui, p, &mut app.disc_source, &app.settings.scripts, "disc") {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                        let w = ui.available_width();
                         egui::ScrollArea::vertical().id_salt("disc_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut app.disc_list)
                                     .id_salt("disc_list")
                                     .desired_rows(5)
-                                    .desired_width(w)
+                                    .desired_width(f32::INFINITY)
                                     .font(FontId::monospace(theme::FONT_CODE))
                                     .frame(false)
                                     .hint_text("One route segment per line"),
@@ -491,19 +496,20 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.checkbox(&mut app.disc_respect_scope, "Restrict to Target > Scope");
                 ui.add_space(6.0);
                 egui::Grid::new("disc_opts_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                    ui.label(RichText::new("Extensions").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.add(egui::TextEdit::singleline(&mut app.disc_extensions).desired_width(170.0).hint_text(", .json, .txt"));
+                    theme::grid_label(ui, p, "Extensions");
+                    let ext_w = (ui.available_width() - 4.0).clamp(100.0, 170.0);
+                    ui.add(egui::TextEdit::singleline(&mut app.disc_extensions).desired_width(ext_w).hint_text(", .json, .txt"));
                     ui.end_row();
-                    ui.label(RichText::new("Recursion depth").size(theme::FONT_CAPTION).color(p.disabled));
+                    theme::grid_label(ui, p, "Recursion depth");
                     ui.add(egui::DragValue::new(&mut app.disc_max_depth).range(0..=6));
                     ui.end_row();
-                    ui.label(RichText::new("Max requests").size(theme::FONT_CAPTION).color(p.disabled));
+                    theme::grid_label(ui, p, "Max requests");
                     ui.add(egui::DragValue::new(&mut app.disc_max_requests).range(10..=50_000));
                     ui.end_row();
-                    ui.label(RichText::new("Threads").size(theme::FONT_CAPTION).color(p.disabled));
+                    theme::grid_label(ui, p, "Threads");
                     ui.add(egui::DragValue::new(&mut app.disc_concurrency).range(1..=32));
                     ui.end_row();
-                    ui.label(RichText::new("Delay").size(theme::FONT_CAPTION).color(p.disabled));
+                    theme::grid_label(ui, p, "Delay");
                     ui.add(egui::DragValue::new(&mut app.disc_delay_ms).range(0..=10_000).suffix(" ms"));
                     ui.end_row();
                 });
@@ -552,17 +558,38 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .height_range(80.0_f32.min(max_h)..=max_h)
                     .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
                     .show_inside(ui, |ui| {
-                        let (req_t, resp_t) = (e.request.text(), e.response.text());
-                        let h = (ui.available_height() - 22.0).max(40.0);
-                        theme::columns(ui, 2, |cols| {
-                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                            let _ = editor::message_view_bytes(&mut cols[0], p, "disc_req", &req_t, e.request.bytes(), h);
-                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                            let _ = editor::message_view_bytes(&mut cols[1], p, "disc_resp", &resp_t, e.response.bytes(), h);
+                        ui.horizontal(|ui| {
+                            ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
+                            if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() {
+                                actions::send_to(app, &e, actions::SendTo::Repeater);
+                            }
+                            if theme::plain_button(ui, p, "Copy cURL", true).clicked() {
+                                ui.ctx().copy_text(actions::entry_as_curl(&e));
+                            }
                         });
+                        ui.add_space(4.0);
+                        let (req_t, resp_t) = (e.request.text(), e.response.text());
+                        egui::ScrollArea::vertical()
+                            .id_salt("disc_detail_scroll")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let h = (ui.available_height() - 22.0).max(40.0);
+                                let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
+                                    cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                                    let req_v = editor::message_view_bytes(&mut cols[0], p, "disc_req", &req_t, e.request.bytes(), h);
+                                    cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                                    let resp_v = editor::message_view_bytes(&mut cols[1], p, "disc_resp", &resp_t, e.response.bytes(), h);
+                                    (req_v, resp_v)
+                                });
+                                let e_url = actions::entry_url(&e);
+                                let e_req = actions::raw_request(&e);
+                                attach_view_context_menu(&out_req, &req_t, app, Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("Discovery #{} request", e.id));
+                                attach_view_context_menu(&out_resp, &resp_t, app, Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("Discovery #{} response", e.id));
+                            });
                     });
             }
-            const DISC_COLS: [(f32, f32); 6] = [(110.0, 0.0), (70.0, 0.0), (58.0, 0.0), (54.0, 0.0), (110.0, 0.0), (220.0, 1.0)];
+            const DISC_COLS: [(f32, f32); 6] = [(168.0, 0.0), (70.0, 0.0), (58.0, 0.0), (54.0, 0.0), (110.0, 0.0), (200.0, 1.0)];
             let table_h = ui.available_height().max(60.0);
             let mut row_pick = None;
             let mut send_pick: Option<(usize, actions::SendTo)> = None;
@@ -577,16 +604,18 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                 let sel = app.disc_sel;
                 egui::ScrollArea::vertical().id_salt("disc_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, app.disc_hits.len(), |ui, range| {
                     for (i, h) in app.disc_hits.iter().enumerate().skip(range.start).take(range.len()) {
+                        let id = h.history_id;
+                        let is_sel = id != 0 && sel == Some(id);
+                        let muted = if is_sel { None } else { Some(p.disabled) };
                         let cells = [
                             (h.status.clone(), w[0], Some(crate::ui_core::status_color(p, &h.status))),
                             (h.length.to_string(), w[1], None),
-                            (if h.is_dir { "Dir".into() } else { "File".into() }, w[2], Some(if h.is_dir { p.badge_info } else { p.disabled })),
-                            (h.depth.to_string(), w[3], Some(p.disabled)),
-                            (h.mime.clone(), w[4], Some(p.disabled)),
+                            (if h.is_dir { "Dir".into() } else { "File".into() }, w[2], if h.is_dir { Some(p.badge_info) } else { muted }),
+                            (h.depth.to_string(), w[3], muted),
+                            (h.mime.clone(), w[4], muted),
                             (h.url.clone(), w[5], None),
                         ];
-                        let id = h.history_id;
-                        let row = theme::table_row(ui, p, &cells, id != 0 && sel == Some(id), i % 2 == 1);
+                        let row = theme::table_row(ui, p, &cells, is_sel, i % 2 == 1);
                         if row.clicked() && id != 0 {
                             row_pick = Some(id);
                         }
@@ -743,18 +772,21 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Encoding").size(theme::FONT_CAPTION).color(p.disabled));
-                    let all = intruder::PayloadEncoding::ALL;
-                    let mut enc_idx = all.iter().position(|e| *e == app.int_payload_encoding).unwrap_or(0) as u8;
-                    let labels: Vec<&str> = all.iter().map(|e| e.label()).collect();
-                    theme::segmented(ui, p, &labels, &mut enc_idx);
-                    app.int_payload_encoding = all[(enc_idx as usize).min(all.len() - 1)];
+                    let enc_w = (ui.available_width() - 4.0).clamp(140.0, 260.0);
+                    egui::ComboBox::from_id_salt("int_payload_encoding")
+                        .width(enc_w)
+                        .selected_text(app.int_payload_encoding.label())
+                        .show_ui(ui, |ui| {
+                            for enc in intruder::PayloadEncoding::ALL {
+                                ui.selectable_value(&mut app.int_payload_encoding, enc, enc.label());
+                            }
+                        });
                 });
                 ui.add_space(6.0);
                 let payload_box = |ui: &mut Ui, text: &mut String, rows: usize, salt: &str| {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                        let width = ui.available_width();
                         egui::ScrollArea::vertical().id_salt(salt).max_height(rows as f32 * 18.0).auto_shrink([false, true]).show(ui, |ui| {
-                            ui.add(egui::TextEdit::multiline(text).id_salt(salt).desired_rows(rows).desired_width(width)
+                            ui.add(egui::TextEdit::multiline(text).id_salt(salt).desired_rows(rows).desired_width(f32::INFINITY)
                                 .font(FontId::monospace(theme::FONT_CODE)).frame(false).hint_text("One payload per line"));
                         });
                     });
@@ -787,15 +819,19 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     let mut remove_idx = None;
                     let mut swap_up = None;
                     for (idx, rule) in rules.iter().enumerate() {
+                        let summary = format!("{}. {}", idx + 1, rule.summary());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{}. {}", idx + 1, rule.summary())).size(theme::FONT_CAPTION).monospace().color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").on_hover_text("Remove rule").clicked() {
+                                if theme::compact_button(ui, p, "×", true).on_hover_text("Remove rule").clicked() {
                                     remove_idx = Some(idx);
                                 }
-                                if idx > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+                                if idx > 0 && theme::compact_button(ui, p, "Up", true).on_hover_text("Move up").clicked() {
                                     swap_up = Some(idx);
                                 }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&summary).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate())
+                                        .on_hover_text(&summary);
+                                });
                             });
                         });
                     }
@@ -853,28 +889,35 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.label(bold("Grep match", theme::FONT_CAPTION).color(p.strong));
                     let mut del_m = None;
                     for (idx, r) in app.int_grep_match.iter().enumerate() {
+                        let tag = if r.regex { "re" } else { "str" };
+                        let text = format!("[{tag}] {}: {}", r.display_label(), r.pattern);
                         ui.horizontal(|ui| {
-                            let tag = if r.regex { "re" } else { "str" };
-                            ui.label(RichText::new(format!("[{tag}] {}: {}", r.display_label(), r.pattern)).size(theme::FONT_CAPTION).monospace().color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() { del_m = Some(idx); }
+                                if theme::compact_button(ui, p, "×", true).on_hover_text("Remove match rule").clicked() { del_m = Some(idx); }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&text).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate())
+                                        .on_hover_text(&text);
+                                });
                             });
                         });
                     }
                     if let Some(i) = del_m { app.int_grep_match.remove(i); }
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_label).desired_width(72.0).hint_text("Label"));
-                        ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_pattern).desired_width((ui.available_width() - 48.0).max(60.0)).hint_text("Match text or regex"));
-                        if theme::plain_button(ui, p, "Add", !app.int_new_grep_pattern.trim().is_empty()).clicked() {
-                            app.int_grep_match.push(intruder::GrepMatchRule {
-                                label: app.int_new_grep_label.trim().to_string(),
-                                pattern: app.int_new_grep_pattern.clone(),
-                                regex: app.int_new_grep_regex,
-                                case_sensitive: app.int_new_grep_case,
-                            });
-                            app.int_new_grep_label.clear();
-                            app.int_new_grep_pattern.clear();
-                        }
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_label).desired_width(68.0).hint_text("Label"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::plain_button(ui, p, "Add", !app.int_new_grep_pattern.trim().is_empty()).clicked() {
+                                app.int_grep_match.push(intruder::GrepMatchRule {
+                                    label: app.int_new_grep_label.trim().to_string(),
+                                    pattern: app.int_new_grep_pattern.clone(),
+                                    regex: app.int_new_grep_regex,
+                                    case_sensitive: app.int_new_grep_case,
+                                });
+                                app.int_new_grep_label.clear();
+                                app.int_new_grep_pattern.clear();
+                            }
+                            let pat_w = (ui.available_width() - 4.0).max(50.0);
+                            ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_pattern).desired_width(pat_w).hint_text("Match text or regex"));
+                        });
                     });
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut app.int_new_grep_regex, "Regex");
@@ -884,25 +927,32 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.label(bold("Regex extract columns", theme::FONT_CAPTION).color(p.strong));
                     let mut del_e = None;
                     for (idx, r) in app.int_grep_extract.iter().enumerate() {
+                        let text = format!("{}: {}", r.display_name(), r.pattern);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{}: {}", r.display_name(), r.pattern)).size(theme::FONT_CAPTION).monospace().color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() { del_e = Some(idx); }
+                                if theme::compact_button(ui, p, "×", true).on_hover_text("Remove extract column").clicked() { del_e = Some(idx); }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&text).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate())
+                                        .on_hover_text(&text);
+                                });
                             });
                         });
                     }
                     if let Some(i) = del_e { app.int_grep_extract.remove(i); }
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_name).desired_width(72.0).hint_text("Column"));
-                        ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_pattern).desired_width((ui.available_width() - 48.0).max(60.0)).hint_text("Regex (group 1)"));
-                        if theme::plain_button(ui, p, "Add", !app.int_new_extract_pattern.trim().is_empty()).clicked() {
-                            app.int_grep_extract.push(intruder::GrepExtractRule {
-                                name: app.int_new_extract_name.trim().to_string(),
-                                pattern: app.int_new_extract_pattern.clone(),
-                            });
-                            app.int_new_extract_name.clear();
-                            app.int_new_extract_pattern.clear();
-                        }
+                        ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_name).desired_width(68.0).hint_text("Column"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::plain_button(ui, p, "Add", !app.int_new_extract_pattern.trim().is_empty()).clicked() {
+                                app.int_grep_extract.push(intruder::GrepExtractRule {
+                                    name: app.int_new_extract_name.trim().to_string(),
+                                    pattern: app.int_new_extract_pattern.clone(),
+                                });
+                                app.int_new_extract_name.clear();
+                                app.int_new_extract_pattern.clear();
+                            }
+                            let pat_w = (ui.available_width() - 4.0).max(50.0);
+                            ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_pattern).desired_width(pat_w).hint_text("Regex (group 1)"));
+                        });
                     });
                 });
             });
@@ -1049,37 +1099,40 @@ fn input_source_picker(
         S::List => return true,
         S::Numbers { from, to, step, pad, prefix } => {
             egui::Grid::new(("int_numbers", salt)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                caption(ui, "From");
+                theme::grid_label(ui, p, "From");
                 ui.add(egui::DragValue::new(from));
                 ui.end_row();
-                caption(ui, "To");
+                theme::grid_label(ui, p, "To");
                 ui.add(egui::DragValue::new(to));
                 ui.end_row();
-                caption(ui, "Step");
+                theme::grid_label(ui, p, "Step");
                 ui.add(egui::DragValue::new(step));
                 ui.end_row();
-                caption(ui, "Zero-pad to");
+                theme::grid_label(ui, p, "Zero-pad to");
                 ui.add(egui::DragValue::new(pad).range(0..=20).suffix(" digits"));
                 ui.end_row();
-                caption(ui, "Prefix");
-                ui.add(egui::TextEdit::singleline(prefix).desired_width(160.0).font(FontId::monospace(theme::FONT_CODE)));
+                theme::grid_label(ui, p, "Prefix");
+                let pw = (ui.available_width() - 4.0).clamp(90.0, 160.0);
+                ui.add(egui::TextEdit::singleline(prefix).desired_width(pw).font(FontId::monospace(theme::FONT_CODE)));
                 ui.end_row();
             });
         }
         S::Characters { charset, min_len, max_len, prefix } => {
             egui::Grid::new(("int_chars", salt)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                caption(ui, "Characters");
-                ui.add(egui::TextEdit::singleline(charset).desired_width(200.0).font(FontId::monospace(theme::FONT_CODE)));
+                theme::grid_label(ui, p, "Characters");
+                let cw = (ui.available_width() - 4.0).clamp(100.0, 200.0);
+                ui.add(egui::TextEdit::singleline(charset).desired_width(cw).font(FontId::monospace(theme::FONT_CODE)));
                 ui.end_row();
-                caption(ui, "Length");
+                theme::grid_label(ui, p, "Length");
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(min_len).range(1..=16));
                     caption(ui, "to");
                     ui.add(egui::DragValue::new(max_len).range(1..=16));
                 });
                 ui.end_row();
-                caption(ui, "Prefix");
-                ui.add(egui::TextEdit::singleline(prefix).desired_width(160.0).font(FontId::monospace(theme::FONT_CODE)));
+                theme::grid_label(ui, p, "Prefix");
+                let pw = (ui.available_width() - 4.0).clamp(90.0, 160.0);
+                ui.add(egui::TextEdit::singleline(prefix).desired_width(pw).font(FontId::monospace(theme::FONT_CODE)));
                 ui.end_row();
             });
             if *max_len < *min_len {
@@ -1089,9 +1142,10 @@ fn input_source_picker(
         S::Combinations { slots, separator } => {
             caption(ui, "One slot per line, its values separated by |. Every combination is sent, the last slot changing fastest.");
             theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                let width = ui.available_width();
-                ui.add(egui::TextEdit::multiline(slots).id_salt(("int_slots", salt)).desired_rows(4).desired_width(width)
-                    .font(FontId::monospace(theme::FONT_CODE)).frame(false).hint_text("admin|root|test\n2024|2025"));
+                egui::ScrollArea::vertical().id_salt(("int_slots_scroll", salt)).max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(slots).id_salt(("int_slots", salt)).desired_rows(4).desired_width(f32::INFINITY)
+                        .font(FontId::monospace(theme::FONT_CODE)).frame(false).hint_text("admin|root|test\n2024|2025"));
+                });
             });
             ui.horizontal(|ui| {
                 caption(ui, "Joined by");
@@ -1119,9 +1173,10 @@ fn input_source_picker(
                 .filter(|s| s.kind == crate::script::ScriptKind::InputGenerator)
                 .collect();
             egui::Grid::new(("int_script", salt)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                caption(ui, "Generator script");
+                theme::grid_label(ui, p, "Generator script");
                 let sel = if script_name.trim().is_empty() { "(select script)" } else { script_name.as_str() };
-                egui::ComboBox::from_id_salt(("int_script_pick", salt)).selected_text(sel).width(190.0).show_ui(ui, |ui| {
+                let sw = (ui.available_width() - 4.0).clamp(100.0, 190.0);
+                egui::ComboBox::from_id_salt(("int_script_pick", salt)).selected_text(sel).width(sw).show_ui(ui, |ui| {
                     if generators.is_empty() {
                         ui.label(RichText::new("No Input generator scripts in Automation > Scripts").size(theme::FONT_CAPTION).color(p.disabled));
                     }
@@ -1131,7 +1186,7 @@ fn input_source_picker(
                     }
                 });
                 ui.end_row();
-                caption(ui, "Count");
+                theme::grid_label(ui, p, "Count");
                 ui.add(egui::DragValue::new(count).range(1..=1_000_000));
                 ui.end_row();
             });
@@ -1227,7 +1282,7 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
             let mut col_specs: Vec<(f32, f32)> = vec![
                 (56.0, 0.0),  // Request
                 (150.0, 0.35), // Payload
-                (140.0, 0.0), // Status code
+                (168.0, 0.0), // Status code
                 (70.0, 0.0),  // Length
                 (68.0, 0.0),  // Time (ms)
                 (68.0, 0.0),  // Baseline
@@ -1243,7 +1298,7 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 (id, app.history.load(id))
             });
             let avail_after_header = ui.available_height().max(0.0);
-            if let Some((id, entry)) = detail {
+            if let Some((_id, entry)) = detail {
                 let int_tallest = (avail_after_header - 110.0).max(90.0);
                 egui::TopBottomPanel::bottom("int_detail").resizable(true).default_height(240.0).min_height(90.0_f32.min(int_tallest))
                     .max_height(int_tallest)
@@ -1257,21 +1312,30 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                 }
                             });
                             ui.add_space(4.0);
-                            let h = (ui.available_height() - 24.0).max(40.0);
                             let (req_t, resp_t) = (e.request.text(), e.response.text());
-                            let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
-                                cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                                let req_v = editor::message_view_bytes(&mut cols[0], p, &format!("int_req_{id}"), &req_t, e.request.bytes(), h);
-                                cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                                let resp_v = editor::message_view_bytes(&mut cols[1], p, &format!("int_resp_{id}"), &resp_t, e.response.bytes(), h);
-                                (req_v, resp_v)
-                            });
-                            let e_url = actions::entry_url(&e);
-                            let e_req = actions::raw_request(&e);
-                            attach_view_context_menu(&out_req, &req_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} request", e.id));
-                            attach_view_context_menu(&out_resp, &resp_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} response", e.id));
+                            egui::ScrollArea::vertical()
+                                .id_salt("int_detail_scroll")
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let h = (ui.available_height() - 24.0).max(40.0);
+                                    let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
+                                        cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                                        let req_v = editor::message_view_bytes(&mut cols[0], p, "int_req", &req_t, e.request.bytes(), h);
+                                        cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                                        let resp_v = editor::message_view_bytes(&mut cols[1], p, "int_resp", &resp_t, e.response.bytes(), h);
+                                        (req_v, resp_v)
+                                    });
+                                    let e_url = actions::entry_url(&e);
+                                    let e_req = actions::raw_request(&e);
+                                    attach_view_context_menu(&out_req, &req_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} request", e.id));
+                                    attach_view_context_menu(&out_resp, &resp_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} response", e.id));
+                                });
                         }
-                        None => { ui.label(RichText::new("This request is no longer in history.").size(theme::FONT_UI).color(p.disabled)); }
+                        None => {
+                            ui.set_min_height(ui.max_rect().height());
+                            ui.label(RichText::new("This request is no longer in history.").size(theme::FONT_UI).color(p.disabled));
+                        }
                     });
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
@@ -1294,7 +1358,8 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     sort_click = theme::sort_header(ui, p, &cols, app.int_sort.sort_column, !app.int_sort.sort_desc);
                     if app.int_results.is_empty() {
                         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-                            ui.label(RichText::new("Waiting for the first response…").size(theme::FONT_UI).color(p.disabled));
+                            let empty_msg = if app.int_running { "Waiting for the first response…" } else { "No responses recorded." };
+                            ui.label(RichText::new(empty_msg).size(theme::FONT_UI).color(p.disabled));
                         });
                         return;
                     }
@@ -1307,12 +1372,14 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     egui::ScrollArea::vertical().id_salt("int_results").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, order.len(), |ui, range| {
                         for (i, &k) in order.iter().enumerate().skip(range.start).take(range.len()) {
                             let r = &app.int_results[k];
+                            let id = r.history_id;
+                            let is_sel = id != 0 && app.int_result_sel == Some(id);
                             let mut cells: Vec<(String, f32, Option<egui::Color32>)> = Vec::with_capacity(w.len());
                             cells.push((r.request.to_string(), w[0], None));
                             cells.push((r.payload.clone(), w[1], None));
                             cells.push((r.status.clone(), w[2], Some(crate::ui_core::status_color(p, &r.status))));
                             cells.push((r.length.to_string(), w[3], None));
-                            cells.push((r.elapsed_ms.to_string(), w[4], Some(p.disabled)));
+                            cells.push((r.elapsed_ms.to_string(), w[4], if is_sel { None } else { Some(p.disabled) }));
                             cells.push((
                                 if r.differs_from_baseline { "Diff".to_string() } else { String::new() },
                                 w[5],
@@ -1328,8 +1395,10 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                 cells.push((val, w[7 + ex_idx], None));
                             }
                             cells.push((r.error.clone(), w[7 + extract_names.len()], Some(p.error)));
-                            let id = r.history_id;
-                            let row = theme::table_row(ui, p, &cells, id != 0 && app.int_result_sel == Some(id), i % 2 == 1);
+                            let mut row = theme::table_row(ui, p, &cells, is_sel, i % 2 == 1);
+                            if !r.error.is_empty() {
+                                row = row.on_hover_text(&r.error);
+                            }
                             if row.clicked() && id != 0 {
                                 row_click = Some(id);
                             }
@@ -1416,21 +1485,23 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         if !tab.history.is_empty() {
             let cur = tab.history_pos.map_or(tab.history.len(), |p| p + 1);
             let hist_label = format!("{cur}/{}", tab.history.len());
-            ui.menu_button(RichText::new(&hist_label).size(theme::FONT_CAPTION).monospace().color(p.text), |ui| {
+            theme::menu_button(ui, p, ("rep_hist", tab_id), &hist_label, |ui| {
                 let mut jump = None;
-                for (hidx, ex) in tab.history.iter().enumerate().rev() {
-                    let mark = if tab.history_pos == Some(hidx) { "● " } else { "  " };
-                    let time = crate::history::time_of_day(ex.time_ms);
-                    let entry_lbl = format!("{mark}#{} {time} {} {} ({})", hidx + 1, ex.method, ex.status_text, ex.response_time_ms.unwrap_or(0));
-                    if ui.button(entry_lbl).clicked() {
-                        jump = Some(hidx);
-                        ui.close_menu();
+                egui::ScrollArea::vertical().id_salt(("rep_hist_scroll", tab_id)).max_height(280.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (hidx, ex) in tab.history.iter().enumerate().rev() {
+                        let time = crate::history::time_of_day(ex.time_ms);
+                        let timing = ex.response_time_ms.map(|ms| format!(" ({ms} ms)")).unwrap_or_default();
+                        let entry_lbl = format!("#{} {time} {} {}{timing}", hidx + 1, ex.method, ex.status_text);
+                        if ui.selectable_label(tab.history_pos == Some(hidx), entry_lbl).clicked() {
+                            jump = Some(hidx);
+                            theme::close_bar_popup(ui);
+                        }
                     }
-                }
+                });
                 if let Some(hidx) = jump {
                     tab.select_history(hidx);
                 }
-            }).response.on_hover_text("Tab send history");
+            }).on_hover_text("Tab send history");
         }
         if let Some(m) = actions::request_method(&tab.request) { tab.method = m; }
         let shown = tab.method.clone();
@@ -1458,16 +1529,16 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
             }
             if let Some(grp) = &active_group {
-                ui.menu_button(RichText::new("Send group ▾").size(theme::FONT_UI).color(p.strong), |ui| {
+                theme::menu_button_aligned(ui, p, ("rep_send_grp", tab_id), "Send group", theme::PopupEdge::Right, |ui| {
                     if ui.button("Send sequentially (in order)").clicked() {
                         send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Sequential));
-                        ui.close_menu();
+                        theme::close_bar_popup(ui);
                     }
                     if ui.button("Send in parallel (race burst)").clicked() {
                         send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Parallel));
-                        ui.close_menu();
+                        theme::close_bar_popup(ui);
                     }
-                }).response.on_hover_text(format!("Send all tabs in group \"{grp}\""));
+                }).on_hover_text(format!("Send all tabs in group \"{grp}\""));
             }
             if tab.waiting {
                 if theme::plain_button(ui, p, "Cancel", true).on_hover_text("Cancel waiting for this response").clicked() {
@@ -1480,10 +1551,12 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                     send = true;
                 }
             }
-            let room = (ui.available_width() - ui.spacing().item_spacing.x).max(80.0);
-            let url_resp = ui.add(egui::TextEdit::singleline(&mut tab.url).id_salt(("rep_url", tab_id)).hint_text("https://target.example/").desired_width(room));
-            if !tab.url.is_empty() {
-                url_resp.on_hover_text(&tab.url);
+            let room = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0);
+            if room >= 24.0 {
+                let url_resp = ui.add(egui::TextEdit::singleline(&mut tab.url).id_salt(("rep_url", tab_id)).hint_text("https://target.example/").desired_width(room));
+                if !tab.url.is_empty() {
+                    url_resp.on_hover_text(&tab.url);
+                }
             }
         });
     });
@@ -1611,8 +1684,12 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
     let mut action = None;
     let active = app.active_repeater_tab;
     let existing_groups = app.repeater_groups();
+    let prev_active_id = egui::Id::new("rep_prev_active_tab");
+    let prev_active: Option<usize> = ui.ctx().data(|d| d.get_temp(prev_active_id));
+    let active_changed = prev_active != Some(active);
+    ui.ctx().data_mut(|d| d.insert_temp(prev_active_id, active));
     ui.horizontal(|ui| {
-        let room = (ui.available_width() - 180.0).max(60.0);
+        let room = (ui.available_width() - 208.0).max(60.0);
         egui::ScrollArea::horizontal().id_salt("rep_tab_strip").max_width(room).auto_shrink([true, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1651,10 +1728,23 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                     };
                     let label = if t.waiting { format!("{base_label} …") } else { base_label };
                     let is_act = i == active;
+                    let group_col = t.group.as_ref().map(|g| {
+                        let raw = theme::HIGHLIGHTS[App::repeater_group_color_idx(g)].1;
+                        // Darken bright neon tints on Light theme so tab accents stay clearly visible.
+                        if p.panel.r() > 128 {
+                            egui::Color32::from_rgb(
+                                (raw.r() as f32 * 0.65) as u8,
+                                (raw.g() as f32 * 0.65) as u8,
+                                (raw.b() as f32 * 0.65) as u8,
+                            )
+                        } else {
+                            raw
+                        }
+                    });
                     let border_col = if is_act {
                         p.accent
-                    } else if let Some(g) = &t.group {
-                        theme::HIGHLIGHTS[App::repeater_group_color_idx(g)].1
+                    } else if let Some(gc) = group_col {
+                        gc
                     } else {
                         p.border_subtle
                     };
@@ -1672,6 +1762,9 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                             .min_size(egui::vec2(34.0, theme::TOOLBAR_H)),
                     )
                     .on_hover_text(hover);
+                    if is_act && active_changed {
+                        r.scroll_to_me(None);
+                    }
                     if r.clicked() {
                         action = Some(TabAction::Select(i));
                     }
@@ -1721,7 +1814,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                             .filter(|(j, o)| *j != i && o.response.is_some()).map(|(j, o)| (j, o.title.as_str())).collect();
                         let can = t.response.is_some() && !others.is_empty();
                         ui.add_enabled_ui(can, |ui| {
-                            ui.menu_button("Compare response with...", |ui| {
+                            ui.menu_button("Compare response with…", |ui| {
                                 for (j, title) in &others {
                                     if ui.button(format!("Tab {title}")).clicked() {
                                         action = Some(TabAction::Compare(i, *j));
@@ -1809,7 +1902,12 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             } else {
                 p.disabled
             };
-            theme::status_badge(ui, p, &app.ws_rep_status, status_col);
+            let short_status = if app.ws_rep_status.chars().count() > 34 {
+                format!("{}…", app.ws_rep_status.chars().take(33).collect::<String>())
+            } else {
+                app.ws_rep_status.clone()
+            };
+            theme::status_badge(ui, p, &short_status, status_col).on_hover_text(&app.ws_rep_status);
             if app.ws_rep_connected || app.ws_rep_connecting {
                 if theme::plain_button(ui, p, "Disconnect", true).clicked() {
                     actions::ws_replay_disconnect(app);
@@ -1832,15 +1930,17 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         .default_open(false)
         .show(ui, |ui| {
             theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut app.ws_rep_headers)
-                        .id_salt("ws_rep_headers")
-                        .desired_rows(3)
-                        .desired_width(ui.available_width())
-                        .font(FontId::monospace(theme::FONT_CODE))
-                        .frame(false)
-                        .hint_text("Origin: https://target.example\nCookie: session=abc"),
-                );
+                egui::ScrollArea::vertical().id_salt("ws_rep_headers_scroll").max_height(84.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut app.ws_rep_headers)
+                            .id_salt("ws_rep_headers")
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::monospace(theme::FONT_CODE))
+                            .frame(false)
+                            .hint_text("Origin: https://target.example\nCookie: session=abc"),
+                    );
+                });
             });
         });
     ui.add_space(6.0);
@@ -1865,13 +1965,12 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add_space(4.0);
                 if input_source_picker(ui, p, &mut app.ws_iter_source, &app.settings.scripts, "ws_iter") {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                        let w = ui.available_width();
                         egui::ScrollArea::vertical().id_salt("ws_iter_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut app.ws_iter_list)
                                     .id_salt("ws_iter_list")
                                     .desired_rows(5)
-                                    .desired_width(w)
+                                    .desired_width(f32::INFINITY)
                                     .font(FontId::monospace(theme::FONT_CODE))
                                     .frame(false)
                                     .hint_text("One value per line"),
@@ -1909,10 +2008,12 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
 
     // Bottom composer panel
+    let avail_h = ui.available_height().max(0.0);
+    let max_comp = (avail_h - 100.0).max(90.0);
     egui::TopBottomPanel::bottom("ws_rep_composer")
         .resizable(true)
         .default_height(150.0)
-        .min_height(90.0)
+        .height_range(90.0_f32.min(max_comp)..=max_comp)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, right: 6, ..Default::default() }))
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1949,10 +2050,47 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 });
             });
             ui.add_space(4.0);
-            const WS_REP_COLS: [(f32, f32); 6] = [(48.0, 0.0), (70.0, 0.0), (84.0, 0.0), (74.0, 0.0), (62.0, 0.0), (180.0, 1.0)];
-            let table_h = (ui.available_height() - 2.0).max(60.0);
             let mut load_draft: Option<(String, bool)> = None;
             let mut clicked = None;
+            let mut clear_sel = false;
+            let selected_msg = app.ws_rep_sel.and_then(|id| app.ws_rep_messages.iter().find(|m| m.id == id).cloned());
+            if let Some(m) = &selected_msg {
+                let avail_c = ui.available_height().max(0.0);
+                let max_prev = (avail_c * 0.45).max(80.0);
+                egui::TopBottomPanel::bottom("ws_rep_preview")
+                    .resizable(true)
+                    .default_height(110.0_f32.min(max_prev))
+                    .height_range(70.0_f32.min(max_prev)..=max_prev)
+                    .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 4, ..Default::default() }))
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(bold(format!("Frame #{} ({}, {} B)", m.id, m.opcode.label(), m.length), theme::FONT_CAPTION).color(p.strong));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::compact_button(ui, p, "×", true).on_hover_text("Close preview").clicked() {
+                                    clear_sel = true;
+                                }
+                                if theme::compact_button(ui, p, "Copy", true).clicked() {
+                                    ui.ctx().copy_text(m.payload.clone());
+                                }
+                                if theme::compact_button(ui, p, "Load in composer", true).clicked() {
+                                    let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
+                                    load_draft = Some((m.payload.clone(), is_bin));
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("ws_rep_preview_scroll")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let ph = (ui.available_height() - 2.0).max(36.0);
+                                let _ = editor::message_view(ui, p, "ws_rep_sel_payload", &m.payload, ph);
+                            });
+                    });
+            }
+            const WS_REP_COLS: [(f32, f32); 6] = [(48.0, 0.0), (70.0, 0.0), (84.0, 0.0), (74.0, 0.0), (62.0, 0.0), (180.0, 1.0)];
+            let table_h = (ui.available_height() - 2.0).max(60.0);
             theme::fitted_table(ui, p, "ws_rep_table", table_h, &WS_REP_COLS, |ui, w| {
                 theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Direction", w[2]), ("Opcode", w[3]), ("Length", w[4]), ("Payload", w[5])]);
                 if app.ws_rep_messages.is_empty() {
@@ -1964,6 +2102,7 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 let sel = app.ws_rep_sel;
                 egui::ScrollArea::vertical().id_salt("ws_rep_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, app.ws_rep_messages.len(), |ui, range| {
                     for (i, m) in app.ws_rep_messages.iter().enumerate().skip(range.start).take(range.len()) {
+                        let is_sel = sel == Some(m.id);
                         let dir_col = match m.direction {
                             crate::websocket::Direction::ClientToServer => p.post,
                             crate::websocket::Direction::ServerToClient => p.get,
@@ -1975,13 +2114,13 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                         };
                         let cells = [
                             (m.id.to_string(), w[0], None),
-                            (crate::history::time_of_day(m.time_ms), w[1], Some(p.disabled)),
+                            (crate::history::time_of_day(m.time_ms), w[1], if is_sel { None } else { Some(p.disabled) }),
                             (m.direction.label().to_string(), w[2], Some(dir_col)),
                             (m.opcode.label(), w[3], None),
                             (m.length.to_string(), w[4], None),
                             (preview, w[5], None),
                         ];
-                        let row = theme::table_row(ui, p, &cells, sel == Some(m.id), i % 2 == 1);
+                        let row = theme::table_row(ui, p, &cells, is_sel, i % 2 == 1);
                         if row.clicked() {
                             clicked = Some(m.id);
                         }
@@ -2003,8 +2142,10 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                 });
             });
-            if let Some(id) = clicked {
-                app.ws_rep_sel = Some(id);
+            if clear_sel {
+                app.ws_rep_sel = None;
+            } else if let Some(id) = clicked {
+                app.ws_rep_sel = if app.ws_rep_sel == Some(id) { None } else { Some(id) };
             }
             if let Some((payload, is_bin)) = load_draft {
                 app.ws_rep_draft = payload;
@@ -2114,7 +2255,7 @@ pub fn interactor(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
 }
 
-/// Row one: the payload being handed out, the polling, and the relay it all goes to.
+/// Row one: payload generation and polling; row two: relay server, token and session state.
 fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
         if theme::primary_button(ui, p, "Copy to clipboard").clicked() {
@@ -2133,18 +2274,18 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 actions::register_interactor(app);
             }
         }
-        ui.label(RichText::new("Custom data:").size(theme::FONT_UI).color(p.text));
-        ui.add(
-            egui::TextEdit::singleline(&mut app.interactor_custom)
-                .desired_width(118.0)
-                .char_limit(crate::interactor::CUSTOM_DATA_MAX)
-                .hint_text("Tag"),
-        )
-        .on_hover_text("Included in the payload hostname");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Custom data:").size(theme::FONT_UI).color(p.text));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.interactor_custom)
+                    .desired_width(118.0)
+                    .char_limit(crate::interactor::CUSTOM_DATA_MAX)
+                    .hint_text("Tag"),
+            )
+            .on_hover_text("Included in the payload hostname");
+        });
         ui.checkbox(&mut app.interactor_with_server, "Include server location");
-
-        theme::chrome_divider(ui, p);
-
         if theme::plain_button(ui, p, "Poll now", !app.interactor_polling).clicked() {
             actions::poll_interactor(app);
         }
@@ -2171,31 +2312,34 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
             app.interactor_view.reconcile(&app.interactor_interactions);
             app.interactor_msg = "Interactions cleared.".into();
         }
-
-        theme::chrome_divider(ui, p);
-
-        ui.label(RichText::new("Server:").size(theme::FONT_UI).color(p.text));
-        let server = ui.add(
-            egui::TextEdit::singleline(&mut app.interactor_server)
-                .desired_width(168.0)
-                .hint_text("oast.pro or custom relay"),
-        );
-        if server.changed() {
-            let prev = app.interactor_session.take();
-            actions::deregister_interactor_bg(app, prev);
-            app.interactor_registering = false;
-        }
-        ui.menu_button(RichText::new("Interactsh ▾").size(theme::FONT_UI).color(p.text), |ui| {
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Server:").size(theme::FONT_UI).color(p.text));
+            let server = ui.add(
+                egui::TextEdit::singleline(&mut app.interactor_server)
+                    .desired_width(180.0)
+                    .hint_text("oast.pro or custom relay"),
+            );
+            if server.changed() {
+                let prev = app.interactor_session.take();
+                actions::deregister_interactor_bg(app, prev);
+                app.interactor_registering = false;
+            }
+        });
+        theme::menu_button(ui, p, "interactor_relays", "Interactsh", |ui| {
             let mut pick_server: Option<String> = None;
             ui.label(RichText::new("Public Interactsh relays").size(theme::FONT_CAPTION).color(p.disabled));
             if ui.button("Auto-fallback (all public relays)").clicked() {
                 pick_server = Some(crate::interactor::PUBLIC_FALLBACK_LIST.to_string());
-                ui.close_menu();
+                theme::close_bar_popup(ui);
             }
             for srv in crate::interactor::PUBLIC_SERVERS {
                 if ui.button(srv).clicked() {
                     pick_server = Some(srv.to_string());
-                    ui.close_menu();
+                    theme::close_bar_popup(ui);
                 }
             }
             ui.separator();
@@ -2212,8 +2356,13 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
                         app.interactor_self_host_domain = crate::interactor::server_host(&first).to_string();
                     }
                 }
+                // Refresh cached binary detection once when opening the modal rather than every frame.
+                ui.ctx().data_mut(|d| {
+                    d.remove::<Option<std::path::PathBuf>>(egui::Id::new("interactor_detected_bin"));
+                    d.remove::<String>(egui::Id::new("interactor_self_host_copied"));
+                });
                 app.show_interactor_self_host = true;
-                ui.close_menu();
+                theme::close_bar_popup(ui);
             }
             if ui.add_enabled(!app.interactor_server.trim().is_empty(), egui::Button::new("New session (deregister & reconnect)")).clicked() {
                 let prev = app.interactor_session.take();
@@ -2221,7 +2370,7 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 app.interactor_registering = false;
                 actions::register_interactor(app);
                 app.interactor_msg = "Starting a fresh Interactsh session…".into();
-                ui.close_menu();
+                theme::close_bar_popup(ui);
             }
             if let Some(srv) = pick_server {
                 let prev = app.interactor_session.take();
@@ -2231,16 +2380,18 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 app.interactor_msg = format!("Selected relay {}.", app.interactor_server);
             }
         })
-        .response
         .on_hover_text("Choose a public Interactsh relay, configure self-hosting, or rotate the session");
-        ui.label(RichText::new("Token:").size(theme::FONT_UI).color(p.text));
-        ui.add(
-            egui::TextEdit::singleline(&mut app.interactor_token)
-                .desired_width(104.0)
-                .password(true)
-                .hint_text("Optional token"),
-        )
-        .on_hover_text("Server token for private Interactsh relays (supports both raw token and Bearer schemes)");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Token:").size(theme::FONT_UI).color(p.text));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.interactor_token)
+                    .desired_width(120.0)
+                    .password(true)
+                    .hint_text("Optional token"),
+            )
+            .on_hover_text("Server token for private Interactsh relays (supports both raw token and Bearer schemes)");
+        });
         interactor_session_badge(app, ui, p);
     });
     if app.show_interactor_self_host {
@@ -2253,7 +2404,7 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
             || app.interactor_msg.starts_with("Custom data");
         let col = if is_err { p.error } else { p.disabled };
         ui.add_space(3.0);
-        ui.label(RichText::new(&app.interactor_msg).size(theme::FONT_CAPTION).color(col));
+        ui.add(egui::Label::new(RichText::new(&app.interactor_msg).size(theme::FONT_CAPTION).color(col)).wrap());
     }
 }
 
@@ -2261,74 +2412,93 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
 fn interactor_self_host_modal(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut close = false;
     let mut apply = false;
-    let detected = crate::interactor::find_interactsh_server();
+    let bin_cache_id = egui::Id::new("interactor_detected_bin");
+    let copied_id = egui::Id::new("interactor_self_host_copied");
+    let detected: Option<std::path::PathBuf> = match ui.ctx().data(|d| d.get_temp::<Option<std::path::PathBuf>>(bin_cache_id)) {
+        Some(cached) => cached,
+        None => {
+            let found = crate::interactor::find_interactsh_server();
+            ui.ctx().data_mut(|d| d.insert_temp(bin_cache_id, found.clone()));
+            found
+        }
+    };
+    let copied_msg: String = ui.ctx().data(|d| d.get_temp(copied_id)).unwrap_or_default();
     let modal = egui::Modal::new(egui::Id::new("interactor_self_host_modal")).show(ui.ctx(), |ui| {
-        ui.set_width(theme::modal_width(ui.ctx(), 520.0));
+        let modal_w = theme::modal_width(ui.ctx(), 520.0);
+        ui.set_width(modal_w);
         ui.label(bold("Self-host Interactsh Server", theme::FONT_TITLE).color(p.strong));
         ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(
-                    "Run upstream interactsh-server on a host with a domain and ports 53/80/443, then connect ForgeProxy using the same domain and token.",
+        let max_body_h = (ui.ctx().screen_rect().height() - 140.0).clamp(180.0, 520.0);
+        egui::ScrollArea::vertical().id_salt("interactor_self_host_scroll").max_height(max_body_h).auto_shrink([false, true]).show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Run upstream interactsh-server on a host with a domain and ports 53/80/443, then connect ForgeProxy using the same domain and token.",
+                    )
+                    .size(theme::FONT_CAPTION)
+                    .color(p.disabled),
                 )
-                .size(theme::FONT_CAPTION)
-                .color(p.disabled),
-            )
-            .wrap(),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Domain:").size(theme::FONT_UI).color(p.text));
-            ui.add(
-                egui::TextEdit::singleline(&mut app.interactor_self_host_domain)
-                    .desired_width(260.0)
-                    .hint_text("oast.example.com"),
+                .wrap(),
             );
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Token:").size(theme::FONT_UI).color(p.text));
-            ui.add(
-                egui::TextEdit::singleline(&mut app.interactor_self_host_token)
-                    .desired_width(260.0)
-                    .font(FontId::monospace(theme::FONT_CODE))
-                    .hint_text("Secret token"),
-            );
-            if theme::plain_button(ui, p, "Regenerate", true).clicked() {
-                app.interactor_self_host_token = crate::interactor::generate_server_token();
-            }
-        });
-        let (bin_cmd, docker_cmd) =
-            crate::interactor::self_host_commands(&app.interactor_self_host_domain, &app.interactor_self_host_token);
-        ui.add_space(8.0);
-        let status_text = match &detected {
-            Some(path) => format!("Local binary detected: {}", path.display()),
-            None => "Local binary not found on PATH (install with `go install github.com/projectdiscovery/interactsh/cmd/interactsh-server@latest` or use Docker below).".to_string(),
-        };
-        ui.add(egui::Label::new(RichText::new(status_text).size(theme::FONT_CAPTION).color(if detected.is_some() { p.success } else { p.disabled })).wrap());
-        ui.add_space(6.0);
-        for (label, cmd) in [("Binary command:", &bin_cmd), ("Docker command:", &docker_cmd)] {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).size(theme::FONT_CAPTION).color(p.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::plain_button(ui, p, "Copy", true).clicked() {
-                        ui.ctx().copy_text(cmd.clone());
-                        app.interactor_msg = format!("Copied {label}");
+            ui.add_space(8.0);
+            let field_w = (modal_w - 190.0).clamp(140.0, 280.0);
+            egui::Grid::new("interactor_self_host_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Domain:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.interactor_self_host_domain)
+                        .desired_width(field_w)
+                        .hint_text("oast.example.com"),
+                );
+                ui.end_row();
+                theme::grid_label(ui, p, "Token:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.interactor_self_host_token)
+                            .desired_width(field_w)
+                            .font(FontId::monospace(theme::FONT_CODE))
+                            .hint_text("Secret token"),
+                    );
+                    if theme::plain_button(ui, p, "Regenerate", true).clicked() {
+                        app.interactor_self_host_token = crate::interactor::generate_server_token();
                     }
                 });
+                ui.end_row();
             });
-            let mut ro = cmd.as_str();
-            theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut ro)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .font(FontId::monospace(theme::FONT_CODE))
-                        .frame(false),
-                );
-            });
-            ui.add_space(4.0);
-        }
+            let (bin_cmd, docker_cmd) =
+                crate::interactor::self_host_commands(&app.interactor_self_host_domain, &app.interactor_self_host_token);
+            ui.add_space(8.0);
+            let status_text = match &detected {
+                Some(path) => format!("Local binary detected: {}", path.display()),
+                None => "Local binary not found on PATH (install with `go install github.com/projectdiscovery/interactsh/cmd/interactsh-server@latest` or use Docker below).".to_string(),
+            };
+            ui.add(egui::Label::new(RichText::new(status_text).size(theme::FONT_CAPTION).color(if detected.is_some() { p.success } else { p.disabled })).wrap());
+            ui.add_space(6.0);
+            for (label, cmd) in [("Binary command", &bin_cmd), ("Docker command", &docker_cmd)] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{label}:")).size(theme::FONT_CAPTION).color(p.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::plain_button(ui, p, "Copy", true).clicked() {
+                            ui.ctx().copy_text(cmd.clone());
+                            ui.ctx().data_mut(|d| d.insert_temp(copied_id, format!("Copied {label} to clipboard.")));
+                        }
+                    });
+                });
+                let mut ro = cmd.as_str();
+                theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut ro)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::monospace(theme::FONT_CODE))
+                            .frame(false),
+                    );
+                });
+                ui.add_space(4.0);
+            }
+            if !copied_msg.is_empty() {
+                ui.label(RichText::new(&copied_msg).size(theme::FONT_CAPTION).color(p.success));
+            }
+        });
         ui.add_space(6.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let can_apply = !app.interactor_self_host_domain.trim().is_empty();
@@ -2686,9 +2856,9 @@ impl DecRaw {
 }
 
 /// A new output block; results that aren't valid UTF-8 open in the Hex view.
-fn dec_output(out: Vec<u8>, label: String, color: Color32) -> (DecBlock, Vec<u8>) {
+fn dec_output(out: Vec<u8>, label: String) -> (DecBlock, Vec<u8>) {
     let binary = std::str::from_utf8(&out).is_err();
-    let block = DecBlock { text: String::from_utf8_lossy(&out).into_owned(), hex: binary, label: Some(label), color };
+    let block = DecBlock { text: String::from_utf8_lossy(&out).into_owned(), hex: binary, label: Some(label) };
     (block, out)
 }
 
@@ -2905,7 +3075,16 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.set_width(left_w);
                     ui.horizontal(|ui| {
                         if let Some(lbl) = app.dec_blocks[i].label.clone() {
-                            ui.label(RichText::new(lbl).size(theme::FONT_CAPTION).color(app.dec_blocks[i].color));
+                            // Derive stage label colour from the active palette so Dark<->Light
+                            // theme switches never leave stale low-contrast colours behind.
+                            let lbl_col = if lbl.starts_with("Encoded") {
+                                p.ed_header_name
+                            } else if lbl.starts_with("HMAC-") || lbl.ends_with(" hash") {
+                                p.ed_param_name
+                            } else {
+                                p.ed_param_value
+                            };
+                            ui.label(RichText::new(lbl).size(theme::FONT_CAPTION).color(lbl_col));
                         } else {
                             ui.label(RichText::new("Input").size(theme::FONT_CAPTION).color(p.disabled));
                         }
@@ -2931,6 +3110,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                     if ui
                                         .add(
                                             egui::TextEdit::multiline(&mut app.dec_hex_input)
+                                                .id_salt(("dec_hex", i))
                                                 .desired_rows(4)
                                                 .desired_width(f32::INFINITY)
                                                 .font(FontId::monospace(theme::FONT_CODE))
@@ -2960,6 +3140,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                     let mut hex_view: &str = &hex;
                                     ui.add(
                                         egui::TextEdit::multiline(&mut hex_view)
+                                            .id_salt(("dec_hex_ro", i))
                                             .desired_rows(4)
                                             .desired_width(f32::INFINITY)
                                             .font(FontId::monospace(theme::FONT_CODE))
@@ -2969,6 +3150,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                             } else {
                                 let resp = ui.add(
                                     egui::TextEdit::multiline(&mut app.dec_blocks[i].text)
+                                        .id_salt(("dec_text", i))
                                         .desired_rows(4)
                                         .desired_width(f32::INFINITY)
                                         .font(FontId::monospace(theme::FONT_CODE))
@@ -2997,6 +3179,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                 });
                 ui.vertical(|ui| {
+                    ui.set_max_width(196.0);
                     let was_hex = app.dec_blocks[i].hex;
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut app.dec_blocks[i].hex, false, "Text");
@@ -3009,11 +3192,11 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                         app.dec_hex_error = None;
                     }
                     ui.add_enabled_ui(has_input, |ui| {
-                        egui::ComboBox::from_id_salt(("dec", i)).width(190.0).height(f32::INFINITY).selected_text("Decode as …").show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("dec", i)).width(190.0).height(320.0).selected_text("Decode as …").show_ui(ui, |ui| {
                             for cc in decoder_ops::Codec::ALL {
                                 if ui.selectable_label(false, cc.label()).clicked() {
                                     let result = match decoder_ops::decode(cc, &data) {
-                                        Some(out) => Ok(vec![dec_output(out, format!("Decoded as {}", cc.label()), p.ed_param_value)]),
+                                        Some(out) => Ok(vec![dec_output(out, format!("Decoded as {}", cc.label()))]),
                                         None if matches!(
                                             cc,
                                             decoder_ops::Codec::Gzip
@@ -3038,27 +3221,27 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 }
                             }
                         });
-                        egui::ComboBox::from_id_salt(("enc", i)).width(190.0).height(f32::INFINITY).selected_text("Encode as …").show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("enc", i)).width(190.0).height(320.0).selected_text("Encode as …").show_ui(ui, |ui| {
                             for cc in decoder_ops::Codec::ALL {
                                 if ui.selectable_label(false, cc.label()).clicked() {
                                     let out = decoder_ops::encode(cc, &data);
-                                    action = Some((i, Ok(vec![dec_output(out, format!("Encoded as {}", cc.label()), p.ed_header_name)])));
+                                    action = Some((i, Ok(vec![dec_output(out, format!("Encoded as {}", cc.label()))])));
                                 }
                             }
                         });
-                        egui::ComboBox::from_id_salt(("hash", i)).width(190.0).height(f32::INFINITY).selected_text("Hash …").show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("hash", i)).width(190.0).height(320.0).selected_text("Hash …").show_ui(ui, |ui| {
                             for h in decoder_ops::Hash::ALL {
                                 if ui.selectable_label(false, h.label()).clicked() {
                                     let out = decoder_ops::hash(h, &data);
-                                    action = Some((i, Ok(vec![dec_output(out, format!("{} hash", h.label()), p.ed_param_name)])));
+                                    action = Some((i, Ok(vec![dec_output(out, format!("{} hash", h.label()))])));
                                 }
                             }
                         });
-                        egui::ComboBox::from_id_salt(("hmac", i)).width(190.0).height(f32::INFINITY).selected_text("HMAC …").show_ui(ui, |ui| {
+                        egui::ComboBox::from_id_salt(("hmac", i)).width(190.0).height(320.0).selected_text("HMAC …").show_ui(ui, |ui| {
                             for h in decoder_ops::Hash::ALL {
                                 if ui.selectable_label(false, format!("HMAC-{}", h.label())).clicked() {
                                     let out = decoder_ops::hmac(h, app.dec_hmac_key.as_bytes(), &data);
-                                    action = Some((i, Ok(vec![dec_output(out, format!("HMAC-{}", h.label()), p.ed_param_name)])));
+                                    action = Some((i, Ok(vec![dec_output(out, format!("HMAC-{}", h.label()))])));
                                 }
                             }
                         });
@@ -3071,7 +3254,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ).clicked() {
                             let layers: Vec<_> = decoder_ops::smart_decode(&data)
                                 .into_iter()
-                                .map(|(cc, out)| dec_output(out, format!("Smart decode: {}", cc.label()), p.ed_param_value))
+                                .map(|(cc, out)| dec_output(out, format!("Smart decode: {}", cc.label())))
                                 .collect();
                             let result = if layers.is_empty() { Err("No encoding recognised.".to_string()) } else { Ok(layers) };
                             action = Some((i, result));
@@ -3079,7 +3262,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     });
                     if let Some((at, msg)) = &raw.error {
                         if *at == i {
-                            ui.label(RichText::new(msg).size(theme::FONT_CAPTION).color(p.error));
+                            ui.add(egui::Label::new(RichText::new(msg).size(theme::FONT_CAPTION).color(p.error)).wrap());
                         }
                     }
                 });
@@ -3216,7 +3399,12 @@ fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for (name, col) in ["Header", "Payload", "Signature"].iter().zip(colors) {
-                ui.label(RichText::new(format!("■ {name}")).size(theme::FONT_CAPTION).color(col));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (swatch, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().rect_filled(swatch, 1.5, col);
+                    ui.label(RichText::new(*name).size(theme::FONT_CAPTION).color(col));
+                });
             }
             ui.add_space(8.0);
             let input = app.dec_blocks.first().map(|b| b.text.trim().to_string()).unwrap_or_default();
@@ -3408,6 +3596,9 @@ fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::
         if !msg.is_empty() {
             ui.add(egui::Label::new(RichText::new(&msg).size(theme::FONT_CAPTION).color(p.disabled)).truncate())
                 .on_hover_text(&msg);
+            if theme::compact_button(ui, p, "×", true).on_hover_text("Dismiss").clicked() {
+                ui.data_mut(|d| d.remove::<String>(msg_id));
+            }
         }
     });
 }
@@ -3507,6 +3698,25 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
     let (hist, in_view_len, searching) = traffic_rows(app, ui.ctx(), view);
     let hist: &[std::sync::Arc<crate::http::EntryRow>] = &hist;
     crate::ui_proxy::filter_ribbon(app, ui, p, hist.len(), in_view_len, searching);
+    if crate::script::has_active_traffic_filters(&app.settings.scripts) {
+        let names: Vec<&str> = app
+            .settings
+            .scripts
+            .iter()
+            .filter(|s| s.enabled && s.kind == crate::script::ScriptKind::TrafficFilter)
+            .map(|s| s.name.as_str())
+            .collect();
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if theme::status_pill(ui, p, &format!("Script filter active ({})", names.len()), p.badge_info)
+                .on_hover_text(format!("Active TrafficFilter scripts: {}\nClick to open Automation > Scripts", names.join(", ")))
+                .clicked()
+            {
+                app.tab = Tab::Automation;
+                app.automation_subtab = 1;
+            }
+        });
+    }
     if view == View::ProxyHistory {
         export_bar(ui, p, hist, &app.history);
     }
@@ -3518,54 +3728,71 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
     let mut menu_pick: Option<(std::sync::Arc<crate::http::EntryRow>, String, crate::ui_proxy::RowAction)> = None;
     let sel_id = app.history_sel;
     let mut clicked = None;
+    let mut close_detail = false;
     // the open entry's request and response are read from the store (its cache, after the
     // first frame); no other row's are
     let selected = app.history_sel.and_then(|id| app.history.load(id));
 
     let avail = ui.available_height();
     if let Some(e) = selected {
+        let view_tag = match view { View::ProxyHistory => "hist", View::Logger => "log" };
         egui::TopBottomPanel::bottom(egui::Id::new(("traffic_detail", view as u8)))
             .resizable(true)
             .default_height(300.0)
-            .min_height(120.0)
-            .max_height((avail - 120.0).max(120.0))
+            .min_height(140.0)
+            .max_height((avail - 120.0).max(140.0))
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
-                    if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() { actions::send_to(app, &e, actions::SendTo::Repeater); }
-                    if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() { actions::send_to(app, &e, actions::SendTo::Intruder); }
-                    ui.menu_button("Send to…", |ui| {
-                        if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); ui.close_menu(); }
-                        if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); ui.close_menu(); }
-                        if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); ui.close_menu(); }
-                        if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); ui.close_menu(); }
-                        if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); ui.close_menu(); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane").clicked() {
+                            close_detail = true;
+                        }
+                        crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
+                            if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() { actions::send_to(app, &e, actions::SendTo::Repeater); }
+                            if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() { actions::send_to(app, &e, actions::SendTo::Intruder); }
+                            theme::menu_button(ui, p, ("tv_send_to", view as u8), "Send to", |ui| {
+                                if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); theme::close_bar_popup(ui); }
+                                if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); theme::close_bar_popup(ui); }
+                                if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); theme::close_bar_popup(ui); }
+                                if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); theme::close_bar_popup(ui); }
+                                if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); theme::close_bar_popup(ui); }
+                            });
+                            if theme::plain_button(ui, p, "Copy cURL", true).on_hover_text("Copy request as curl").clicked() { ui.ctx().copy_text(actions::entry_as_curl(&e)); }
+                            if theme::plain_button(ui, p, "Add to scope", true).on_hover_text("Add host to Target > Scope").clicked() { actions::send_to(app, &e, actions::SendTo::Scope); }
+                        });
                     });
-                    if theme::plain_button(ui, p, "Copy cURL", true).on_hover_text("Copy request as curl").clicked() { ui.ctx().copy_text(actions::entry_as_curl(&e)); }
-                    if theme::plain_button(ui, p, "Add to scope", true).on_hover_text("Add host to Target > Scope").clicked() { actions::send_to(app, &e, actions::SendTo::Scope); }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| crate::ui_inspector::toggle_button(ui, &mut app.inspector));
                 });
                 ui.add_space(4.0);
-                crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, "traffic_ann");
+                crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, if view == View::ProxyHistory { "traffic_ann_hist" } else { "traffic_ann_log" });
                 ui.add_space(4.0);
                 let name = format!("{} #{}", actions::history_name(&e), e.id);
                 // Inspector sits outside any ScrollArea as a sibling right panel
                 let (req_t, resp_t) = (e.request.text(), e.response.text());
-                crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "history", &e.id.to_string(), &req_t, Some(&resp_t));
-                let h = (ui.available_height() - 24.0).max(40.0);
-                let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
-                    cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                    let req_v = editor::message_view_bytes(&mut cols[0], p, "tv_req", &req_t, e.request.bytes(), h);
-                    cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                    let resp_v = editor::message_view_bytes(&mut cols[1], p, "tv_resp", &resp_t, e.response.bytes(), h);
-                    (req_v, resp_v)
-                });
-                let e_url = actions::entry_url(&e);
-                let e_req = actions::raw_request(&e);
-                attach_view_context_menu(&out_req, &req_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
-                attach_view_context_menu(&out_resp, &resp_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
+                crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, view_tag, &e.id.to_string(), &req_t, Some(&resp_t));
+                // Bound the message columns inside an auto_shrink([false, false]) ScrollArea so
+                // closing the Inspector (or dragging the splitter) never drifts the panel height.
+                egui::ScrollArea::vertical()
+                    .id_salt(("traffic_detail_scroll", view as u8))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let h = (ui.available_height() - 24.0).max(40.0);
+                        let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
+                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                            let req_v = editor::message_view_bytes(&mut cols[0], p, &format!("tv_req_{view_tag}"), &req_t, e.request.bytes(), h);
+                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                            let resp_v = editor::message_view_bytes(&mut cols[1], p, &format!("tv_resp_{view_tag}"), &resp_t, e.response.bytes(), h);
+                            (req_v, resp_v)
+                        });
+                        let e_url = actions::entry_url(&e);
+                        let e_req = actions::raw_request(&e);
+                        attach_view_context_menu(&out_req, &req_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
+                        attach_view_context_menu(&out_resp, &resp_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
+                    });
             });
     }
 
@@ -3611,8 +3838,8 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                     };
                     theme::cell_text(ui, cells[10], proto_short, proto_col);
                     theme::cell_text(ui, cells[11], &e.note_summary(), fg);
-                    if row.clicked() { clicked = Some(e.id); }
-                    if row.secondary_clicked() { clicked = Some(e.id); }
+                    if row.clicked() { clicked = Some((e.id, true)); }
+                    if row.secondary_clicked() { clicked = Some((e.id, false)); }
                     let prefix = actions::scope_prefix(e);
                     row.context_menu(|ui| {
                         if let Some(a) = crate::ui_proxy::scope_menu_pick_for(ui, app, e, &prefix, source_tab) { menu_pick = Some((e.clone(), prefix.clone(), a)); }
@@ -3621,7 +3848,11 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
             });
         });
     });
-    if clicked.is_some() { app.history_sel = clicked; }
+    if close_detail {
+        app.history_sel = None;
+    } else if let Some((id, toggle)) = clicked {
+        app.history_sel = if toggle && app.history_sel == Some(id) { None } else { Some(id) };
+    }
     if let Some((e, prefix, action)) = menu_pick {
         crate::ui_proxy::scope_menu_apply(app, &e, &prefix, action);
     }

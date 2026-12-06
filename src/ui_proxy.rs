@@ -195,7 +195,7 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
         if theme::plain_button(ui, p, "Forward", held_count > 0).clicked() { forward(app); }
         if front_kind == Some(HeldKind::Request)
-            && theme::plain_button(ui, p, "Forward & intercept response", true)
+            && theme::plain_button(ui, p, "Forward + resp", true)
                 .on_hover_text("Forward this request and hold its response when it arrives")
                 .clicked()
         {
@@ -206,26 +206,21 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
             if theme::plain_button(ui, p, "Forward all", true).clicked() { forward_all(app); }
             if theme::plain_button(ui, p, "Drop all", true).clicked() { drop_all(app); }
         }
-        ui.add_space(6.0);
-        ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
-            .on_hover_text("Hold only items inside Target > Scope; others forward immediately");
-        let has_include = app.target_scope.include.iter().any(|r| {
-            r.enabled && (!r.prefix.trim().is_empty() || (app.target_scope.advanced && r.has_parts()))
-        });
-        if app.intercept_only_in_scope && !has_include {
-            theme::status_badge(ui, p, "Scope empty", p.warning)
-                .on_hover_text("No include rules in Target > Scope; all traffic counts as in scope");
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if held_count > 0 && !matches!(front_kind, Some(HeldKind::WebSocket(_))) {
                 crate::ui_inspector::toggle_button(ui, &mut app.inspector);
             }
             if theme::plain_button(ui, p, "Open browser", true).clicked() { open_browser(app); }
             if !app.proxy_msg.is_empty() {
+                let is_err = app.proxy_msg.to_ascii_lowercase().contains("could not")
+                    || app.proxy_msg.to_ascii_lowercase().contains("failed")
+                    || app.proxy_msg.to_ascii_lowercase().contains("error")
+                    || app.proxy_msg.to_ascii_lowercase().contains("cannot");
+                let msg_col = if is_err { p.error } else { p.disabled };
                 let room = (ui.available_width() - 8.0).clamp(0.0, 320.0);
                 if room > 40.0 {
                     ui.allocate_ui_with_layout(egui::vec2(room, theme::TOOLBAR_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(p.disabled)).truncate())
+                        ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(msg_col)).truncate())
                             .on_hover_text(&app.proxy_msg);
                     });
                 }
@@ -235,6 +230,7 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().interact_size.y = 22.0;
         ui.label(RichText::new("Hold:").size(theme::FONT_CAPTION).color(p.disabled));
         let mut toggle_flag = |label: &str, flag: &std::sync::atomic::AtomicBool, tip: &str| {
             let cur = flag.load(Ordering::SeqCst);
@@ -244,10 +240,18 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
         };
         toggle_flag("Requests", &app.proxy.intercept_requests, "Hold outgoing HTTP requests while Intercept is on");
         toggle_flag("Responses", &app.proxy.intercept_responses, "Hold incoming HTTP responses while Intercept is on");
-        toggle_flag("WS → Server", &app.proxy.intercept_ws_c2s, "Hold client-to-server WebSocket messages while Intercept is on");
-        toggle_flag("WS ← Client", &app.proxy.intercept_ws_s2c, "Hold server-to-client WebSocket messages while Intercept is on");
+        toggle_flag("WS -> Server", &app.proxy.intercept_ws_c2s, "Hold client-to-server WebSocket messages while Intercept is on");
+        toggle_flag("WS -> Client", &app.proxy.intercept_ws_s2c, "Hold server-to-client WebSocket messages while Intercept is on");
+        ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
+            .on_hover_text("Hold only items inside Target > Scope; others forward immediately");
+        let has_include = app.target_scope.include.iter().any(|r| {
+            r.enabled && (!r.prefix.trim().is_empty() || (app.target_scope.advanced && r.has_parts()))
+        });
+        if app.intercept_only_in_scope && !has_include {
+            theme::status_badge(ui, p, "Scope empty", p.warning)
+                .on_hover_text("No include rules in Target > Scope; all traffic counts as in scope");
+        }
         if held_count > 1 {
-            theme::chrome_divider(ui, p);
             let summary = queue_preview
                 .iter()
                 .enumerate()
@@ -277,14 +281,15 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
         let held = app.held_loaded.map_or(String::new(), |id| id.to_string());
         match front.kind {
             HeldKind::WebSocket(_) => {
-                let h = (ui.available_height() - 4.0).max(80.0);
+                let inner_h = (ui.available_height() - 18.0).max(66.0);
                 theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt(("held_ws", &held)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt(("held_ws", &held)).max_height(inner_h).auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(
                             egui::TextEdit::multiline(&mut app.held_edit)
-                                .id_salt("held_ws_edit")
+                                .id_salt(("held_ws_edit", &held))
                                 .font(FontId::monospace(theme::FONT_CODE))
                                 .desired_width(f32::INFINITY)
+                                .min_size(egui::vec2(ui.available_width(), inner_h))
                                 .frame(false),
                         );
                     });
@@ -422,31 +427,39 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
             .max_height((avail - 120.0).max(120.0))
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
             .show_inside(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(bold(format!("#{}", m.id), theme::FONT_UI).color(p.strong));
-                    ui.label(RichText::new(m.direction.label()).color(direction_color(p, m.direction)));
-                    ui.label(RichText::new(m.opcode.label()).color(p.text));
-                    ui.label(RichText::new(format!("{} B · {} frame(s)", m.length, m.frames)).size(theme::FONT_CAPTION).monospace().color(p.disabled));
-                    if matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_)) {
-                        ui.label(RichText::new("hex").size(theme::FONT_CAPTION).color(p.badge_info))
-                            .on_hover_text("Binary frame payload displayed as hex");
-                    }
-                    if m.compressed {
-                        ui.label(RichText::new("compressed").size(theme::FONT_CAPTION).color(p.badge_info));
-                    }
-                    if m.truncated {
-                        ui.label(RichText::new("truncated").size(theme::FONT_CAPTION).color(p.warning));
-                    }
+                ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::plain_button(ui, p, "WebSocket Replay", true).on_hover_text("Open this endpoint and message in WebSocket Replay").clicked() {
                             let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
                             send_to_ws_replay = Some((m.host.clone(), m.path.clone(), m.payload.clone(), is_bin));
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(bold(format!("#{}", m.id), theme::FONT_UI).color(p.strong));
+                            ui.label(RichText::new(m.direction.label()).color(direction_color(p, m.direction)));
+                            ui.label(RichText::new(m.opcode.label()).color(p.text));
+                            ui.label(RichText::new(format!("{} B · {} frame(s)", m.length, m.frames)).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                            if matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_)) {
+                                ui.label(RichText::new("hex").size(theme::FONT_CAPTION).color(p.badge_info))
+                                    .on_hover_text("Binary frame payload displayed as hex");
+                            }
+                            if m.compressed {
+                                ui.label(RichText::new("compressed").size(theme::FONT_CAPTION).color(p.badge_info));
+                            }
+                            if m.truncated {
+                                ui.label(RichText::new("truncated").size(theme::FONT_CAPTION).color(p.warning));
+                            }
+                        });
                     });
                 });
                 ui.add_space(4.0);
-                let h = (ui.available_height() - 4.0).max(60.0);
-                let _ = crate::editor::message_view(ui, p, "ws_payload", &m.payload, h);
+                egui::ScrollArea::vertical()
+                    .id_salt("ws_detail_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let h = (ui.available_height() - 4.0).max(60.0);
+                        let _ = crate::editor::message_view(ui, p, "ws_payload", &m.payload, h);
+                    });
             });
     }
 
@@ -456,31 +469,32 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Host", w[2]), ("Path", w[3]),
                 ("Direction", w[4]), ("Opcode", w[5]), ("Length", w[6]), ("Payload", w[7])]);
             let sel = app.ws_sel;
-            egui::ScrollArea::vertical().id_salt("ws_rows").show_rows(ui, theme::ROW_HEIGHT, messages.len(), |ui, range| {
+            egui::ScrollArea::vertical().id_salt("ws_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, messages.len(), |ui, range| {
                 for (i, m) in messages.iter().enumerate().skip(range.start).take(range.len()) {
                     let direction = m.direction.label();
                     let opcode = m.opcode.label();
                     // one line of the payload: a message with newlines in it must not make
                     // the row taller than every other one
                     let preview: String = m.payload.lines().next().unwrap_or("").chars().take(200).collect();
-                    let cells = [
-                        (m.id.to_string(), w[0], None),
-                        (crate::history::time_of_day(m.time), w[1], Some(p.disabled)),
-                        (m.host.clone(), w[2], None),
-                        (m.path.clone(), w[3], None),
-                        (direction.to_string(), w[4], Some(direction_color(p, m.direction))),
-                        (opcode.clone(), w[5], None),
-                        (m.length.to_string(), w[6], None),
-                        (preview, w[7], None),
-                    ];
-                    let row = theme::table_row(ui, p, &cells, sel == Some(m.id), i % 2 == 1);
+                    let is_sel = sel == Some(m.id);
+                    let (row, cells) = theme::table_row_cells(ui, p, ("ws_row", m.id), w, theme::ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                    let text_col = if is_sel { p.selection_text } else { p.text };
+                    let time_col = if is_sel { p.selection_text } else { p.disabled };
+                    theme::cell_text(ui, cells[0], &m.id.to_string(), text_col);
+                    theme::cell_text(ui, cells[1], &crate::history::time_of_day(m.time), time_col);
+                    theme::cell_text(ui, cells[2], &m.host, text_col);
+                    theme::cell_text(ui, cells[3], &m.path, text_col);
+                    theme::cell_text(ui, cells[4], direction, direction_color(p, m.direction));
+                    theme::cell_text(ui, cells[5], &opcode, text_col);
+                    theme::cell_text(ui, cells[6], &m.length.to_string(), text_col);
+                    theme::cell_text(ui, cells[7], &preview, text_col);
                     // named, so a row can be found by what it stands for rather than by where
                     // it happens to be drawn
                     row.widget_info(|| {
                         egui::WidgetInfo::selected(
                             egui::WidgetType::Button,
                             true,
-                            sel == Some(m.id),
+                            is_sel,
                             format!("Message #{} {direction} {opcode}", m.id),
                         )
                     });
@@ -544,15 +558,22 @@ fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 match &on {
                     Some(l) => {
                         let since = crate::history::time_of_day(l.opened);
-                        let label = if since.is_empty() {
+                        let full = if since.is_empty() {
                             format!("{}{} open", l.host, l.path)
                         } else {
                             format!("{}{} open since {since}", l.host, l.path)
                         };
-                        theme::status_badge(ui, p, &label, p.success)
+                        let short = if full.chars().count() > 34 {
+                            format!("{}…", full.chars().take(33).collect::<String>())
+                        } else {
+                            full.clone()
+                        };
+                        theme::status_badge(ui, p, &short, p.success).on_hover_text(full);
                     }
-                    None => theme::status_badge(ui, p, "No connection open", p.disabled),
-                };
+                    None => {
+                        theme::status_badge(ui, p, "No connection open", p.disabled);
+                    }
+                }
                 let mut mode_idx = u8::from(app.ws_compose_binary);
                 theme::segmented(ui, p, &["Text", "Binary"], &mut mode_idx);
                 app.ws_compose_binary = mode_idx == 1;
@@ -638,10 +659,12 @@ fn history(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn match_replace(app: &mut App, ui: &mut Ui, p: &Palette) {
-    ui.add_space(8.0);
-    theme::section_title(ui, p, "HTTP match and replace rules", "Use these settings to automatically replace parts of HTTP requests and responses passing through the Proxy (and sent from Repeater).");
-    ui.add_space(6.0);
-    rules_editor(app, ui, p, "mr_tab", false);
+    egui::ScrollArea::vertical().id_salt("mr_tab_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(8.0);
+        theme::section_title(ui, p, "HTTP match and replace rules", "Use these settings to automatically replace parts of HTTP requests and responses passing through the Proxy (and sent from Repeater).");
+        ui.add_space(6.0);
+        rules_editor(app, ui, p, "mr_tab", false);
+    });
 }
 
 /// Match-and-replace rules: side buttons, the rule table and an editor for the selected
@@ -677,7 +700,7 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
         const COLS: [(f32, f32); 7] = [(64.0, 0.0), (124.0, 0.16), (120.0, 0.26), (140.0, 0.34), (60.0, 0.0), (44.0, 0.0), (100.0, 0.24)];
         theme::fitted_table(ui, p, ("mr_table", id), 230.0, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Enabled", w[0]), ("Item", w[1]), ("Match", w[2]), ("Replace", w[3]), ("Type", w[4]), ("Case", w[5]), ("Comment", w[6])]);
-            egui::ScrollArea::vertical().id_salt(("mr_rows", id)).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("mr_rows", id)).max_height(206.0).min_scrolled_height(206.0).auto_shrink([false, false]).show(ui, |ui| {
                 for i in 0..app.mr_rules.len() {
                     let r = &app.mr_rules[i];
                     let replace_col = if r.action == RuleAction::TransformCommand {
@@ -735,7 +758,7 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
             let command = r.action == RuleAction::TransformCommand;
             let match_hint = if command { "Match (gate):" } else { "Match:" };
             theme::grid_label(ui, p, match_hint);
-            ui.add(egui::TextEdit::singleline(&mut r.match_text).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
+            ui.add(egui::TextEdit::singleline(&mut r.match_text).id_salt((id, i, "match")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
                 .on_hover_text(if command {
                     "Optional gate; leave blank to run on every message"
                 } else {
@@ -751,7 +774,7 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                 } else {
                     format!("{} (not registered)", r.program)
                 };
-                egui::ComboBox::from_id_salt(("mr_program", id)).selected_text(shown).width(field_w.min(300.0)).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(("mr_program", id, i)).selected_text(shown).width(field_w.min(300.0)).show_ui(ui, |ui| {
                     for n in &names {
                         ui.selectable_value(&mut r.program, n.clone(), n);
                     }
@@ -766,7 +789,7 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                 ui.end_row();
             } else {
                 theme::grid_label(ui, p, "Replace:");
-                ui.add(egui::TextEdit::singleline(&mut r.replace_text).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
+                ui.add(egui::TextEdit::singleline(&mut r.replace_text).id_salt((id, i, "replace")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
                     .on_hover_text("Leave blank to remove matching header lines");
                 ui.end_row();
             }
@@ -782,12 +805,13 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
             theme::grid_label(ui, p, "Host filter:");
             ui.add(
                 egui::TextEdit::singleline(&mut r.host_pattern)
+                    .id_salt((id, i, "host"))
                     .desired_width(field_w)
                     .font(FontId::monospace(theme::FONT_CODE))
                     .hint_text("Any host (or e.g. api.example.com / *.example.com)"),
             );
             ui.end_row();
-            theme::grid_label(ui, p, "Comment:"); ui.add(egui::TextEdit::singleline(&mut r.comment).desired_width(field_w)); ui.end_row();
+            theme::grid_label(ui, p, "Comment:"); ui.add(egui::TextEdit::singleline(&mut r.comment).id_salt((id, i, "comment")).desired_width(field_w)); ui.end_row();
         });
     }
     ui.data_mut(|d| d.insert_temp(editing_id, editing));
@@ -811,14 +835,33 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::status_badge(ui, p, "Stopped", p.disabled);
         }
         if theme::plain_button(ui, p, "Open browser", true).clicked() { open_browser(app); }
-        if theme::plain_button(ui, p, "Proxy settings…", true).clicked() {
+        if theme::plain_button(ui, p, "All proxy settings…", true).clicked() {
             app.show_settings = true;
             app.settings_page = crate::state::SettingsPage::Proxy;
         }
     });
     if !app.proxy_msg.is_empty() {
+        let is_err = app.proxy_msg.to_ascii_lowercase().contains("could not")
+            || app.proxy_msg.to_ascii_lowercase().contains("failed")
+            || app.proxy_msg.to_ascii_lowercase().contains("error")
+            || app.proxy_msg.to_ascii_lowercase().contains("cannot");
         ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
+        ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(if is_err { p.error } else { p.disabled })).wrap());
+    }
+    if !app.settings.extra_listeners.is_empty() {
+        ui.add_space(12.0);
+        theme::section_title(ui, p, "Additional listeners", "Configured in Settings > Proxy.");
+        ui.add_space(4.0);
+        for (idx, l) in app.settings.extra_listeners.iter().enumerate() {
+            let live = app.extra_listeners.get(idx).is_some_and(|rt| rt.running.load(Ordering::SeqCst));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}:{}", l.host, l.port)).monospace().color(p.text));
+                theme::status_badge(ui, p, if live { "Running" } else { "Stopped" }, if live { p.success } else { p.disabled });
+                if l.invisible {
+                    theme::status_badge(ui, p, "Invisible", p.badge_info);
+                }
+            });
+        }
     }
     ui.add_space(14.0);
     theme::section_title(ui, p, "Request interception rule", "Which requests Intercept holds.");
@@ -826,13 +869,14 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
     let skipped = if app.skip_extensions.is_empty() { "none".to_string() } else { app.skip_extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ") };
     ui.add(egui::Label::new(RichText::new(format!("Skipped extensions: {skipped}")).size(theme::FONT_UI).color(p.text)).wrap());
     ui.add_space(12.0);
-    theme::section_title(ui, p, "HTTPS", "How encrypted traffic is handled.");
+    theme::section_title(ui, p, "HTTPS & HTTP/2", "How encrypted and multiplexed traffic is handled.");
     ui.add_space(4.0);
     let decrypting = app.proxy.decrypt_https.load(Ordering::SeqCst) && app.tls_cache.is_some();
+    let h2_state = if app.settings.protocol.enable_http2 { "enabled" } else { "disabled" };
     let text = if decrypting {
-        "HTTPS interception is on (leaf certificates signed by the root CA). Configure in Settings > Proxy."
+        format!("HTTPS interception is on (leaf certificates signed by the root CA). HTTP/2 (ALPN h2) is {h2_state}. Configure in Settings > Proxy and Settings > Network & TLS.")
     } else {
-        "HTTPS traffic passes through as encrypted tunnels. Enable Intercept HTTPS in Settings > Proxy and trust the root CA to inspect it."
+        format!("HTTPS traffic passes through as encrypted tunnels. HTTP/2 (ALPN h2) is {h2_state}. Enable Intercept HTTPS in Settings > Proxy and trust the root CA to inspect it.")
     };
     ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_UI).color(p.text)).wrap());
 }
@@ -851,33 +895,36 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let bar_w = ui.max_rect().width();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // search, with an "×" to clear it; red while a regex doesn't compile
                 let bad = f.regex_error();
-                let hint = if f.is_regex { "Regex search" } else { "Search host, path, status..." };
-                let search_w = ui.available_width().min(220.0).max(110.0);
-                let mut edit = egui::TextEdit::singleline(&mut f.search_term).id_salt("history_search").hint_text(hint).desired_width(search_w);
-                let tip = "Matches method, host, path, status code or MIME type (case-insensitive)";
-                if bad {
-                    edit = edit.text_color(p.error);
-                }
-                let r = ui.add(edit).on_hover_text(tip);
-                if bad {
-                    r.on_hover_text("Invalid regular expression");
-                }
-                if !f.search_term.is_empty()
-                    && ui.add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false)).on_hover_text("Clear search").clicked()
-                {
-                    f.search_term.clear();
-                }
+                let hint = if f.is_regex { "Regex search" } else { "Search host, path, status…" };
+                let search_w = (bar_w * 0.22).clamp(130.0, 220.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let mut edit = egui::TextEdit::singleline(&mut f.search_term).id_salt("history_search").hint_text(hint).desired_width(search_w);
+                    let tip = "Matches method, host, path, status code or MIME type (case-insensitive)";
+                    if bad {
+                        edit = edit.text_color(p.error);
+                    }
+                    let r = ui.add(edit).on_hover_text(tip);
+                    if bad {
+                        r.on_hover_text("Invalid regular expression");
+                    }
+                    if !f.search_term.is_empty()
+                        && ui.add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false)).on_hover_text("Clear search").clicked()
+                    {
+                        f.search_term.clear();
+                    }
+                });
                 if pill(ui, p, ".* Regex", f.is_regex).on_hover_text("Regular expression search (case-insensitive)").clicked() {
                     f.is_regex = !f.is_regex;
                 }
                 if pill(ui, p, "In messages", f.search_messages).on_hover_text("Search the full requests and responses too: headers, parameters and bodies").clicked() {
                     f.search_messages = !f.search_messages;
                 }
-                theme::chrome_divider(ui, p);
                 if pill(ui, p, "Scope only", f.only_in_scope).on_hover_text("Only requests inside Target > Scope").clicked() {
                     f.only_in_scope = !f.only_in_scope;
                 }
@@ -893,15 +940,12 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
                 if pill(ui, p, "Hide failed", f.hide_no_response).on_hover_text("Hide requests with no HTTP response").clicked() {
                     f.hide_no_response = !f.hide_no_response;
                 }
-                theme::chrome_divider(ui, p);
                 for (label, on) in [("2xx", &mut f.show_2xx), ("3xx", &mut f.show_3xx), ("4xx", &mut f.show_4xx), ("5xx", &mut f.show_5xx)] {
                     if pill(ui, p, label, *on).on_hover_text(format!("Show {label} responses")).clicked() {
                         *on = !*on;
                     }
                 }
-                theme::chrome_divider(ui, p);
                 expression_field(ui, p, &mut f.expression, "history_expression");
-                theme::chrome_divider(ui, p);
                 let col = if shown < total { p.accent } else { p.disabled };
                 ui.label(RichText::new(format!("Showing {shown} of {total} requests")).size(theme::FONT_CAPTION).color(col));
                 if searching {
@@ -920,23 +964,35 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
 pub fn expression_field(ui: &mut Ui, p: &Palette, expression: &mut String, salt: &str) {
     let src = expression.trim();
     let problem = (!src.is_empty()).then(|| crate::filter::compiled(src).err()).flatten();
-    let mut edit = egui::TextEdit::singleline(expression)
-        .id_salt(salt)
-        .hint_text("Expression, e.g. status == 4xx and method == POST")
-        .desired_width(ui.available_width().min(320.0).max(160.0))
-        .font(egui::FontId::monospace(theme::FONT_CODE));
-    if problem.is_some() {
-        edit = edit.text_color(p.error);
-    }
-    let r = ui.add(edit);
-    match problem {
-        Some(e) => {
-            r.on_hover_text(e);
+    let width = (ui.max_rect().width() * 0.28).clamp(180.0, 320.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let mut edit = egui::TextEdit::singleline(expression)
+            .id_salt(salt)
+            .hint_text("Expression, e.g. status == 4xx and method == POST")
+            .desired_width(width)
+            .font(egui::FontId::monospace(theme::FONT_CODE));
+        if problem.is_some() {
+            edit = edit.text_color(p.error);
         }
-        None => {
-            r.on_hover_text(EXPRESSION_HELP);
+        let r = ui.add(edit);
+        match problem {
+            Some(e) => {
+                r.on_hover_text(e);
+            }
+            None => {
+                r.on_hover_text(EXPRESSION_HELP);
+            }
         }
-    }
+        if !expression.is_empty()
+            && ui
+                .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
+                .on_hover_text("Clear expression")
+                .clicked()
+        {
+            expression.clear();
+        }
+    });
 }
 
 /// The filter expression field's tooltip: what can be written in it.
@@ -1006,29 +1062,35 @@ pub fn highlight_submenu(ui: &mut Ui, p: &Palette, current: Option<usize>) -> Op
 /// Compact annotation bar (highlight colour, comment, tags) shown in traffic detail panes
 /// (HTTP history, Logger, Site map). Changes write straight into the store and persist with the project.
 pub fn annotation_bar(ui: &mut Ui, p: &Palette, store: &crate::store::Store, row: &crate::http::EntryRow, salt: &str) {
-    ui.horizontal(|ui| {
+    let total_w = ui.available_width().max(180.0);
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let current_col = row.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
-        highlight_swatch(ui, p, current_col);
-        egui::ComboBox::from_id_salt((salt, "hl", row.id))
-            .selected_text(row.highlight_name())
-            .width(84.0)
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(row.highlight.is_none(), "None").clicked() {
-                    store.set_highlight(row.id, None);
-                }
-                for (h, (name, col)) in theme::HIGHLIGHTS.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            highlight_swatch(ui, p, current_col);
+            egui::ComboBox::from_id_salt((salt, "hl", row.id))
+                .selected_text(row.highlight_name())
+                .width(104.0)
+                .show_ui(ui, |ui| {
                     ui.horizontal(|ui| {
-                        highlight_swatch(ui, p, Some(*col));
-                        if ui.selectable_label(row.highlight == Some(h), *name).clicked() {
-                            store.set_highlight(row.id, Some(h));
+                        highlight_swatch(ui, p, None);
+                        if ui.selectable_label(row.highlight.is_none(), "None").clicked() {
+                            store.set_highlight(row.id, None);
                         }
                     });
-                }
-            });
+                    for (h, (name, col)) in theme::HIGHLIGHTS.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            highlight_swatch(ui, p, Some(*col));
+                            if ui.selectable_label(row.highlight == Some(h), *name).clicked() {
+                                store.set_highlight(row.id, Some(h));
+                            }
+                        });
+                    }
+                });
+        });
         let mut comment = row.comment.clone();
-        let avail = ui.available_width();
-        let comment_w = (avail * 0.55).clamp(120.0, 360.0);
+        let comment_w = ((total_w - 140.0) * 0.55).clamp(120.0, 360.0);
         let comment_edit = ui.add(
             egui::TextEdit::singleline(&mut comment)
                 .id_salt((salt, "comment", row.id))
@@ -1048,7 +1110,7 @@ pub fn annotation_bar(ui: &mut Ui, p: &Palette, store: &crate::store::Store, row
         if draft.0 != row.id || draft.2 != canonical {
             draft = (row.id, canonical.clone(), canonical.clone());
         }
-        let tags_w = ui.available_width().clamp(100.0, 260.0);
+        let tags_w = ((total_w - 140.0) * 0.42).clamp(100.0, 260.0);
         let tags_edit = ui.add(
             egui::TextEdit::singleline(&mut draft.1)
                 .id_salt((salt, "tags", row.id))
@@ -1643,10 +1705,15 @@ mod tests {
             egui::Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
         };
         let first = rect("Intercept on");
-        for label in ["Intercept on", "Forward", "Drop", "Only in scope"] {
+        for label in ["Intercept on", "Forward", "Forward + resp", "Drop", "Inspector"] {
             let r = rect(label);
             assert!((r.height() - theme::TOOLBAR_H).abs() < 0.5, "{label:?} is one toolbar height: {:.1}", r.height());
             assert!((r.center().y - first.center().y).abs() < 0.5, "{label:?} shares the row's centreline");
+        }
+        let hold_first = rect("Requests");
+        for label in ["Requests", "Responses", "Only in scope"] {
+            let r = rect(label);
+            assert!((r.center().y - hold_first.center().y).abs() < 0.5, "{label:?} shares the hold row's centreline");
         }
     }
 
