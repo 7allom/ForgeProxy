@@ -841,12 +841,11 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     });
     if !app.proxy_msg.is_empty() {
-        let is_err = app.proxy_msg.to_ascii_lowercase().contains("could not")
-            || app.proxy_msg.to_ascii_lowercase().contains("failed")
-            || app.proxy_msg.to_ascii_lowercase().contains("error")
-            || app.proxy_msg.to_ascii_lowercase().contains("cannot");
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(if is_err { p.error } else { p.disabled })).wrap());
+        ui.add_space(6.0);
+        let kind = theme::infer_notice_kind(&app.proxy_msg);
+        if theme::status_banner(ui, p, kind, &app.proxy_msg) {
+            app.proxy_msg.clear();
+        }
     }
     if !app.settings.extra_listeners.is_empty() {
         ui.add_space(12.0);

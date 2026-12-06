@@ -233,6 +233,8 @@ pub struct App {
     /// "Save Project" was chosen in the exit dialog: close once the save has worked.
     pub exit_after_save: bool,
     pub project_msg: String,
+    /// Pending transient notifications drained into the toast overlay each frame.
+    pub pending_toasts: Vec<(crate::theme::NoticeKind, String)>,
 
     // proxy
     pub proxy: crate::proxy::Shared,
@@ -710,6 +712,7 @@ impl App {
             autosave: Default::default(),
             exit_after_save: false,
             project_msg: String::new(),
+            pending_toasts: Vec::new(),
             proxy: crate::proxy::Shared {
                 history: history.clone(),
                 next_id: next_id.clone(),
@@ -1189,7 +1192,11 @@ impl App {
         }
     }
 
-    /// Something a project file would keep is in the app: captured history, a Repeater
+    /// Queue a transient toast notification to be rendered above the status bar.
+    pub fn toast(&mut self, kind: crate::theme::NoticeKind, text: impl Into<String>) {
+        self.pending_toasts.push((kind, text.into()));
+    }
+
     /// Whether any traffic has been captured yet, so a passive audit of it has something to read.
     pub fn has_traffic(&self) -> bool {
         !self.history.is_empty()

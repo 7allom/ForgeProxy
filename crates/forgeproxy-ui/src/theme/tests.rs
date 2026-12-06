@@ -525,5 +525,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rail_badges_status_banner_and_toasts_render_cleanly() {
+        let p = &DARK_WORKSTATION;
+        in_a_ui_of(260.0, |ui| {
+            let badges = [
+                None,
+                Some(RailBadge::Dot(p.accent)),
+                Some(RailBadge::Count(0, p.warning)),
+                Some(RailBadge::Count(7, p.warning)),
+                Some(RailBadge::Count(142, p.high)),
+            ];
+            for (idx, badge) in badges.into_iter().enumerate() {
+                for collapsed in [false, true] {
+                    let _ = rail_item_badged(
+                        ui,
+                        p,
+                        RailRow {
+                            icon: ToolIcon::Proxy,
+                            label: "Proxy",
+                            shortcut: "Ctrl+Shift+P",
+                            selected: idx == 1,
+                            collapsed,
+                            badge,
+                        },
+                    );
+                }
+            }
+            assert!(!status_banner(ui, p, NoticeKind::Info, "Listening on 127.0.0.1:8080"));
+            assert!(!status_banner(ui, p, NoticeKind::Error, "Couldn't bind port"));
+            let cell = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(60.0, ROW_HEIGHT));
+            cell_text_right(ui, cell, "4096", p.text);
+        });
+
+        assert_eq!(infer_notice_kind("Couldn't save: disk full"), NoticeKind::Error);
+        assert_eq!(infer_notice_kind("Saved to /tmp/demo.forge"), NoticeKind::Success);
+        assert_eq!(infer_notice_kind("Listening on :8080"), NoticeKind::Info);
+
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let id = egui::Id::new("copy_test");
+        assert!(!copy_feedback_active(&ctx, id));
+        mark_copied(&ctx, id);
+        assert!(copy_feedback_active(&ctx, id));
+
+        let mut pending = vec![
+            (NoticeKind::Info, "One".to_string()),
+            (NoticeKind::Info, "One".to_string()),
+            (NoticeKind::Success, "Two".to_string()),
+            (NoticeKind::Warning, "Three".to_string()),
+            (NoticeKind::Error, "Four".to_string()),
+        ];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            render_toasts(ctx, p, &mut pending);
+        });
+        assert!(pending.is_empty());
+        let queued: Vec<ToastEntry> = ctx.data(|d| d.get_temp(toast_store_id())).unwrap_or_default();
+        assert_eq!(queued.len(), MAX_TOASTS);
+        assert_eq!(queued.last().map(|t| t.text.as_str()), Some("Four"));
+    }
 }
 
