@@ -272,15 +272,15 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "noto".into(),
-        Arc::new(FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSans-Regular.ttf"))),
+        Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/NotoSans-Regular.ttf"))),
     );
     fonts.font_data.insert(
         "noto-bold".into(),
-        Arc::new(FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSans-Bold.ttf"))),
+        Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/NotoSans-Bold.ttf"))),
     );
     fonts.font_data.insert(
         "noto-mono".into(),
-        Arc::new(FontData::from_static(include_bytes!("../../../../assets/fonts/NotoSansMono-Regular.ttf"))),
+        Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/NotoSansMono-Regular.ttf"))),
     );
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "noto".into());
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "noto-mono".into());
