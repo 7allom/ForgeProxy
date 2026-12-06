@@ -71,6 +71,47 @@ fn launch_warning(decrypting: bool, have_pin: bool) -> Option<&'static str> {
     }
 }
 
+/// Start the primary proxy listener during app startup. If the configured port is already
+/// bound by another process and the user did not explicitly pin `--port` on the command line,
+/// automatically try the next few ports so the workbench opens with a working listener.
+pub fn start_listener_at_startup(app: &mut App) -> bool {
+    if start_listener(app) {
+        return true;
+    }
+    if app.cli_proxy_port.is_some() {
+        return false;
+    }
+    let host = app.proxy_host.trim().to_string();
+    let Ok(base_port) = app.proxy_port.trim().parse::<u16>() else {
+        return false;
+    };
+    let orig_addr = crate::upstream::authority(&host, base_port);
+    let in_use = std::net::TcpListener::bind(&orig_addr)
+        .err()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+    if !in_use {
+        return false;
+    }
+    let orig_msg = app.proxy_msg.clone();
+    for offset in 1..=16u16 {
+        let Some(candidate) = base_port.checked_add(offset) else {
+            break;
+        };
+        app.proxy_port = candidate.to_string();
+        if start_listener(app) {
+            let live_addr = crate::upstream::authority(&host, candidate);
+            let msg = format!("Port {base_port} is in use — listening on {live_addr}");
+            proxy::log_warning(&app.proxy.events, msg.clone());
+            app.proxy_msg = msg.clone();
+            app.toast(theme::NoticeKind::Warning, msg);
+            return true;
+        }
+    }
+    app.proxy_port = base_port.to_string();
+    app.proxy_msg = orig_msg;
+    false
+}
+
 pub fn start_listener(app: &mut App) -> bool {
     let host = app.proxy_host.trim();
     let port_str = app.proxy_port.trim();
@@ -1714,6 +1755,32 @@ mod tests {
             let r = rect(label);
             assert!((r.center().y - hold_first.center().y).abs() < 0.5, "{label:?} shares the hold row's centreline");
         }
+    }
+
+    #[test]
+    fn startup_listener_falls_back_when_default_port_is_busy_unless_pinned() {
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let busy_port = blocker.local_addr().expect("local addr").port();
+
+        // Explicit --port is respected and fails without silently switching ports.
+        let mut pinned = crate::test_utils::MockAppBuilder::new().build();
+        pinned.proxy_host = "127.0.0.1".into();
+        pinned.proxy_port = busy_port.to_string();
+        pinned.cli_proxy_port = Some(busy_port.to_string());
+        assert!(!start_listener_at_startup(&mut pinned));
+        assert_eq!(pinned.proxy_port, busy_port.to_string());
+
+        // Without an explicit --port, startup falls back to a nearby free port and notifies.
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        app.proxy_host = "127.0.0.1".into();
+        app.proxy_port = busy_port.to_string();
+        app.cli_proxy_port = None;
+        assert!(start_listener_at_startup(&mut app));
+        assert_ne!(app.proxy_port, busy_port.to_string());
+        assert!(app.proxy_msg.contains(&busy_port.to_string()));
+        assert!(app.pending_toasts.iter().any(|(k, _)| *k == theme::NoticeKind::Warning));
+        app.proxy.stop.store(true, Ordering::SeqCst);
+        drop(blocker);
     }
 
 }

@@ -1011,7 +1011,7 @@ impl App {
         // and the command line has the last word over them, also before it starts
         app.apply_startup(startup);
         if start_proxy {
-            crate::ui_proxy::start_listener(&mut app);
+            crate::ui_proxy::start_listener_at_startup(&mut app);
         }
         app
     }
