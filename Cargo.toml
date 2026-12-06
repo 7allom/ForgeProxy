@@ -6,6 +6,7 @@ members = [
     "crates/forgeproxy-script",
     "crates/forgeproxy-proxy",
     "crates/forgeproxy-scanner",
+    "crates/forgeproxy-tools",
 ]
 resolver = "2"
 
@@ -20,6 +21,7 @@ forgeproxy-store = { path = "crates/forgeproxy-store" }
 forgeproxy-script = { path = "crates/forgeproxy-script" }
 forgeproxy-proxy = { path = "crates/forgeproxy-proxy" }
 forgeproxy-scanner = { path = "crates/forgeproxy-scanner" }
+forgeproxy-tools = { path = "crates/forgeproxy-tools" }
 eframe = { version = "0.31", default-features = true }
 egui = "0.31"
 egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }
@@ -71,6 +73,7 @@ forgeproxy-store.workspace = true
 forgeproxy-script.workspace = true
 forgeproxy-proxy.workspace = true
 forgeproxy-scanner.workspace = true
+forgeproxy-tools.workspace = true
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true

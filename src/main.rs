@@ -14,25 +14,21 @@ pub use forgeproxy_proxy::proxy;
 pub use forgeproxy_scanner::{cdp, checks, crawler, scan, session};
 pub use forgeproxy_script::{rewrite, script};
 pub use forgeproxy_store::{export, filter, history, store, target};
+pub use forgeproxy_tools::{
+    comparer, discovery, intruder, organizer, repeater, sequencer, tooling,
+};
 
 mod actions;
 mod cli;
-mod comparer;
-mod discovery;
 mod editor;
-mod intruder;
-mod organizer;
 mod project;
 mod project_app;
 mod hotkeys;
 mod menus;
 mod windows;
-mod repeater;
-mod sequencer;
 mod settings;
 mod state;
 mod theme;
-mod tooling;
 mod ui_automation;
 mod ui_core;
 mod ui_comparer;

@@ -919,7 +919,10 @@ impl App {
             script_test_outcome: None,
             script_msg: String::new(),
             script_revision: 0,
-            runs: crate::tooling::RunLog::new(Some(cc.egui_ctx.clone())),
+            runs: {
+                let ctx = cc.egui_ctx.clone();
+                crate::tooling::RunLog::new(Some(Arc::new(move || ctx.request_repaint())))
+            },
             findings: Vec::new(),
             hotkey_capturing: None,
             rep_unpack: true,
@@ -2471,5 +2474,238 @@ mod settings_tests {
         assert_eq!(clamped.external_tools[0].timeout_secs, *range.start());
         assert_eq!(clamped.external_tools[1].timeout_secs, *range.end());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod repeater_tests {
+    use crate::repeater::*;
+    use crate::state::App;
+    use crate::view_mode::MessageViewMode;
+
+    fn app() -> App {
+        app_ctx().1
+    }
+
+    /// An app and the context it was made with (its fonts are installed there).
+    fn app_ctx() -> (egui::Context, App) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        // a screenshot path keeps the proxy listener off
+        let app = App::new(&cc, Some("/dev/null".into()), None, false);
+        (ctx, app)
+    }
+
+    fn titles(app: &App) -> Vec<&str> {
+        app.repeater_tabs.iter().map(|t| t.title.as_str()).collect()
+    }
+
+    #[test]
+    fn starts_with_the_example_tab() {
+        let app = app();
+        assert_eq!(titles(&app), ["1"]);
+        assert_eq!(app.rep().url, "https://example.com/");
+        assert!(app.rep().request.starts_with("GET / HTTP/1.1"));
+        assert!(!app.has_project_data(), "the example tab alone isn't data");
+    }
+
+    #[test]
+    fn titles_fill_the_first_free_number() {
+        let mut tabs = default_tabs();
+        assert_eq!(next_title(&tabs), "2");
+        tabs.push(RepeaterTab::blank(5, "3".into()));
+        assert_eq!(next_title(&tabs), "2");
+        tabs[0].title = "login".into();
+        assert_eq!(next_title(&tabs), "1");
+    }
+
+    #[test]
+    fn create_duplicate_and_close() {
+        let mut app = app();
+        app.add_blank_repeater_tab();
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["1", "2"], 1));
+        assert!(app.rep().request.is_empty() && !app.rep().can_send(), "a blank tab can't be sent");
+        app.repeater_tabs[0].response = Some("200 OK\n\nhi".into());
+        app.duplicate_repeater_tab(0);
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["1", "3", "2"], 1));
+        assert_eq!(app.rep().response.as_deref(), Some("200 OK\n\nhi"), "the copy has the response too");
+        let ids: std::collections::HashSet<usize> = app.repeater_tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 3, "ids are unique");
+        // closing a tab left of the active one keeps the same tab active
+        app.active_repeater_tab = 2;
+        app.close_repeater_tab(0);
+        assert_eq!((titles(&app), app.rep().title.as_str()), (vec!["3", "2"], "2"));
+        // closing the active last tab moves left
+        app.close_repeater_tab(1);
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["3"], 0));
+        // closing the final tab leaves a single blank tab 1
+        app.close_repeater_tab(0);
+        assert_eq!(titles(&app), ["1"]);
+        assert!(app.rep().request.is_empty() && app.rep().response.is_none());
+        assert_eq!(app.active_repeater_tab, 0);
+        // out-of-range requests are ignored
+        app.close_repeater_tab(9);
+        app.duplicate_repeater_tab(9);
+        assert_eq!(titles(&app), ["1"]);
+    }
+
+    #[test]
+    fn close_others_and_rename() {
+        let mut app = app();
+        app.add_blank_repeater_tab();
+        app.add_blank_repeater_tab();
+        app.rename_repeater_tab(1, "  login  ");
+        app.rename_repeater_tab(2, "   ");
+        assert_eq!(titles(&app), ["1", "login", "3"], "trimmed; blank names are ignored");
+        app.close_other_repeater_tabs(1);
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["login"], 0));
+    }
+
+    #[test]
+    fn send_to_repeater_appends_and_focuses() {
+        let mut app = app();
+        app.rep_mut().request = "GET /mine HTTP/1.1\nHost: keep.test\n\n".into();
+        app.tab = crate::state::Tab::Proxy;
+        crate::actions::send_to_repeater(&mut app, "POST", "https://shop.test/cart", "POST /cart HTTP/1.1\nHost: shop.test\n\nqty=1");
+        assert_eq!(titles(&app), ["1", "2"]);
+        assert_eq!(app.active_repeater_tab, 1);
+        assert!(app.tab == crate::state::Tab::Repeater);
+        assert_eq!(app.rep().method, "POST");
+        assert_eq!(app.rep().url, "https://shop.test/cart");
+        assert!(app.rep().response.is_none());
+        assert!(app.repeater_tabs[0].request.contains("/mine"), "the existing tab is untouched");
+        // from history: the same path
+        let e = crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id: 7, tool: "Proxy".into(), method: "GET".into(), host: "a.test".into(), path: "/x".into(), status: "200 OK".into(),
+                length: 0, mime: String::new(),
+                url: "http://a.test/x".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
+                ..Default::default()
+            }, request: "GET /x HTTP/1.1\nHost: a.test\n\n".into(), response: Default::default(),
+        };
+        crate::actions::send_to(&mut app, &e, crate::actions::SendTo::Repeater);
+        assert_eq!((titles(&app), app.active_repeater_tab), (vec!["1", "2", "3"], 2));
+        assert_eq!(app.rep().url, "http://a.test/x");
+    }
+
+    #[test]
+    fn responses_land_in_the_tab_that_sent_them() {
+        let (ctx, mut app) = app_ctx();
+        app.add_blank_repeater_tab();
+        let first = app.repeater_tabs[0].id;
+        app.active_repeater_tab = 1;
+        let r = crate::http::SendResult { status: "404 Not Found".into(), version: "HTTP/1.1".into(), body: "nope".into(), raw_body: None, elapsed: Default::default(), headers: "Server: x\n".into(), length: 4, mime: String::new(), error: None };
+        app.tx.send(crate::state::Job::Repeater { tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://example.com/".into(), sent_request: "GET / HTTP/1.1\n\n".into(), result: r, elapsed_ms: 12 }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        let t = &app.repeater_tabs[0];
+        assert_eq!(t.response.as_deref(), Some("HTTP/1.1 404 Not Found\nServer: x\n\nnope"));
+        assert_eq!((t.response_status, t.response_time_ms, t.response_bytes), (Some(404), Some(12), Some(4)));
+        assert!(app.repeater_tabs[1].response.is_none(), "the shown tab is untouched");
+        // a response for a tab closed meanwhile is dropped
+        app.tx.send(crate::state::Job::Repeater { tab: 999, gen: 0, sent_method: "GET".into(), sent_url: String::new(), sent_request: String::new(), result: crate::http::SendResult { status: String::new(), version: String::new(), body: String::new(), raw_body: None, elapsed: Default::default(), headers: String::new(), length: 0, mime: String::new(), error: Some("x".into()) }, elapsed_ms: 1 }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        assert_eq!(app.repeater_tabs.len(), 2);
+    }
+
+    #[test]
+    fn compare_two_tabs() {
+        let mut app = app();
+        app.repeater_tabs[0].response = Some("200 OK\n\nalpha beta".into());
+        app.add_blank_repeater_tab();
+        assert!(!app.compare_repeater_responses(0, 1), "tab 2 has no response");
+        app.repeater_tabs[1].response = Some("200 OK\n\nalpha gamma".into());
+        assert!(app.compare_repeater_responses(0, 1));
+        let view = app.comparer_active_diff.as_ref().expect("the diff window opens");
+        assert_eq!((view.a.label.as_str(), view.b.label.as_str()), ("Repeater tab 1 response", "Repeater tab 2 response"));
+        assert_eq!(app.comparer_items.len(), 2);
+    }
+
+    #[test]
+    fn project_round_trip_with_tabs() {
+        let mut app = app();
+        crate::actions::send_to_repeater(&mut app, "POST", "https://shop.test/a", "POST /a HTTP/1.1\nHost: shop.test\n\nx=1");
+        app.rep_mut().response = Some("200 OK\n\n{}".into());
+        app.rep_mut().response_status = Some(200);
+        app.rep_mut().view_mode = MessageViewMode::Pretty;
+        app.rep_mut().waiting = true;
+        app.rename_repeater_tab(1, "api");
+        let file = crate::project_app::snapshot(&app);
+        let json = serde_json::to_string(&file).unwrap();
+        let back: crate::project::ProjectFile = serde_json::from_str(&json).unwrap();
+        let mut other = self::app();
+        crate::project_app::apply_all(&mut other, back);
+        assert_eq!(titles(&other), ["1", "api"]);
+        assert_eq!(other.active_repeater_tab, 1);
+        let t = other.rep();
+        assert_eq!((t.method.as_str(), t.response_status, t.view_mode), ("POST", Some(200), MessageViewMode::Pretty));
+        assert!(!t.waiting, "nothing is in flight in a reopened project");
+        // a new tab after loading gets a fresh id
+        let ids: Vec<usize> = other.repeater_tabs.iter().map(|t| t.id).collect();
+        other.add_blank_repeater_tab();
+        assert!(!ids.contains(&other.rep().id));
+    }
+
+    #[test]
+    fn older_projects_open_their_one_request_as_tab_1() {
+        let old: crate::project::ProjectFile = serde_json::from_str(r#"{"version":1,"name":"o","scope_include":[],"scope_exclude":[],"scope_advanced":false,"match_replace":[],"history":[],"tasks":[],"organizer":[],
+            "repeater_url":"https://old.test/","repeater_request":"PUT /old HTTP/1.1\nHost: old.test\n\n","intruder_target":"","intruder_template":"","intruder_payloads":"","intruder_payloads_b":"","interactor_server":""}"#).unwrap();
+        let mut app = app();
+        app.add_blank_repeater_tab();
+        crate::project_app::apply_all(&mut app, old);
+        assert_eq!(titles(&app), ["1"]);
+        assert_eq!((app.rep().method.as_str(), app.rep().url.as_str()), ("PUT", "https://old.test/"));
+    }
+
+    #[test]
+    fn tab_history_back_forward_cancel_and_groups() {
+        let (ctx, mut app) = app_ctx();
+        let first = app.repeater_tabs[0].id;
+        app.set_repeater_tab_group(0, Some("Race".into()));
+        app.add_blank_repeater_tab();
+        app.set_repeater_tab_group(1, Some("Race".into()));
+        assert_eq!(app.repeater_groups(), vec!["Race"]);
+        assert_eq!(app.repeater_tabs_in_group("Race"), vec![0, 1]);
+
+        let mk = |body: &str| crate::http::SendResult {
+            status: "200 OK".into(), version: "HTTP/1.1".into(), body: body.into(), raw_body: None,
+            elapsed: Default::default(), headers: String::new(), length: body.len(), mime: String::new(), error: None,
+        };
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://a.test/1".into(),
+            sent_request: "GET /1 HTTP/1.1\nHost: a.test\n\n".into(), result: mk("first"), elapsed_ms: 5,
+        }).unwrap();
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 0, sent_method: "POST".into(), sent_url: "https://a.test/2".into(),
+            sent_request: "POST /2 HTTP/1.1\nHost: a.test\n\nx=1".into(), result: mk("second"), elapsed_ms: 9,
+        }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+
+        let t = &mut app.repeater_tabs[0];
+        assert_eq!(t.history.len(), 2);
+        assert_eq!(t.history_pos, Some(1));
+        assert!(t.can_go_back());
+        assert!(!t.can_go_forward());
+        assert!(t.go_back());
+        assert_eq!(t.history_pos, Some(0));
+        assert!(t.response.as_deref().unwrap().contains("first"));
+        assert_eq!(t.method, "GET");
+        assert!(t.go_forward());
+        assert_eq!(t.history_pos, Some(1));
+        assert!(t.response.as_deref().unwrap().contains("second"));
+        assert_eq!(t.method, "POST");
+
+        // Cancelling bumps send_gen so a stale reply for the cancelled generation is ignored
+        t.waiting = true;
+        t.send_gen = 7;
+        t.cancel_send();
+        assert!(!t.waiting);
+        assert_eq!(t.status_text, "Cancelled");
+        app.tx.send(crate::state::Job::Repeater {
+            tab: first, gen: 7, sent_method: "GET".into(), sent_url: "https://a.test/stale".into(),
+            sent_request: "GET /stale HTTP/1.1\n\n".into(), result: mk("stale"), elapsed_ms: 1,
+        }).unwrap();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+        assert_eq!(app.repeater_tabs[0].history.len(), 2, "cancelled response was dropped");
+        assert_eq!(app.repeater_tabs[0].status_text, "Cancelled");
     }
 }
