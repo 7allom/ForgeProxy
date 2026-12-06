@@ -198,13 +198,25 @@ pub fn highlight(p: &Palette, text: &str, positions: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     let mut in_body = false;
     let mut inside = false;
+    let mut offset = 0usize;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         let bare = line.trim_end_matches(['\n', '\r']);
         let nl = &line[bare.len()..];
         if i == 0 {
-            push_params(&mut job, p, bare, p.ed_first_line, positions, &mut inside);
+            highlight_first_line(&mut job, p, bare, positions, &mut inside);
         } else if !in_body && bare.is_empty() {
             in_body = true;
+            if !nl.is_empty() {
+                job.append(nl, 0.0, fmt(p.ed_text));
+            }
+            offset += line.len();
+            if !positions && offset < text.len() {
+                let body = &text[offset..];
+                if crate::viewer::highlight_raw_body(&mut job, p, body, DEFAULT_FONT) {
+                    return job;
+                }
+            }
+            continue;
         } else if !in_body {
             match bare.split_once(':') {
                 Some((name, value)) => {
@@ -225,11 +237,51 @@ pub fn highlight(p: &Palette, text: &str, positions: bool) -> LayoutJob {
         if !nl.is_empty() {
             job.append(nl, 0.0, fmt(p.ed_text));
         }
+        offset += line.len();
     }
     if text.is_empty() {
         job.append("", 0.0, fmt(p.ed_text));
     }
     job
+}
+
+/// Colour the request or status line with semantic method / status-code hues.
+fn highlight_first_line(job: &mut LayoutJob, p: &Palette, bare: &str, positions: bool, inside: &mut bool) {
+    // Response line: "HTTP/1.1 200 OK" or version-less "200 OK"
+    if bare.starts_with("HTTP/") {
+        if let Some((ver, rest)) = bare.split_once(' ') {
+            push_marked(job, p, ver, p.ed_first_line, positions, inside);
+            push_marked(job, p, " ", p.ed_first_line, positions, inside);
+            let (code, tail) = rest.split_once(' ').map_or((rest, ""), |(c, t)| (c, t));
+            if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
+                let col = crate::ui_core::status_color(p, code);
+                push_marked(job, p, code, col, positions, inside);
+                if !tail.is_empty() {
+                    push_marked(job, p, " ", p.ed_first_line, positions, inside);
+                    push_marked(job, p, tail, p.ed_first_line, positions, inside);
+                }
+                return;
+            }
+            push_marked(job, p, rest, p.ed_first_line, positions, inside);
+            return;
+        }
+    }
+    // Request line: "METHOD /path?a=1 HTTP/1.1"
+    if let Some((method, rest)) = bare.split_once(' ') {
+        if !method.is_empty() && method.len() <= 10 && method.bytes().all(|b| b.is_ascii_uppercase()) {
+            let mcol = match method {
+                "GET" | "HEAD" | "OPTIONS" => p.get,
+                "POST" | "PUT" | "PATCH" => p.post,
+                "DELETE" => p.error,
+                _ => p.other_method,
+            };
+            push_marked(job, p, method, mcol, positions, inside);
+            push_marked(job, p, " ", p.ed_first_line, positions, inside);
+            push_params(job, p, rest, p.ed_first_line, positions, inside);
+            return;
+        }
+    }
+    push_params(job, p, bare, p.ed_first_line, positions, inside);
 }
 
 /// Colour `name=value` pairs (query string, cookie, body); other text in `base`.
@@ -479,18 +531,64 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
         }
         let room = ui.available_width();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if room >= 48.0 {
-                let copy = egui::Button::new(egui::RichText::new("Copy").size(crate::theme::FONT_CAPTION).color(p.text))
-                    .fill(p.header)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(egui::CornerRadius::same(p.corner))
-                    .min_size(egui::vec2(0.0, crate::theme::TOOLBAR_H));
-                if ui.add(copy).on_hover_text("Copy the whole message").clicked() {
-                    ui.ctx().copy_text(text.to_string());
+            if room >= 54.0 {
+                let (_, body) = crate::actions::split_head_body(text);
+                let is_request = looks_like_request(text);
+                crate::theme::menu_button_aligned(
+                    ui,
+                    p,
+                    (id, "msg_copy_menu"),
+                    "Copy",
+                    crate::theme::PopupEdge::Right,
+                    |ui| {
+                        if ui.button("Copy message").clicked() {
+                            ui.ctx().copy_text(text.to_string());
+                            crate::theme::close_bar_popup(ui);
+                        }
+                        if !body.is_empty() && ui.button("Copy body").clicked() {
+                            ui.ctx().copy_text(body.to_string());
+                            crate::theme::close_bar_popup(ui);
+                        }
+                        if is_request && ui.button("Copy as cURL").clicked() {
+                            let origin = infer_origin_from_raw(text);
+                            let curl = crate::export::to_curl(text, &origin);
+                            ui.ctx().copy_text(curl);
+                            crate::theme::close_bar_popup(ui);
+                        }
+                    },
+                )
+                .on_hover_text("Copy message, body, or cURL");
+            }
+            if mode != MessageViewMode::Hex && room >= 110.0 {
+                let mut wrapped = wrap_enabled(ui.ctx(), id);
+                if crate::theme::pill(ui, p, "Wrap", wrapped)
+                    .on_hover_text("Toggle soft line wrapping for this pane")
+                    .clicked()
+                {
+                    wrapped = !wrapped;
+                    set_wrap_enabled(ui.ctx(), id, wrapped);
+                }
+            }
+            if room >= 158.0 {
+                let find_open = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<FindState>(find_state_id(id)))
+                    .is_some_and(|f| f.open);
+                if crate::theme::pill(ui, p, "Find", find_open)
+                    .on_hover_text("Search in this message")
+                    .clicked()
+                {
+                    let mut st: FindState = ui.ctx().data(|d| d.get_temp(find_state_id(id))).unwrap_or_default();
+                    st.open = !st.open;
+                    if st.open {
+                        st.focus_field = true;
+                        st.reveal = true;
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(find_state_id(id), st));
                 }
             }
             // hide byte/line figure on narrow split panes so it never collides with the mode switch
-            if room >= 150.0 {
+            if room >= 250.0 {
                 let lines = text.lines().count();
                 ui.label(
                     egui::RichText::new(format!("{} B · {lines} ln", text.len()))
@@ -509,6 +607,65 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
     }
     effective_mode(chosen, has_graphql)
 }
+
+fn wrap_id(pane: &str) -> egui::Id {
+    egui::Id::new(("message_wrap", pane))
+}
+
+fn wrap_enabled(ctx: &egui::Context, pane: &str) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(wrap_id(pane))).unwrap_or(false)
+}
+
+fn set_wrap_enabled(ctx: &egui::Context, pane: &str, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(wrap_id(pane), on));
+}
+
+fn looks_like_request(raw: &str) -> bool {
+    let first = raw.lines().next().unwrap_or("");
+    let Some((method, rest)) = first.split_once(' ') else { return false };
+    !method.is_empty()
+        && method.len() <= 10
+        && method.bytes().all(|b| b.is_ascii_uppercase())
+        && !method.starts_with("HTTP")
+        && !rest.trim().is_empty()
+}
+
+fn infer_origin_from_raw(raw: &str) -> String {
+    let host = raw
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_string())
+        })
+        .unwrap_or_else(|| "localhost".to_string());
+    let scheme = if host.starts_with("localhost") || host.starts_with("127.") || host.starts_with("[::1]") {
+        "http"
+    } else {
+        "https"
+    };
+    format!("{scheme}://{host}")
+}
+
+#[derive(Default)]
+struct LineNumComputer;
+
+impl egui::util::cache::ComputerMut<(usize, usize), std::sync::Arc<String>> for LineNumComputer {
+    fn compute(&mut self, (lines, digits): (usize, usize)) -> std::sync::Arc<String> {
+        let mut s = String::with_capacity(lines.saturating_mul(digits + 1));
+        for n in 1..=lines {
+            use std::fmt::Write;
+            if n > 1 {
+                s.push('\n');
+            }
+            let _ = write!(&mut s, "{n:>digits$}");
+        }
+        std::sync::Arc::new(s)
+    }
+}
+
+type LineNumCache = egui::util::cache::FrameCache<std::sync::Arc<String>, LineNumComputer>;
 
 #[derive(Default)]
 struct HexComputer;
@@ -669,12 +826,21 @@ const MAX_MATCHES: usize = 10_000;
 struct FindState {
     open: bool,
     query: String,
+    replace: String,
+    case_sensitive: bool,
+    use_regex: bool,
     /// Which match is current (an index into the matches).
     current: usize,
     /// Put the keyboard in the search field on the next frame (the bar was just opened).
     focus_field: bool,
     /// Select the current match and scroll it into view on the next frame.
     reveal: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplaceAction {
+    One,
+    All,
 }
 
 fn find_state_id(pane: &str) -> egui::Id {
@@ -691,9 +857,13 @@ fn find_widget_id(pane: &str) -> egui::Id {
     egui::Id::new(("message_find_widget", pane))
 }
 
-/// The pane last focused and the pane last under the pointer (their text widgets' ids).
-fn active_pane_ids() -> (egui::Id, egui::Id) {
-    (egui::Id::new("message_find_focused"), egui::Id::new("message_find_hovered"))
+/// The pane last focused, last under the pointer, and last drawn (their text widgets' ids).
+fn active_pane_ids() -> (egui::Id, egui::Id, egui::Id) {
+    (
+        egui::Id::new("message_find_focused"),
+        egui::Id::new("message_find_hovered"),
+        egui::Id::new("message_find_last_drawn"),
+    )
 }
 
 /// Open the find bar of the pane whose text widget is `widget` (from a right-click menu).
@@ -702,14 +872,18 @@ pub fn request_find(ctx: &egui::Context, widget: egui::Id) {
     ctx.request_repaint();
 }
 
-/// The "Find in message" shortcut: the pane being typed in, or else the one under the pointer.
+/// The "Find in message" shortcut: the pane being typed in, else the one under the pointer,
+/// else the primary visible message pane last drawn on screen.
 pub fn request_find_in_active_pane(ctx: &egui::Context) {
-    let (focused, hovered) = active_pane_ids();
+    let (focused, hovered, last_drawn) = active_pane_ids();
     let target = ctx.memory(|m| m.focused()).and_then(|f| {
         let last: Option<egui::Id> = ctx.data(|d| d.get_temp(focused));
         last.filter(|id| *id == f)
     });
-    if let Some(widget) = target.or_else(|| ctx.data(|d| d.get_temp(hovered))) {
+    if let Some(widget) = target
+        .or_else(|| ctx.data(|d| d.get_temp(hovered)))
+        .or_else(|| ctx.data(|d| d.get_temp(last_drawn)))
+    {
         request_find(ctx, widget);
     }
 }
@@ -717,9 +891,42 @@ pub fn request_find_in_active_pane(ctx: &egui::Context) {
 /// Where `query` occurs in `text`, ignoring the case of ASCII letters, as byte ranges that
 /// don't overlap, at most [`MAX_MATCHES`] of them. Empty for an empty query.
 pub fn find_matches(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    find_matches_with(text, query, false, false).0
+}
+
+/// Find matches in `text` with optional case sensitivity and regular expressions.
+/// Returns `(ranges, regex_error)`.
+pub fn find_matches_with(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    use_regex: bool,
+) -> (Vec<std::ops::Range<usize>>, Option<String>) {
     let mut out = Vec::new();
     if query.is_empty() {
-        return out;
+        return (out, None);
+    }
+    if use_regex {
+        let re = match regex::RegexBuilder::new(query)
+            .case_insensitive(!case_sensitive)
+            .size_limit(1 << 20)
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => return (out, Some(format!("Invalid regex: {e}"))),
+        };
+        for m in re.find_iter(text).take(MAX_MATCHES) {
+            if m.start() < m.end() {
+                out.push(m.start()..m.end());
+            }
+        }
+        return (out, None);
+    }
+    if case_sensitive {
+        for (idx, _) in text.match_indices(query).take(MAX_MATCHES) {
+            out.push(idx..idx + query.len());
+        }
+        return (out, None);
     }
     let (hay, needle) = (text.as_bytes(), query.as_bytes());
     let mut i = 0;
@@ -733,7 +940,7 @@ pub fn find_matches(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
             i += 1;
         }
     }
-    out
+    (out, None)
 }
 
 /// Give the parts of `job` that `ranges` cover the `bg` background, and the range at
@@ -768,16 +975,25 @@ fn mark_matches(job: &mut LayoutJob, ranges: &[std::ops::Range<usize>], current:
     job.sections = out;
 }
 
-/// The find bar, while it is open: the search, the count, previous/next and close. Returns the
-/// state as it is to be used this frame.
-fn find_bar(ui: &mut Ui, p: &Palette, pane: &str, mut st: FindState, total: usize) -> FindState {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+/// The find bar, while it is open: the search, case/regex toggles, count, previous/next,
+/// optional replace controls for editable panes, and close.
+fn find_bar(
+    ui: &mut Ui,
+    p: &Palette,
+    pane: &str,
+    mut st: FindState,
+    total: usize,
+    regex_err: Option<&str>,
+    editable: bool,
+) -> (FindState, Option<ReplaceAction>) {
+    let mut replace_action = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
         let field = ui.add(
             egui::TextEdit::singleline(&mut st.query)
                 .id_salt((pane, "find_field"))
                 .hint_text("Find in message")
-                .desired_width(ui.available_width().min(220.0).max(100.0)),
+                .desired_width(ui.available_width().min(200.0).max(90.0)),
         );
         if std::mem::take(&mut st.focus_field) {
             field.request_focus();
@@ -786,15 +1002,40 @@ fn find_bar(ui: &mut Ui, p: &Palette, pane: &str, mut st: FindState, total: usiz
             st.current = 0;
             st.reveal = true;
         }
+        if crate::theme::pill(ui, p, "Aa", st.case_sensitive)
+            .on_hover_text("Match case")
+            .clicked()
+        {
+            st.case_sensitive = !st.case_sensitive;
+            st.current = 0;
+            st.reveal = true;
+        }
+        if crate::theme::pill(ui, p, ".*", st.use_regex)
+            .on_hover_text("Use regular expression")
+            .clicked()
+        {
+            st.use_regex = !st.use_regex;
+            st.current = 0;
+            st.reveal = true;
+        }
         let (enter, shift, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
         let typing = field.has_focus() || field.lost_focus();
-        let count = match total {
-            0 if st.query.is_empty() => String::new(),
-            0 => "No matches".to_string(),
-            n if n >= MAX_MATCHES => format!("{} of {MAX_MATCHES}+", st.current + 1),
-            n => format!("{} of {n}", st.current + 1),
+        let (count, is_err) = if let Some(err) = regex_err {
+            (err.to_string(), true)
+        } else {
+            let s = match total {
+                0 if st.query.is_empty() => String::new(),
+                0 => "No matches".to_string(),
+                n if n >= MAX_MATCHES => format!("{} of {MAX_MATCHES}+", st.current + 1),
+                n => format!("{} of {n}", st.current + 1),
+            };
+            (s, total == 0 && !st.query.is_empty())
         };
-        ui.label(egui::RichText::new(count).size(crate::theme::FONT_CAPTION).color(if total == 0 && !st.query.is_empty() { p.error } else { p.disabled }));
+        ui.label(
+            egui::RichText::new(count)
+                .size(crate::theme::FONT_CAPTION)
+                .color(if is_err { p.error } else { p.disabled }),
+        );
         let prev = crate::theme::plain_button(ui, p, "Prev", total > 0).on_hover_text("Previous match (Shift+Enter)").clicked();
         let next = crate::theme::plain_button(ui, p, "Next", total > 0).on_hover_text("Next match (Enter)").clicked();
         if total > 0 && (next || (typing && enter && !shift)) {
@@ -806,6 +1047,26 @@ fn find_bar(ui: &mut Ui, p: &Palette, pane: &str, mut st: FindState, total: usiz
             st.reveal = true;
             field.request_focus();
         }
+        if editable {
+            ui.add(
+                egui::TextEdit::singleline(&mut st.replace)
+                    .id_salt((pane, "replace_field"))
+                    .hint_text("Replace with...")
+                    .desired_width(130.0),
+            );
+            if crate::theme::plain_button(ui, p, "Replace", total > 0)
+                .on_hover_text("Replace current match")
+                .clicked()
+            {
+                replace_action = Some(ReplaceAction::One);
+            }
+            if crate::theme::plain_button(ui, p, "All", total > 0)
+                .on_hover_text("Replace all matches")
+                .clicked()
+            {
+                replace_action = Some(ReplaceAction::All);
+            }
+        }
         let close = ui
             .add(egui::Button::new(egui::RichText::new("×").size(crate::theme::FONT_TITLE).color(p.disabled)).frame(false))
             .on_hover_text("Close (Esc)")
@@ -815,7 +1076,7 @@ fn find_bar(ui: &mut Ui, p: &Palette, pane: &str, mut st: FindState, total: usiz
         }
     });
     st.current = st.current.min(total.saturating_sub(1));
-    st
+    (st, replace_action)
 }
 
 /// How `show_text` colours its text.
@@ -831,6 +1092,8 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
     let size = font_size(ui.ctx());
     let ctx = ui.ctx().clone();
 
+    let mut buf = buf;
+    let editable = matches!(buf, Buffer::Edit(_));
     // find: open when this pane was asked for (by its text widget's id as last drawn)
     let mut find: FindState = ctx.data(|d| d.get_temp(find_state_id(id))).unwrap_or_default();
     let widget: Option<egui::Id> = ctx.data(|d| d.get_temp(find_widget_id(id)));
@@ -838,12 +1101,44 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
         ctx.data_mut(|d| d.remove::<egui::Id>(find_request_id()));
         (find.open, find.focus_field, find.reveal) = (true, true, true);
     }
+    let mut cached_matches: Vec<std::ops::Range<usize>> = Vec::new();
     if find.open {
         let shown: &str = match &buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
-        let total = find_matches(shown, &find.query).len();
-        find = find_bar(ui, p, id, find, total);
+        let (matches, regex_err) = find_matches_with(shown, &find.query, find.case_sensitive, find.use_regex);
+        let (new_find, action) = find_bar(ui, p, id, find, matches.len(), regex_err.as_deref(), editable);
+        find = new_find;
+        if let (Some(act), Buffer::Edit(text_mut)) = (action, &mut buf) {
+            match act {
+                ReplaceAction::One => {
+                    if let Some(m) = matches.get(find.current) {
+                        text_mut.replace_range(m.clone(), &find.replace);
+                        find.reveal = true;
+                    }
+                }
+                ReplaceAction::All => {
+                    for m in matches.iter().rev() {
+                        text_mut.replace_range(m.clone(), &find.replace);
+                    }
+                    find.current = 0;
+                    find.reveal = true;
+                }
+            }
+            cached_matches = find_matches_with(text_mut, &find.query, find.case_sensitive, find.use_regex).0;
+        } else {
+            cached_matches = matches;
+        }
     }
-    let marking = (find.open && !find.query.is_empty()).then(|| (find.query.clone(), find.current));
+    let cached_matches = std::sync::Arc::new(cached_matches);
+    let marking = (find.open && !find.query.is_empty()).then(|| {
+        (
+            find.query.clone(),
+            find.current,
+            find.case_sensitive,
+            find.use_regex,
+            cached_matches.clone(),
+        )
+    });
+    let soft_wrap = !matches!(style, Style::Hex) && wrap_enabled(ui.ctx(), id);
 
     let mut layouter = move |ui: &Ui, s: &str, wrap: f32| {
         let mut job = match style {
@@ -851,24 +1146,27 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
             Style::Pretty(kind) => crate::viewer::pretty_job(&pal, s, kind, size),
             Style::Hex => crate::viewer::hex_job(&pal, s, size),
         };
-        // the matches are worked out from the text being laid out, so they always fit it,
-        // even while it is being edited
-        if let Some((query, current)) = &marking {
-            mark_matches(&mut job, &find_matches(s, query), Some(*current), pal.find_match, pal.find_current);
+        if let Some((query, current, case_sensitive, use_regex, precomputed)) = &marking {
+            if precomputed.last().is_none_or(|r| r.end <= s.len()) && !precomputed.is_empty() {
+                mark_matches(&mut job, precomputed, Some(*current), pal.find_match, pal.find_current);
+            } else {
+                let (m, _) = find_matches_with(s, query, *case_sensitive, *use_regex);
+                mark_matches(&mut job, &m, Some(*current), pal.find_match, pal.find_current);
+            }
         }
-        let _ = wrap;
         for section in &mut job.sections {
             section.format.font_id.size = size;
         }
-        // Nothing wraps: a wrapped line breaks mid-token (a URL, a JWT, a one-line JSON body
-        // comes apart) and pushes the rest of the message out of step with the line numbers
-        // in the gutter. Lines wider than the pane are reached with the horizontal scrollbar.
-        job.wrap.max_width = f32::INFINITY;
+        // Soft-wrap only when the operator toggled Wrap for this pane; default is no wrap so
+        // lines stay aligned with the line-number gutter and tokens never break mid-line.
+        job.wrap.max_width = if soft_wrap { wrap.max(40.0) } else { f32::INFINITY };
         ui.fonts(|f| f.layout_job(job))
     };
-    let gutter = !matches!(style, Style::Hex); // the offsets are the hex view's line numbers
+    let gutter = !matches!(style, Style::Hex) && !soft_wrap;
     let text_now: &str = match &buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
-    let hex_width = if gutter {
+    let hex_width = if soft_wrap {
+        ui.available_width().max(40.0)
+    } else if gutter {
         f32::INFINITY
     } else if text_now.is_empty() {
         ui.available_width().max(40.0)
@@ -879,7 +1177,6 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
     let lines = text_now.lines().count().max(1) + usize::from(text_now.ends_with('\n'));
     let digits = lines.to_string().len().max(3);
     let mut out = None;
-    let mut buf = buf;
     // the message's vertical scroll offset, reported each frame so the gutter can follow it
     let offset_id = egui::Id::new(id).with("gutter_follow");
     let min_height = min_height.max(32.0);
@@ -906,10 +1203,10 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
                             .auto_shrink([false, false])
                             .max_height((inner_h - 5.0).max(16.0))
                             .show(ui, |ui| {
-                                let nums: String = (1..=lines).map(|n| format!("{n:>digits$}\n")).collect();
+                                let nums = ui.ctx().memory_mut(|m| m.caches.cache::<LineNumCache>().get((lines, digits)));
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(nums.trim_end())
+                                        egui::RichText::new(nums.as_str())
                                             .font(FontId::monospace(size))
                                             .color(p.ed_line_numbers),
                                     )
@@ -943,7 +1240,17 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
                 // the current match: selected, and brought into view
                 if find.open && std::mem::take(&mut find.reveal) {
                     let text = shown.galley.text();
-                    if let Some(m) = find_matches(text, &find.query).get(find.current) {
+                    let found_range = cached_matches
+                        .get(find.current)
+                        .filter(|m| m.end <= text.len() && text.is_char_boundary(m.start) && text.is_char_boundary(m.end))
+                        .cloned()
+                        .or_else(|| {
+                            find_matches_with(text, &find.query, find.case_sensitive, find.use_regex)
+                                .0
+                                .get(find.current)
+                                .cloned()
+                        });
+                    if let Some(m) = found_range {
                         let (a, b) = (text[..m.start].chars().count(), text[..m.end].chars().count());
                         let mut state = shown.state.clone();
                         state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
@@ -963,11 +1270,12 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
     });
     let out = out.unwrap();
     // remembered for find: which widget this pane is, and whether it is the one in use
-    let (focused, hovered) = active_pane_ids();
+    let (focused, hovered, last_drawn) = active_pane_ids();
     // read before the context's data is locked below: asking about focus locks it too
     let (has_focus, is_hovered) = (out.response.has_focus(), out.response.hovered());
     ctx.data_mut(|d| {
         d.insert_temp(find_widget_id(id), out.response.id);
+        d.insert_temp(last_drawn, out.response.id);
         if has_focus {
             d.insert_temp(focused, out.response.id);
         }
@@ -1223,5 +1531,41 @@ mod tests {
         assert_table!(cases, |(name, stored, has_graphql, expected)| {
             assert_eq!(effective_mode(stored, has_graphql), expected, "{name}");
         });
+    }
+
+    #[test]
+    fn find_matches_with_supports_case_sensitivity_and_regex() {
+        let text = "GET /api/Users HTTP/1.1\nHost: example.com\nX-Id: 42\n";
+        let (ci, err) = find_matches_with(text, "users", false, false);
+        assert!(err.is_none());
+        assert_eq!(ci.len(), 1);
+        let (cs, err) = find_matches_with(text, "users", true, false);
+        assert!(err.is_none());
+        assert!(cs.is_empty());
+        let (re, err) = find_matches_with(text, r"X-Id:\s+\d+", true, true);
+        assert!(err.is_none());
+        assert_eq!(re.len(), 1);
+        let (bad, err) = find_matches_with(text, "[unclosed", false, true);
+        assert!(bad.is_empty());
+        assert!(err.is_some());
+    }
+
+    #[test]
+    fn raw_highlight_colours_method_status_and_json_body() {
+        let p = crate::theme::palette(crate::theme::ThemeMode::DarkWorkstation);
+        let req = "POST /v1/login HTTP/1.1\nHost: a.test\n\n{\"user\":\"alice\"}";
+        let job = highlight(&p, req, false);
+        assert_eq!(job.text, req);
+        assert_eq!(job.sections[0].format.color, p.post);
+        let key_pos = job.text.find("\"user\"").unwrap();
+        let key_col = job.sections.iter().find(|s| s.byte_range.contains(&key_pos)).unwrap().format.color;
+        assert_eq!(key_col, p.syn_key);
+
+        let res = "HTTP/1.1 404 Not Found\nContent-Type: text/plain\n\nmissing";
+        let rjob = highlight(&p, res, false);
+        assert_eq!(rjob.text, res);
+        let code_pos = rjob.text.find("404").unwrap();
+        let code_col = rjob.sections.iter().find(|s| s.byte_range.contains(&code_pos)).unwrap().format.color;
+        assert_eq!(code_col, p.warning);
     }
 }

@@ -11,6 +11,14 @@ pub struct InspectorState {
     pub show_inspector: bool,
     /// Width of the panel; dragging its edge changes it within `WIDTH_RANGE`.
     pub panel_width: f32,
+    /// Case-insensitive filter across Inspector field names and values.
+    pub filter: String,
+    /// Pending text to escalate from Auto-Decoder to the Decoder tab.
+    pub send_to_decoder: Option<String>,
+    /// Active inline header edit `(header_name, draft_value)` in editable views.
+    editing_header: Option<(String, String)>,
+    /// New header draft `(name, value)` when adding a header in editable views.
+    adding_header: Option<(String, String)>,
 }
 
 /// Drag range for the panel. The floor is what a name column plus a readable value column
@@ -20,7 +28,14 @@ pub const WIDTH_RANGE: std::ops::RangeInclusive<f32> = 260.0..=560.0;
 
 impl Default for InspectorState {
     fn default() -> Self {
-        InspectorState { show_inspector: true, panel_width: 300.0 }
+        InspectorState {
+            show_inspector: true,
+            panel_width: 300.0,
+            filter: String::new(),
+            send_to_decoder: None,
+            editing_header: None,
+            adding_header: None,
+        }
     }
 }
 
@@ -182,11 +197,163 @@ pub fn parse_set_cookie_full(v: &str) -> Option<SetCookie> {
 }
 
 /// The Inspector panel, docked on the right of `ui`'s remaining space. `id` keeps each
-/// view's panel apart; `message` identifies the message shown (a history entry, a held
-/// request): when it changes, the Auto-Decoder starts empty. `response` is None when there
-/// isn't one (yet).
+#[derive(Default)]
+struct ParsedComputer;
+
+impl egui::util::cache::ComputerMut<&str, std::sync::Arc<Parsed>> for ParsedComputer {
+    fn compute(&mut self, text: &str) -> std::sync::Arc<Parsed> {
+        std::sync::Arc::new(parse_message(text))
+    }
+}
+
+type ParsedCache = egui::util::cache::FrameCache<std::sync::Arc<Parsed>, ParsedComputer>;
+
+#[derive(Default)]
+struct DecodeCardsComputer;
+
+impl egui::util::cache::ComputerMut<&str, std::sync::Arc<Vec<crate::autodecode::Card>>> for DecodeCardsComputer {
+    fn compute(&mut self, text: &str) -> std::sync::Arc<Vec<crate::autodecode::Card>> {
+        std::sync::Arc::new(crate::autodecode::decode_cards(text))
+    }
+}
+
+type DecodeCardsCache = egui::util::cache::FrameCache<std::sync::Arc<Vec<crate::autodecode::Card>>, DecodeCardsComputer>;
+
+/// Parse a JSON response body into flat key/value pairs for Inspector display.
+fn parse_json_response_body(raw_response: &str) -> Option<Pairs> {
+    let (_, body) = crate::actions::split_head_body(raw_response);
+    let trimmed = body.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let val = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    let mut pairs = Vec::new();
+    flatten_json_body("", &val, &mut pairs, 0);
+    (!pairs.is_empty()).then_some(pairs)
+}
+
+fn flatten_json_body(prefix: &str, v: &serde_json::Value, out: &mut Pairs, depth: usize) {
+    if out.len() >= 128 || depth > 4 {
+        return;
+    }
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, child) in map {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                match child {
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => flatten_json_body(&key, child, out, depth + 1),
+                    serde_json::Value::String(s) => out.push((key, s.clone())),
+                    other => out.push((key, other.to_string())),
+                }
+                if out.len() >= 128 {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for (i, child) in arr.iter().take(16).enumerate() {
+                let key = format!("{prefix}[{i}]");
+                match child {
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => flatten_json_body(&key, child, out, depth + 1),
+                    serde_json::Value::String(s) => out.push((key, s.clone())),
+                    other => out.push((key, other.to_string())),
+                }
+                if out.len() >= 128 {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::String(s) => out.push((prefix.to_string(), s.clone())),
+        other => out.push((prefix.to_string(), other.to_string())),
+    }
+}
+
+/// Update (or append) a header in a raw HTTP request string, preserving line endings.
+pub fn upsert_request_header(raw: &mut String, name: &str, new_val: &str) {
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let sep = format!("{eol}{eol}");
+    let (head, body) = match raw.split_once(&sep) {
+        Some((h, b)) => (h.to_string(), Some(b.to_string())),
+        None => (raw.clone(), None),
+    };
+    let mut lines: Vec<String> = head.split(eol).map(String::from).collect();
+    let mut replaced = false;
+    for line in lines.iter_mut().skip(1) {
+        if let Some((k, _)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name.trim()) {
+                *line = format!("{}: {}", k.trim(), new_val.trim());
+                replaced = true;
+                break;
+            }
+        }
+    }
+    if !replaced && !lines.is_empty() && !name.trim().is_empty() {
+        lines.push(format!("{}: {}", name.trim(), new_val.trim()));
+    }
+    let mut rebuilt = lines.join(eol);
+    if let Some(b) = body {
+        rebuilt.push_str(&sep);
+        rebuilt.push_str(&b);
+    }
+    *raw = rebuilt;
+}
+
+/// Remove the first header matching `name` (case-insensitive) from a raw HTTP request.
+pub fn remove_request_header(raw: &mut String, name: &str) {
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let sep = format!("{eol}{eol}");
+    let (head, body) = match raw.split_once(&sep) {
+        Some((h, b)) => (h.to_string(), Some(b.to_string())),
+        None => (raw.clone(), None),
+    };
+    let mut lines: Vec<String> = head.split(eol).map(String::from).collect();
+    if let Some(pos) = lines.iter().enumerate().skip(1).find_map(|(i, l)| {
+        let (k, _) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name.trim()).then_some(i)
+    }) {
+        lines.remove(pos);
+        let mut rebuilt = lines.join(eol);
+        if let Some(b) = body {
+            rebuilt.push_str(&sep);
+            rebuilt.push_str(&b);
+        }
+        *raw = rebuilt;
+    }
+}
+
+/// Draw the right-hand Inspector panel for a read-only request/response pair.
 #[allow(clippy::too_many_arguments)]
 pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id: &str, message: &str, request: &str, response: Option<&str>) {
+    inspector_panel_inner(ui, p, state, id, message, request, None, response);
+}
+
+/// Draw the right-hand Inspector panel for an editable request (Repeater / Proxy > Intercept),
+/// allowing inline header editing, addition, and removal.
+#[allow(clippy::too_many_arguments)]
+pub fn inspector_panel_editable(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut InspectorState,
+    id: &str,
+    message: &str,
+    request: &mut String,
+    response: Option<&str>,
+) {
+    let snapshot = request.clone();
+    inspector_panel_inner(ui, p, state, id, message, &snapshot, Some(request), response);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspector_panel_inner(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut InspectorState,
+    id: &str,
+    message: &str,
+    request: &str,
+    mut editable_request: Option<&mut String>,
+    response: Option<&str>,
+) {
     // tracked even while the panel is hidden, so it never shows a value from another message
     crate::editor::decoder_context(ui.ctx(), "message", format!("{id}/{message}"));
     if !state.show_inspector {
@@ -203,6 +370,16 @@ pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id:
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(bold("Inspector", crate::theme::FONT_TITLE).color(p.strong));
+                let avail_w = ui.available_width();
+                let filter_w = (avail_w - 28.0).clamp(0.0, 150.0);
+                if filter_w >= 56.0 {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.filter)
+                            .id_salt(("inspector_filter", id))
+                            .hint_text("Filter...")
+                            .desired_width(filter_w),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (xr, xs) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
                     xs.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Hide Inspector"));
@@ -216,18 +393,31 @@ pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id:
                 });
             });
             ui.separator();
+            let filter_q = state.filter.trim().to_ascii_lowercase();
+            let mut header_edit_req: Option<(String, String)> = None;
+            let mut header_delete_req: Option<String> = None;
+            let can_edit = editable_request.is_some();
             egui::ScrollArea::vertical().id_salt(("inspector_scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
                 let pick = crate::editor::decoder_pick(ui.ctx());
-                let mut rows = Rows { p, id, pick: pick.as_ref() };
-                // parsed every frame, so only the start of a huge message is looked at
+                let mut rows = Rows {
+                    p,
+                    id,
+                    pick: pick.as_ref(),
+                    filter: &filter_q,
+                    can_edit,
+                    start_edit_header: &mut header_edit_req,
+                    delete_header: &mut header_delete_req,
+                };
                 let limit = crate::editor::display_limit(ui.ctx());
                 let req_capped = crate::editor::capped(request, limit);
-                let req = parse_message(req_capped);
-                // only response status/headers/Set-Cookie are shown, so skip parsing the response body
-                let res = response.filter(|r| !r.trim().is_empty()).map(|r| {
-                    let (head, _) = crate::actions::split_head_body(crate::editor::capped(r, limit));
-                    parse_message(head)
+                let req = ui.ctx().memory_mut(|m| m.caches.cache::<ParsedCache>().get(req_capped));
+                let res_capped = response.filter(|r| !r.trim().is_empty()).map(|r| crate::editor::capped(r, limit));
+                let res = res_capped.map(|r| {
+                    let (head, _) = crate::actions::split_head_body(r);
+                    ui.ctx().memory_mut(|m| m.caches.cache::<ParsedCache>().get(head))
                 });
+                let res_json_body = res_capped.and_then(parse_json_response_body);
+
                 rows.section(ui, "Request attributes", "Attribute", &req.attributes, true);
                 if !req.query.is_empty() {
                     rows.section(ui, "Query parameters", "Query", &req.query, true);
@@ -246,10 +436,84 @@ pub fn inspector_panel(ui: &mut Ui, p: &Palette, state: &mut InspectorState, id:
                     rows.cookies(ui, &req.cookies, &set_cookies);
                 }
                 rows.headers(ui, &req.headers, res.as_ref().map(|r| r.headers.as_slice()));
+
+                // Inline header editor / adder when attached to an editable request
+                if let Some(req_mut) = editable_request.as_deref_mut() {
+                    if let Some((k, v)) = rows.start_edit_header.take() {
+                        state.editing_header = Some((k, v));
+                        state.adding_header = None;
+                    }
+                    if let Some(k) = rows.delete_header.take() {
+                        remove_request_header(req_mut, &k);
+                        if state.editing_header.as_ref().is_some_and(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
+                            state.editing_header = None;
+                        }
+                    }
+                    if let Some((ref name, ref mut val)) = state.editing_header {
+                        let mut apply = false;
+                        let mut cancel = false;
+                        egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border_focus))
+                            .corner_radius(egui::CornerRadius::same(p.corner))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.label(bold(format!("Edit header: {name}"), crate::theme::FONT_CAPTION).color(p.strong));
+                                let r = ui.add(egui::TextEdit::singleline(val).desired_width(ui.available_width()));
+                                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    apply = true;
+                                }
+                                ui.horizontal(|ui| {
+                                    if crate::theme::compact_button(ui, p, "Apply", true).clicked() { apply = true; }
+                                    if crate::theme::compact_button(ui, p, "Cancel", true).clicked() { cancel = true; }
+                                });
+                            });
+                        if apply {
+                            let (k, v) = (name.clone(), val.clone());
+                            upsert_request_header(req_mut, &k, &v);
+                            state.editing_header = None;
+                        } else if cancel {
+                            state.editing_header = None;
+                        }
+                    } else if let Some((ref mut name, ref mut val)) = state.adding_header {
+                        let mut apply = false;
+                        let mut cancel = false;
+                        egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border_focus))
+                            .corner_radius(egui::CornerRadius::same(p.corner))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.label(bold("Add header", crate::theme::FONT_CAPTION).color(p.strong));
+                                ui.add(egui::TextEdit::singleline(name).hint_text("Header-Name").desired_width(ui.available_width()));
+                                ui.add(egui::TextEdit::singleline(val).hint_text("Value").desired_width(ui.available_width()));
+                                ui.horizontal(|ui| {
+                                    if crate::theme::compact_button(ui, p, "Add", !name.trim().is_empty()).clicked() { apply = true; }
+                                    if crate::theme::compact_button(ui, p, "Cancel", true).clicked() { cancel = true; }
+                                });
+                            });
+                        if apply {
+                            let (k, v) = (name.clone(), val.clone());
+                            upsert_request_header(req_mut, &k, &v);
+                            state.adding_header = None;
+                        } else if cancel {
+                            state.adding_header = None;
+                        }
+                    } else if !request.trim().is_empty() {
+                        ui.add_space(2.0);
+                        if crate::theme::compact_button(ui, p, "+ Add header", true).clicked() {
+                            state.adding_header = Some((String::new(), String::new()));
+                        }
+                    }
+                }
+
                 if let Some(res) = &res {
                     rows.section(ui, "Response attributes", "Response", &res.attributes, false);
                 }
-                auto_decoder(ui, p, id, pick.as_ref());
+                if let Some(ref body_pairs) = res_json_body {
+                    rows.section(ui, "Response body (JSON)", "Response body", body_pairs, body_pairs.len() <= 12);
+                }
+                auto_decoder(ui, p, id, pick.as_ref(), &mut state.send_to_decoder);
             });
         });
     state.panel_width = shown.response.rect.width().clamp(*WIDTH_RANGE.start(), *WIDTH_RANGE.end());
@@ -277,20 +541,34 @@ struct Rows<'a> {
     p: &'a Palette,
     id: &'a str,
     pick: Option<&'a crate::editor::DecodePick>,
+    filter: &'a str,
+    can_edit: bool,
+    start_edit_header: &'a mut Option<(String, String)>,
+    delete_header: &'a mut Option<String>,
 }
 
 impl Rows<'_> {
+    fn matches(&self, k: &str, v: &str) -> bool {
+        self.filter.is_empty()
+            || k.to_ascii_lowercase().contains(self.filter)
+            || v.to_ascii_lowercase().contains(self.filter)
+    }
+
     /// A collapsible "Title (n)" section; "(Empty)" when there are no rows. `kind` names the
     /// rows for the Auto-Decoder ("Query q").
     fn section(&mut self, ui: &mut Ui, title: &str, kind: &str, rows: &[(String, String)], open: bool) {
-        egui::CollapsingHeader::new(bold(format!("{title} ({})", rows.len()), crate::theme::FONT_UI).color(self.p.strong))
+        let filtered: Vec<&(String, String)> = rows.iter().filter(|(k, v)| self.matches(k, v)).collect();
+        if !self.filter.is_empty() && filtered.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(bold(format!("{title} ({})", filtered.len()), crate::theme::FONT_UI).color(self.p.strong))
             .id_salt(("inspector_section", self.id, title))
-            .default_open(open)
+            .default_open(open || !self.filter.is_empty())
             .show(ui, |ui| {
-                if rows.is_empty() {
+                if filtered.is_empty() {
                     ui.label(RichText::new("(Empty)").size(crate::theme::FONT_CAPTION).color(self.p.disabled));
                 }
-                for (k, v) in rows {
+                for (k, v) in filtered {
                     self.row(ui, kind, k, v, &[]);
                 }
             });
@@ -298,19 +576,24 @@ impl Rows<'_> {
 
     /// Request cookies, then the response's Set-Cookie headers with their attributes.
     fn cookies(&mut self, ui: &mut Ui, request: &[(String, String)], set: &[SetCookie]) {
-        egui::CollapsingHeader::new(bold(format!("Cookies ({})", request.len() + set.len()), crate::theme::FONT_UI).color(self.p.strong))
+        let req_f: Vec<&(String, String)> = request.iter().filter(|(k, v)| self.matches(k, v)).collect();
+        let set_f: Vec<&SetCookie> = set.iter().filter(|c| self.matches(&c.name, &c.value)).collect();
+        if !self.filter.is_empty() && req_f.is_empty() && set_f.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(bold(format!("Cookies ({})", req_f.len() + set_f.len()), crate::theme::FONT_UI).color(self.p.strong))
             .id_salt(("inspector_section", self.id, "Cookies"))
             .default_open(true)
             .show(ui, |ui| {
-                if !request.is_empty() {
+                if !req_f.is_empty() {
                     self.group(ui, "Request (Cookie)");
-                    for (k, v) in request {
+                    for (k, v) in req_f {
                         self.row(ui, "Cookie", k, v, &[]);
                     }
                 }
-                if !set.is_empty() {
+                if !set_f.is_empty() {
                     self.group(ui, "Response (Set-Cookie)");
-                    for c in set {
+                    for c in set_f {
                         self.row(ui, "Set-Cookie", &c.name, &c.value, &c.attributes);
                     }
                 }
@@ -318,24 +601,29 @@ impl Rows<'_> {
     }
 
     fn headers(&mut self, ui: &mut Ui, request: &[(String, String)], response: Option<&[(String, String)]>) {
-        let n = request.len() + response.map_or(0, |r| r.len());
+        let req_f: Vec<&(String, String)> = request.iter().filter(|(k, v)| self.matches(k, v)).collect();
+        let res_f: Vec<&(String, String)> = response
+            .map(|r| r.iter().filter(|(k, v)| self.matches(k, v)).collect())
+            .unwrap_or_default();
+        let n = req_f.len() + res_f.len();
+        if !self.filter.is_empty() && n == 0 {
+            return;
+        }
         egui::CollapsingHeader::new(bold(format!("Headers ({n})"), crate::theme::FONT_UI).color(self.p.strong))
             .id_salt(("inspector_section", self.id, "Headers"))
             .default_open(true)
             .show(ui, |ui| {
                 self.group(ui, "Request");
-                if request.is_empty() {
+                if req_f.is_empty() {
                     ui.label(RichText::new("(Empty)").size(crate::theme::FONT_CAPTION).color(self.p.disabled));
                 }
-                for (k, v) in request {
+                for (k, v) in req_f {
                     self.row(ui, "Header", k, v, &[]);
                 }
-                if let Some(response) = response {
-                    if !response.is_empty() {
-                        self.group(ui, "Response");
-                        for (k, v) in response {
-                            self.row(ui, "Response header", k, v, &[]);
-                        }
+                if !res_f.is_empty() {
+                    self.group(ui, "Response");
+                    for (k, v) in res_f {
+                        self.row(ui, "Response header", k, v, &[]);
                     }
                 }
             });
@@ -418,6 +706,17 @@ impl Rows<'_> {
                 crate::editor::offer_to_decoder(ui.ctx(), &source, v);
                 ui.close_menu();
             }
+            if self.can_edit && kind == "Header" {
+                ui.separator();
+                if ui.button("Edit header").clicked() {
+                    *self.start_edit_header = Some((k.to_string(), v.to_string()));
+                    ui.close_menu();
+                }
+                if ui.button("Delete header").clicked() {
+                    *self.delete_header = Some(k.to_string());
+                    ui.close_menu();
+                }
+            }
         });
         let rect = row.response.rect.expand2(egui::vec2(2.0, 1.0));
         let fill = if picked { p.selection_soft } else if hovered { p.hover } else { egui::Color32::TRANSPARENT };
@@ -430,7 +729,13 @@ impl Rows<'_> {
 const CARD_SHOWN: usize = 4096;
 
 /// The Auto-Decoder: what the picked value decodes to, one card per guess.
-fn auto_decoder(ui: &mut Ui, p: &Palette, id: &str, pick: Option<&crate::editor::DecodePick>) {
+fn auto_decoder(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    pick: Option<&crate::editor::DecodePick>,
+    send_to_decoder: &mut Option<String>,
+) {
     egui::CollapsingHeader::new(bold("Auto-Decoder", crate::theme::FONT_UI).color(p.strong))
         .id_salt(("inspector_section", id, "Auto-Decoder"))
         .default_open(true)
@@ -452,11 +757,11 @@ fn auto_decoder(ui: &mut Ui, p: &Palette, id: &str, pick: Option<&crate::editor:
                 });
             });
             ui.add_space(4.0);
-            let cards = crate::autodecode::decode_cards(&pick.text);
+            let cards = ui.ctx().memory_mut(|m| m.caches.cache::<DecodeCardsCache>().get(pick.text.as_str()));
             if cards.is_empty() {
                 ui.label(RichText::new("(Empty value)").size(crate::theme::FONT_CAPTION).color(p.disabled));
             }
-            for (ci, card) in cards.into_iter().enumerate() {
+            for (ci, card) in cards.iter().enumerate() {
                 egui::Frame::new()
                     .fill(p.panel)
                     .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
@@ -474,6 +779,12 @@ fn auto_decoder(ui: &mut Ui, p: &Palette, id: &str, pick: Option<&crate::editor:
                                 crate::theme::paint_copy_icon(ui.painter(), cr.center(), if cs.hovered() { p.strong } else { p.disabled });
                                 if cs.on_hover_text("Copy").clicked() {
                                     ui.ctx().copy_text(card.text.clone());
+                                }
+                                if crate::theme::compact_button(ui, p, "Decoder", true)
+                                    .on_hover_text("Open this value in the Decoder tab")
+                                    .clicked()
+                                {
+                                    *send_to_decoder = Some(card.text.clone());
                                 }
                             });
                         });
@@ -802,5 +1113,25 @@ mod ui_tests {
         app.active_repeater_tab = 0;
         frame(&ctx, &mut app, vec![]);
         assert_eq!(picked(&ctx), None);
+    }
+
+    #[test]
+    fn header_upsert_remove_and_json_response_body_parsing() {
+        let mut raw = "GET /api HTTP/1.1\r\nHost: a.test\r\nX-Token: old\r\n\r\nbody".to_string();
+        super::upsert_request_header(&mut raw, "x-token", "new");
+        assert!(raw.contains("X-Token: new\r\n"));
+        assert!(raw.ends_with("\r\n\r\nbody"));
+
+        super::upsert_request_header(&mut raw, "X-Added", "yes");
+        assert!(raw.contains("X-Added: yes\r\n\r\nbody"));
+
+        super::remove_request_header(&mut raw, "x-token");
+        assert!(!raw.contains("X-Token"));
+        assert!(raw.contains("X-Added: yes\r\n\r\nbody"));
+
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"user\":{\"id\":7,\"name\":\"alice\"}}";
+        let pairs = super::parse_json_response_body(resp).expect("parsed JSON response");
+        assert!(pairs.iter().any(|(k, v)| k == "ok" && v == "true"));
+        assert!(pairs.iter().any(|(k, v)| k == "user.name" && v == "alice"));
     }
 }

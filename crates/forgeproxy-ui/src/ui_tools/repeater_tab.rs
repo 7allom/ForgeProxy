@@ -116,8 +116,9 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     ui.add_space(6.0);
     {
-        let tab = &app.repeater_tabs[i];
-        crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "repeater", &tab_id.to_string(), &tab.request, tab.response.as_deref());
+        let tab = &mut app.repeater_tabs[i];
+        let resp = tab.response.clone();
+        crate::ui_inspector::inspector_panel_editable(ui, p, &mut app.inspector, "repeater", &tab_id.to_string(), &mut tab.request, resp.as_deref());
     }
     let width = ui.available_width().max(0.0);
     const GAP: i8 = 6;

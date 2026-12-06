@@ -14,6 +14,8 @@ pub enum BodyKind {
     Json,
     Markup,
     GraphQl,
+    Form,
+    Multipart,
     Other,
 }
 
@@ -60,7 +62,45 @@ fn pretty_body(body: &str) -> (String, BodyKind) {
     if t.starts_with('<') && t.ends_with('>') {
         return (indent_markup(t), BodyKind::Markup);
     }
+    if looks_like_multipart(t) {
+        return (body.to_string(), BodyKind::Multipart);
+    }
+    if looks_like_form(t) {
+        let formatted: Vec<String> = t
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| match pair.split_once('=') {
+                Some((k, v)) => format!("{k} = {v}"),
+                None => pair.to_string(),
+            })
+            .collect();
+        return (formatted.join("\n"), BodyKind::Form);
+    }
     (body.to_string(), BodyKind::Other)
+}
+
+fn looks_like_multipart(t: &str) -> bool {
+    let Some(first) = t.lines().next() else { return false };
+    first.starts_with("--")
+        && first.len() >= 4
+        && t.lines().skip(1).take(6).any(|l| l.to_ascii_lowercase().starts_with("content-disposition:"))
+}
+
+fn looks_like_form(t: &str) -> bool {
+    if t.is_empty() || t.contains('\n') || t.contains('\r') || !t.contains('=') {
+        return false;
+    }
+    let pairs: Vec<&str> = t.split('&').collect();
+    // Require at least two pairs or one valid key=value without whitespace so plain prose isn't misread.
+    if pairs.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    pairs.iter().all(|pair| {
+        match pair.split_once('=') {
+            Some((k, _)) => !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']' | b'%')),
+            None => false,
+        }
+    })
 }
 
 /// Elements that never have a closing tag in HTML.
@@ -201,6 +241,8 @@ pub fn pretty_job(p: &Palette, text: &str, kind: BodyKind, size: f32) -> LayoutJ
         BodyKind::Json => json_spans(&mut job, p, body, size),
         BodyKind::Markup => markup_spans(&mut job, p, body, size),
         BodyKind::GraphQl => graphql_spans(&mut job, p, body, size),
+        BodyKind::Form => form_spans(&mut job, p, body, size),
+        BodyKind::Multipart => multipart_spans(&mut job, p, body, size),
         BodyKind::Other => job.append(body, 0.0, fmt(p.ed_text, size)),
     }
     for s in &mut job.sections {
@@ -210,6 +252,66 @@ pub fn pretty_job(p: &Palette, text: &str, kind: BodyKind, size: f32) -> LayoutJ
         job.append("", 0.0, fmt(p.ed_text, size));
     }
     job
+}
+
+/// Syntax-highlight a raw HTTP body in place when it looks like JSON or XML/HTML.
+/// Returns `true` if highlighted, `false` if the caller should fall back to default body colouring.
+pub(crate) fn highlight_raw_body(job: &mut LayoutJob, p: &Palette, body: &str, size: f32) -> bool {
+    let trimmed = body.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        json_spans(job, p, body, size);
+        return true;
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        markup_spans(job, p, body, size);
+        return true;
+    }
+    false
+}
+
+fn form_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
+    for line in s.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        let nl = &line[bare.len()..];
+        if let Some((k, v)) = bare.split_once(" = ") {
+            job.append(k, 0.0, fmt(p.ed_param_name, size));
+            job.append(" = ", 0.0, fmt(p.ed_line_numbers, size));
+            job.append(v, 0.0, fmt(p.ed_param_value, size));
+        } else {
+            job.append(bare, 0.0, fmt(p.ed_text, size));
+        }
+        if !nl.is_empty() {
+            job.append(nl, 0.0, fmt(p.ed_text, size));
+        }
+    }
+}
+
+fn multipart_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
+    let boundary = s.lines().next().unwrap_or("");
+    let mut in_part_headers = false;
+    for line in s.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        let nl = &line[bare.len()..];
+        if !boundary.is_empty() && bare.starts_with(boundary) {
+            job.append(bare, 0.0, fmt(p.ed_line_numbers, size));
+            in_part_headers = !bare.ends_with("--");
+        } else if in_part_headers && bare.is_empty() {
+            in_part_headers = false;
+        } else if in_part_headers {
+            if let Some((k, v)) = bare.split_once(':') {
+                job.append(k, 0.0, fmt(p.ed_header_name, size));
+                job.append(":", 0.0, fmt(p.ed_header_name, size));
+                job.append(v, 0.0, fmt(p.ed_header_value, size));
+            } else {
+                job.append(bare, 0.0, fmt(p.ed_text, size));
+            }
+        } else {
+            job.append(bare, 0.0, fmt(p.ed_text, size));
+        }
+        if !nl.is_empty() {
+            job.append(nl, 0.0, fmt(p.ed_text, size));
+        }
+    }
 }
 
 /// GraphQL colours: operation/schema keywords, `$variables`, strings, numbers, comments,
@@ -603,5 +705,22 @@ mod tests {
         assert_eq!(colour_of("query"), p.syn_literal);
         assert_eq!(colour_of("$id"), p.ed_param_name);
         assert_eq!(colour_of("\"alice\""), p.syn_string);
+    }
+
+    #[test]
+    fn form_and_multipart_bodies_pretty_print_and_colour() {
+        let p = crate::theme::palette(crate::theme::ThemeMode::DarkWorkstation);
+        let form_raw = "POST /login HTTP/1.1\nHost: a.test\n\nuser=alice&role=admin";
+        let (form_out, form_kind) = pretty_message(form_raw);
+        assert_eq!(form_kind, BodyKind::Form);
+        assert!(form_out.contains("user = alice\nrole = admin"));
+        let fjob = pretty_job(&p, &form_out, form_kind, 12.0);
+        assert_eq!(fjob.text, form_out);
+
+        let mp_raw = "POST /upload HTTP/1.1\nHost: a.test\n\n--bound123\nContent-Disposition: form-data; name=\"file\"\n\nhello\n--bound123--";
+        let (mp_out, mp_kind) = pretty_message(mp_raw);
+        assert_eq!(mp_kind, BodyKind::Multipart);
+        let mjob = pretty_job(&p, &mp_out, mp_kind, 12.0);
+        assert_eq!(mjob.text, mp_out);
     }
 }
