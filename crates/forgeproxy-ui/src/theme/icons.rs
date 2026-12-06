@@ -347,9 +347,8 @@ pub fn rail_item_badged(ui: &mut Ui, p: &Palette, row: RailRow<'_>) -> egui::Res
                 RailBadge::Count(_, _) => None,
             };
             if let Some(col) = col {
-                let dot_pos = egui::pos2(icon_x + TOOL_ICON * 0.45, mid - TOOL_ICON * 0.40);
-                ui.painter().circle_filled(dot_pos, 4.0, if selected { p.header } else { p.deep });
-                ui.painter().circle_filled(dot_pos, 3.0, col);
+                let dot_pos = egui::pos2(body.right() - 6.5, mid);
+                ui.painter().circle_filled(dot_pos, 2.5, col);
             }
         }
         return resp.on_hover_text(tip);
