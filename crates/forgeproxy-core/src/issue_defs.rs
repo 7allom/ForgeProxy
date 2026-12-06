@@ -242,7 +242,7 @@ pub fn standards(cwe: u32, severity: Severity) -> IssueStandards {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::assert_table;
+    use crate::assert_table;
 
     #[test]
     fn issue_catalogue_integrity_matrix() {

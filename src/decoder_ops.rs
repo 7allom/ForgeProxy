@@ -1575,4 +1575,26 @@ mod tests {
         let layers = smart_decode(encoded.as_bytes());
         assert_eq!(layers[0].1, b"subject?id=1&role=admin>");
     }
+
+    #[test]
+    fn ascii_hex_roundtrip_and_strict_malformed_matrix() {
+        let enc = encode(Codec::AsciiHex, b"Hi!");
+        assert_eq!(enc, b"486921");
+        assert_eq!(decode(Codec::AsciiHex, &enc).as_deref(), Some(b"Hi!".as_slice()));
+
+        let strict_cases: [(&str, &str, Option<&[u8]>); 5] = [
+            ("odd-length hex rejected", "4869a", None),
+            ("non-hex chars rejected", "48-69-zz", None),
+            ("spaced hex decodes", "48 69", Some(b"Hi")),
+            ("empty hex decodes", "", Some(b"")),
+            ("single nibble rejected", "f", None),
+        ];
+        assert_table!(strict_cases, |idx, (name, input, expected)| {
+            assert_eq!(
+                decode(Codec::AsciiHex, input.as_bytes()).as_deref(),
+                expected,
+                "case #{idx} ({name})"
+            );
+        });
+    }
 }

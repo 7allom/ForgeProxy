@@ -2,29 +2,28 @@
 //! ForgeProxy: a desktop web-testing workbench in Rust + egui.
 //! Layout and colours follow the reference screenshots; see MECHANICS.md for sources.
 
+pub use forgeproxy_core::{
+    browser, codec, cwe_catalog, events, findings, graphql, highlights, issue_defs, paths,
+    regex_cache, rules, scope, tokenize, view_mode,
+};
+
 mod actions;
 mod api_import;
 mod auth;
 mod autodecode;
 mod cli;
-mod codec;
 mod insertion;
 mod interactor;
 mod comparer;
 mod decoder_ops;
 mod discovery;
 mod editor;
-mod events;
 mod export;
 mod filter;
-mod findings;
-mod graphql;
 mod h2;
-mod highlights;
 mod http;
 mod intruder;
 mod organizer;
-mod paths;
 mod pool;
 mod project;
 mod project_app;
@@ -34,19 +33,13 @@ mod menus;
 mod windows;
 mod proxy;
 mod store;
-mod browser;
 mod ca;
 mod cdp;
 mod checks;
 mod crawler;
-mod cwe_catalog;
-mod issue_defs;
-mod regex_cache;
 mod repeater;
 mod rewrite;
-mod rules;
 mod scan;
-mod scope;
 mod script;
 mod sequencer;
 mod session;
@@ -54,7 +47,6 @@ mod settings;
 mod state;
 mod target;
 mod theme;
-mod tokenize;
 mod tooling;
 mod ui_automation;
 mod ui_core;
@@ -69,9 +61,10 @@ mod ui_proxy;
 mod ui_target;
 mod ui_tools;
 mod upstream;
-mod view_mode;
 mod viewer;
 mod websocket;
+#[cfg(test)]
+pub use forgeproxy_core::assert_table;
 #[cfg(test)]
 pub mod test_utils;
 

@@ -69,7 +69,7 @@ pub const DEFAULT_EDITOR_FONT: f32 = 12.5;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::assert_table;
+    use crate::assert_table;
 
     /// The skip list keeps static files out of Intercept: matched by the path's extension,
     /// without case, with or without a leading dot in the list, and ignoring the query. The

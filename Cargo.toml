@@ -1,11 +1,16 @@
-[package]
-name = "forgeproxy"
+[workspace]
+members = ["crates/forgeproxy-core"]
+resolver = "2"
+
+[workspace.package]
 version = "1.3.0"
 edition = "2021"
 
-[dependencies]
+[workspace.dependencies]
+forgeproxy-core = { path = "crates/forgeproxy-core" }
 eframe = { version = "0.31", default-features = true }
 egui = "0.31"
+egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 ureq = { version = "2.12", default-features = false, features = ["tls", "socks-proxy"] }  # socks-proxy: Settings > Network > Upstream proxy (SOCKS5)
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
@@ -42,8 +47,44 @@ rusqlite = { version = "0.37", features = ["bundled"] }  # the project store: tr
 # pure-Rust embedded sandboxed scripting engine (traffic hooks, custom checks, filters, generators)
 rhai = { version = "1.21", default-features = false, features = ["std", "sync", "only_i64"] }
 
+[package]
+name = "forgeproxy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+forgeproxy-core.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+ureq.workspace = true
+regex.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
+rfd.workspace = true
+similar.workspace = true
+rsa.workspace = true
+aes.workspace = true
+ctr.workspace = true
+rand.workspace = true
+ctrlc.workspace = true
+brotli-decompressor.workspace = true
+ruzstd.workspace = true
+dirs.workspace = true
+rusqlite.workspace = true
+rhai.workspace = true
+
 [dev-dependencies]
-egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }
+egui_kittest.workspace = true
 
 [profile.dev]
 opt-level = 1

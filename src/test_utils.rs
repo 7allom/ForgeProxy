@@ -6,22 +6,7 @@ use crate::state::{App, Tab};
 use eframe::egui;
 use std::sync::Arc;
 
-/// Table-driven test runner macro that iterates `(description, case)` or arbitrary test cases,
-/// reporting the 0-based case index and description if an assertion fails.
-#[macro_export]
-macro_rules! assert_table {
-    ($cases:expr, |$idx:ident, $case:pat_param| $body:block) => {{
-        for ($idx, $case) in ($cases).into_iter().enumerate() {
-            $body
-        }
-    }};
-    ($cases:expr, |$case:pat_param| $body:block) => {{
-        for (_case_idx, $case) in ($cases).into_iter().enumerate() {
-            $body
-        }
-    }};
-}
-pub use crate::assert_table;
+pub use forgeproxy_core::assert_table;
 
 /// Fluent builder for constructing an [`App`] instance in unit tests without boilerplate.
 pub struct MockAppBuilder {

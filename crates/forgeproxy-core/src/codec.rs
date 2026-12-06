@@ -544,7 +544,7 @@ pub fn normalize_response(mut res: HttpResponse) -> HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::assert_table;
+    use crate::assert_table;
 
     #[derive(Clone, Copy, Debug)]
     enum TestCodec {
@@ -553,7 +553,6 @@ mod tests {
         Base64UrlPadded,
         Base64UrlUnpadded,
         Hex,
-        AsciiHex,
         UrlStandard,
         UrlFull,
         Html(HtmlMode),
@@ -618,13 +617,6 @@ mod tests {
                 codec: TestCodec::Hex,
                 expected_encoded: "4869",
                 expected_decoded: b"Hi",
-            },
-            CodecCase {
-                name: "ASCII hex via decoder_ops ('Hi!')",
-                input: b"Hi!",
-                codec: TestCodec::AsciiHex,
-                expected_encoded: "486921",
-                expected_decoded: b"Hi!",
             },
             CodecCase {
                 name: "URL standard leaves unreserved chars intact",
@@ -695,12 +687,6 @@ mod tests {
                 TestCodec::Hex => {
                     let enc = hex_encode(case.input);
                     let dec = hex_decode(&enc);
-                    (enc, dec)
-                }
-                TestCodec::AsciiHex => {
-                    let enc_bytes = crate::decoder_ops::encode(crate::decoder_ops::Codec::AsciiHex, case.input);
-                    let enc = String::from_utf8(enc_bytes.clone()).unwrap();
-                    let dec = crate::decoder_ops::decode(crate::decoder_ops::Codec::AsciiHex, &enc_bytes).unwrap();
                     (enc, dec)
                 }
                 TestCodec::UrlStandard => {
@@ -811,20 +797,15 @@ mod tests {
         });
 
         // 2. Malformed hex & lenient base64 fallback matrix
-        let lenient_cases: [(&str, &str, &[u8], Option<&[u8]>); 5] = [
-            ("odd-length hex drops trailing nibble in hex_decode, None in AsciiHex", "4869a", b"Hi", None),
-            ("non-hex chars skipped in hex_decode, None in AsciiHex", "48-69-zz", b"Hi", None),
-            ("spaced hex decodes in both hex_decode and AsciiHex", "48 69", b"Hi", Some(b"Hi")),
-            ("empty hex string", "", b"", Some(b"")),
-            ("single nibble hex", "f", b"", None),
+        let lenient_cases: [(&str, &str, &[u8]); 5] = [
+            ("odd-length hex drops trailing nibble in hex_decode", "4869a", b"Hi"),
+            ("non-hex chars skipped in hex_decode", "48-69-zz", b"Hi"),
+            ("spaced hex decodes in hex_decode", "48 69", b"Hi"),
+            ("empty hex string", "", b""),
+            ("single nibble hex", "f", b""),
         ];
-        assert_table!(lenient_cases, |idx, (name, input, expected_lenient, expected_strict)| {
+        assert_table!(lenient_cases, |idx, (name, input, expected_lenient)| {
             assert_eq!(hex_decode(input), expected_lenient, "case #{idx} ({name}) hex_decode");
-            assert_eq!(
-                crate::decoder_ops::decode(crate::decoder_ops::Codec::AsciiHex, input.as_bytes()).as_deref(),
-                expected_strict,
-                "case #{idx} ({name}) AsciiHex"
-            );
         });
 
         // 3. Malformed JWT token matrix

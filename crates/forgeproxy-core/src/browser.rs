@@ -334,7 +334,7 @@ pub fn open_with(host: &str, port: u16, url: &str, spki_pin: Option<&str>, setti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::assert_table;
+    use crate::assert_table;
 
     #[test]
     fn windows_install_locations() {

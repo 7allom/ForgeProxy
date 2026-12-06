@@ -11,7 +11,7 @@
 
 use std::sync::OnceLock;
 
-const RAW: &str = include_str!("../assets/cwe/catalog.json");
+const RAW: &str = include_str!("../../../assets/cwe/catalog.json");
 
 #[derive(Debug, serde::Deserialize)]
 pub struct Weakness {
@@ -65,7 +65,7 @@ pub fn remediation(cwe: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan;
+    use crate::findings as scan;
 
     #[test]
     fn the_built_in_list_loads() {

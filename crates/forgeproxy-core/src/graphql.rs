@@ -538,7 +538,7 @@ pub fn inspector_rows(raw_request: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::assert_table;
+    use crate::assert_table;
 
     /// A request as the proxy records it: head, blank line, body.
     fn post(body: &str) -> String {

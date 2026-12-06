@@ -384,7 +384,7 @@ fn rule_for(prefix: &str) -> ScopeRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::assert_table;
+    use crate::assert_table;
 
     fn scope(include: &[&str], exclude: &[&str]) -> TargetScope {
         TargetScope {

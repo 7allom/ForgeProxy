@@ -27,7 +27,7 @@ from pathlib import Path
 API = "https://cwe-api.mitre.org/api/v1"
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets" / "cwe" / "catalog.json"
-SCAN_RS = ROOT / "src" / "findings.rs"
+SCAN_RS = ROOT / "crates" / "forgeproxy-core" / "src" / "findings.rs"
 # enough to say what to do; the full list is one click away on MITRE's page
 MAX_MITIGATIONS = 4
 
