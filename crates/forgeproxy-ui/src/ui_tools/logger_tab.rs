@@ -1,0 +1,672 @@
+use super::*;
+
+// ---- Logger (picture-22) ------------------------------------------------
+pub fn logger(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let paused = app.capture_paused.load(std::sync::atomic::Ordering::Relaxed);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if theme::plain_button(ui, p, if paused { "Resume capture" } else { "Pause capture" }, true).clicked() {
+            app.capture_paused.store(!paused, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mib = |n: u64| n >> 20;
+        let kept = app.settings.max_entries;
+        let (badge, col) = if paused { ("Capture paused", p.warning) } else { ("Capturing", p.success) };
+        let limits = format!(
+            "Keeps up to {kept} requests ({}). Proxy bodies up to {} MiB ({} MiB buffered); tools read up to {} KiB.",
+            if app.settings.pause_when_full { "pauses when full" } else { "rolling buffer" },
+            mib(crate::proxy::MAX_REQUEST_BODY),
+            mib(crate::proxy::MAX_BUFFERED),
+            app.settings.max_body_kib
+        );
+        theme::status_badge(ui, p, badge, col).on_hover_text(&limits);
+        theme::icon_help(ui, p).on_hover_text(limits);
+    });
+    ui.add_space(4.0);
+    if app.history.is_empty() {
+        let _ = theme::empty_state(ui, p, EmptyIcon::Logger, "Logger is empty",
+            "HTTP requests sent by Proxy, Repeater, Intruder, Scanner, and Sequencer appear here.", None);
+    } else {
+        traffic_view(app, ui, p, View::Logger);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum View { Logger, ProxyHistory }
+
+#[derive(Clone, Copy)]
+enum ExportFormat {
+    Har,
+    Csv,
+}
+
+/// Pick a file and write the chosen rows to it, returning a status line to show. `None` when
+/// the save dialog is dismissed.
+fn run_export(fmt: ExportFormat, rows: &[std::sync::Arc<crate::http::EntryRow>], store: &crate::store::History) -> Option<String> {
+    let (ext, name) = match fmt {
+        ExportFormat::Har => ("har", "history.har"),
+        ExportFormat::Csv => ("csv", "history.csv"),
+    };
+    let path = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(name).save_file()?;
+    let written = match fmt {
+        // the messages are read from the store one at a time and written straight out
+        ExportFormat::Har => (|| -> std::io::Result<()> {
+            let ids: std::collections::HashSet<usize> = rows.iter().map(|r| r.id).collect();
+            let mut w = crate::export::HarWriter::new(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
+            let mut failed = None;
+            store.for_each_where(|r| ids.contains(&r.id), |e| {
+                if failed.is_none() {
+                    failed = w.add(&e).err();
+                }
+            });
+            match failed {
+                Some(e) => Err(e),
+                None => w.finish().map(|_| ()),
+            }
+        })(),
+        // a CSV holds the table's columns only, which are in memory already
+        ExportFormat::Csv => std::fs::write(&path, crate::export::to_csv(rows)),
+    };
+    Some(match written {
+        Ok(()) => format!("Exported {} requests to {}", rows.len(), path.display()),
+        Err(e) => format!("Couldn't write {}: {e}", path.display()),
+    })
+}
+
+/// The HTTP history "Export" dropdown: HAR or CSV, of the filtered rows or of everything.
+fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::EntryRow>], history: &crate::store::History) {
+    let msg_id = egui::Id::new("history_export_msg");
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("history_export").selected_text("Export").width(90.0).show_ui(ui, |ui| {
+            let options = [
+                ("HAR — filtered rows...", ExportFormat::Har, false),
+                ("HAR — all requests...", ExportFormat::Har, true),
+                ("CSV — filtered rows...", ExportFormat::Csv, false),
+                ("CSV — all requests...", ExportFormat::Csv, true),
+            ];
+            for (label, fmt, use_all) in options {
+                if ui.selectable_label(false, label).clicked() {
+                    // only the rows are copied (no bodies), and only when everything was asked for
+                    let all_rows;
+                    let src: &[std::sync::Arc<crate::http::EntryRow>] = if use_all {
+                        all_rows = history.rows().clone();
+                        &all_rows
+                    } else {
+                        filtered
+                    };
+                    if let Some(m) = run_export(fmt, src, history) {
+                        ui.data_mut(|d| d.insert_temp(msg_id, m));
+                    }
+                    ui.close_menu();
+                }
+            }
+        });
+        let msg: String = ui.data(|d| d.get_temp(msg_id)).unwrap_or_default();
+        if !msg.is_empty() {
+            ui.add(egui::Label::new(RichText::new(&msg).size(theme::FONT_CAPTION).color(p.disabled)).truncate())
+                .on_hover_text(&msg);
+            if theme::compact_button(ui, p, "×", true).on_hover_text("Dismiss").clicked() {
+                ui.data_mut(|d| d.remove::<String>(msg_id));
+            }
+        }
+    });
+}
+
+/// What the filtered, sorted traffic table was last built from. While none of it changes the
+/// table is not rebuilt: the window repaints on every mouse move and while traffic arrives,
+/// and filtering and sorting tens of thousands of rows each time is what made it lag.
+#[derive(Clone, PartialEq)]
+struct TrafficKey {
+    len: usize,
+    first_id: usize,
+    last_id: usize,
+    revision: u64,
+    filter: crate::history::HistoryFilter,
+    scope: crate::scope::TargetScope,
+    skip: Vec<String>,
+    /// The workers' results as of this build (their addresses: a new set each time one finds
+    /// more): the message search, and a filter expression that reads the messages.
+    hits: (usize, usize),
+    /// Invalidates the cache whenever user TrafficFilter scripts change.
+    script_revision: u64,
+}
+
+#[derive(Clone)]
+struct TrafficRows {
+    key: TrafficKey,
+    rows: std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>,
+    in_view: usize,
+}
+
+/// The rows the table shows, how many entries the view holds before filtering, and whether a
+/// search of the messages is still reading: from the cache when nothing it was built from has
+/// changed, else rebuilt and cached.
+fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>, usize, bool) {
+    let id = egui::Id::new(("traffic_rows", view as u8));
+    let (hits, searching) = filter_hits(app, ctx);
+    let all = app.history.rows();
+    let key = TrafficKey {
+        len: all.len(),
+        first_id: all.first().map_or(0, |e| e.id),
+        last_id: all.last().map_or(0, |e| e.id),
+        revision: app.history.revision(),
+        filter: app.history_filter.clone(),
+        scope: app.target_scope.clone(),
+        skip: app.skip_extensions.clone(),
+        hits: (
+            hits.messages.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
+            hits.expression.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
+        ),
+        script_revision: app.script_revision,
+    };
+    if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
+        return (c.rows, c.in_view, searching);
+    }
+    let in_view: Vec<&std::sync::Arc<crate::http::EntryRow>> = all.iter().filter(|e| view != View::ProxyHistory || e.tool == "Proxy").collect();
+    let use_script_filters = crate::script::has_active_traffic_filters(&app.settings.scripts);
+    let mut rows: Vec<std::sync::Arc<crate::http::EntryRow>> = in_view
+        .iter()
+        .filter(|e| {
+            app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, &hits)
+                && (!use_script_filters
+                    || crate::script::run_traffic_filters(
+                        &app.settings.scripts,
+                        e,
+                        app.target_scope.is_in_scope(&e.url),
+                    ))
+        })
+        .map(|e| (*e).clone())
+        .collect();
+    let in_view_len = in_view.len();
+    drop(all);
+    app.history_filter.sort(&mut rows);
+    let rows = std::sync::Arc::new(rows);
+    ctx.data_mut(|d| d.insert_temp(id, TrafficRows { key, rows: rows.clone(), in_view: in_view_len }));
+    (rows, in_view_len, searching)
+}
+
+/// What the workers reading the messages have found for the filter bar's search and
+/// expression, starting or continuing them as needed, and whether either is still reading.
+pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHits, bool) {
+    let repaint = ctx.clone();
+    let messages = app.message_search.hits(&app.history_filter, &app.history, move || repaint.request_repaint());
+    let expression = match app.history_filter.parsed_expression() {
+        Some(Ok(expr)) if expr.needs_messages() => {
+            let repaint = ctx.clone();
+            Some(app.expression_search.expression_hits(&app.history_filter.expression, expr, &app.history, move || repaint.request_repaint()))
+        }
+        _ => None,
+    };
+    let searching = messages.as_ref().is_some_and(|h| h.searching) || expression.as_ref().is_some_and(|h| h.searching);
+    (crate::history::FilterHits { messages: messages.map(|h| h.hits), expression: expression.map(|h| h.hits) }, searching)
+}
+
+/// Recorded traffic: all tools (Logger) or Proxy only (HTTP history), with filter ribbon,
+/// sortable table, and resizable request/response inspector pane.
+pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
+    let (hist, in_view_len, searching) = traffic_rows(app, ui.ctx(), view);
+    let hist: &[std::sync::Arc<crate::http::EntryRow>] = &hist;
+    crate::ui_proxy::filter_ribbon(app, ui, p, hist.len(), in_view_len, searching);
+    if crate::script::has_active_traffic_filters(&app.settings.scripts) {
+        let names: Vec<&str> = app
+            .settings
+            .scripts
+            .iter()
+            .filter(|s| s.enabled && s.kind == crate::script::ScriptKind::TrafficFilter)
+            .map(|s| s.name.as_str())
+            .collect();
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if theme::status_pill(ui, p, &format!("Script filter active ({})", names.len()), p.badge_info)
+                .on_hover_text(format!("Active TrafficFilter scripts: {}\nClick to open Automation > Scripts", names.join(", ")))
+                .clicked()
+            {
+                app.tab = Tab::Automation;
+                app.automation_subtab = 1;
+            }
+        });
+    }
+    if view == View::ProxyHistory {
+        export_bar(ui, p, hist, &app.history);
+    }
+    ui.add_space(4.0);
+    let source_tab = match view {
+        View::ProxyHistory => Tab::Proxy,
+        View::Logger => Tab::Logger,
+    };
+    let mut menu_pick: Option<(std::sync::Arc<crate::http::EntryRow>, String, crate::ui_proxy::RowAction)> = None;
+    let sel_id = app.history_sel;
+    let mut clicked = None;
+    let mut close_detail = false;
+    // the open entry's request and response are read from the store (its cache, after the
+    // first frame); no other row's are
+    let selected = app.history_sel.and_then(|id| app.history.load(id));
+
+    let avail = ui.available_height();
+    if let Some(e) = selected {
+        let view_tag = match view { View::ProxyHistory => "hist", View::Logger => "log" };
+        egui::TopBottomPanel::bottom(egui::Id::new(("traffic_detail", view as u8)))
+            .resizable(true)
+            .default_height(300.0)
+            .min_height(140.0)
+            .max_height((avail - 120.0).max(140.0))
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane").clicked() {
+                            close_detail = true;
+                        }
+                        crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
+                            if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() { actions::send_to(app, &e, actions::SendTo::Repeater); }
+                            if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() { actions::send_to(app, &e, actions::SendTo::Intruder); }
+                            theme::menu_button(ui, p, ("tv_send_to", view as u8), "Send to", |ui| {
+                                if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); theme::close_bar_popup(ui); }
+                                if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); theme::close_bar_popup(ui); }
+                                if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); theme::close_bar_popup(ui); }
+                                if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); theme::close_bar_popup(ui); }
+                                if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); theme::close_bar_popup(ui); }
+                            });
+                            if theme::plain_button(ui, p, "Copy cURL", true).on_hover_text("Copy request as curl").clicked() { ui.ctx().copy_text(actions::entry_as_curl(&e)); }
+                            if theme::plain_button(ui, p, "Add to scope", true).on_hover_text("Add host to Target > Scope").clicked() { actions::send_to(app, &e, actions::SendTo::Scope); }
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+                crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, if view == View::ProxyHistory { "traffic_ann_hist" } else { "traffic_ann_log" });
+                ui.add_space(4.0);
+                let name = format!("{} #{}", actions::history_name(&e), e.id);
+                // Inspector sits outside any ScrollArea as a sibling right panel
+                let (req_t, resp_t) = (e.request.text(), e.response.text());
+                crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, view_tag, &e.id.to_string(), &req_t, Some(&resp_t));
+                // Bound the message columns inside an auto_shrink([false, false]) ScrollArea so
+                // closing the Inspector (or dragging the splitter) never drifts the panel height.
+                egui::ScrollArea::vertical()
+                    .id_salt(("traffic_detail_scroll", view as u8))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let h = (ui.available_height() - 24.0).max(40.0);
+                        let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
+                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                            let req_v = editor::message_view_bytes(&mut cols[0], p, &format!("tv_req_{view_tag}"), &req_t, e.request.bytes(), h);
+                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                            let resp_v = editor::message_view_bytes(&mut cols[1], p, &format!("tv_resp_{view_tag}"), &resp_t, e.response.bytes(), h);
+                            (req_v, resp_v)
+                        });
+                        let e_url = actions::entry_url(&e);
+                        let e_req = actions::raw_request(&e);
+                        attach_view_context_menu(&out_req, &req_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
+                        attach_view_context_menu(&out_resp, &resp_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
+                    });
+            });
+    }
+
+    egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+        let table_h = ui.available_height().max(100.0);
+        theme::fitted_table(ui, p, ("traffic_table", view as u8), table_h, &HISTORY_COLS, |ui, w| {
+            use crate::history::HistorySortColumn as C;
+            let cols: &[(&str, f32, C)] = &[("#", w[0], C::Id), ("Time", w[1], C::Time), ("Tool", w[2], C::Tool), ("Method", w[3], C::Method), ("Host", w[4], C::Host),
+                ("Path", w[5], C::Path), ("Operation", w[6], C::Operation), ("Status code", w[7], C::Status),
+                ("Length", w[8], C::Length), ("MIME type", w[9], C::Mime), ("Proto", w[10], C::Protocol), ("Note", w[11], C::Note)];
+            if let Some(col) = theme::sort_header(ui, p, cols, app.history_filter.sort_column, app.history_filter.sort_ascending) {
+                app.history_filter.click_column(col);
+            }
+            if hist.is_empty() {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                    ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                });
+                return;
+            }
+            egui::ScrollArea::vertical().id_salt(("traffic", view as u8)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, hist.len(), |ui, range| {
+                for (i, e) in hist.iter().enumerate().skip(range.start).take(range.len()) {
+                    let selected = sel_id == Some(e.id);
+                    let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
+                    let (row, cells) = theme::table_row_cells(ui, p, ("tr_row", view as u8, e.id), w, theme::ROW_HEIGHT, selected, i % 2 == 1, tint);
+                    let fg = if selected { p.selection_text } else { p.text };
+                    theme::cell_text(ui, cells[0], &e.id.to_string(), fg);
+                    theme::cell_text(ui, cells[1], &crate::history::time_of_day(e.time), if selected { p.selection_text } else { p.disabled });
+                    theme::cell_text(ui, cells[2], &e.tool, fg);
+                    theme::cell_text(ui, cells[3], &e.method, method_color(p, &e.method));
+                    theme::cell_text(ui, cells[4], &e.host, fg);
+                    theme::cell_text(ui, cells[5], &e.path, fg);
+                    theme::cell_text(ui, cells[6], &e.graphql, p.badge_info);
+                    theme::cell_text(ui, cells[7], &e.status, crate::ui_core::status_color(p, &e.status));
+                    theme::cell_text(ui, cells[8], &e.length.to_string(), fg);
+                    theme::cell_text(ui, cells[9], &e.mime, fg);
+                    let proto_short = e.protocol_short();
+                    let proto_col = if selected {
+                        p.selection_text
+                    } else if proto_short == "H2" {
+                        p.badge_info
+                    } else {
+                        p.disabled
+                    };
+                    theme::cell_text(ui, cells[10], proto_short, proto_col);
+                    theme::cell_text(ui, cells[11], &e.note_summary(), fg);
+                    if row.clicked() { clicked = Some((e.id, true)); }
+                    if row.secondary_clicked() { clicked = Some((e.id, false)); }
+                    let prefix = actions::scope_prefix(e);
+                    row.context_menu(|ui| {
+                        if let Some(a) = crate::ui_proxy::scope_menu_pick_for(ui, app, e, &prefix, source_tab) { menu_pick = Some((e.clone(), prefix.clone(), a)); }
+                    });
+                }
+            });
+        });
+    });
+    if close_detail {
+        app.history_sel = None;
+    } else if let Some((id, toggle)) = clicked {
+        app.history_sel = if toggle && app.history_sel == Some(id) { None } else { Some(id) };
+    }
+    if let Some((e, prefix, action)) = menu_pick {
+        crate::ui_proxy::scope_menu_apply(app, &e, &prefix, action);
+    }
+}
+
+/// HTTP history columns: Host, Path, MIME, and Note share spare width cleanly while keeping
+/// minimums within the default 1162px budget (Status at [7], MIME at [9], Proto at [10]).
+pub(super) const HISTORY_COLS: [(f32, f32); 12] = [
+    (46.0, 0.0), (68.0, 0.0), (66.0, 0.0), (60.0, 0.0), (136.0, 0.15),
+    (124.0, 0.50), (92.0, 0.0), (170.0, 0.0), (60.0, 0.0), (150.0, 0.15), (46.0, 0.0), (90.0, 0.20),
+];
+
+
+/// Standard inter-tool routing targets offered in traffic context menus, excluding the calling tool (`source_tab`).
+pub fn traffic_context_menu_targets(source_tab: Tab) -> Vec<(&'static str, actions::SendTo)> {
+    use actions::SendTo;
+    let all = [
+        ("Send to Repeater", Tab::Repeater, SendTo::Repeater),
+        ("Send to Intruder", Tab::Intruder, SendTo::Intruder),
+        ("Send to Sequencer", Tab::Sequencer, SendTo::Sequencer),
+        ("Send to Comparer", Tab::Comparer, SendTo::Comparer),
+        ("Send to Decoder", Tab::Decoder, SendTo::Decoder),
+        ("Send to Organizer", Tab::Organizer, SendTo::Organizer),
+        ("Scan this request", Tab::Dashboard, SendTo::Scanner),
+    ];
+    all.into_iter()
+        .filter(|(_, tab, _)| *tab != source_tab)
+        .map(|(label, _, to)| (label, to))
+        .collect()
+}
+
+/// Centralized traffic context menu for HTTP message editors, viewers, and traffic rows.
+/// Hides any redundant link to `source_tab` (e.g. hides "Send to Repeater" when inside Repeater).
+#[allow(clippy::too_many_arguments)]
+pub fn show_traffic_context_menu(
+    ui: &mut Ui,
+    app: &mut App,
+    source_tab: Tab,
+    url: &str,
+    request: &str,
+    response: Option<&str>,
+    active_text: &str,
+    selection: Option<&str>,
+    label: &str,
+) {
+    let sel = selection.filter(|s| !s.is_empty());
+    let has_req = !request.trim().is_empty();
+    let payload_text = sel.unwrap_or(if !active_text.is_empty() { active_text } else { request });
+
+    for (btn_label, to) in traffic_context_menu_targets(source_tab) {
+        match to {
+            actions::SendTo::Repeater => {
+                if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
+                    let method = actions::request_method(request).unwrap_or_else(|| "GET".to_string());
+                    actions::send_to_repeater(app, &method, url, request);
+                    ui.close_menu();
+                }
+            }
+            actions::SendTo::Intruder => {
+                if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
+                    actions::send_to_intruder(app, url, request);
+                    ui.close_menu();
+                }
+            }
+            actions::SendTo::Sequencer => {
+                if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
+                    actions::send_to_sequencer(app, url, request);
+                    ui.close_menu();
+                }
+            }
+            actions::SendTo::Comparer => {
+                if ui.button(btn_label).clicked() {
+                    let item_label = match sel {
+                        Some(s) => format!("{label} selection ({} bytes)", s.len()),
+                        None => label.to_string(),
+                    };
+                    crate::ui_comparer::add(app, item_label, payload_text.as_bytes());
+                    app.tab = Tab::Comparer;
+                    ui.close_menu();
+                }
+            }
+            actions::SendTo::Decoder => {
+                if ui.button(btn_label).clicked() {
+                    actions::send_text_to_decoder(app, payload_text.to_string());
+                    ui.close_menu();
+                }
+            }
+            actions::SendTo::Organizer => {
+                if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
+                    actions::send_to_organizer(app, url, request, response.unwrap_or(""));
+                    ui.close_menu();
+                }
+            }
+            actions::SendTo::Scanner => {
+                if ui
+                    .add_enabled(has_req, egui::Button::new(btn_label))
+                    .on_hover_text("Actively audit this request as it is (method, headers, body) at the Settings > Scanner intensity")
+                    .clicked()
+                {
+                    actions::scan_request(app, &actions::repeater_target(request, url), request);
+                    ui.close_menu();
+                }
+            }
+            _ => {}
+        }
+    }
+    ui.separator();
+    if let Some(s) = sel {
+        if ui.button("Copy selection").clicked() {
+            ui.ctx().copy_text(s.to_string());
+            ui.close_menu();
+        }
+    }
+    if !active_text.is_empty() && ui.button("Copy raw message").clicked() {
+        ui.ctx().copy_text(active_text.to_string());
+        ui.close_menu();
+    }
+    if has_req && ui.button("Copy as cURL").on_hover_text("Copy request as curl").clicked() {
+        let full_url = actions::repeater_target(request, url);
+        ui.ctx().copy_text(crate::export::to_curl(request, &actions::origin_of(&full_url)));
+        ui.close_menu();
+    }
+    append_external_tools_menu(ui, app, url, request, response.unwrap_or(""));
+}
+
+pub const MENU_TOOLS_INLINE_MAX: usize = 5;
+pub const MENU_TOOLS_SUBMENU: &str = "External tools";
+const MENU_TOOLS_SUBMENU_HEIGHT: f32 = 220.0;
+const MENU_TOOLS_HINT: &str = "Run external tool from Automation";
+
+/// The registered programs a right-click menu offers, as (place in the registry, menu label).
+///
+/// An entry too unfinished to run is left out, as is one the user has kept off the menus; the
+/// index is the one in the registry, so what comes back can be routed with
+/// [`actions::SendTo::External`] whatever the filtering left out.
+pub fn menu_external_tools(settings: &crate::state::UserSettings) -> Vec<(usize, String)> {
+    settings
+        .external_tools
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.on_menus())
+        .map(|(i, t)| (i, t.name.trim().to_string()))
+        .collect()
+}
+
+/// Draw `tools` at the end of an open context menu, under a line of their own, and report
+/// which one was picked. Nothing at all is drawn (not even the separator) for an empty list.
+///
+/// Up to [`MENU_TOOLS_INLINE_MAX`] of them are listed directly; beyond that they are grouped
+/// under a [`MENU_TOOLS_SUBMENU`] submenu holding a scrolling list, so a large registry cannot
+/// push a row's menu off the screen.
+///
+/// The answer is reported rather than acted on, so this can also be called from the tables
+/// that hold a borrow of the app while their row menu is up (the Intruder's results, the site
+/// map's tree); [`append_external_tools_menu`] is the same thing for callers that can act at
+/// once.
+pub fn external_tools_menu_pick(ui: &mut Ui, tools: &[(usize, String)]) -> Option<usize> {
+    if tools.is_empty() {
+        return None;
+    }
+    let mut pick = None;
+    ui.separator();
+    if tools.len() <= MENU_TOOLS_INLINE_MAX {
+        for (i, name) in tools {
+            if ui.button(name).on_hover_text(MENU_TOOLS_HINT).clicked() {
+                pick = Some(*i);
+                ui.close_menu();
+            }
+        }
+        return pick;
+    }
+    ui.menu_button(MENU_TOOLS_SUBMENU, |ui| {
+        // bounded, and scrolling past the bound: the submenu stays on the screen however many
+        // programs are registered
+        egui::ScrollArea::vertical()
+            .id_salt("external_tools_submenu")
+            .max_height(MENU_TOOLS_SUBMENU_HEIGHT)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, name) in tools {
+                    if ui.button(name).on_hover_text(MENU_TOOLS_HINT).clicked() {
+                        pick = Some(*i);
+                        ui.close_menu();
+                    }
+                }
+            });
+    })
+    .response
+    .on_hover_text(format!("{} registered tools (Automation)", tools.len()));
+    pick
+}
+
+/// Append the programs the user registered to an open traffic context menu, under a line of
+/// their own, and start the one that is picked.
+///
+/// Called from every traffic menu -- the editors and viewers through
+/// [`show_traffic_context_menu`], and each table's rows: HTTP history, Logger, site map,
+/// Organizer, the Dashboard's live items and the Interactor. A program set up once is then
+/// offered wherever a message is, without each table having to know what is registered.
+pub fn append_external_tools_menu(ui: &mut Ui, app: &mut App, url: &str, request: &str, response: &str) {
+    let tools = menu_external_tools(&app.settings);
+    if let Some(i) = external_tools_menu_pick(ui, &tools) {
+        // routed as a destination like any other, so a registered program goes through the
+        // same dispatch the built-in tools do
+        actions::send_message_to(app, actions::SendTo::External(i), url, request, response);
+    }
+}
+
+/// Attach [`show_traffic_context_menu`] to an [`editor::message_editor`] output while preserving
+/// right-click text selections and feeding the Inspector's Auto-Decoder.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_editor_context_menu(
+    out: &egui::text_edit::TextEditOutput,
+    shown: &str,
+    raw_active: &str,
+    app: &mut App,
+    source_tab: Tab,
+    url: &str,
+    request: &str,
+    response: Option<&str>,
+    label: &str,
+) {
+    let _ = message_context_menu(out, shown, raw_active, app, source_tab, url, request, response, label, false);
+}
+
+/// [`attach_editor_context_menu`] for a message the user edits: the menu also offers to
+/// convert the selection in place (URL, Base64, HTML), which the caller applies to its own
+/// buffer with [`editor::Conversion::apply_to`].
+#[allow(clippy::too_many_arguments)]
+pub fn attach_editable_context_menu(
+    out: &egui::text_edit::TextEditOutput,
+    text: &str,
+    app: &mut App,
+    source_tab: Tab,
+    url: &str,
+    response: Option<&str>,
+    label: &str,
+) -> Option<editor::Conversion> {
+    message_context_menu(out, text, text, app, source_tab, url, text, response, label, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn message_context_menu(
+    out: &egui::text_edit::TextEditOutput,
+    shown: &str,
+    raw_active: &str,
+    app: &mut App,
+    source_tab: Tab,
+    url: &str,
+    request: &str,
+    response: Option<&str>,
+    label: &str,
+    editable: bool,
+) -> Option<editor::Conversion> {
+    let selection = editor::prepare_context_menu(out, shown);
+    // the selection by character, kept across the right-click (see `prepare_context_menu`)
+    let range = out.state.cursor.char_range().map(|r| r.primary.index.min(r.secondary.index)..r.primary.index.max(r.secondary.index)).filter(|r| !r.is_empty());
+    let mut picked = None;
+    out.response.context_menu(|ui| {
+        show_traffic_context_menu(ui, app, source_tab, url, request, response, raw_active, selection.as_deref(), label);
+        if editable {
+            ui.separator();
+            let sel = selection.as_deref().filter(|_| range.is_some());
+            ui.add_enabled_ui(sel.is_some(), |ui| {
+                ui.menu_button("Convert selection", |ui| {
+                    for convert in editor::Convert::ALL {
+                        let can = sel.and_then(|s| convert.apply(s)).is_some();
+                        let b = ui.add_enabled(can, egui::Button::new(convert.label()));
+                        if b.clicked() {
+                            picked = range.clone().map(|range| editor::Conversion { convert, range });
+                            ui.close_menu();
+                        }
+                    }
+                });
+            })
+            .response
+            .on_disabled_hover_text("Select some text first");
+        }
+        ui.separator();
+        let keys = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::FindInMessage);
+        let find = ui.button("Find in message…");
+        let find = match keys { Some(k) => find.on_hover_text(k), None => find };
+        if find.clicked() {
+            editor::request_find(ui.ctx(), out.response.id);
+            ui.close_menu();
+        }
+    });
+    picked
+}
+
+/// Attach [`show_traffic_context_menu`] to an [`editor::MessageView`] output while preserving
+/// right-click text selections in Raw, Pretty, or Hex mode.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_view_context_menu(
+    view: &editor::MessageView,
+    raw_active: &str,
+    app: &mut App,
+    source_tab: Tab,
+    url: &str,
+    request: &str,
+    response: Option<&str>,
+    label: &str,
+) {
+    attach_editor_context_menu(&view.out, view.shown_text(raw_active), raw_active, app, source_tab, url, request, response, label);
+}
+
+
+
