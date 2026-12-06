@@ -188,7 +188,8 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(8.0);
 
         let badge = |exists: bool| if exists { ("Exists", p.warning) } else { ("New", p.success) };
-        egui::ScrollArea::vertical().id_salt("automation_import_rows").max_height(280.0).show(ui, |ui| {
+        let preview_max_h = (ui.ctx().screen_rect().height() - 330.0).clamp(110.0, 280.0);
+        egui::ScrollArea::vertical().id_salt("automation_import_rows").max_height(preview_max_h).show(ui, |ui| {
             if !b.tools.is_empty() {
                 ui.label(bold("Programs", theme::FONT_UI).color(p.strong));
                 ui.add_space(2.0);
@@ -493,22 +494,31 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
             for (idx, script) in app.settings.scripts.iter_mut().enumerate() {
                 let selected = pick == Some(idx);
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut script.enabled, "").on_hover_text("Enable or disable this script").changed() {
-                        changed = true;
-                    }
-                    let badge_col = script_kind_color(script.kind, p);
-                    ui.label(
-                        RichText::new(script.kind.short_badge())
-                            .size(theme::FONT_CAPTION)
-                            .monospace()
-                            .color(badge_col),
-                    );
-                    let title = if script.name.trim().is_empty() { "(unnamed)" } else { script.name.as_str() };
-                    let resp = ui.selectable_label(selected, RichText::new(title).size(theme::FONT_UI));
-                    if resp.clicked() {
-                        pick = Some(idx);
-                    }
+                ui.push_id(("script_row", script.id), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut script.enabled, "").on_hover_text("Enable or disable this script").changed() {
+                            changed = true;
+                        }
+                        let badge_col = script_kind_color(script.kind, p);
+                        ui.add_sized(
+                            egui::vec2(48.0, theme::ROW_HEIGHT),
+                            egui::Label::new(
+                                RichText::new(script.kind.short_badge())
+                                    .size(theme::FONT_CAPTION)
+                                    .monospace()
+                                    .color(badge_col),
+                            ),
+                        );
+                        let title = if script.name.trim().is_empty() { "(unnamed)" } else { script.name.as_str() };
+                        let avail_w = ui.available_width().max(40.0);
+                        let resp = ui.add_sized(
+                            egui::vec2(avail_w, theme::ROW_HEIGHT),
+                            egui::SelectableLabel::new(selected, RichText::new(title).size(theme::FONT_UI)),
+                        ).on_hover_text(title);
+                        if resp.clicked() {
+                            pick = Some(idx);
+                        }
+                    });
                 });
             }
         });
@@ -602,37 +612,42 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     let Some(sel) = app.script_sel.filter(|&i| i < app.settings.scripts.len()) else {
-        ui.vertical(|ui| {
-            ui.label(bold("Embedded Scripting (Rhai)", theme::FONT_TITLE).color(p.strong));
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Write lightweight, sandboxed Rhai scripts that hook live proxy traffic, run custom \
-                     passive or active scanner checks, filter HTTP history rows, or generate lazy \
-                     indexed test vectors for Intruder.",
-                )
-                .size(theme::FONT_UI)
-                .color(p.text),
-            );
-            ui.add_space(10.0);
-            ui.label(bold("Start from a template", theme::FONT_UI).color(p.strong));
-            ui.add_space(4.0);
-            let mut pick_kind: Option<crate::script::ScriptKind> = None;
-            ui.horizontal_wrapped(|ui| {
-                for kind in crate::script::ScriptKind::ALL {
-                    if theme::plain_button(ui, p, &format!("+ {}", kind.label()), true).clicked() {
-                        pick_kind = Some(kind);
+        egui::ScrollArea::vertical().id_salt("script_empty_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.label(bold("Embedded Scripting (Rhai)", theme::FONT_TITLE).color(p.strong));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Write lightweight, sandboxed Rhai scripts that hook live proxy traffic, run custom \
+                             passive or active scanner checks, filter HTTP history rows, or generate lazy \
+                             indexed test vectors for Intruder.",
+                        )
+                        .size(theme::FONT_UI)
+                        .color(p.text),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                ui.label(bold("Start from a template", theme::FONT_UI).color(p.strong));
+                ui.add_space(4.0);
+                let mut pick_kind: Option<crate::script::ScriptKind> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for kind in crate::script::ScriptKind::ALL {
+                        if theme::plain_button(ui, p, &format!("+ {}", kind.label()), true).clicked() {
+                            pick_kind = Some(kind);
+                        }
                     }
+                });
+                if let Some(kind) = pick_kind {
+                    add_script_from_template(app, kind);
+                }
+                if !app.script_msg.is_empty() {
+                    let col = if app.script_msg.starts_with("Failed") { p.error } else { p.disabled };
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(col)).wrap());
                 }
             });
-            if let Some(kind) = pick_kind {
-                add_script_from_template(app, kind);
-            }
-            if !app.script_msg.is_empty() {
-                let col = if app.script_msg.starts_with("Failed") { p.error } else { p.disabled };
-                ui.add_space(8.0);
-                ui.add(egui::Label::new(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(col)).wrap());
-            }
         });
         return;
     };
@@ -758,18 +773,19 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
 
             ui.add_space(4.0);
+            let editor_h = (ui.ctx().screen_rect().height() * 0.36).clamp(220.0, 420.0);
             theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                let w = ui.available_width();
-                egui::ScrollArea::vertical()
-                    .id_salt("script_source_scroll")
-                    .max_height(280.0)
+                egui::ScrollArea::both()
+                    .id_salt(("script_source_scroll", script.id))
+                    .max_height(editor_h)
+                    .min_scrolled_height(editor_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let te = egui::TextEdit::multiline(&mut script.source)
                             .id_salt(("script_source", script.id))
                             .code_editor()
                             .desired_rows(14)
-                            .desired_width(w)
+                            .desired_width(f32::INFINITY)
                             .font(egui::FontId::monospace(font_size))
                             .frame(false);
                         if ui.add(te).changed() {
@@ -795,36 +811,51 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(bold(&outcome.summary, theme::FONT_CAPTION).color(border));
-                        for line in &outcome.logs {
-                            ui.label(
-                                RichText::new(format!("log: {line}"))
-                                    .size(theme::FONT_CAPTION)
-                                    .monospace()
-                                    .color(p.text),
-                            );
-                        }
-                        for f in &outcome.findings {
-                            ui.label(
-                                RichText::new(format!(
-                                    "finding: [{} / {}] {} — {}",
-                                    f.severity.label(),
-                                    f.confidence.label(),
-                                    f.name,
-                                    f.detail
-                                ))
-                                .size(theme::FONT_CAPTION)
-                                .monospace()
-                                .color(p.badge_info),
-                            );
-                        }
-                        if !outcome.preview_items.is_empty() {
-                            ui.label(
-                                RichText::new(format!("Preview: {}", outcome.preview_items.join(" | ")))
-                                    .size(theme::FONT_CAPTION)
-                                    .monospace()
-                                    .color(p.text),
-                            );
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt(("script_outcome_scroll", script.id))
+                            .max_height(140.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for line in &outcome.logs {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("log: {line}"))
+                                                .size(theme::FONT_CAPTION)
+                                                .monospace()
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                for f in &outcome.findings {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "finding: [{} / {}] {} — {}",
+                                                f.severity.label(),
+                                                f.confidence.label(),
+                                                f.name,
+                                                f.detail
+                                            ))
+                                            .size(theme::FONT_CAPTION)
+                                            .monospace()
+                                            .color(p.badge_info),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if !outcome.preview_items.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Preview: {}", outcome.preview_items.join(" | ")))
+                                                .size(theme::FONT_CAPTION)
+                                                .monospace()
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
                     });
             }
 
@@ -1437,9 +1468,10 @@ fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                             Some(i) => names[i].clone(),
                             None => format!("{} (not registered here)", step.display_target()),
                         };
+                        let combo_w = (ui.available_width() - 210.0).clamp(110.0, 220.0);
                         egui::ComboBox::from_id_salt(("automation_step_tool", index, n))
                             .selected_text(selected)
-                            .width(220.0)
+                            .width(combo_w)
                             .show_ui(ui, |ui| {
                                 for (i, name) in names.iter().enumerate() {
                                     if ui.selectable_label(at == Some(i), name).clicked() {
@@ -1558,7 +1590,11 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                 }
             });
-        if theme::primary_button(ui, p, "Run").clicked() {
+        let can_run = !matches!(app.automation_sel, AutomationSel::None);
+        if theme::action_button(ui, p, "Run", can_run, egui::vec2(56.0, theme::CONTROL_H))
+            .on_disabled_hover_text("Select a program or pipeline on the left first")
+            .clicked()
+        {
             run = true;
         }
     });
@@ -1610,7 +1646,7 @@ fn console(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut pick: Option<u64> = None;
 
     ui.horizontal(|ui| {
-        ui.label(bold("Run history", 12.5).color(p.strong));
+        ui.label(bold("Run history", theme::FONT_UI).color(p.strong));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let running = selected.as_ref().is_some_and(|r| !r.status.finished());
             if theme::plain_button(ui, p, "Clear", rows.iter().any(|r| r.status.finished()))
@@ -1676,15 +1712,16 @@ fn run_history(
         egui::ScrollArea::vertical().id_salt("automation_runs_scroll").auto_shrink([false, false]).show(ui, |ui| {
             for (k, run) in rows.iter().enumerate() {
                 let open = selected == Some(run.id);
+                let muted = if open { None } else { Some(p.disabled) };
                 let row = theme::table_row(
                     ui,
                     p,
                     &[
                         (run.status_text(), w[0], Some(run.status.colour(p))),
                         (run.label.clone(), w[1], None),
-                        (run.target_url.clone(), w[2], Some(p.disabled)),
-                        (run.elapsed_text(), w[3], Some(p.disabled)),
-                        (run.imported_count.to_string(), w[4], Some(p.disabled)),
+                        (run.target_url.clone(), w[2], muted),
+                        (run.elapsed_text(), w[3], muted),
+                        (run.imported_count.to_string(), w[4], muted),
                     ],
                     open,
                     k % 2 == 1,
@@ -1703,11 +1740,17 @@ fn run_history(
 
 fn output_pane(app: &mut App, ui: &mut Ui, p: &Palette, run: Option<&ToolRun>, height: f32) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let items: Vec<(ConsoleTab, &str)> = ConsoleTab::ALL.iter().map(|t| (*t, t.label())).collect();
-        theme::underline_tabs(ui, p, &items, &mut app.automation_console, theme::TOOLBAR_H);
-    });
+    egui::ScrollArea::horizontal()
+        .id_salt("automation_output_tabs")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let items: Vec<(ConsoleTab, &str)> = ConsoleTab::ALL.iter().map(|t| (*t, t.label())).collect();
+                theme::underline_tabs(ui, p, &items, &mut app.automation_console, theme::TOOLBAR_H);
+            });
+        });
     let body_h = (height - theme::TOOLBAR_H).max(30.0);
     theme::table_well(ui, p, body_h, |ui| {
         let Some(run) = run else {

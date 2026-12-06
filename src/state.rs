@@ -125,7 +125,6 @@ pub struct DecBlock {
     pub text: String,
     pub hex: bool,
     pub label: Option<String>,
-    pub color: Color32,
 }
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1307,7 +1306,7 @@ impl App {
             seq_paste: String::new(),
             seq_message: String::new(),
             seq_analysis: None,
-            dec_blocks: vec![DecBlock { text: String::new(), hex: false, label: None, color: Color32::TRANSPARENT }],
+            dec_blocks: vec![DecBlock { text: String::new(), hex: false, label: None }],
             dec_raw: vec![Vec::new()],
             dec_hex_input: String::new(),
             dec_hex_error: None,
@@ -1855,7 +1854,6 @@ impl App {
                 text: String::new(),
                 hex: false,
                 label: None,
-                color: Color32::TRANSPARENT,
             }];
             self.dec_raw = vec![Vec::new()];
             self.dec_hex_input.clear();
@@ -2289,10 +2287,10 @@ mod close_tests {
     fn decoder_cascading_delete_and_modal_messages() {
         let (_ctx, mut app) = new_app();
         app.dec_blocks = vec![
-            DecBlock { text: "root".into(), hex: false, label: None, color: Color32::TRANSPARENT },
-            DecBlock { text: "stage1".into(), hex: false, label: Some("Encoded as Base64".into()), color: Color32::WHITE },
-            DecBlock { text: "stage2".into(), hex: false, label: Some("Encoded as URL".into()), color: Color32::WHITE },
-            DecBlock { text: "stage3".into(), hex: false, label: Some("SHA-256 hash".into()), color: Color32::WHITE },
+            DecBlock { text: "root".into(), hex: false, label: None },
+            DecBlock { text: "stage1".into(), hex: false, label: Some("Encoded as Base64".into()) },
+            DecBlock { text: "stage2".into(), hex: false, label: Some("Encoded as URL".into()) },
+            DecBlock { text: "stage3".into(), hex: false, label: Some("SHA-256 hash".into()) },
         ];
         assert_eq!(
             crate::ui_tools::decoder_delete_message(0, 4),
@@ -2331,8 +2329,8 @@ mod close_tests {
     fn decoder_box1_hex_edit_updates_downstream_and_handles_invalid_hex() {
         let (_ctx, mut app) = new_app();
         app.dec_blocks = vec![
-            DecBlock { text: String::new(), hex: true, label: None, color: Color32::TRANSPARENT },
-            DecBlock { text: String::new(), hex: false, label: Some("Encoded as Base64".into()), color: Color32::WHITE },
+            DecBlock { text: String::new(), hex: true, label: None },
+            DecBlock { text: String::new(), hex: false, label: Some("Encoded as Base64".into()) },
         ];
         app.dec_raw = vec![Vec::new(), Vec::new()];
 
