@@ -263,13 +263,13 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.label(bold(crumb, theme::FONT_TITLE).color(p.strong));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            ui.menu_button(RichText::new("Manage settings").size(theme::FONT_UI).color(p.text), |ui| {
+            theme::menu_button_aligned(ui, p, "settings_manage", "Manage settings", theme::PopupEdge::Right, |ui| {
                 if ui.button("Load settings from a configuration file…").clicked() {
-                    ui.close_menu();
+                    theme::close_bar_popup(ui);
                     crate::ui_core::load_config_native(app);
                 }
                 if ui.button("Save project (includes project settings)").clicked() {
-                    ui.close_menu();
+                    theme::close_bar_popup(ui);
                     crate::ui_core::save_project(app);
                 }
             });
@@ -421,11 +421,11 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             }
             ui.add_space(4.0);
             let mut ws_c2s = app.proxy.intercept_ws_c2s.load(Ordering::SeqCst);
-            if ui.checkbox(&mut ws_c2s, "Intercept WebSocket client → server messages").changed() {
+            if ui.checkbox(&mut ws_c2s, "Intercept WebSocket client -> server messages").changed() {
                 app.proxy.intercept_ws_c2s.store(ws_c2s, Ordering::SeqCst);
             }
             let mut ws_s2c = app.proxy.intercept_ws_s2c.load(Ordering::SeqCst);
-            if ui.checkbox(&mut ws_s2c, "Intercept WebSocket server → client messages").changed() {
+            if ui.checkbox(&mut ws_s2c, "Intercept WebSocket server -> client messages").changed() {
                 app.proxy.intercept_ws_s2c.store(ws_s2c, Ordering::SeqCst);
             }
             ui.add_space(4.0);

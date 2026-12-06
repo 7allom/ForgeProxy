@@ -787,15 +787,19 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     let mut remove_idx = None;
                     let mut swap_up = None;
                     for (idx, rule) in rules.iter().enumerate() {
+                        let summary = format!("{}. {}", idx + 1, rule.summary());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{}. {}", idx + 1, rule.summary())).size(theme::FONT_CAPTION).monospace().color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").on_hover_text("Remove rule").clicked() {
+                                if theme::compact_button(ui, p, "×", true).on_hover_text("Remove rule").clicked() {
                                     remove_idx = Some(idx);
                                 }
-                                if idx > 0 && ui.small_button("↑").on_hover_text("Move up").clicked() {
+                                if idx > 0 && theme::compact_button(ui, p, "Up", true).on_hover_text("Move up").clicked() {
                                     swap_up = Some(idx);
                                 }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&summary).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate())
+                                        .on_hover_text(&summary);
+                                });
                             });
                         });
                     }
@@ -853,11 +857,15 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.label(bold("Grep match", theme::FONT_CAPTION).color(p.strong));
                     let mut del_m = None;
                     for (idx, r) in app.int_grep_match.iter().enumerate() {
+                        let tag = if r.regex { "re" } else { "str" };
+                        let text = format!("[{tag}] {}: {}", r.display_label(), r.pattern);
                         ui.horizontal(|ui| {
-                            let tag = if r.regex { "re" } else { "str" };
-                            ui.label(RichText::new(format!("[{tag}] {}: {}", r.display_label(), r.pattern)).size(theme::FONT_CAPTION).monospace().color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() { del_m = Some(idx); }
+                                if theme::compact_button(ui, p, "×", true).on_hover_text("Remove match rule").clicked() { del_m = Some(idx); }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&text).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate())
+                                        .on_hover_text(&text);
+                                });
                             });
                         });
                     }
@@ -884,10 +892,14 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.label(bold("Regex extract columns", theme::FONT_CAPTION).color(p.strong));
                     let mut del_e = None;
                     for (idx, r) in app.int_grep_extract.iter().enumerate() {
+                        let text = format!("{}: {}", r.display_name(), r.pattern);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{}: {}", r.display_name(), r.pattern)).size(theme::FONT_CAPTION).monospace().color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").clicked() { del_e = Some(idx); }
+                                if theme::compact_button(ui, p, "×", true).on_hover_text("Remove extract column").clicked() { del_e = Some(idx); }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(&text).size(theme::FONT_CAPTION).monospace().color(p.text)).truncate())
+                                        .on_hover_text(&text);
+                                });
                             });
                         });
                     }
@@ -1416,21 +1428,20 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         if !tab.history.is_empty() {
             let cur = tab.history_pos.map_or(tab.history.len(), |p| p + 1);
             let hist_label = format!("{cur}/{}", tab.history.len());
-            ui.menu_button(RichText::new(&hist_label).size(theme::FONT_CAPTION).monospace().color(p.text), |ui| {
+            theme::menu_button(ui, p, ("rep_hist", tab_id), &hist_label, |ui| {
                 let mut jump = None;
                 for (hidx, ex) in tab.history.iter().enumerate().rev() {
-                    let mark = if tab.history_pos == Some(hidx) { "● " } else { "  " };
                     let time = crate::history::time_of_day(ex.time_ms);
-                    let entry_lbl = format!("{mark}#{} {time} {} {} ({})", hidx + 1, ex.method, ex.status_text, ex.response_time_ms.unwrap_or(0));
-                    if ui.button(entry_lbl).clicked() {
+                    let entry_lbl = format!("#{} {time} {} {} ({} ms)", hidx + 1, ex.method, ex.status_text, ex.response_time_ms.unwrap_or(0));
+                    if ui.selectable_label(tab.history_pos == Some(hidx), entry_lbl).clicked() {
                         jump = Some(hidx);
-                        ui.close_menu();
+                        theme::close_bar_popup(ui);
                     }
                 }
                 if let Some(hidx) = jump {
                     tab.select_history(hidx);
                 }
-            }).response.on_hover_text("Tab send history");
+            }).on_hover_text("Tab send history");
         }
         if let Some(m) = actions::request_method(&tab.request) { tab.method = m; }
         let shown = tab.method.clone();
@@ -1458,16 +1469,16 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
             }
             if let Some(grp) = &active_group {
-                ui.menu_button(RichText::new("Send group ▾").size(theme::FONT_UI).color(p.strong), |ui| {
+                theme::menu_button_aligned(ui, p, ("rep_send_grp", tab_id), "Send group", theme::PopupEdge::Right, |ui| {
                     if ui.button("Send sequentially (in order)").clicked() {
                         send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Sequential));
-                        ui.close_menu();
+                        theme::close_bar_popup(ui);
                     }
                     if ui.button("Send in parallel (race burst)").clicked() {
                         send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Parallel));
-                        ui.close_menu();
+                        theme::close_bar_popup(ui);
                     }
-                }).response.on_hover_text(format!("Send all tabs in group \"{grp}\""));
+                }).on_hover_text(format!("Send all tabs in group \"{grp}\""));
             }
             if tab.waiting {
                 if theme::plain_button(ui, p, "Cancel", true).on_hover_text("Cancel waiting for this response").clicked() {
@@ -1809,7 +1820,12 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             } else {
                 p.disabled
             };
-            theme::status_badge(ui, p, &app.ws_rep_status, status_col);
+            let short_status = if app.ws_rep_status.chars().count() > 34 {
+                format!("{}…", app.ws_rep_status.chars().take(33).collect::<String>())
+            } else {
+                app.ws_rep_status.clone()
+            };
+            theme::status_badge(ui, p, &short_status, status_col).on_hover_text(&app.ws_rep_status);
             if app.ws_rep_connected || app.ws_rep_connecting {
                 if theme::plain_button(ui, p, "Disconnect", true).clicked() {
                     actions::ws_replay_disconnect(app);
@@ -1909,10 +1925,12 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
 
     // Bottom composer panel
+    let avail_h = ui.available_height().max(0.0);
+    let max_comp = (avail_h - 100.0).max(90.0);
     egui::TopBottomPanel::bottom("ws_rep_composer")
         .resizable(true)
         .default_height(150.0)
-        .min_height(90.0)
+        .height_range(90.0_f32.min(max_comp)..=max_comp)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, right: 6, ..Default::default() }))
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
@@ -2185,17 +2203,17 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
             actions::deregister_interactor_bg(app, prev);
             app.interactor_registering = false;
         }
-        ui.menu_button(RichText::new("Interactsh ▾").size(theme::FONT_UI).color(p.text), |ui| {
+        theme::menu_button(ui, p, "interactor_relays", "Interactsh", |ui| {
             let mut pick_server: Option<String> = None;
             ui.label(RichText::new("Public Interactsh relays").size(theme::FONT_CAPTION).color(p.disabled));
             if ui.button("Auto-fallback (all public relays)").clicked() {
                 pick_server = Some(crate::interactor::PUBLIC_FALLBACK_LIST.to_string());
-                ui.close_menu();
+                theme::close_bar_popup(ui);
             }
             for srv in crate::interactor::PUBLIC_SERVERS {
                 if ui.button(srv).clicked() {
                     pick_server = Some(srv.to_string());
-                    ui.close_menu();
+                    theme::close_bar_popup(ui);
                 }
             }
             ui.separator();
@@ -2213,7 +2231,7 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                 }
                 app.show_interactor_self_host = true;
-                ui.close_menu();
+                theme::close_bar_popup(ui);
             }
             if ui.add_enabled(!app.interactor_server.trim().is_empty(), egui::Button::new("New session (deregister & reconnect)")).clicked() {
                 let prev = app.interactor_session.take();
@@ -2221,7 +2239,7 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 app.interactor_registering = false;
                 actions::register_interactor(app);
                 app.interactor_msg = "Starting a fresh Interactsh session…".into();
-                ui.close_menu();
+                theme::close_bar_popup(ui);
             }
             if let Some(srv) = pick_server {
                 let prev = app.interactor_session.take();
@@ -2231,7 +2249,6 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 app.interactor_msg = format!("Selected relay {}.", app.interactor_server);
             }
         })
-        .response
         .on_hover_text("Choose a public Interactsh relay, configure self-hosting, or rotate the session");
         ui.label(RichText::new("Token:").size(theme::FONT_UI).color(p.text));
         ui.add(
@@ -2253,7 +2270,7 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
             || app.interactor_msg.starts_with("Custom data");
         let col = if is_err { p.error } else { p.disabled };
         ui.add_space(3.0);
-        ui.label(RichText::new(&app.interactor_msg).size(theme::FONT_CAPTION).color(col));
+        ui.add(egui::Label::new(RichText::new(&app.interactor_msg).size(theme::FONT_CAPTION).color(col)).wrap());
     }
 }
 
@@ -3533,19 +3550,23 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
-                    if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() { actions::send_to(app, &e, actions::SendTo::Repeater); }
-                    if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() { actions::send_to(app, &e, actions::SendTo::Intruder); }
-                    ui.menu_button("Send to…", |ui| {
-                        if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); ui.close_menu(); }
-                        if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); ui.close_menu(); }
-                        if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); ui.close_menu(); }
-                        if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); ui.close_menu(); }
-                        if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); ui.close_menu(); }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
+                            if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() { actions::send_to(app, &e, actions::SendTo::Repeater); }
+                            if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() { actions::send_to(app, &e, actions::SendTo::Intruder); }
+                            theme::menu_button(ui, p, ("tv_send_to", view as u8), "Send to", |ui| {
+                                if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); theme::close_bar_popup(ui); }
+                                if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); theme::close_bar_popup(ui); }
+                                if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); theme::close_bar_popup(ui); }
+                                if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); theme::close_bar_popup(ui); }
+                                if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); theme::close_bar_popup(ui); }
+                            });
+                            if theme::plain_button(ui, p, "Copy cURL", true).on_hover_text("Copy request as curl").clicked() { ui.ctx().copy_text(actions::entry_as_curl(&e)); }
+                            if theme::plain_button(ui, p, "Add to scope", true).on_hover_text("Add host to Target > Scope").clicked() { actions::send_to(app, &e, actions::SendTo::Scope); }
+                        });
                     });
-                    if theme::plain_button(ui, p, "Copy cURL", true).on_hover_text("Copy request as curl").clicked() { ui.ctx().copy_text(actions::entry_as_curl(&e)); }
-                    if theme::plain_button(ui, p, "Add to scope", true).on_hover_text("Add host to Target > Scope").clicked() { actions::send_to(app, &e, actions::SendTo::Scope); }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| crate::ui_inspector::toggle_button(ui, &mut app.inspector));
                 });
                 ui.add_space(4.0);
                 crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, "traffic_ann");

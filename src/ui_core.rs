@@ -480,11 +480,7 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
             ui.add_space(4.0);
             match tab {
                 DrawerTab::EventLog => event_log(app, ui, p),
-                DrawerTab::AllIssues => {
-                    egui::ScrollArea::vertical().id_salt("drawer_issues").auto_shrink([false, false]).show(ui, |ui| {
-                        crate::ui_dash::issues_view(app, ui, p, None);
-                    });
-                }
+                DrawerTab::AllIssues => crate::ui_dash::issues_view(app, ui, p, None),
             }
         });
     app.drawer = if close { None } else { Some(tab) };

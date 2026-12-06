@@ -447,11 +447,11 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut export_file = false;
 
     ui.horizontal_wrapped(|ui| {
-        ui.menu_button("+ New script", |ui| {
+        theme::menu_button(ui, p, "scripts_new", "+ New script", |ui| {
             for kind in crate::script::ScriptKind::ALL {
                 if ui.button(kind.label()).clicked() {
                     create_kind = Some(kind);
-                    ui.close_menu();
+                    theme::close_bar_popup(ui);
                 }
             }
         });
@@ -629,8 +629,9 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 add_script_from_template(app, kind);
             }
             if !app.script_msg.is_empty() {
+                let col = if app.script_msg.starts_with("Failed") { p.error } else { p.disabled };
                 ui.add_space(8.0);
-                ui.label(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add(egui::Label::new(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(col)).wrap());
             }
         });
         return;
@@ -649,14 +650,14 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Name").size(theme::FONT_CAPTION).color(p.disabled));
                 if ui
-                    .add(egui::TextEdit::singleline(&mut script.name).id_salt("script_name").desired_width(210.0))
+                    .add(egui::TextEdit::singleline(&mut script.name).id_salt(("script_name", script.id)).desired_width(210.0))
                     .changed()
                 {
                     edited = true;
                 }
                 ui.label(RichText::new("Kind").size(theme::FONT_CAPTION).color(p.disabled));
                 let prev_kind = script.kind;
-                egui::ComboBox::from_id_salt("script_kind")
+                egui::ComboBox::from_id_salt(("script_kind", script.id))
                     .selected_text(script.kind.label())
                     .width(135.0)
                     .show_ui(ui, |ui| {
@@ -685,7 +686,7 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut script.description)
-                            .id_salt("script_desc")
+                            .id_salt(("script_desc", script.id))
                             .desired_width(ui.available_width())
                             .hint_text("Optional note explaining what this script does"),
                     )
@@ -748,14 +749,12 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 {
                     reset_tpl = true;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(script.kind.entry_hint())
-                            .size(theme::FONT_CAPTION)
-                            .monospace()
-                            .color(p.disabled),
-                    );
-                });
+                ui.label(
+                    RichText::new(script.kind.entry_hint())
+                        .size(theme::FONT_CAPTION)
+                        .monospace()
+                        .color(p.disabled),
+                );
             });
 
             ui.add_space(4.0);
@@ -780,8 +779,9 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
 
             if !app.script_msg.is_empty() {
+                let col = if app.script_msg.starts_with("Failed") { p.error } else { p.disabled };
                 ui.add_space(4.0);
-                ui.label(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add(egui::Label::new(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(col)).wrap());
             }
 
             if let Some(outcome) = &app.script_test_outcome {

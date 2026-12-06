@@ -635,13 +635,13 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                     actions::send_text_to_decoder(app, request.clone());
                 }
                 theme::chrome_divider(ui, p);
-                ui.menu_button("Move to", |ui| {
+                theme::menu_button(ui, p, "org_move_to", "Move to", |ui| {
                     let mut any = false;
                     for c in collections.iter().filter(|c| c.id != it.collection) {
                         any = true;
                         if ui.button(&c.name).clicked() {
                             *action = Some(RowAction::MoveTo(it.id, c.id));
-                            ui.close_menu();
+                            theme::close_bar_popup(ui);
                         }
                     }
                     if !any {

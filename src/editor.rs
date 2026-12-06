@@ -805,8 +805,8 @@ fn find_bar(ui: &mut Ui, p: &Palette, pane: &str, mut st: FindState, total: usiz
             n => format!("{} of {n}", st.current + 1),
         };
         ui.label(egui::RichText::new(count).size(crate::theme::FONT_CAPTION).color(if total == 0 && !st.query.is_empty() { p.error } else { p.disabled }));
-        let prev = crate::theme::plain_button(ui, p, "↑", total > 0).on_hover_text("Previous match (Shift+Enter)").clicked();
-        let next = crate::theme::plain_button(ui, p, "↓", total > 0).on_hover_text("Next match (Enter)").clicked();
+        let prev = crate::theme::plain_button(ui, p, "Prev", total > 0).on_hover_text("Previous match (Shift+Enter)").clicked();
+        let next = crate::theme::plain_button(ui, p, "Next", total > 0).on_hover_text("Next match (Enter)").clicked();
         if total > 0 && (next || (typing && enter && !shift)) {
             st.current = (st.current + 1) % total;
             st.reveal = true;
