@@ -998,4 +998,68 @@ mod tests {
         assert_eq!(store.load(7).unwrap().response.text(), "kept");
         assert_eq!(store.entries().len(), 1);
     }
+
+    fn entry_with(id: usize, path: &str) -> HttpEntry {
+        HttpEntry {
+            row: EntryRow {
+                id,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                host: "shop.test".into(),
+                path: path.into(),
+                status: "200 OK".into(),
+                length: 0,
+                mime: String::new(),
+                url: format!("http://shop.test{path}"),
+                truncated: false,
+                time: 0,
+                elapsed_ms: 0,
+                graphql: String::new(),
+                ..Default::default()
+            },
+            request: Default::default(),
+            response: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_store_evicts_the_oldest_once_it_is_full() {
+        let rec = Recorder::new(3);
+        for i in 1..=5 {
+            assert!(rec.record(|id| entry_with(id, &format!("/p{i}"))).is_some(), "entry {i} was recorded");
+        }
+        let kept = rec.history.entries();
+        assert_eq!(kept.len(), 3, "only the limit is held");
+        let paths: Vec<String> = kept.iter().map(|e| e.path.clone()).collect();
+        assert_eq!(paths, ["/p3", "/p4", "/p5"], "and it is the newest that are held");
+        assert!(!rec.paused(), "evicting does not stop the capture");
+    }
+
+    #[test]
+    fn the_store_can_hold_the_capture_instead_of_evicting() {
+        let rec = Recorder::new_pausing(3);
+        for i in 1..=3 {
+            assert!(rec.record(|id| entry_with(id, &format!("/p{i}"))).is_some(), "entry {i}");
+        }
+        assert!(rec.record(|id| entry_with(id, "/over")).is_none(), "the one past the limit is not recorded");
+        assert!(rec.paused(), "and the capture switch is set, which is what the Logger shows");
+        let kept = rec.history.entries();
+        assert_eq!(kept.len(), 3);
+        let paths: Vec<String> = kept.iter().map(|e| e.path.clone()).collect();
+        assert_eq!(paths, ["/p1", "/p2", "/p3"], "the oldest are the ones kept");
+    }
+
+    #[test]
+    fn raising_the_limit_reaches_a_recorder_already_in_use() {
+        let rec = Recorder::new(2);
+        for i in 1..=4 {
+            let _ = rec.record(|id| entry_with(id, &format!("/p{i}")));
+        }
+        assert_eq!(rec.history.entries().len(), 2);
+        rec.limit.store(5, std::sync::atomic::Ordering::Relaxed);
+        for i in 5..=7 {
+            let _ = rec.record(|id| entry_with(id, &format!("/p{i}")));
+        }
+        assert_eq!(rec.history.entries().len(), 5, "the new limit took effect on the same recorder");
+    }
 }

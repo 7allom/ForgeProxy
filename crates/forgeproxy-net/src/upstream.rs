@@ -510,7 +510,7 @@ pub fn client_tls_config_with_alpn(
     Ok(Arc::new(cfg))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod mock {
     //! Local upstream proxies for tests: each records the targets it was asked for.
     use super::*;

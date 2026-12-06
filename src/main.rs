@@ -6,25 +6,20 @@ pub use forgeproxy_core::{
     browser, codec, cwe_catalog, events, findings, graphql, highlights, issue_defs, paths,
     regex_cache, rules, scope, tokenize, view_mode,
 };
+pub use forgeproxy_net::{
+    api_import, auth, autodecode, ca, decoder_ops, h2, http, insertion, interactor, pool,
+    upstream, websocket,
+};
 
 mod actions;
-mod api_import;
-mod auth;
-mod autodecode;
 mod cli;
-mod insertion;
-mod interactor;
 mod comparer;
-mod decoder_ops;
 mod discovery;
 mod editor;
 mod export;
 mod filter;
-mod h2;
-mod http;
 mod intruder;
 mod organizer;
-mod pool;
 mod project;
 mod project_app;
 mod history;
@@ -33,7 +28,6 @@ mod menus;
 mod windows;
 mod proxy;
 mod store;
-mod ca;
 mod cdp;
 mod checks;
 mod crawler;
@@ -60,9 +54,7 @@ mod ui_settings;
 mod ui_proxy;
 mod ui_target;
 mod ui_tools;
-mod upstream;
 mod viewer;
-mod websocket;
 #[cfg(test)]
 pub use forgeproxy_core::assert_table;
 #[cfg(test)]

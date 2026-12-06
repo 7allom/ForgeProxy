@@ -5272,4 +5272,41 @@ mod interactor_tests {
         let _ = frame(ctx, app, vec![]);
         ctx.screen_rect().bottom() - header_top
     }
+
+    #[test]
+    fn registering_and_polling_put_nothing_in_the_shared_traffic_store() {
+        let mocks = crate::test_utils::OastMocks::start();
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(crate::state::Tab::Interactor).build_with_ctx();
+        let mut session = crate::interactor::OastSession::begin(&mocks.relay);
+        session.prepare().unwrap();
+        let payload = session.new_payload("login", true);
+        app.interactor_server = mocks.relay.clone();
+        app.interactor_payloads.push(payload);
+        app.interactor_session = Some(session);
+
+        crate::actions::register_interactor(&mut app);
+        for _ in 0..400 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest())
+            });
+            if !app.interactor_registering {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        crate::actions::poll_interactor(&mut app);
+        for _ in 0..400 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest())
+            });
+            if !app.interactor_polling {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert!(app.history.entries().is_empty(), "relay traffic must not enter the shared traffic store");
+        assert_eq!(*app.next_id.lock().unwrap_or_else(|e| e.into_inner()), 0);
+    }
 }
