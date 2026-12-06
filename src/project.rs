@@ -10,9 +10,10 @@
 //! match-and-replace rules).
 
 use crate::http::HttpEntry;
+use crate::organizer::OrgItem;
 use crate::rewrite::Rule;
 use crate::scope::{ScopeRule, TargetScope};
-use crate::state::{App, OrgItem, Task};
+use crate::settings::Task;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Default)]
@@ -117,7 +118,7 @@ pub struct ProjectFile {
     /// Per-project overrides of user settings (theme, timeouts, upstream proxy, TLS). Absent
     /// in older files, which inherit all global settings.
     #[serde(default)]
-    pub overrides: crate::state::Overrides,
+    pub overrides: crate::settings::Overrides,
     /// Issues a program reported through the Automation tab. They belong to no scan task, so
     /// they are kept here rather than inside one. Absent in older files.
     #[serde(default)]
@@ -137,71 +138,6 @@ pub struct ProjectFile {
 /// The format a project is written in: a SQLite database with the project's JSON in it.
 pub const FORMAT: u32 = 2;
 
-pub fn snapshot(app: &App) -> ProjectFile {
-    ProjectFile {
-        version: FORMAT,
-        name: app.project_name.clone(),
-        target_scope: app.target_scope.clone(),
-        scope_include: Vec::new(),
-        scope_exclude: Vec::new(),
-        scope_advanced: false,
-        match_replace: app.mr_rules.clone(),
-        // the traffic is in the store's database already
-        history: Vec::new(),
-        next_entry_id: *app.next_id.lock().unwrap_or_else(|e| e.into_inner()),
-        websocket_messages: app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        tasks: app.tasks.iter().cloned().map(|mut t| { t.running = false; t }).collect(),
-        organizer: app.organizer.clone(),
-        org_collections: app.org_collections.clone(),
-        // the active tab, also in the old fields (older versions read only those)
-        repeater_url: app.rep().url.clone(),
-        repeater_request: app.rep().request.clone(),
-        repeater_tabs: app.repeater_tabs.clone(),
-        repeater_active: app.active_repeater_tab,
-        intruder_target: app.int_target.clone(),
-        intruder_template: app.int_template.clone(),
-        intruder_payloads: app.int_payloads.clone(),
-        intruder_payloads_b: app.int_payloads_b.clone(),
-        intruder_source_a: app.int_source_a.clone(),
-        intruder_source_b: app.int_source_b.clone(),
-        intruder_rules_a: app.int_rules_a.clone(),
-        intruder_rules_b: app.int_rules_b.clone(),
-        intruder_extra_sets: app.int_extra_sets.clone(),
-        intruder_grep_match: app.int_grep_match.clone(),
-        intruder_grep_extract: app.int_grep_extract.clone(),
-        intruder_compare_baseline: app.int_compare_baseline,
-        intruder_attack: app.int_attack,
-        intruder_payload_encoding: app.int_payload_encoding,
-        interactor_server: Some(app.interactor_server.clone()),
-        interactor_token: app.interactor_token.clone(),
-        interactor_session: app.interactor_session.clone(),
-        scan_login_user: app.scan_login_user.clone(),
-        scan_login_password: app.scan_login_password.clone(),
-        interactor_payloads: app.interactor_payloads.clone(),
-        interactor_interactions: app.interactor_interactions.clone(),
-        intercept_at_startup: app.intercept_default,
-        intercept_only_in_scope: app.intercept_only_in_scope,
-        tls_passthrough: app.tls_passthrough.clone(),
-        skip_extensions: app.skip_extensions.clone(),
-        overrides: app.overrides.clone(),
-        imported_findings: app.findings.clone(),
-        scan_profiles: app.scan_profiles.clone(),
-        session: app.session.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    }
-}
-
-/// Save the open project to `path`: its state beside the traffic already on disk, or, when
-/// `path` is not the file the project is in (a temporary project, or "Save project as"), the
-/// whole project copied there first, which the app then carries on in.
-pub fn save(app: &App, path: &str) -> Result<(), String> {
-    let p = std::path::Path::new(path);
-    make_parent(p)?;
-    if app.history.path().as_deref() != Some(p) {
-        app.history.save_as(p)?;
-    }
-    save_into(&snapshot(app), &app.history, path)
-}
-
 /// How often the open project's state is saved on its own. Its traffic needs no saving: each
 /// entry is written to the project file as it is recorded.
 pub const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
@@ -209,7 +145,7 @@ pub const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(3
 /// Autosave's bookkeeping: when it last looked, and a fingerprint of what it last wrote.
 pub struct Autosave {
     pub last: std::time::Instant,
-    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) written: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for Autosave {
@@ -218,27 +154,9 @@ impl Default for Autosave {
     }
 }
 
-/// Save the open project's state, off the window's thread, when [`AUTOSAVE_EVERY`] has passed
-/// and it has changed since it was last written. A temporary project is not autosaved: it has
-/// no file to save into until the user gives it one.
-pub fn autosave(app: &mut App) {
-    let Some(path) = app.project_path.clone() else { return };
-    if app.autosave.last.elapsed() < AUTOSAVE_EVERY {
-        return;
-    }
-    app.autosave.last = std::time::Instant::now();
-    let file = snapshot(app);
-    let (store, written, events) = (app.history.clone(), app.autosave.written.clone(), app.proxy.events.clone());
-    std::thread::spawn(move || {
-        if let Err(e) = autosave_now(&file, &store, &path, &written) {
-            crate::proxy::log_error(&events, format!("Autosave: {e}"));
-        }
-    });
-}
-
 /// Write `file` into the project at `path` unless it is what was written last; `written` keeps
 /// the fingerprint of the last write. Returns whether anything was written.
-fn autosave_now(file: &ProjectFile, store: &crate::store::Store, path: &str, written: &std::sync::atomic::AtomicU64) -> Result<bool, String> {
+pub(crate) fn autosave_now(file: &ProjectFile, store: &crate::store::Store, path: &str, written: &std::sync::atomic::AtomicU64) -> Result<bool, String> {
     use std::hash::{Hash, Hasher};
     let (meta, ws) = meta_parts(file)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -272,7 +190,7 @@ fn meta_parts(file: &ProjectFile) -> Result<(String, Vec<(usize, String)>), Stri
     Ok((meta.to_string(), ws))
 }
 
-fn make_parent(p: &std::path::Path) -> Result<(), String> {
+pub(crate) fn make_parent(p: &std::path::Path) -> Result<(), String> {
     match p.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent).map_err(|e| e.to_string()),
         _ => Ok(()),
@@ -438,22 +356,6 @@ impl<'de> serde::de::Visitor<'de> for V1History<'_> {
     }
 }
 
-/// Open the project file at `path` in the app: a format-1 file is migrated first; the traffic
-/// is opened where it is (rows read, bodies left on disk), and the rest applied.
-pub fn open(app: &mut App, path: &str) -> Result<(), String> {
-    let p = std::path::Path::new(path);
-    if !crate::store::is_database(p) {
-        migrate(path)?;
-    }
-    let f = read(path)?;
-    // nothing still running for the last project may record into this one
-    stop_running_work(app);
-    app.history.open(p)?;
-    apply_all(app, f);
-    app.project_path = Some(path.to_string());
-    Ok(())
-}
-
 impl ProjectFile {
     /// A project with nothing in it yet, as the app writes a new one: the current version, and
     /// the lists that have a default of their own set to it rather than left empty.
@@ -482,291 +384,6 @@ impl ProjectFile {
     }
 }
 
-/// Apply only the settings part (scope and rules).
-pub fn apply_settings(app: &mut App, f: &ProjectFile) {
-    app.target_scope = f.scope();
-    app.intercept_only_in_scope = f.intercept_only_in_scope;
-    app.tls_passthrough = f.tls_passthrough.clone();
-    app.skip_extensions = f.skip_extensions.clone();
-    app.overrides = f.overrides.clone();
-    if !f.match_replace.is_empty() {
-        app.mr_rules = f.match_replace.clone();
-        // a project names the programs its External command rules run, but the programs
-        // themselves are this machine's: say which ones are missing, since those rules will
-        // leave the traffic alone until a program of that name is registered here
-        for name in crate::rewrite::unregistered_programs(&app.mr_rules, &app.settings.external_tools) {
-            let what = if name.is_empty() { "no program".to_string() } else { format!("the program \"{name}\"") };
-            crate::proxy::log_warning(&app.proxy.events, format!(
-                "Match and replace: a rule from this project runs {what}, which is not registered in Settings > External tools. It does nothing until it is."
-            ));
-        }
-    }
-}
-
-/// Start over with an empty temporary project: everything a project file holds goes back
-/// to how a fresh start has it (app preferences, the proxy listener and the CA stay).
-/// The relay a project starts on when it names none: the one set in Settings, or nothing.
-fn default_relay(app: &App) -> String {
-    let configured = app.settings.interactor_default_server.trim();
-    if configured.is_empty() { crate::interactor::DEFAULT_SERVER.to_string() } else { configured.to_string() }
-}
-
-/// Stop everything still running on behalf of the open project -- scans, the Intruder attack,
-/// the Sequencer capture -- before its state is replaced, so none of it goes on sending and
-/// records into the project opened next.
-pub fn stop_running_work(app: &mut App) {
-    for t in &app.tasks {
-        t.request_stop();
-    }
-    app.int_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    app.int_attack_id += 1;
-    app.int_running = false;
-    app.seq_stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    app.seq_run_id = app.seq_run_id.wrapping_add(1);
-    app.seq_running = false;
-    crate::actions::ws_replay_disconnect(app);
-    crate::actions::stop_discovery(app);
-}
-
-pub fn reset(app: &mut App) {
-    use crate::state::*;
-    stop_running_work(app);
-    // a new temporary project gets a database of its own; the last one's is let go of
-    app.history.reset_temporary();
-    *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    // without this a new project opens holding the last one's captured messages
-    app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *app.proxy.ws_next_id.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    app.ws_sel = None;
-    app.ws_compose.clear();
-    app.ws_compose_msg.clear();
-    app.history_sel = None;
-    app.site_map = crate::target::SiteMap::default();
-    app.site_map_cursor = 0;
-    app.target_selected_node = None;
-    app.target_selected_history_id = None;
-    app.sitemap_path = None;
-    app.site_map_global_search.clear();
-    app.site_map_panel_tab = 0;
-    app.site_map_insights_cache = None;
-    app.target_scope = TargetScope::default();
-    app.overrides = Overrides::default();
-    app.mr_rules = crate::rewrite::defaults();
-    app.intercept_only_in_scope = false;
-    app.tls_passthrough.clear();
-    app.skip_extensions = crate::rules::default_skip_extensions();
-    app.skip_extensions_sel = None;
-    app.tasks = default_tasks();
-    app.task_sel = 0;
-    app.findings.clear();
-    app.finding_sel = 0;
-    app.scan_profiles = crate::scan::ScanProfile::builtins();
-    app.active_scan_profile = 0;
-    *app.session.lock().unwrap_or_else(|e| e.into_inner()) = crate::session::SessionManager::default();
-    app.sess_macro_sel = 0;
-    app.sess_msg.clear();
-    app.sess_macro_running = false;
-    app.show_new_scan = false;
-    app.new_scan_urls.clear();
-    app.new_scan_crawl = true;
-    app.organizer.clear();
-    app.org_sel = None;
-    app.org_collections = crate::organizer::default_collections();
-    app.org_collection = crate::organizer::INBOX;
-    app.org_view = crate::organizer::OrgView::default();
-    app.org_renaming = None;
-    app.org_new_collection = None;
-    app.org_message.clear();
-    app.reset_repeater();
-    app.rep_renaming = None;
-    app.rep_grouping = None;
-    app.ws_rep_messages.clear();
-    app.ws_rep_sel = None;
-    app.ws_rep_draft.clear();
-    app.ws_iter_list.clear();
-    app.ws_iter_msg.clear();
-    app.disc_hits.clear();
-    app.disc_sel = None;
-    app.disc_sent = 0;
-    app.disc_max_shown = 0;
-    app.disc_last_url.clear();
-    app.disc_msg.clear();
-    app.int_target = DEFAULT_INT_TARGET.into();
-    app.int_template = DEFAULT_INT_TEMPLATE.into();
-    app.int_payloads.clear();
-    app.int_payloads_b.clear();
-    app.int_source_a = Default::default();
-    app.int_source_b = Default::default();
-    app.int_rules_a.clear();
-    app.int_rules_b.clear();
-    app.int_extra_sets.clear();
-    app.int_active_set = 0;
-    app.int_grep_match.clear();
-    app.int_grep_extract.clear();
-    app.int_compare_baseline = false;
-    app.int_result_extract_names.clear();
-    app.int_filter = Default::default();
-    app.int_results.clear();
-    app.int_result_sel = None;
-    app.interactor_server = default_relay(app);
-    app.interactor_token.clear();
-    app.interactor_session = None;
-    app.scan_login_user.clear();
-    app.scan_login_password.clear();
-    app.interactor_registering = false;
-    app.interactor_sel = None;
-    app.interactor_payloads.clear();
-    app.interactor_interactions.clear();
-    app.interactor_polling = false;
-    app.interactor_auto_poll = false;
-    app.interactor_last_poll = None;
-    app.interactor_view = crate::interactor::InteractorView::default();
-    app.interactor_msg.clear();
-    app.decoder_pending_delete = None;
-    app.project_name.clear();
-    app.project_path = None;
-}
-
-/// Apply the whole project (data and settings).
-pub fn apply_all(app: &mut App, f: ProjectFile) {
-    stop_running_work(app);
-    apply_settings(app, &f);
-    if f.match_replace.is_empty() {
-        app.mr_rules = crate::rewrite::defaults();
-    }
-    app.project_name = f.name;
-    // the project's traffic is the store already (see `open`); entries the file carries in
-    // itself are added to it. Numbering carries on after the last id the project handed out.
-    let mut max_id = f.next_entry_id.max(app.history.rows().iter().map(|r| r.id).max().unwrap_or(0));
-    for e in f.history {
-        let mut e = std::sync::Arc::unwrap_or_clone(e);
-        if e.graphql.is_empty() {
-            e.graphql = crate::graphql::operation_label(&e.request.text());
-        }
-        max_id = max_id.max(e.id);
-        app.history.push(e);
-    }
-    *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = max_id;
-    app.history_sel = None;
-    app.site_map = crate::target::SiteMap::default();
-    app.site_map_cursor = 0;
-    app.target_selected_node = None;
-    app.target_selected_history_id = None;
-    app.sitemap_path = None;
-    app.site_map_global_search.clear();
-    app.site_map_panel_tab = 0;
-    app.site_map_insights_cache = None;
-    // the messages, and the watermark their numbering carries on from
-    let ws_max = f.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
-    *app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()) = f.websocket_messages;
-    *app.proxy.ws_next_id.lock().unwrap_or_else(|e| e.into_inner()) = ws_max;
-    // a selection carried over would point at whatever message the new project gave that id to
-    app.ws_sel = None;
-    app.ws_compose.clear();
-    app.ws_compose_msg.clear();
-    app.tasks = if f.tasks.is_empty() { crate::state::default_tasks() } else { f.tasks };
-    app.task_sel = 0;
-    app.findings = f.imported_findings;
-    app.finding_sel = 0;
-    app.scan_profiles = if f.scan_profiles.is_empty() {
-        crate::scan::ScanProfile::builtins()
-    } else {
-        f.scan_profiles
-    };
-    app.active_scan_profile = 0;
-    *app.session.lock().unwrap_or_else(|e| e.into_inner()) = f.session;
-    app.sess_macro_sel = 0;
-    app.sess_msg.clear();
-    app.sess_macro_running = false;
-    // the collections first, then the items, then the mending of anything the file was
-    // saved too early to hold: ids of their own for the items, and a collection that is
-    // really there for each of them
-    app.org_collections = f.org_collections;
-    app.organizer = f.organizer;
-    crate::organizer::renumber(&mut app.organizer);
-    crate::organizer::adopt_orphans(&mut app.organizer, &mut app.org_collections);
-    app.org_collection = crate::organizer::INBOX;
-    app.org_sel = None;
-    app.org_renaming = None;
-    app.org_new_collection = None;
-    app.org_message.clear();
-    // the project's Repeater tabs replace the open ones
-    app.rep_renaming = None;
-    app.rep_grouping = None;
-    app.ws_rep_messages.clear();
-    app.ws_rep_sel = None;
-    app.ws_rep_draft.clear();
-    app.ws_iter_list.clear();
-    app.ws_iter_msg.clear();
-    app.disc_hits.clear();
-    app.disc_sel = None;
-    app.disc_sent = 0;
-    app.disc_max_shown = 0;
-    app.disc_last_url.clear();
-    app.disc_msg.clear();
-    if !f.repeater_tabs.is_empty() {
-        app.load_repeater_tabs(f.repeater_tabs, f.repeater_active);
-    } else if !f.repeater_request.is_empty() {
-        // an older project: its one request becomes tab 1
-        let method = crate::actions::request_method(&f.repeater_request).unwrap_or_else(|| "GET".into());
-        let tab = crate::repeater::RepeaterTab::new(1, "1".into(), &method, &f.repeater_url, &f.repeater_request);
-        app.load_repeater_tabs(vec![tab], 0);
-    } else {
-        app.reset_repeater();
-    }
-    if !f.intruder_template.is_empty() {
-        app.int_target = f.intruder_target;
-        app.int_template = f.intruder_template;
-    } else {
-        app.int_target = crate::state::DEFAULT_INT_TARGET.into();
-        app.int_template = crate::state::DEFAULT_INT_TEMPLATE.into();
-    }
-    app.int_payloads = f.intruder_payloads;
-    app.int_payloads_b = f.intruder_payloads_b;
-    app.int_source_a = f.intruder_source_a;
-    app.int_source_b = f.intruder_source_b;
-    app.int_rules_a = f.intruder_rules_a;
-    app.int_rules_b = f.intruder_rules_b;
-    app.int_extra_sets = f.intruder_extra_sets;
-    app.int_active_set = 0;
-    app.int_grep_match = f.intruder_grep_match;
-    app.int_grep_extract = f.intruder_grep_extract;
-    app.int_compare_baseline = f.intruder_compare_baseline;
-    app.int_attack = f.intruder_attack;
-    app.int_payload_encoding = f.intruder_payload_encoding;
-    app.int_result_extract_names.clear();
-    app.int_filter = Default::default();
-    app.int_results.clear();
-    app.int_result_sel = None;
-    // a project opened on another machine keeps its session: the payloads already out in the
-    // world answer to that correlation id and no other
-    // a relay the file names is the project's own, cleared or not; only a file that never
-    // carried the field falls back to the workstation default
-    app.interactor_server = match f.interactor_server {
-        Some(named) => named,
-        None => default_relay(app),
-    };
-    app.interactor_token = f.interactor_token;
-    app.interactor_session = f.interactor_session;
-    app.scan_login_user = f.scan_login_user;
-    app.scan_login_password = f.scan_login_password;
-    app.interactor_registering = false;
-    app.interactor_sel = None;
-    app.interactor_payloads = f.interactor_payloads;
-    app.interactor_interactions = f.interactor_interactions;
-    // a project saved before interactions had ids reads them all back as 0; the table
-    // addresses rows by id, so give them one before anything draws
-    crate::interactor::renumber(&mut app.interactor_interactions);
-    app.interactor_auto_poll = false;
-    app.interactor_last_poll = None;
-    app.interactor_view = crate::interactor::InteractorView::default();
-    // the project's default interception state takes effect as it opens
-    app.intercept_default = f.intercept_at_startup;
-    if app.proxy.intercept.load(std::sync::atomic::Ordering::SeqCst) != app.intercept_default {
-        crate::ui_proxy::toggle_intercept(app);
-    }
-}
-
 /// Extension of project files.
 pub const EXTENSION: &str = "forge";
 
@@ -791,6 +408,8 @@ pub fn with_extension(path: std::path::PathBuf) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::project_app::{apply_all, apply_settings, autosave, open, reset, save, snapshot};
+    use crate::state::App;
     use crate::test_utils::assert_table;
 
     /// Repeater and Intruder start a new project on the same baseline origin, and the Intruder
@@ -798,8 +417,8 @@ mod tests {
     /// and the Target/Host sync has nothing to correct on the first frame.
     #[test]
     fn a_new_project_starts_both_tools_on_the_same_origin() {
-        use crate::actions::{host_header, host_header_value, url_parts};
-        use crate::state::{DEFAULT_INT_TARGET, DEFAULT_INT_TEMPLATE, DEFAULT_REP_REQUEST, DEFAULT_REP_URL};
+        use crate::http::{DEFAULT_REP_REQUEST, DEFAULT_REP_URL, host_header, host_header_value, url_parts};
+        use crate::settings::{DEFAULT_INT_TARGET, DEFAULT_INT_TEMPLATE};
         use crate::test_utils::assert_table;
         let (rep_scheme, rep_authority, _) = url_parts(DEFAULT_REP_URL);
         let (int_scheme, int_authority, _) = url_parts(DEFAULT_INT_TARGET);

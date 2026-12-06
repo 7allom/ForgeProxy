@@ -86,18 +86,48 @@ impl Default for ClientCertRule {
     }
 }
 
+/// Match a destination hostname against an upstream rule pattern (`*`, `*.example.com`,
+/// `.example.com`, or an exact hostname / IP literal). Case-insensitive.
+pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    };
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
+    let h = norm(host);
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(domain) = pat.strip_prefix("*.").or_else(|| pat.strip_prefix('.')) {
+        let domain = norm(domain);
+        !domain.is_empty()
+            && (h == domain || (h.len() > domain.len() + 1 && h.ends_with(&format!(".{domain}"))))
+    } else {
+        norm(&pat) == h
+    }
+}
+
 /// First enabled platform auth rule whose host pattern matches `host`.
 pub fn matching_auth<'a>(rules: &'a [PlatformAuthRule], host: &str) -> Option<&'a PlatformAuthRule> {
     rules
         .iter()
-        .find(|r| r.enabled && crate::upstream::host_matches_pattern(host, &r.host))
+        .find(|r| r.enabled && host_matches_pattern(host, &r.host))
 }
 
 /// First enabled client certificate rule whose host pattern matches `host`.
 pub fn matching_cert<'a>(rules: &'a [ClientCertRule], host: &str) -> Option<&'a ClientCertRule> {
     rules
         .iter()
-        .find(|r| r.enabled && !r.cert_path.trim().is_empty() && crate::upstream::host_matches_pattern(host, &r.host))
+        .find(|r| r.enabled && !r.cert_path.trim().is_empty() && host_matches_pattern(host, &r.host))
 }
 
 /// Preemptive `Authorization` header value for schemes that need no server challenge

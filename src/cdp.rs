@@ -269,7 +269,7 @@ impl HeadlessBrowser {
                 .to_string()
         })?;
 
-        let extra_tokens = crate::tooling::tokenize(extra_args);
+        let extra_tokens = crate::tokenize::tokenize(extra_args);
         let has_no_sandbox = extra_tokens.iter().any(|a| a == "--no-sandbox");
         match Self::launch_with_flags(&bin, &extra_tokens, false, timeout) {
             Ok(me) => Ok(me),

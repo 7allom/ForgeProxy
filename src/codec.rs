@@ -1,6 +1,26 @@
 //! Offline encoders/decoders for the Decoder tool.
 //! Standard encoding and decoding modes (see MECHANICS.md → Decoder).
 
+/// The start of `s`, at most `limit` bytes, ending on a character boundary.
+pub fn capped(s: &str, limit: usize) -> &str {
+    if s.len() <= limit {
+        return s;
+    }
+    let mut end = limit;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Non-empty trimmed input lines from a multi-line text list.
+pub fn payload_lines(s: &str) -> Vec<String> {
+    s.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.to_string())
+        .collect()
+}
+
 const B64_STD: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64_URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 

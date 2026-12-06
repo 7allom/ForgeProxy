@@ -11,134 +11,14 @@
 //! still working; the record is bounded, and so is what is kept of each stream, because a
 //! session must not grow without limit on the strength of one talkative program.
 
-use crate::scan::{Confidence, Finding, Severity};
-use eframe::egui;
+use crate::findings::{Confidence, Finding, Severity};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// What the tool is given on its standard input.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolStdinMode {
-    /// Nothing: the tool works from its arguments alone.
-    #[default]
-    None,
-    /// The request exactly as it went out.
-    RawRequest,
-    /// The response exactly as it came back.
-    RawResponse,
-    /// One JSON object describing the exchange, for a script that would rather not parse HTTP.
-    JsonEnvelope,
-}
-
-impl ToolStdinMode {
-    pub const ALL: [ToolStdinMode; 4] = [
-        ToolStdinMode::None,
-        ToolStdinMode::RawRequest,
-        ToolStdinMode::RawResponse,
-        ToolStdinMode::JsonEnvelope,
-    ];
-    pub fn label(self) -> &'static str {
-        match self {
-            ToolStdinMode::None => "Nothing",
-            ToolStdinMode::RawRequest => "Raw request",
-            ToolStdinMode::RawResponse => "Raw response",
-            ToolStdinMode::JsonEnvelope => "JSON envelope",
-        }
-    }
-}
-
-/// How long a program is given before it is stopped, unless the entry says otherwise.
-pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
-/// What a timeout may be set to. A second is the shortest worth offering; an hour is longer
-/// than any single program on one message has business taking.
-pub const TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
-
-/// The default for a flag that is on unless a settings file says otherwise. A field-level
-/// `serde(default = ...)` needs a function to call, so this is one.
-fn default_true() -> bool {
-    true
-}
-
-/// A program the user has registered, as it appears in the Automation tab and on the
-/// "Send to" menus.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct ExternalTool {
-    /// What the menu item says.
-    pub name: String,
-    /// The program to run. Looked up on the path, or an absolute path to a script.
-    pub command: String,
-    /// The arguments, as a template. Split on whitespace, with quoted runs kept together.
-    pub args: String,
-    pub stdin_mode: ToolStdinMode,
-    /// How long it is given before it is stopped, in seconds.
-    pub timeout_secs: u64,
-    /// Read its standard output as a findings document and take what it reports into the
-    /// issue store.
-    pub import_findings: bool,
-    /// Offer this program on the right-click menus. A helper only ever meant to run as a
-    /// pipeline step can be kept off them without being unregistered. Settings files written
-    /// before this existed have no such field, and every program in them was on the menus, so
-    /// a missing one reads as on.
-    #[serde(default = "default_true")]
-    pub show_in_menu: bool,
-    /// What this program is for, in the author's own words. Carried in a bundle so whoever
-    /// receives one can see what they are being offered before they register it.
-    #[serde(default)]
-    pub description: String,
-}
-
-impl Default for ExternalTool {
-    fn default() -> Self {
-        ExternalTool {
-            name: String::new(),
-            command: String::new(),
-            args: String::new(),
-            stdin_mode: ToolStdinMode::None,
-            timeout_secs: DEFAULT_TIMEOUT_SECS,
-            import_findings: false,
-            show_in_menu: true,
-            description: String::new(),
-        }
-    }
-}
-
-impl ExternalTool {
-    /// Is this entry worth offering? A tool with no name or no program cannot be run, and an
-    /// unfinished row in the registry should not appear on a menu.
-    pub fn is_runnable(&self) -> bool {
-        !self.name.trim().is_empty() && !self.command.trim().is_empty()
-    }
-
-    /// Is this entry offered on the right-click menus? It has to be runnable, and not one the
-    /// user has kept off them.
-    pub fn on_menus(&self) -> bool {
-        self.is_runnable() && self.show_in_menu
-    }
-
-    /// The timeout in force. A settings file is hand-editable and can hold anything, so the
-    /// figure is brought into range here as well as on load.
-    pub fn timeout(&self) -> std::time::Duration {
-        let secs = self
-            .timeout_secs
-            .clamp(*TIMEOUT_RANGE.start(), *TIMEOUT_RANGE.end());
-        std::time::Duration::from_secs(secs)
-    }
-
-    /// The name to show for an entry, including one still being filled in.
-    pub fn display_name(&self) -> String {
-        let name = self.name.trim();
-        if name.is_empty() {
-            "Unnamed program".to_string()
-        } else {
-            name.to_string()
-        }
-    }
-}
+pub use crate::tokenize::{ExternalTool, TIMEOUT_RANGE, ToolStdinMode, tokenize};
 
 /// What a step does when the program before it did not succeed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -314,38 +194,24 @@ pub struct ToolContext {
     pub vars: std::collections::BTreeMap<String, String>,
 }
 
-/// Split an argument template into separate arguments.
-///
-/// Whitespace separates, and a run inside single or double quotes is kept together so a
-/// template can pass an argument that has a space in it. Nothing else is interpreted: no
-/// variables, no globbing, no command substitution, because nothing here is a shell.
-pub fn tokenize(template: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    for ch in template.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => current.push(ch),
-            None if ch == '\'' || ch == '"' => {
-                quote = Some(ch);
-                // an empty quoted run is still an argument
-                started = true;
-            }
-            None if ch.is_whitespace() => {
-                if started || !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                    started = false;
-                }
-            }
-            None => current.push(ch),
-        }
+/// What one message is, for filling a program's argument template in.
+pub fn tool_context(url: &str, request: &str, response: &str) -> ToolContext {
+    let (scheme, host, path) = crate::http::url_parts(url);
+    let port = crate::http::HttpTarget::parse_or_infer(url, request.as_bytes(), None)
+        .port
+        .to_string();
+    ToolContext {
+        url: url.to_string(),
+        scheme,
+        host,
+        port,
+        method: crate::http::request_method(request).unwrap_or_default(),
+        path,
+        request: request.to_string(),
+        response: response.to_string(),
+        prev_out_file: String::new(),
+        vars: Default::default(),
     }
-    if started || !current.is_empty() {
-        out.push(current);
-    }
-    out
 }
 
 /// Fill all placeholders in a single left-to-right pass so substituted values (such as a URL or
@@ -423,7 +289,7 @@ pub fn wants_files(args: &str) -> (bool, bool) {
 
 /// The head and body of a raw message, split at the earliest blank line between them.
 fn split_message(raw: &str) -> (&str, &str) {
-    crate::actions::split_head_body(raw)
+    crate::http::split_head_body(raw)
 }
 
 /// The header lines of a message, as name and value pairs. The first line is the request or
@@ -558,17 +424,6 @@ impl RunStatus {
 
     pub fn finished(self) -> bool {
         self != RunStatus::Running
-    }
-
-    /// The status colour, from the palette's own tokens: nothing here is a raw value.
-    pub fn colour(self, p: &crate::theme::Palette) -> egui::Color32 {
-        match self {
-            RunStatus::Running => p.badge_info,
-            RunStatus::Succeeded => p.success,
-            RunStatus::Failed => p.error,
-            RunStatus::TimedOut => p.warning,
-            RunStatus::Cancelled => p.disabled,
-        }
     }
 }
 
@@ -1167,7 +1022,7 @@ pub fn run_tracked(
     tool: &ExternalTool,
     ctx: &ToolContext,
     runs: &RunLog,
-    events: &crate::proxy::Events,
+    events: &crate::events::Events,
 ) -> u64 {
     let id = runs.begin(
         &tool.display_name(),
@@ -1228,7 +1083,7 @@ pub fn run_tool_blocking(
     ctx: &ToolContext,
     runs: &RunLog,
     id: u64,
-    events: &crate::proxy::Events,
+    events: &crate::events::Events,
 ) {
     let started = std::time::Instant::now();
     let mut guard = RunFinishGuard::new(runs, id, started);
@@ -1258,7 +1113,7 @@ pub fn run_plan(
     tools: &[ExternalTool],
     ctx: &ToolContext,
     runs: &RunLog,
-    events: &crate::proxy::Events,
+    events: &crate::events::Events,
 ) -> u64 {
     let id = runs.begin(
         &plan.display_name(),
@@ -1289,7 +1144,7 @@ pub fn run_plan_blocking(
     ctx: &ToolContext,
     runs: &RunLog,
     id: u64,
-    events: &crate::proxy::Events,
+    events: &crate::events::Events,
 ) {
     let started = std::time::Instant::now();
     let mut guard = RunFinishGuard::new(runs, id, started);
@@ -1624,19 +1479,13 @@ impl AutomationBundle {
     }
 
     /// Is a program of this name already registered?
-    pub fn tool_is_registered(settings: &crate::state::UserSettings, name: &str) -> bool {
-        settings
-            .external_tools
-            .iter()
-            .any(|t| t.name.trim() == name.trim())
+    pub fn tool_is_registered(tools: &[ExternalTool], name: &str) -> bool {
+        tools.iter().any(|t| t.name.trim() == name.trim())
     }
 
     /// Is a pipeline of this name already saved?
-    pub fn plan_is_registered(settings: &crate::state::UserSettings, name: &str) -> bool {
-        settings
-            .automation_plans
-            .iter()
-            .any(|p| p.name.trim() == name.trim())
+    pub fn plan_is_registered(plans: &[AutomationPlan], name: &str) -> bool {
+        plans.iter().any(|p| p.name.trim() == name.trim())
     }
 
     /// Register everything in this bundle, settling each name that is already taken the way
@@ -1648,7 +1497,8 @@ impl AutomationBundle {
     /// however the two lists happened to be ordered.
     pub fn merge_into(
         &self,
-        settings: &mut crate::state::UserSettings,
+        external_tools: &mut Vec<ExternalTool>,
+        automation_plans: &mut Vec<AutomationPlan>,
         policy: ConflictPolicy,
     ) -> MergeReport {
         let mut report = MergeReport::default();
@@ -1658,28 +1508,26 @@ impl AutomationBundle {
             std::collections::BTreeMap::new();
         for tool in &self.tools {
             let arrived = tool.name.trim().to_string();
-            let at = settings
-                .external_tools
+            let at = external_tools
                 .iter()
                 .position(|t| t.name.trim() == arrived);
             let outcome = match (at, policy) {
                 (None, _) => {
-                    settings.external_tools.push(tool.clone());
+                    external_tools.push(tool.clone());
                     MergeOutcome::Added
                 }
                 (Some(i), ConflictPolicy::Replace) => {
-                    settings.external_tools[i] = tool.clone();
+                    external_tools[i] = tool.clone();
                     MergeOutcome::Replaced
                 }
                 (Some(_), ConflictPolicy::Skip) => MergeOutcome::Skipped,
                 (Some(_), ConflictPolicy::KeepBoth) => {
-                    let taken: Vec<String> = settings
-                        .external_tools
+                    let taken: Vec<String> = external_tools
                         .iter()
                         .map(|t| t.name.trim().to_string())
                         .collect();
                     let free = free_name(&arrived, &taken);
-                    settings.external_tools.push(ExternalTool {
+                    external_tools.push(ExternalTool {
                         name: free.clone(),
                         ..tool.clone()
                     });
@@ -1710,37 +1558,35 @@ impl AutomationBundle {
                 }
             }
             let arrived = plan.name.trim().to_string();
-            let at = settings
-                .automation_plans
+            let at = automation_plans
                 .iter()
                 .position(|p| p.name.trim() == arrived);
             let outcome = match (at, policy) {
                 (None, _) => {
-                    settings.automation_plans.push(plan);
+                    automation_plans.push(plan);
                     MergeOutcome::Added
                 }
                 (Some(i), ConflictPolicy::Replace) => {
-                    settings.automation_plans[i] = plan;
+                    automation_plans[i] = plan;
                     MergeOutcome::Replaced
                 }
                 (Some(_), ConflictPolicy::Skip) => MergeOutcome::Skipped,
                 (Some(_), ConflictPolicy::KeepBoth) => {
-                    let taken: Vec<String> = settings
-                        .automation_plans
+                    let taken: Vec<String> = automation_plans
                         .iter()
                         .map(|p| p.name.trim().to_string())
                         .collect();
                     let free = free_name(&arrived, &taken);
                     plan.name = free.clone();
-                    settings.automation_plans.push(plan);
+                    automation_plans.push(plan);
                     MergeOutcome::Renamed(free)
                 }
             };
             report.plans.push((arrived, outcome));
         }
 
-        let tools = settings.external_tools.clone();
-        bind_steps(&tools, &mut settings.automation_plans);
+        let tools = external_tools.clone();
+        bind_steps(&tools, automation_plans);
         report
     }
 }
@@ -1800,7 +1646,7 @@ pub fn run_tool_streaming(
     out: &mut dyn std::io::Write,
 ) -> HeadlessOutcome {
     let runs = RunLog::new(None);
-    let events: crate::proxy::Events = Default::default();
+    let events: crate::events::Events = Default::default();
     let id = runs.begin(
         &tool.display_name(),
         RunOrigin::Program(tool.name.trim().to_string()),
@@ -1832,7 +1678,7 @@ pub fn run_plan_streaming(
     out: &mut dyn std::io::Write,
 ) -> HeadlessOutcome {
     let runs = RunLog::new(None);
-    let events: crate::proxy::Events = Default::default();
+    let events: crate::events::Events = Default::default();
     let id = runs.begin(
         &plan.display_name(),
         RunOrigin::Pipeline(plan.name.trim().to_string()),
@@ -1912,7 +1758,7 @@ fn stream_until_done(
 }
 
 /// Say in the event log how a run went, as the "Send to" menus always did.
-fn report(events: &crate::proxy::Events, label: &str, status: RunStatus, exit_code: Option<i32>) {
+fn report(events: &crate::events::Events, label: &str, status: RunStatus, exit_code: Option<i32>) {
     let note = match (status, exit_code) {
         (RunStatus::Succeeded, _) => format!("{label} finished"),
         (RunStatus::TimedOut, _) => format!("{label} was stopped: it ran out of time"),
@@ -1921,9 +1767,9 @@ fn report(events: &crate::proxy::Events, label: &str, status: RunStatus, exit_co
         (_, None) => format!("{label} did not run"),
     };
     match status {
-        RunStatus::Succeeded => crate::proxy::log(events, note),
-        RunStatus::Cancelled => crate::proxy::log_warning(events, note),
-        _ => crate::proxy::log_error(events, note),
+        RunStatus::Succeeded => crate::events::log(events, note),
+        RunStatus::Cancelled => crate::events::log_warning(events, note),
+        _ => crate::events::log_error(events, note),
     }
 }
 
@@ -2012,11 +1858,11 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
         out.push(Finding {
             // "type_index" is what documents written for ForgeProxy 1.0.x called it
             cwe: match fields.get("cwe") {
-                Some(v) => cwe_of(v).unwrap_or(crate::scan::NO_CWE),
+                Some(v) => cwe_of(v).unwrap_or(crate::findings::NO_CWE),
                 None => fields
                     .get("type_index")
                     .and_then(cwe_of)
-                    .map_or(crate::scan::NO_CWE, crate::scan::cwe_from_legacy),
+                    .map_or(crate::findings::NO_CWE, crate::findings::cwe_from_legacy),
             },
             name: title.to_string(),
             severity: text_of("severity").map_or(Severity::Info, Severity::from_name),
@@ -2047,11 +1893,12 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokenize::DEFAULT_TIMEOUT_SECS;
     use crate::test_utils::assert_table;
 
     /// A run store and an event log, as a drawn app would hand to a worker -- without the
     /// egui context, so nothing here asks for a repaint.
-    fn harness() -> (RunLog, crate::proxy::Events) {
+    fn harness() -> (RunLog, crate::events::Events) {
         (RunLog::new(None), Arc::new(Mutex::new(Default::default())))
     }
 
@@ -2521,7 +2368,7 @@ mod tests {
         );
         assert_eq!(f.request, ctx.request, "and the exchange it was started on");
         assert_eq!(f.response, ctx.response);
-        assert_eq!(f.cwe, crate::scan::NO_CWE, "with no weakness class named");
+        assert_eq!(f.cwe, crate::findings::NO_CWE, "with no weakness class named");
 
         // a plain number is a CWE too, and the 1.0.x "type_index" still reads
         let numbered = parse_findings(
@@ -2531,7 +2378,7 @@ mod tests {
         .expect("reads");
         assert_eq!(
             (numbered[0].cwe, numbered[1].cwe),
-            (89, crate::scan::SQL_INJECTION.0)
+            (89, crate::findings::SQL_INJECTION.0)
         );
         assert!(f.detail.is_empty() && f.remediation.is_empty());
 
@@ -3288,7 +3135,7 @@ mod bundle_tests {
             ],
             &[plan("Ours", &["Mine two"])],
         );
-        let report = bundle.merge_into(&mut mine, ConflictPolicy::KeepBoth);
+        let report = bundle.merge_into(&mut mine.external_tools, &mut mine.automation_plans, ConflictPolicy::KeepBoth);
 
         assert_eq!(
             report.taken(),
@@ -3379,7 +3226,7 @@ mod bundle_tests {
                 "",
             );
             let mut mine = registry(&[tool("Collect", "/bin/mine")], &[]);
-            let report = bundle.merge_into(&mut mine, case.policy);
+            let report = bundle.merge_into(&mut mine.external_tools, &mut mine.automation_plans, case.policy);
 
             let names: Vec<&str> = mine
                 .external_tools
@@ -3435,7 +3282,7 @@ mod bundle_tests {
         let bundle =
             AutomationBundle::from_plan(&theirs.automation_plans[0], &theirs.external_tools, "");
         let mut mine = registry(&[], &[plan("Nightly", &[])]);
-        bundle.merge_into(&mut mine, ConflictPolicy::KeepBoth);
+        bundle.merge_into(&mut mine.external_tools, &mut mine.automation_plans, ConflictPolicy::KeepBoth);
         let plans: Vec<&str> = mine
             .automation_plans
             .iter()

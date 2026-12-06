@@ -546,7 +546,7 @@ impl WsEndpoint {
         if auth.is_empty() {
             return Err("WebSocket URL is missing a host".into());
         }
-        let (host_raw, port_opt) = crate::actions::split_host_port(auth);
+        let (host_raw, port_opt) = crate::http::split_host_port(auth);
         let host = host_raw.trim_start_matches('[').trim_end_matches(']').to_string();
         if host.is_empty() {
             return Err("WebSocket URL is missing a host".into());

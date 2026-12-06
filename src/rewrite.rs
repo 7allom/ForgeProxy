@@ -142,7 +142,7 @@ pub struct Transform {
 
 /// The registered program called `name`, as a [`Transform`], or `None` when no runnable program
 /// of that name is registered.
-pub fn registered(tools: &[crate::tooling::ExternalTool], name: &str) -> Option<Transform> {
+pub fn registered(tools: &[crate::tokenize::ExternalTool], name: &str) -> Option<Transform> {
     let name = name.trim();
     if name.is_empty() {
         return None;
@@ -150,7 +150,7 @@ pub fn registered(tools: &[crate::tooling::ExternalTool], name: &str) -> Option<
     tools
         .iter()
         .find(|t| t.name.trim() == name && t.is_runnable())
-        .map(|t| Transform { command: t.command.trim().to_string(), args: crate::tooling::tokenize(&t.args) })
+        .map(|t| Transform { command: t.command.trim().to_string(), args: crate::tokenize::tokenize(&t.args) })
 }
 
 /// `rules`, ready to apply: each External command rule has its program looked up among `tools`,
@@ -159,7 +159,7 @@ pub fn registered(tools: &[crate::tooling::ExternalTool], name: &str) -> Option<
 /// This is the only way a rule gets something to run. Rules read from a project, a settings
 /// file or anywhere else arrive with none, and a rule whose program is not registered keeps
 /// none, so it leaves the traffic exactly as it found it.
-pub fn resolve(rules: &[Rule], tools: &[crate::tooling::ExternalTool]) -> Vec<Rule> {
+pub fn resolve(rules: &[Rule], tools: &[crate::tokenize::ExternalTool]) -> Vec<Rule> {
     rules
         .iter()
         .map(|r| {
@@ -172,7 +172,7 @@ pub fn resolve(rules: &[Rule], tools: &[crate::tooling::ExternalTool]) -> Vec<Ru
 
 /// The program names enabled External command rules ask for that are not registered among
 /// `tools`, each once, in rule order: what to tell the user after opening a project.
-pub fn unregistered_programs(rules: &[Rule], tools: &[crate::tooling::ExternalTool]) -> Vec<String> {
+pub fn unregistered_programs(rules: &[Rule], tools: &[crate::tokenize::ExternalTool]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in rules.iter().filter(|r| r.enabled && r.action == RuleAction::TransformCommand) {
         let name = r.program.trim().to_string();
@@ -932,9 +932,9 @@ mod tests {
 
     /// A registered program called `name` that runs `command` (the first word the program,
     /// the rest its arguments).
-    fn tool(name: &str, command: &str) -> crate::tooling::ExternalTool {
+    fn tool(name: &str, command: &str) -> crate::tokenize::ExternalTool {
         let (program, args) = command.split_once(' ').unwrap_or((command, ""));
-        crate::tooling::ExternalTool { name: name.into(), command: program.into(), args: args.into(), ..Default::default() }
+        crate::tokenize::ExternalTool { name: name.into(), command: program.into(), args: args.into(), ..Default::default() }
     }
 
     /// Build an enabled External Command rule of `kind` running `command`, resolved through a

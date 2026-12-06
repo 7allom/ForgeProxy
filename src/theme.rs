@@ -12,37 +12,7 @@ const fn c(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-/// The interface theme the whole app is painted in. Two readings of one design: the same
-/// surface ladder, geometry and accent family, once on dark slate and once on cool daylight
-/// grey. `DarkWorkstation` is the default.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeMode {
-    #[default]
-    DarkWorkstation,
-    /// The daylight reading. `classic98` is accepted when reading older settings files, which
-    /// is what this slot used to hold.
-    #[serde(alias = "classic98")]
-    LightWorkstation,
-}
-
-impl ThemeMode {
-    pub const ALL: [ThemeMode; 2] = [ThemeMode::DarkWorkstation, ThemeMode::LightWorkstation];
-
-    /// The name shown in the Settings theme selector.
-    pub fn label(&self) -> &'static str {
-        match self {
-            ThemeMode::DarkWorkstation => "Dark Workstation",
-            ThemeMode::LightWorkstation => "Light Workstation",
-        }
-    }
-
-    /// Whether this theme paints on dark surfaces. Drives egui's base `Visuals` and the few
-    /// places that still choose a colour by light-or-dark.
-    pub fn is_dark(&self) -> bool {
-        matches!(self, ThemeMode::DarkWorkstation)
-    }
-}
+pub use crate::highlights::ThemeMode;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -276,25 +246,6 @@ pub const LIGHT_WORKSTATION: Palette = Palette {
     jwt_sig: c(0x0A6C9B),
     scrim: Color32::from_black_alpha(64),
 };
-
-impl Palette {
-    /// Severity colour token from this palette.
-    pub fn severity_color(&self, s: crate::scan::Severity) -> Color32 {
-        match s {
-            crate::scan::Severity::High => self.high,
-            crate::scan::Severity::Medium => self.medium,
-            crate::scan::Severity::Low => self.low,
-            crate::scan::Severity::Info => self.info,
-            crate::scan::Severity::FalsePositive => self.disabled,
-        }
-    }
-}
-
-/// RGB tuple for printable/HTML reports, sourced directly from `LIGHT_WORKSTATION` tokens.
-pub fn severity_rgb(s: crate::scan::Severity) -> (u8, u8, u8) {
-    let col = LIGHT_WORKSTATION.severity_color(s);
-    (col.r(), col.g(), col.b())
-}
 
 /// Highlight colours (ui.highlight.0..8, same in both themes).
 pub const HIGHLIGHTS: [(&str, Color32); 9] = [

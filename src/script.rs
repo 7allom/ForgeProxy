@@ -6,7 +6,7 @@
 //! [`ScriptPermissions`] flags on each [`UserScript`].
 
 use crate::http::EntryRow;
-use crate::scan::{Confidence, Finding, Severity, NO_CWE};
+use crate::findings::{Confidence, Finding, Severity, NO_CWE};
 use md5::Md5;
 use rhai::{Dynamic, Engine, Map, Scope, AST};
 use sha2::{Digest, Sha256};

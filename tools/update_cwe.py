@@ -27,14 +27,14 @@ from pathlib import Path
 API = "https://cwe-api.mitre.org/api/v1"
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "assets" / "cwe" / "catalog.json"
-SCAN_RS = ROOT / "src" / "scan.rs"
+SCAN_RS = ROOT / "src" / "findings.rs"
 # enough to say what to do; the full list is one click away on MITRE's page
 MAX_MITIGATIONS = 4
 
 
 def scanner_cwes():
     """The CWE numbers of every `pub const NAME: IssueDef = (89, ...)` in src/scan.rs."""
-    found = {int(n) for n in re.findall(r"^pub const \w+: IssueDef = \((\d+),", SCAN_RS.read_text(), re.M)}
+    found = {int(n) for n in re.findall(r"^pub const \w+: IssueDef =\s*\(\s*(\d+),", SCAN_RS.read_text(), re.M)}
     if not found:
         sys.exit(f"no IssueDef constants found in {SCAN_RS}")
     return found

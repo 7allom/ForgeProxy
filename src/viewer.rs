@@ -3,49 +3,10 @@
 //! text; the message itself is never changed.
 
 use crate::theme::Palette;
-use serde::Deserialize;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
-/// How a read-only message is shown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub enum MessageViewMode {
-    #[default]
-    Raw,
-    Pretty,
-    Hex,
-    /// A GraphQL request as it reads: the document re-indented, the variables under it.
-    GraphQl,
-}
-
-impl MessageViewMode {
-    pub const ALL: [MessageViewMode; 4] =
-        [MessageViewMode::Raw, MessageViewMode::Pretty, MessageViewMode::Hex, MessageViewMode::GraphQl];
-    pub fn label(self) -> &'static str {
-        match self {
-            MessageViewMode::Raw => "Raw",
-            MessageViewMode::Pretty => "Pretty",
-            MessageViewMode::Hex => "Hex",
-            MessageViewMode::GraphQl => "GraphQL",
-        }
-    }
-}
-
-/// A view mode from a settings or project file, falling back to the default rather than
-/// failing the whole file when it names one this build does not have.
-///
-/// This guards the direction that matters, which is a newer file opened here. The other way
-/// round is not guarded and is not meant to be: a build older than the GraphQL view refuses
-/// the whole file rather than the one field, so a settings file or project saved after that
-/// view has been chosen will not open in one. Writing a value back that the pane was not set
-/// to would hide the choice instead of the file, which is the worse of the two.
-///
-/// Settings and projects both carry a mode, and a file written by a later build may name a
-/// view that was added after this one. Refusing it would cost the reader every other setting
-/// in the file; opening on the default costs them the one pane's choice.
-pub fn de_view_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<MessageViewMode, D::Error> {
-    Ok(MessageViewMode::deserialize(d).unwrap_or_default())
-}
+pub use crate::view_mode::MessageViewMode;
 
 /// What a message's body was recognised as by `pretty_message`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -530,7 +491,7 @@ mod tests {
     fn a_view_mode_this_build_does_not_know_opens_on_the_default() {
         #[derive(serde::Deserialize)]
         struct Holder {
-            #[serde(default, deserialize_with = "super::de_view_mode")]
+            #[serde(default, deserialize_with = "crate::view_mode::de_view_mode")]
             view_mode: MessageViewMode,
         }
         let later: Holder = serde_json::from_str(r#"{"view_mode":"SomethingLater"}"#)

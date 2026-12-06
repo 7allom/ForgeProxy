@@ -63,6 +63,9 @@ pub fn would_intercept(path: &str, skip: &[String]) -> bool {
     }
 }
 
+/// Default monospace editor font size in logical points.
+pub const DEFAULT_EDITOR_FONT: f32 = 12.5;
+
 #[cfg(test)]
 mod tests {
     use super::*;

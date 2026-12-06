@@ -8,6 +8,7 @@ on:
     paths:
       - 'tools/update_cwe.py'
       - 'assets/cwe/**'
+      - 'src/findings.rs'
       - 'src/scan.rs'
       - 'src/checks/**'
       - 'src/issue_defs.rs'

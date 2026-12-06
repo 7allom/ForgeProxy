@@ -2,8 +2,7 @@
 //! operations (add, duplicate, close, rename) keep two rules: there is always at least one
 //! tab, and `active_repeater_tab` always points at one.
 
-use crate::state::App;
-use crate::viewer::MessageViewMode;
+use crate::view_mode::MessageViewMode;
 use serde::{Deserialize, Serialize};
 
 /// Maximum exchanges kept per Repeater tab so memory stays bounded.
@@ -73,7 +72,7 @@ pub struct RepeaterTab {
     pub response_status: Option<u16>,
     pub response_time_ms: Option<u128>,
     pub response_bytes: Option<usize>,
-    #[serde(default, deserialize_with = "crate::viewer::de_view_mode")]
+    #[serde(default, deserialize_with = "crate::view_mode::de_view_mode")]
     pub view_mode: MessageViewMode,
     /// Status line text shown above the response ("200 OK", "Sending...", an error).
     #[serde(default)]
@@ -190,7 +189,7 @@ impl RepeaterTab {
 
     /// The first tab of a new project: the example request.
     pub fn example(id: usize) -> Self {
-        Self::new(id, "1".into(), "GET", crate::state::DEFAULT_REP_URL, crate::state::DEFAULT_REP_REQUEST)
+        Self::new(id, "1".into(), "GET", crate::http::DEFAULT_REP_URL, crate::http::DEFAULT_REP_REQUEST)
     }
 
     /// Nothing in it yet (the "+" button, or after closing every tab).
@@ -205,7 +204,7 @@ impl RepeaterTab {
 
     /// Something worth saving: a request other than the example, or a response.
     pub fn has_data(&self) -> bool {
-        self.response.is_some() || (self.request != crate::state::DEFAULT_REP_REQUEST && !self.request.trim().is_empty())
+        self.response.is_some() || (self.request != crate::http::DEFAULT_REP_REQUEST && !self.request.trim().is_empty())
     }
 }
 
@@ -217,169 +216,6 @@ pub fn next_title(tabs: &[RepeaterTab]) -> String {
 /// The tabs a new project starts with: the example request in tab "1".
 pub fn default_tabs() -> Vec<RepeaterTab> {
     vec![RepeaterTab::example(1)]
-}
-
-impl App {
-    /// The tab being shown.
-    pub fn rep(&self) -> &RepeaterTab {
-        let i = self.active_repeater_tab.min(self.repeater_tabs.len().saturating_sub(1));
-        &self.repeater_tabs[i]
-    }
-
-    pub fn rep_mut(&mut self) -> &mut RepeaterTab {
-        let i = self.active_repeater_tab.min(self.repeater_tabs.len().saturating_sub(1));
-        &mut self.repeater_tabs[i]
-    }
-
-    fn take_repeater_id(&mut self) -> usize {
-        self.next_repeater_id += 1;
-        self.next_repeater_id
-    }
-
-    /// Append a tab holding this request and switch to it; returns its index.
-    pub fn add_repeater_tab(&mut self, method: &str, url: &str, request: &str) -> usize {
-        let id = self.take_repeater_id();
-        let title = next_title(&self.repeater_tabs);
-        self.repeater_tabs.push(RepeaterTab::new(id, title, method, url, request));
-        self.active_repeater_tab = self.repeater_tabs.len() - 1;
-        self.active_repeater_tab
-    }
-
-    /// "+": append an empty tab and switch to it.
-    pub fn add_blank_repeater_tab(&mut self) -> usize {
-        let id = self.take_repeater_id();
-        let title = next_title(&self.repeater_tabs);
-        self.repeater_tabs.push(RepeaterTab::blank(id, title));
-        self.active_repeater_tab = self.repeater_tabs.len() - 1;
-        self.active_repeater_tab
-    }
-
-    /// A copy of tab `i` (request and response) right after it, switched to.
-    pub fn duplicate_repeater_tab(&mut self, i: usize) {
-        let Some(tab) = self.repeater_tabs.get(i).cloned() else { return };
-        let id = self.take_repeater_id();
-        let title = next_title(&self.repeater_tabs);
-        self.repeater_tabs.insert(i + 1, RepeaterTab { id, title, waiting: false, send_gen: 0, ..tab });
-        self.active_repeater_tab = i + 1;
-    }
-
-    /// Close tab `i`. The tab to its left (or the new first tab) is shown if it was the
-    /// active one; closing the last tab leaves a single blank tab "1".
-    pub fn close_repeater_tab(&mut self, i: usize) {
-        if i >= self.repeater_tabs.len() {
-            return;
-        }
-        self.repeater_tabs.remove(i);
-        if self.repeater_tabs.is_empty() {
-            let id = self.take_repeater_id();
-            self.repeater_tabs.push(RepeaterTab::blank(id, "1".into()));
-            self.active_repeater_tab = 0;
-            return;
-        }
-        if self.active_repeater_tab > i || self.active_repeater_tab >= self.repeater_tabs.len() {
-            self.active_repeater_tab = self.active_repeater_tab.saturating_sub(1);
-        }
-    }
-
-    /// Close every tab but `i`, which becomes the active one.
-    pub fn close_other_repeater_tabs(&mut self, i: usize) {
-        if let Some(keep) = self.repeater_tabs.get(i).cloned() {
-            self.repeater_tabs = vec![keep];
-            self.active_repeater_tab = 0;
-        }
-    }
-
-    /// Rename tab `i` (an empty name keeps the old one).
-    pub fn rename_repeater_tab(&mut self, i: usize, title: &str) {
-        let title = title.trim();
-        if let Some(tab) = self.repeater_tabs.get_mut(i).filter(|_| !title.is_empty()) {
-            tab.title = title.to_string();
-        }
-    }
-
-    /// Distinct non-empty tab group names in order of first appearance (A13).
-    pub fn repeater_groups(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for t in &self.repeater_tabs {
-            if let Some(g) = t.group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-                if !out.iter().any(|x| x == g) {
-                    out.push(g.to_string());
-                }
-            }
-        }
-        out
-    }
-
-    /// Indices of all Repeater tabs belonging to `group` in tab order.
-    pub fn repeater_tabs_in_group(&self, group: &str) -> Vec<usize> {
-        self.repeater_tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| (t.group.as_deref() == Some(group)).then_some(i))
-            .collect()
-    }
-
-    /// Assign or remove a tab's group (blank names clear the group).
-    pub fn set_repeater_tab_group(&mut self, i: usize, group: Option<String>) {
-        if let Some(tab) = self.repeater_tabs.get_mut(i) {
-            tab.group = group.map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
-        }
-    }
-
-    /// Deterministic index into `theme::HIGHLIGHTS` for a group name so grouped tabs share a palette hue.
-    pub fn repeater_group_color_idx(group: &str) -> usize {
-        let hash = group.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
-        hash % crate::theme::HIGHLIGHTS.len()
-    }
-
-    /// Index of the tab with this id (it may have been closed since).
-    pub fn repeater_tab_index(&self, id: usize) -> Option<usize> {
-        self.repeater_tabs.iter().position(|t| t.id == id)
-    }
-
-    /// Send the responses of tabs `a` and `b` to the Comparer and open their word
-    /// comparison. False when either has no response.
-    pub fn compare_repeater_responses(&mut self, a: usize, b: usize) -> bool {
-        let (Some(ta), Some(tb)) = (self.repeater_tabs.get(a), self.repeater_tabs.get(b)) else { return false };
-        let (Some(ra), Some(rb)) = (ta.response.clone(), tb.response.clone()) else { return false };
-        let (la, lb) = (format!("Repeater tab {} response", ta.title), format!("Repeater tab {} response", tb.title));
-        crate::comparer::add_text(self, la, &ra);
-        crate::comparer::add_text(self, lb, &rb);
-        crate::comparer::compare_selected(self, crate::comparer::DiffMode::Words)
-    }
-
-    /// Start over with the project's default tabs.
-    pub fn reset_repeater(&mut self) {
-        self.repeater_tabs = default_tabs();
-        self.active_repeater_tab = 0;
-        self.next_repeater_id = 1;
-    }
-
-    /// Use tabs loaded from a project (none: the defaults). Ids are made unique and the
-    /// counter continues after the largest.
-    pub fn load_repeater_tabs(&mut self, mut tabs: Vec<RepeaterTab>, active: usize) {
-        if tabs.is_empty() {
-            self.reset_repeater();
-            return;
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut next = tabs.iter().map(|t| t.id).max().unwrap_or(0);
-        for t in &mut tabs {
-            t.waiting = false;
-            t.send_gen = 0;
-            if let Some(p) = t.history_pos {
-                t.history_pos = (!t.history.is_empty()).then(|| p.min(t.history.len() - 1));
-            }
-            if !seen.insert(t.id) {
-                next += 1;
-                t.id = next;
-                seen.insert(next);
-            }
-        }
-        self.next_repeater_id = next;
-        self.active_repeater_tab = active.min(tabs.len() - 1);
-        self.repeater_tabs = tabs;
-    }
 }
 
 #[cfg(test)]
@@ -533,11 +369,11 @@ mod tests {
         app.rep_mut().view_mode = MessageViewMode::Pretty;
         app.rep_mut().waiting = true;
         app.rename_repeater_tab(1, "api");
-        let file = crate::project::snapshot(&app);
+        let file = crate::project_app::snapshot(&app);
         let json = serde_json::to_string(&file).unwrap();
         let back: crate::project::ProjectFile = serde_json::from_str(&json).unwrap();
         let mut other = self::app();
-        crate::project::apply_all(&mut other, back);
+        crate::project_app::apply_all(&mut other, back);
         assert_eq!(titles(&other), ["1", "api"]);
         assert_eq!(other.active_repeater_tab, 1);
         let t = other.rep();
@@ -555,7 +391,7 @@ mod tests {
             "repeater_url":"https://old.test/","repeater_request":"PUT /old HTTP/1.1\nHost: old.test\n\n","intruder_target":"","intruder_template":"","intruder_payloads":"","intruder_payloads_b":"","interactor_server":""}"#).unwrap();
         let mut app = app();
         app.add_blank_repeater_tab();
-        crate::project::apply_all(&mut app, old);
+        crate::project_app::apply_all(&mut app, old);
         assert_eq!(titles(&app), ["1"]);
         assert_eq!((app.rep().method.as_str(), app.rep().url.as_str()), ("PUT", "https://old.test/"));
     }

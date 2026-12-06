@@ -241,7 +241,7 @@ pub fn chromium_args_with(
     extra: &str,
 ) -> Vec<String> {
     let mut args = chromium_args(profile, host, port, spki_pin, url);
-    let extra = crate::tooling::tokenize(extra);
+    let extra = crate::tokenize::tokenize(extra);
     if extra.is_empty() {
         return args;
     }
@@ -306,7 +306,7 @@ pub fn open_with(host: &str, port: u16, url: &str, spki_pin: Option<&str>, setti
         std::fs::write(profile.join("user.js"), prefs).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(&bin);
         cmd.arg("-no-remote").arg("-profile").arg(&profile);
-        let extra = crate::tooling::tokenize(&settings.extra_args);
+        let extra = crate::tokenize::tokenize(&settings.extra_args);
         if !extra.is_empty() {
             cmd.args(extra);
         }

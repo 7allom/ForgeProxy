@@ -22,7 +22,7 @@ pub fn extract(response: &str, location: u8, name: &str) -> Option<String> {
     let name = name.trim();
     match location {
         0 => {
-            let (head, _) = crate::actions::split_head_body(response);
+            let (head, _) = crate::http::split_head_body(response);
             head.lines().find_map(|l| {
                 let (k, v) = l.split_once(':')?;
                 if !k.trim().eq_ignore_ascii_case("set-cookie") {
@@ -70,7 +70,7 @@ pub fn extract_token(location: &TokenLocation, response: &str) -> Option<String>
         TokenLocation::Regex(pattern) => extract(response, 2, pattern),
         TokenLocation::Header(name) => {
             let name = name.trim();
-            let (head, _) = crate::actions::split_head_body(response);
+            let (head, _) = crate::http::split_head_body(response);
             head.lines().skip(1).find_map(|l| {
                 let (k, v) = l.split_once(':')?;
                 (!name.is_empty() && k.trim().eq_ignore_ascii_case(name)).then(|| v.trim().to_string())

@@ -178,7 +178,7 @@ pub fn clear_decoder_pick(ctx: &egui::Context) {
 }
 
 /// Default size of the monospace HTTP message editors.
-pub const DEFAULT_FONT: f32 = 12.5;
+pub use crate::rules::DEFAULT_EDITOR_FONT as DEFAULT_FONT;
 
 /// Editor font size for this frame (Settings > Display > Editor font size).
 pub fn set_font_size(ctx: &egui::Context, size: f32) {
@@ -315,17 +315,7 @@ pub fn display_limit(ctx: &egui::Context) -> usize {
     ctx.data(|d| d.get_temp(egui::Id::new(DISPLAY_LIMIT_KEY))).unwrap_or(DISPLAY_LIMIT)
 }
 
-/// The start of `s`, at most `limit` bytes, ending on a character boundary.
-pub fn capped(s: &str, limit: usize) -> &str {
-    if s.len() <= limit {
-        return s;
-    }
-    let mut end = limit;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
+pub use crate::codec::capped;
 
 /// "12.3 MiB", "512 KiB", "900 bytes".
 pub fn human_size(n: usize) -> String {

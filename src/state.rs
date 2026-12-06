@@ -1,13 +1,12 @@
 //! Application state: the tab set, data types, and the App struct used by every screen.
 
-use crate::http::History;
+use crate::store::History;
 use crate::intruder::AttackType;
 use crate::rewrite;
 use crate::rules;
 use crate::scan::Finding;
 use crate::theme::{self, ThemeMode, Palette};
 use eframe::egui;
-use egui::Color32;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -82,131 +81,19 @@ impl Tab {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum OrgStatus { New, InProgress, Postponed, Done, Ignored }
-impl OrgStatus {
-    pub const ALL: [OrgStatus; 5] = [OrgStatus::New, OrgStatus::InProgress, OrgStatus::Postponed, OrgStatus::Done, OrgStatus::Ignored];
-    pub fn label(&self) -> &'static str {
-        match self { OrgStatus::New => "New", OrgStatus::InProgress => "In progress", OrgStatus::Postponed => "Postponed", OrgStatus::Done => "Done", OrgStatus::Ignored => "Ignored" }
-    }
-    pub fn color(&self, p: &Palette) -> Color32 {
-        match self { OrgStatus::New => p.st_new, OrgStatus::InProgress => p.st_progress, OrgStatus::Postponed => p.st_postponed, OrgStatus::Done => p.st_done, OrgStatus::Ignored => p.st_ignored }
-    }
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct OrgItem {
-    /// Identifies the item for as long as the project lives, which is what the table's
-    /// selection, its inline editors and its row actions all name. Ids are never reused, so
-    /// sorting the table or removing a row cannot leave a selection meaning another item.
-    /// Items saved before this all read back as 0 and are renumbered on load.
-    #[serde(default)]
-    pub id: usize,
-    /// The collection the item is in, by id. Items saved before collections existed read
-    /// back as [`crate::organizer::INBOX`], which is where everything arrives anyway.
-    #[serde(default)]
-    pub collection: usize,
-    pub method: String,
-    pub host: String,
-    pub path: String,
-    pub note: String,
-    pub highlight: Option<usize>,
-    pub status: OrgStatus,
-    #[serde(default)]
-    pub request: String,
-    #[serde(default)]
-    pub response: String,
-    #[serde(default)]
-    pub url: String,
-}
+pub use crate::intruder::IntResult;
+pub use crate::organizer::{OrgItem, OrgStatus};
+pub use crate::settings::{
+    DEFAULT_HTTP_TIMEOUT, DEFAULT_INT_TARGET, DEFAULT_INT_TEMPLATE, DEFAULT_INTERACTOR_POLL_SECS,
+    DEFAULT_PROXY_READ_TIMEOUT, Overrides, SETTINGS_DEBOUNCE, Task, TaskKind, UserSettings,
+    default_tasks, next_task_id,
+};
 
 #[derive(Clone)]
 pub struct DecBlock {
     pub text: String,
     pub hex: bool,
     pub label: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum TaskKind { LiveCrawl, Scan { crawl: bool } }
-
-/// A Dashboard task: the live passive crawl, or a scan started with "New scan".
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct Task {
-    /// Who the worker's messages are for. Handed out fresh for every task made in this session
-    /// and not saved, so a scan from one project can never report into a task of another.
-    #[serde(skip)]
-    pub id: u64,
-    /// Raised to stop the task's worker (the Stop button, closing the project). Absent for a
-    /// task with nothing running behind it.
-    #[serde(skip)]
-    pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Raised to pause a running scan without stopping it; cleared to resume.
-    #[serde(skip)]
-    pub pause: Option<Arc<std::sync::atomic::AtomicBool>>,
-    pub kind: TaskKind,
-    pub url: String,
-    pub capturing: bool,
-    pub running: bool,
-    pub requests: usize,
-    pub findings: Vec<Finding>,
-    pub log: Vec<String>,
-}
-
-/// A fresh `Task::id`.
-pub fn next_task_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-impl Task {
-    /// Stop whatever is running behind this task. It reports its last findings and ends.
-    pub fn request_stop(&self) {
-        if let Some(pause) = &self.pause {
-            pause.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-        if let Some(stop) = &self.stop {
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    /// True while the task is paused.
-    pub fn is_paused(&self) -> bool {
-        self.pause.as_ref().is_some_and(|p| p.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    /// Toggle pause/resume on a running scan.
-    pub fn toggle_pause(&self) {
-        if let Some(pause) = &self.pause {
-            let cur = pause.load(std::sync::atomic::Ordering::SeqCst);
-            pause.store(!cur, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    pub fn title(&self) -> String {
-        match self.kind {
-            TaskKind::LiveCrawl => "Live passive crawl from Proxy (all traffic)".into(),
-            TaskKind::Scan { crawl: true } => format!("Crawl and audit of {}", crate::http::split_url(&self.url).0),
-            TaskKind::Scan { crawl: false } => format!("Audit of {}", crate::http::split_url(&self.url).0),
-        }
-    }
-}
-
-/// One row of the Intruder attack results.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct IntResult {
-    pub request: usize,
-    pub payload: String,
-    pub status: String,
-    pub length: usize,
-    pub elapsed_ms: u64,
-    pub differs_from_baseline: bool,
-    pub grep_matches: Vec<String>,
-    pub extracts: Vec<String>,
-    pub error: String,
-    /// The request/response as recorded in history, or 0 when it was not recorded because
-    /// Logger's capture was paused.
-    pub history_id: usize,
 }
 
 /// Messages from background worker threads.
@@ -280,328 +167,8 @@ pub enum ProjectDialog {
     LoadConfig,
 }
 
-/// Default "HTTP client timeout" (Repeater, Intruder, Scanner, Sequencer), in seconds.
-pub const DEFAULT_HTTP_TIMEOUT: u64 = 15;
-/// Default proxy socket read timeout (browser and target connections), in seconds.
-pub const DEFAULT_PROXY_READ_TIMEOUT: u64 = 120;
-/// The user settings file, in the config directory next to the CA.
-pub const SETTINGS_FILE: &str = "settings.json";
-
-/// How often the Interactor tab polls, before anyone changes it.
-pub const DEFAULT_INTERACTOR_POLL_SECS: u64 = 10;
-
-/// How long after the last change the user settings are written out. Long enough that a drag
-/// of a number field is one write rather than one per frame, short enough that the work is
-/// already on disk by the time anyone reaches for the window's close button.
-pub const SETTINGS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
-
-/// Settings kept across restarts in `settings.json` (every project uses them). Missing or
-/// unknown fields fall back to the defaults; out-of-range values are clamped on load.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct UserSettings {
-    pub theme: ThemeMode,
-    #[serde(default = "default_zoom_factor")]
-    pub zoom_factor: f32,
-    pub editor_font_size: f32,
-    pub http_timeout_secs: u64,
-    pub proxy_read_timeout_secs: u64,
-    /// Settings > Network > Connections: send outgoing traffic through another proxy.
-    pub upstream_proxy: UpstreamProxyConfig,
-    /// Settings > Network > Connections: per-host Basic/Bearer/Digest/NTLM credentials.
-    #[serde(default)]
-    pub platform_auth: Vec<crate::auth::PlatformAuthRule>,
-    /// Settings > Network > TLS / Protocols: per-host client TLS certificates (mTLS).
-    #[serde(default)]
-    pub client_certs: Vec<crate::auth::ClientCertRule>,
-    /// Settings > Network > TLS / Protocols.
-    pub protocol: ProtocolSettings,
-    // Former "session" settings: now saved globally so they persist across restarts. These
-    // mirror live `App` fields, synced in on startup and out on exit (see `App`).
-    pub proxy_host: String,
-    pub proxy_port: String,
-    /// Invisible/transparent mode on the primary proxy listener.
-    #[serde(default)]
-    pub proxy_invisible: bool,
-    /// Additional proxy listeners (multiple ports/interfaces, invisible/transparent redirection).
-    #[serde(default)]
-    pub extra_listeners: Vec<crate::proxy::ListenerConfig>,
-    pub intercept_rules: bool,
-    pub intercept_requests: bool,
-    pub intercept_responses: bool,
-    pub intercept_response_skip_media: bool,
-    pub intercept_ws_c2s: bool,
-    pub intercept_ws_s2c: bool,
-    pub fix_length: bool,
-    pub int_concurrency: usize,
-    pub int_delay_ms: u64,
-    /// Settings > Resource pool: what the scanner and Intruder share. Further tries after a
-    /// network failure; pausing on 429/503; the longest pause; and the scanner's least time
-    /// between requests (Intruder has its own beside its concurrency).
-    pub pool_retries: u32,
-    pub pool_back_off: bool,
-    pub pool_max_backoff_secs: u64,
-    pub scan_delay_ms: u64,
-    pub int_update_host: bool,
-    /// How Intruder writes a payload into a marked position.
-    #[serde(default)]
-    pub int_payload_encoding: crate::intruder::PayloadEncoding,
-    pub rep_follow: bool,
-    pub rep_unpack: bool,
-    pub sequencer_threads: usize,
-    /// The relay a new project starts on, when the project file names none of its own.
-    pub interactor_default_server: String,
-    /// Seconds between polls while the Interactor tab's timer is on.
-    pub interactor_poll_secs: u64,
-    /// Settings > Scanner: how hard a new scan probes by default.
-    #[serde(default)]
-    pub scan_intensity: crate::checks::Intensity,
-    /// Settings > Scanner: how far a crawl follows links, and the page cap.
-    #[serde(default = "default_scan_depth")]
-    pub scan_depth: usize,
-    #[serde(default = "default_scan_max_pages")]
-    pub scan_max_pages: usize,
-    /// Which way a message pane opens before anyone has switched it.
-    #[serde(default, deserialize_with = "crate::viewer::de_view_mode")]
-    pub default_message_view: crate::viewer::MessageViewMode,
-    /// The folder the Root CA was last exported to.
-    pub ca_export_dir: String,
-    /// Shortcuts the user has changed, as action id -> phrase ("Ctrl+Shift+R"). Anything in
-    /// here that this build does not recognise is passed over, and the default stands.
-    pub hotkeys: std::collections::BTreeMap<String, String>,
-    /// Settings > Proxy > Storage and limits: how much traffic is kept, and what gives way
-    /// when that is reached.
-    pub max_entries: usize,
-    /// How much of one body is read and kept, in KiB.
-    pub max_body_kib: usize,
-    /// How much of a message an editor lays out before showing it cut short, in KiB.
-    pub display_limit_kib: usize,
-    /// Hold the capture when the store is full, instead of dropping the oldest entries.
-    pub pause_when_full: bool,
-    /// The one program registry: the Automation tab edits it, and every "Send to" menu
-    /// offers what is in it.
-    pub external_tools: Vec<crate::tooling::ExternalTool>,
-    /// Pipelines: registered programs run one after another, from the Automation tab.
-    pub automation_plans: Vec<crate::tooling::AutomationPlan>,
-    /// Embedded sandboxed Rhai scripts managed in Automation > Scripts.
-    #[serde(default)]
-    pub scripts: Vec<crate::script::UserScript>,
-    /// Settings > Proxy > Browser: how the proxy browser is launched. Empty fields mean
-    /// "work it out", which is what the app did before any of this was configurable.
-    pub browser_binary: String,
-    pub browser_profile_dir: String,
-    pub browser_extra_args: String,
-    pub browser_start_url: String,
-}
-
-fn default_zoom_factor() -> f32 {
-    1.0
-}
-
-fn default_scan_depth() -> usize {
-    crate::rules::CRAWL_MAX_LINK_DEPTH
-}
-
-fn default_scan_max_pages() -> usize {
-    crate::rules::CRAWL_MAX_UNIQUE_LOCATIONS
-}
-
-impl Default for UserSettings {
-    fn default() -> Self {
-        UserSettings {
-            // one source of truth for which theme a fresh install opens in
-            theme: ThemeMode::default(),
-            zoom_factor: default_zoom_factor(),
-            editor_font_size: crate::editor::DEFAULT_FONT,
-            http_timeout_secs: DEFAULT_HTTP_TIMEOUT,
-            proxy_read_timeout_secs: DEFAULT_PROXY_READ_TIMEOUT,
-            upstream_proxy: UpstreamProxyConfig::default(),
-            platform_auth: Vec::new(),
-            client_certs: Vec::new(),
-            protocol: ProtocolSettings::default(),
-            proxy_host: crate::rules::PROXY_HOST.into(),
-            proxy_port: crate::rules::PROXY_PORT.to_string(),
-            proxy_invisible: false,
-            extra_listeners: Vec::new(),
-            intercept_rules: true,
-            intercept_requests: true,
-            intercept_responses: false,
-            intercept_response_skip_media: true,
-            intercept_ws_c2s: false,
-            intercept_ws_s2c: false,
-            fix_length: true,
-            int_concurrency: crate::rules::POOL_CONCURRENT_LIMIT,
-            int_delay_ms: 0,
-            pool_retries: crate::pool::PoolSettings::default().retries,
-            pool_back_off: crate::pool::PoolSettings::default().back_off,
-            pool_max_backoff_secs: crate::pool::PoolSettings::default().max_backoff_secs,
-            scan_delay_ms: 0,
-            int_update_host: true,
-            int_payload_encoding: crate::intruder::PayloadEncoding::default(),
-            rep_follow: crate::rules::REPEATER_FOLLOW_REDIRECTS,
-            rep_unpack: true,
-            sequencer_threads: crate::rules::SEQUENCER_THREADS,
-            interactor_default_server: String::new(),
-            interactor_poll_secs: DEFAULT_INTERACTOR_POLL_SECS,
-            scan_intensity: crate::checks::Intensity::default(),
-            scan_depth: default_scan_depth(),
-            scan_max_pages: default_scan_max_pages(),
-            default_message_view: crate::viewer::MessageViewMode::Raw,
-            ca_export_dir: String::new(),
-            hotkeys: std::collections::BTreeMap::new(),
-            max_entries: crate::rules::MAX_RECORDED_REQUESTS,
-            max_body_kib: crate::rules::DEFAULT_BODY_LIMIT_KIB,
-            display_limit_kib: crate::rules::DEFAULT_DISPLAY_LIMIT_KIB,
-            pause_when_full: false,
-            external_tools: Vec::new(),
-            automation_plans: Vec::new(),
-            scripts: Vec::new(),
-            browser_binary: String::new(),
-            browser_profile_dir: String::new(),
-            browser_extra_args: String::new(),
-            browser_start_url: crate::browser::DEFAULT_START_URL.to_string(),
-        }
-    }
-}
-
-impl UserSettings {
-    /// The resource pool for a run of `concurrency` requests at once, `delay_ms` apart, with
-    /// the retries and backing off set here.
-    pub fn pool(&self, concurrency: usize, delay_ms: u64) -> crate::pool::PoolSettings {
-        crate::pool::PoolSettings {
-            concurrency,
-            delay_ms,
-            retries: self.pool_retries,
-            back_off: self.pool_back_off,
-            max_backoff_secs: self.pool_max_backoff_secs,
-        }
-        .clamped()
-    }
-
-    pub const FONT_RANGE: std::ops::RangeInclusive<f32> = 9.0..=24.0;
-    /// Fast enough to feel live, slow enough not to hammer a relay that rate-limits.
-    pub const INTERACTOR_POLL_RANGE: std::ops::RangeInclusive<u64> = 2..=300;
-    pub const HTTP_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=120;
-    /// A crawl this deep already visits a great many pages; deeper rarely finds more.
-    pub const SCAN_DEPTH_MAX: usize = 20;
-    pub const SCAN_MAX_PAGES_MAX: usize = 100_000;
-    pub const PROXY_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 5..=3600;
-
-    /// Values brought into their ranges (a hand-edited file can hold anything).
-    fn clamped(mut self) -> Self {
-        self.zoom_factor = if self.zoom_factor.is_finite() { self.zoom_factor.clamp(0.75, 2.0) } else { 1.0 };
-        let f = Self::FONT_RANGE;
-        self.editor_font_size = if self.editor_font_size.is_finite() { self.editor_font_size.clamp(*f.start(), *f.end()) } else { crate::editor::DEFAULT_FONT };
-        let h = Self::HTTP_TIMEOUT_RANGE;
-        self.http_timeout_secs = self.http_timeout_secs.clamp(*h.start(), *h.end());
-        let p = Self::PROXY_TIMEOUT_RANGE;
-        self.proxy_read_timeout_secs = self.proxy_read_timeout_secs.clamp(*p.start(), *p.end());
-        self.int_concurrency = self.int_concurrency.clamp(1, 50);
-        self.int_delay_ms = self.int_delay_ms.min(60_000);
-        let pool = self.pool(1, self.scan_delay_ms);
-        (self.pool_retries, self.pool_max_backoff_secs, self.scan_delay_ms) = (pool.retries, pool.max_backoff_secs, pool.delay_ms);
-        self.sequencer_threads = self.sequencer_threads.clamp(1, 20);
-        self.scan_depth = self.scan_depth.min(Self::SCAN_DEPTH_MAX);
-        self.scan_max_pages = self.scan_max_pages.clamp(1, Self::SCAN_MAX_PAGES_MAX);
-        let c = Self::INTERACTOR_POLL_RANGE;
-        self.interactor_poll_secs = self.interactor_poll_secs.clamp(*c.start(), *c.end());
-        let e = crate::rules::ENTRY_LIMIT_RANGE;
-        self.max_entries = self.max_entries.clamp(*e.start(), *e.end());
-        let b = crate::rules::BODY_LIMIT_KIB_RANGE;
-        self.max_body_kib = self.max_body_kib.clamp(*b.start(), *b.end());
-        let d = crate::rules::DISPLAY_LIMIT_KIB_RANGE;
-        self.display_limit_kib = self.display_limit_kib.clamp(*d.start(), *d.end());
-        let t = crate::tooling::TIMEOUT_RANGE;
-        for tool in &mut self.external_tools {
-            tool.timeout_secs = tool.timeout_secs.clamp(*t.start(), *t.end());
-        }
-        // every step knows the name of the program it runs, not only where it sat in the
-        // registry when the file was written: a settings file from before names were kept
-        // gains them here, and one whose registry was reordered by hand is put right
-        let tools = self.external_tools.clone();
-        crate::tooling::bind_steps(&tools, &mut self.automation_plans);
-        self
-    }
-
-    /// Read `dir/settings.json`: the defaults when there's no file yet; Err (with a message
-    /// for the Event log) when it can't be read or parsed, and the defaults are used.
-    pub fn load(dir: &std::path::Path) -> Result<Self, String> {
-        let path = dir.join(SETTINGS_FILE);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<Self>(&text).map(Self::clamped)
-                .map_err(|e| format!("Couldn't read {}: {e}. Using default settings.", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("Couldn't read {}: {e}. Using default settings.", path.display())),
-        }
-    }
-
-    /// The settings a run starts with: settings.json from the config directory, unless
-    /// `load` is off (screenshot runs) or this is a unit test; plus a load warning, if any.
-    fn initial(load: bool) -> (Self, Option<String>) {
-        if !load || cfg!(test) {
-            return (Self::default(), None);
-        }
-        match Self::load(&crate::ca::config_dir()) {
-            Ok(s) => (s, None),
-            Err(e) => (Self::default(), Some(e)),
-        }
-    }
-
-    /// Write `dir/settings.json` (owner-only, like the CA key).
-    pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        crate::paths::create_private_dir(dir)?;
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        crate::paths::write_private(&dir.join(SETTINGS_FILE), json.as_bytes())
-    }
-
-    /// The network options a request uses, built from these settings alone.
-    ///
-    /// The drawn app reaches the same thing through [`App::send_options`], which also folds in
-    /// a project's per-setting overrides; a run with no window behind it has only the global
-    /// settings, so it builds the options straight from them.
-    pub fn send_options(&self) -> crate::http::SendOptions {
-        crate::http::SendOptions {
-            timeout: std::time::Duration::from_secs(self.http_timeout_secs),
-            net: crate::upstream::NetConfig {
-                upstream: self.upstream_proxy.clone(),
-                verify_tls: self.protocol.verify_upstream_tls,
-                enable_http2: self.protocol.enable_http2,
-                platform_auth: self.platform_auth.clone(),
-                client_certs: self.client_certs.clone(),
-            },
-            max_body: (self.max_body_kib as u64).saturating_mul(1024),
-        }
-    }
-}
-
-/// Per-project overrides of user settings. When a field is `Some`, the project uses that value
-/// instead of the global one in [`UserSettings`]; `None` means "inherit the global default".
-/// Saved in the project file; only the settings for which a per-project override is meaningful
-/// appear here.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Overrides {
-    pub theme: Option<ThemeMode>,
-    pub http_timeout_secs: Option<u64>,
-    pub proxy_read_timeout_secs: Option<u64>,
-    pub upstream_proxy: Option<UpstreamProxyConfig>,
-    #[serde(default)]
-    pub platform_auth: Option<Vec<crate::auth::PlatformAuthRule>>,
-    #[serde(default)]
-    pub client_certs: Option<Vec<crate::auth::ClientCertRule>>,
-    pub verify_upstream_tls: Option<bool>,
-}
-
 /// What a new project starts with in Repeater and Intruder.
-pub const DEFAULT_REP_URL: &str = "https://example.com/";
-pub const DEFAULT_REP_REQUEST: &str = concat!("GET / HTTP/1.1\nHost: example.com\nUser-Agent: ForgeProxy/", env!("CARGO_PKG_VERSION"), "\nAccept: */*\nConnection: close\n\n");
-pub const DEFAULT_INT_TARGET: &str = "https://example.com";
-pub const DEFAULT_INT_TEMPLATE: &str = "POST /example?p1=§p1val§&p2=§p2val§ HTTP/1.0\nHost: example.com\nCookie: c=§cval§\nContent-Length: 17\n\np3=§p3val§&p4=§p4val§";
-
-/// A new project's Dashboard tasks: the live passive crawl.
-pub fn default_tasks() -> Vec<Task> {
-    vec![Task { id: next_task_id(), stop: None, pause: None, kind: TaskKind::LiveCrawl, url: String::new(), capturing: true, running: true, requests: 0, findings: Vec::new(), log: Vec::new() }]
-}
+pub use crate::http::DEFAULT_REP_URL;
 
 /// Runtime flags for one additional proxy listener in `settings.extra_listeners`.
 #[derive(Clone, Debug)]
@@ -1086,7 +653,7 @@ impl App {
     /// this.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(cc: &eframe::CreationContext<'_>, shot_path: Option<String>, start_tab: Option<Tab>, light: bool) -> Self {
-        Self::new_with(cc, shot_path, start_tab, light, &crate::cli::Startup::default())
+        Self::new_with(cc, shot_path, start_tab, light, &crate::settings::Startup::default())
     }
 
     /// As [`App::new`], with what the command line asked for at startup applied in time to
@@ -1097,7 +664,7 @@ impl App {
         shot_path: Option<String>,
         start_tab: Option<Tab>,
         light: bool,
-        startup: &crate::cli::Startup,
+        startup: &crate::settings::Startup,
     ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         // settings.json (not for unit tests or screenshot runs: those mustn't depend on, or
@@ -1447,7 +1014,7 @@ impl App {
     /// listen on, the address a pipeline would run on, and the project to open. A project that
     /// cannot be read is said so in the Event log and the app opens without it, rather than
     /// refusing to open at all.
-    fn apply_startup(&mut self, s: &crate::cli::Startup) {
+    fn apply_startup(&mut self, s: &crate::settings::Startup) {
         if let Some(host) = s.bind.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
             self.proxy_host = host.to_string();
             self.cli_proxy_host = Some(host.to_string());
@@ -1461,7 +1028,7 @@ impl App {
             self.automation_target = url.to_string();
         }
         if let Some(path) = &s.project {
-            if let Err(e) = crate::project::open(self, path) {
+            if let Err(e) = crate::project_app::open(self, path) {
                 crate::proxy::log_error(&self.proxy.events, e);
             }
         }
@@ -1593,8 +1160,8 @@ impl App {
 
     /// The traffic store, as a background sender takes it: a clone it can keep for as long as
     /// it runs, through which everything it sends reaches Logger.
-    pub fn recorder(&self) -> crate::http::Recorder {
-        crate::http::Recorder {
+    pub fn recorder(&self) -> crate::store::Recorder {
+        crate::store::Recorder {
             history: self.history.clone(),
             next_id: self.next_id.clone(),
             paused: self.capture_paused.clone(),
@@ -1873,7 +1440,7 @@ impl eframe::App for App {
             l.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if let Some(path) = self.project_path.clone() {
-            let _ = crate::project::save(self, &path);
+            let _ = crate::project_app::save(self, &path);
         }
         // user settings outlive the project (not from unit tests or screenshot runs)
         if self.shot_path.is_none() && !cfg!(test) {
@@ -2134,7 +1701,7 @@ impl eframe::App for App {
         if let Some(e) = self.history.take_error() {
             crate::proxy::log_error(&self.proxy.events, e);
         }
-        crate::project::autosave(self);
+        crate::project_app::autosave(self);
         if std::mem::take(&mut self.find_in_message) {
             crate::editor::request_find_in_active_pane(ctx);
         }
@@ -2167,6 +1734,211 @@ fn save_png(image: &egui::ColorImage, path: &str) {
     let mut buf = Vec::with_capacity(w * h * 4);
     for px in &image.pixels { buf.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]); }
     if let Some(rgba) = image::RgbaImage::from_raw(w as u32, h as u32, buf) { let _ = rgba.save(path); }
+}
+
+impl App {
+    /// The tab being shown.
+    pub fn rep(&self) -> &crate::repeater::RepeaterTab {
+        let i = self
+            .active_repeater_tab
+            .min(self.repeater_tabs.len().saturating_sub(1));
+        &self.repeater_tabs[i]
+    }
+
+    pub fn rep_mut(&mut self) -> &mut crate::repeater::RepeaterTab {
+        let i = self
+            .active_repeater_tab
+            .min(self.repeater_tabs.len().saturating_sub(1));
+        &mut self.repeater_tabs[i]
+    }
+
+    fn take_repeater_id(&mut self) -> usize {
+        self.next_repeater_id += 1;
+        self.next_repeater_id
+    }
+
+    /// Append a tab holding this request and switch to it; returns its index.
+    pub fn add_repeater_tab(&mut self, method: &str, url: &str, request: &str) -> usize {
+        let id = self.take_repeater_id();
+        let title = crate::repeater::next_title(&self.repeater_tabs);
+        self.repeater_tabs
+            .push(crate::repeater::RepeaterTab::new(id, title, method, url, request));
+        self.active_repeater_tab = self.repeater_tabs.len() - 1;
+        self.active_repeater_tab
+    }
+
+    /// "+": append an empty tab and switch to it.
+    pub fn add_blank_repeater_tab(&mut self) -> usize {
+        let id = self.take_repeater_id();
+        let title = crate::repeater::next_title(&self.repeater_tabs);
+        self.repeater_tabs
+            .push(crate::repeater::RepeaterTab::blank(id, title));
+        self.active_repeater_tab = self.repeater_tabs.len() - 1;
+        self.active_repeater_tab
+    }
+
+    /// A copy of tab `i` (request and response) right after it, switched to.
+    pub fn duplicate_repeater_tab(&mut self, i: usize) {
+        let Some(tab) = self.repeater_tabs.get(i).cloned() else {
+            return;
+        };
+        let id = self.take_repeater_id();
+        let title = crate::repeater::next_title(&self.repeater_tabs);
+        self.repeater_tabs.insert(
+            i + 1,
+            crate::repeater::RepeaterTab {
+                id,
+                title,
+                waiting: false,
+                send_gen: 0,
+                ..tab
+            },
+        );
+        self.active_repeater_tab = i + 1;
+    }
+
+    /// Close tab `i`. The tab to its left (or the new first tab) is shown if it was the
+    /// active one; closing the last tab leaves a single blank tab "1".
+    pub fn close_repeater_tab(&mut self, i: usize) {
+        if i >= self.repeater_tabs.len() {
+            return;
+        }
+        self.repeater_tabs.remove(i);
+        if self.repeater_tabs.is_empty() {
+            let id = self.take_repeater_id();
+            self.repeater_tabs
+                .push(crate::repeater::RepeaterTab::blank(id, "1".into()));
+            self.active_repeater_tab = 0;
+            return;
+        }
+        if self.active_repeater_tab > i || self.active_repeater_tab >= self.repeater_tabs.len() {
+            self.active_repeater_tab = self.active_repeater_tab.saturating_sub(1);
+        }
+    }
+
+    /// Close every tab but `i`, which becomes the active one.
+    pub fn close_other_repeater_tabs(&mut self, i: usize) {
+        if let Some(keep) = self.repeater_tabs.get(i).cloned() {
+            self.repeater_tabs = vec![keep];
+            self.active_repeater_tab = 0;
+        }
+    }
+
+    /// Rename tab `i` (an empty name keeps the old one).
+    pub fn rename_repeater_tab(&mut self, i: usize, title: &str) {
+        let title = title.trim();
+        if let Some(tab) = self
+            .repeater_tabs
+            .get_mut(i)
+            .filter(|_| !title.is_empty())
+        {
+            tab.title = title.to_string();
+        }
+    }
+
+    /// Distinct non-empty tab group names in order of first appearance.
+    pub fn repeater_groups(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for t in &self.repeater_tabs {
+            if let Some(g) = t
+                .group
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+            {
+                if !out.iter().any(|x| x == g) {
+                    out.push(g.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Indices of all Repeater tabs belonging to `group` in tab order.
+    pub fn repeater_tabs_in_group(&self, group: &str) -> Vec<usize> {
+        self.repeater_tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (t.group.as_deref() == Some(group)).then_some(i))
+            .collect()
+    }
+
+    /// Assign or remove a tab's group (blank names clear the group).
+    pub fn set_repeater_tab_group(&mut self, i: usize, group: Option<String>) {
+        if let Some(tab) = self.repeater_tabs.get_mut(i) {
+            tab.group = group
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty());
+        }
+    }
+
+    /// Deterministic index into `highlights::HIGHLIGHT_DEFS` for a group name.
+    pub fn repeater_group_color_idx(group: &str) -> usize {
+        let hash = group
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        hash % crate::highlights::HIGHLIGHT_COUNT
+    }
+
+    /// Index of the tab with this id (it may have been closed since).
+    pub fn repeater_tab_index(&self, id: usize) -> Option<usize> {
+        self.repeater_tabs.iter().position(|t| t.id == id)
+    }
+
+    /// Send the responses of tabs `a` and `b` to the Comparer and open their word
+    /// comparison. False when either has no response.
+    pub fn compare_repeater_responses(&mut self, a: usize, b: usize) -> bool {
+        let (Some(ta), Some(tb)) = (self.repeater_tabs.get(a), self.repeater_tabs.get(b)) else {
+            return false;
+        };
+        let (Some(ra), Some(rb)) = (ta.response.clone(), tb.response.clone()) else {
+            return false;
+        };
+        let (la, lb) = (
+            format!("Repeater tab {} response", ta.title),
+            format!("Repeater tab {} response", tb.title),
+        );
+        crate::ui_comparer::add_text(self, la, &ra);
+        crate::ui_comparer::add_text(self, lb, &rb);
+        crate::ui_comparer::compare_selected(self, crate::comparer::DiffMode::Words)
+    }
+
+    /// Start over with the project's default tabs.
+    pub fn reset_repeater(&mut self) {
+        self.repeater_tabs = crate::repeater::default_tabs();
+        self.active_repeater_tab = 0;
+        self.next_repeater_id = 1;
+    }
+
+    /// Use tabs loaded from a project (none: the defaults). Ids are made unique and the
+    /// counter continues after the largest.
+    pub fn load_repeater_tabs(
+        &mut self,
+        mut tabs: Vec<crate::repeater::RepeaterTab>,
+        active: usize,
+    ) {
+        if tabs.is_empty() {
+            self.reset_repeater();
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut next = tabs.iter().map(|t| t.id).max().unwrap_or(0);
+        for t in &mut tabs {
+            t.waiting = false;
+            t.send_gen = 0;
+            if let Some(p) = t.history_pos {
+                t.history_pos = (!t.history.is_empty()).then(|| p.min(t.history.len() - 1));
+            }
+            if !seen.insert(t.id) {
+                next += 1;
+                t.id = next;
+                seen.insert(next);
+            }
+        }
+        self.next_repeater_id = next;
+        self.active_repeater_tab = active.min(tabs.len() - 1);
+        self.repeater_tabs = tabs;
+    }
 }
 
 #[cfg(test)]
@@ -2360,16 +2132,16 @@ mod close_tests {
     #[test]
     fn comparer_remove_selected_respects_active_pane_and_fallback() {
         let (_ctx, mut app) = new_app();
-        crate::comparer::add_text(&mut app, "first", "one");
-        crate::comparer::add_text(&mut app, "second", "two");
-        crate::comparer::add_text(&mut app, "third", "three");
+        crate::ui_comparer::add_text(&mut app, "first", "one");
+        crate::ui_comparer::add_text(&mut app, "second", "two");
+        crate::ui_comparer::add_text(&mut app, "third", "three");
         assert_eq!(app.comparer_items.len(), 3);
 
         // Select row 0 in Item 1, row 2 in Item 2 with pane 1 active -> removes row 2
         app.comparer_sel_a = Some(0);
         app.comparer_sel_b = Some(2);
         app.comparer_active_pane = 1;
-        crate::comparer::remove_selected(&mut app);
+        crate::ui_comparer::remove_selected(&mut app);
         assert_eq!(app.comparer_items.len(), 2);
         assert_eq!(app.comparer_sel_a, Some(0));
         assert_eq!(app.comparer_sel_b, None);
@@ -2378,14 +2150,14 @@ mod close_tests {
         app.comparer_sel_a = None;
         app.comparer_sel_b = Some(1);
         app.comparer_active_pane = 0;
-        crate::comparer::remove_selected(&mut app);
+        crate::ui_comparer::remove_selected(&mut app);
         assert_eq!(app.comparer_items.len(), 1);
         assert_eq!(app.comparer_items[0].label, "first");
         assert_eq!(app.comparer_sel_b, None);
 
         // Out-of-bounds selection is safely clamped without panicking
         app.comparer_sel_a = Some(99);
-        crate::comparer::remove_selected(&mut app);
+        crate::ui_comparer::remove_selected(&mut app);
         assert_eq!(app.comparer_sel_a, Some(0));
     }
 }
@@ -2393,7 +2165,7 @@ mod close_tests {
 #[cfg(test)]
 mod startup_tests {
     use super::App;
-    use crate::cli::Startup;
+    use crate::settings::Startup;
     use eframe::egui;
 
     /// An app built as a run started from the command line would build it, with the proxy
@@ -2475,6 +2247,7 @@ mod startup_tests {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+    use crate::settings::SETTINGS_FILE;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("forgeproxy-settings-{name}-{}", std::process::id()));
@@ -2667,7 +2440,7 @@ mod settings_tests {
         assert_eq!(partial.external_tools[0].stdin_mode, crate::tooling::ToolStdinMode::None);
         assert_eq!(
             partial.external_tools[0].timeout_secs,
-            crate::tooling::DEFAULT_TIMEOUT_SECS,
+            crate::tokenize::DEFAULT_TIMEOUT_SECS,
             "and it is given the usual amount of time, not none at all"
         );
         assert!(!partial.external_tools[0].import_findings);

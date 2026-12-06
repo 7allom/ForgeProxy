@@ -1,10 +1,10 @@
 //! Traffic export and clipboard interop: a recorded request as a `curl` command, history as
 //! HAR 1.2 or CSV, and an issue report as HTML or XML. These are pure serializers over
-//! [`HttpEntry`] and [`crate::scan::Finding`]; the UI picks files (via `rfd`) and copies text
+//! [`HttpEntry`] and [`crate::findings::Finding`]; the UI picks files (via `rfd`) and copies text
 //! to the clipboard, and the command line writes them straight to a path.
 
 use crate::http::{EntryRow, HttpEntry};
-use crate::scan::Finding;
+use crate::findings::Finding;
 use std::path::Path;
 
 /// Headers a `curl` command (or HAR url) sets for itself, so repeating them is redundant or
@@ -27,7 +27,7 @@ fn is_safe_curl_method(method: &str) -> bool {
 /// A recorded request as a runnable `curl` command. `target_origin` ("https://host:port")
 /// supplies the scheme and authority when the request line carries only a path.
 pub fn to_curl(raw_request: &str, target_origin: &str) -> String {
-    let (method, path, headers, body) = crate::actions::parse_raw_request(raw_request);
+    let (method, path, headers, body) = crate::http::parse_raw_request(raw_request);
     let url = if path.starts_with("http://") || path.starts_with("https://") {
         path
     } else {
@@ -172,8 +172,8 @@ impl<W: std::io::Write> HarWriter<W> {
 
 /// One exchange as a HAR 1.2 entry.
 fn har_entry(e: &HttpEntry) -> serde_json::Value {
-    let (method, _path, req_headers, req_body) = crate::actions::parse_raw_request(&e.request.text());
-    let url = crate::actions::entry_url(e);
+    let (method, _path, req_headers, req_body) = crate::http::parse_raw_request(&e.request.text());
+    let url = crate::http::entry_url(e);
     // the status comes from the recorded status line ("200 OK"), not the response text;
     // connection failures and unparseable statuses report 0 rather than faking 200
     let status: i32 = e.status.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -256,7 +256,7 @@ pub fn to_csv<E: std::ops::Deref<Target = EntryRow>>(entries: &[E]) -> String {
             e.id.to_string(),
             crate::codec::format_unix_utc((e.time / 1000) as i64),
             e.method.clone(),
-            crate::actions::entry_url(e),
+            crate::http::entry_url(e),
             e.status.clone(),
             e.length.to_string(),
             e.mime.clone(),
@@ -332,13 +332,13 @@ impl ReportFormat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportFilter {
     /// Lowest severity included (`Info` includes High/Medium/Low/Info).
-    pub min_severity: crate::scan::Severity,
+    pub min_severity: crate::findings::Severity,
     /// Lowest confidence included (`Tentative` includes Certain/Firm/Tentative).
-    pub min_confidence: crate::scan::Confidence,
+    pub min_confidence: crate::findings::Confidence,
     /// Include findings marked as `Severity::FalsePositive` or `FindingStatus::FalsePositive`.
     pub include_false_positives: bool,
     /// If non-empty, only findings whose `status` appears here are kept.
-    pub statuses: Vec<crate::scan::FindingStatus>,
+    pub statuses: Vec<crate::findings::FindingStatus>,
 }
 
 impl Default for ReportFilter {
@@ -351,8 +351,8 @@ impl ReportFilter {
     /// Keep every finding unchanged (including false positives and all statuses).
     pub fn all() -> Self {
         Self {
-            min_severity: crate::scan::Severity::FalsePositive,
-            min_confidence: crate::scan::Confidence::Tentative,
+            min_severity: crate::findings::Severity::FalsePositive,
+            min_confidence: crate::findings::Confidence::Tentative,
             include_false_positives: true,
             statuses: Vec::new(),
         }
@@ -361,8 +361,8 @@ impl ReportFilter {
     /// Default deliverable filter: excludes false positives while keeping all real severities.
     pub fn deliverable() -> Self {
         Self {
-            min_severity: crate::scan::Severity::Info,
-            min_confidence: crate::scan::Confidence::Tentative,
+            min_severity: crate::findings::Severity::Info,
+            min_confidence: crate::findings::Confidence::Tentative,
             include_false_positives: false,
             statuses: Vec::new(),
         }
@@ -370,8 +370,8 @@ impl ReportFilter {
 
     /// True when `f` passes this filter.
     pub fn matches(&self, f: &Finding) -> bool {
-        let is_fp = f.severity == crate::scan::Severity::FalsePositive
-            || f.status == crate::scan::FindingStatus::FalsePositive;
+        let is_fp = f.severity == crate::findings::Severity::FalsePositive
+            || f.status == crate::findings::FindingStatus::FalsePositive;
         if is_fp && !self.include_false_positives {
             return false;
         }
@@ -581,7 +581,7 @@ fn render_highlighted_html(text: &str, spans: &[(usize, usize)]) -> String {
 /// Consolidated remediation group keyed by root cause across a report's findings.
 struct RemediationGroup {
     root_cause: &'static str,
-    highest: crate::scan::Severity,
+    highest: crate::findings::Severity,
     count: usize,
     owasp: &'static str,
     asvs: &'static str,
@@ -592,7 +592,7 @@ struct RemediationGroup {
 fn group_remediations(findings: &[Finding]) -> Vec<RemediationGroup> {
     let mut by_cause: std::collections::HashMap<&'static str, RemediationGroup> = std::collections::HashMap::new();
     for f in findings {
-        if f.severity == crate::scan::Severity::FalsePositive {
+        if f.severity == crate::findings::Severity::FalsePositive {
             continue;
         }
         let st = crate::issue_defs::standards(f.cwe, f.severity);
@@ -645,7 +645,7 @@ fn sarif_rule_id(f: &Finding) -> String {
         }
     }
     let slug = slug.trim_end_matches('-');
-    if f.cwe == crate::scan::NO_CWE {
+    if f.cwe == crate::findings::NO_CWE {
         format!("FP-{slug}")
     } else {
         format!("FP-CWE-{}-{slug}", f.cwe)
@@ -785,7 +785,7 @@ pub fn report_with_options(
                 };
                 if seen_rules.insert(rule_id.clone()) {
                     let mut tags = vec!["security".to_string(), st.owasp_top10.to_string(), format!("ASVS-{}", st.asvs)];
-                    if f.cwe != crate::scan::NO_CWE {
+                    if f.cwe != crate::findings::NO_CWE {
                         tags.push(format!("external/cwe/cwe-{}", f.cwe));
                     }
                     let mut rule_obj = serde_json::json!({
@@ -801,9 +801,9 @@ pub fn report_with_options(
                             "tags": tags,
                             "security-severity": format!("{:.1}", st.cvss_score),
                             "precision": match f.confidence {
-                                crate::scan::Confidence::Certain => "very-high",
-                                crate::scan::Confidence::Firm => "high",
-                                crate::scan::Confidence::Tentative => "medium",
+                                crate::findings::Confidence::Certain => "very-high",
+                                crate::findings::Confidence::Firm => "high",
+                                crate::findings::Confidence::Tentative => "medium",
                             },
                             "cvssVector": st.cvss_vector,
                             "owaspTop10": st.owasp_top10,
@@ -819,11 +819,11 @@ pub fn report_with_options(
                     rules.push(rule_obj);
                 }
                 let level = match f.severity {
-                    crate::scan::Severity::High => "error",
-                    crate::scan::Severity::Medium => "warning",
-                    crate::scan::Severity::Low
-                    | crate::scan::Severity::Info
-                    | crate::scan::Severity::FalsePositive => "note",
+                    crate::findings::Severity::High => "error",
+                    crate::findings::Severity::Medium => "warning",
+                    crate::findings::Severity::Low
+                    | crate::findings::Severity::Info
+                    | crate::findings::Severity::FalsePositive => "note",
                 };
                 let uri = if f.host.is_empty() {
                     if f.path.is_empty() { "/".to_string() } else { f.path.clone() }
@@ -921,10 +921,10 @@ pub fn report_with_options(
             }
             s.push_str("\n## Executive Summary\n\n| Severity | Issues |\n|---|---:|\n");
             for sev in [
-                crate::scan::Severity::High,
-                crate::scan::Severity::Medium,
-                crate::scan::Severity::Low,
-                crate::scan::Severity::Info,
+                crate::findings::Severity::High,
+                crate::findings::Severity::Medium,
+                crate::findings::Severity::Low,
+                crate::findings::Severity::Info,
             ] {
                 let n = findings.iter().filter(|f| f.severity == sev).count();
                 s.push_str(&format!("| {} | {n} |\n", sev.label()));
@@ -1042,7 +1042,7 @@ pub fn report_with_options(
 
             // Executive severity summary
             s.push_str("<h2>Executive summary</h2>\n<div class=\"summary-grid\">");
-            for sev in [crate::scan::Severity::High, crate::scan::Severity::Medium, crate::scan::Severity::Low, crate::scan::Severity::Info] {
+            for sev in [crate::findings::Severity::High, crate::findings::Severity::Medium, crate::findings::Severity::Low, crate::findings::Severity::Info] {
                 let n = findings.iter().filter(|f| f.severity == sev).count();
                 let (r, g, b) = sev.rgb();
                 s.push_str(&format!(
@@ -1051,7 +1051,7 @@ pub fn report_with_options(
                 ));
             }
             s.push_str("</div>\n<table><tr><th>Severity</th><th>Issues</th></tr>");
-            for sev in [crate::scan::Severity::High, crate::scan::Severity::Medium, crate::scan::Severity::Low, crate::scan::Severity::Info] {
+            for sev in [crate::findings::Severity::High, crate::findings::Severity::Medium, crate::findings::Severity::Low, crate::findings::Severity::Info] {
                 let n = findings.iter().filter(|f| f.severity == sev).count();
                 s.push_str(&format!("<tr><td>{}</td><td>{n}</td></tr>", sev.label()));
             }
@@ -1151,7 +1151,7 @@ pub fn write_report_with_options(
 #[cfg(test)]
 mod report_tests {
     use super::*;
-    use crate::scan::{Confidence, Severity};
+    use crate::findings::{Confidence, Severity};
     use crate::test_utils::assert_table;
 
     fn finding(name: &str, host: &str, path: &str, detail: &str) -> Finding {
@@ -1489,7 +1489,7 @@ mod tests {
 
     #[test]
     fn every_report_format_carries_the_evidence() {
-        let mut f = Finding::new(crate::scan::REFLECTED_XSS, crate::scan::Confidence::Firm, "a.test", "/s", "reflected");
+        let mut f = Finding::new(crate::findings::REFLECTED_XSS, crate::findings::Confidence::Firm, "a.test", "/s", "reflected");
         f.point = "query parameter \"q\"".into();
         f.payload = "\"<fpzmark>".into();
         f.request = "GET /s?q=x HTTP/1.1\nHost: a.test\n\n".into();
@@ -1504,7 +1504,7 @@ mod tests {
 
     #[test]
     fn reports_include_cvss_owasp_asvs_highlights_and_grouped_remediation() {
-        let mut f1 = Finding::new(crate::scan::REFLECTED_XSS, crate::scan::Confidence::Firm, "a.test", "/s", "reflected");
+        let mut f1 = Finding::new(crate::findings::REFLECTED_XSS, crate::findings::Confidence::Firm, "a.test", "/s", "reflected");
         f1.payload = "fpzmarker".into();
         f1.request = "GET /s?q=fpzmarker HTTP/1.1\nHost: a.test\n\n".into();
         f1.response = "HTTP/1.1 200 OK\n\n<p>fpzmarker</p>".into();
@@ -1513,8 +1513,8 @@ mod tests {
         assert_eq!(f1.req_highlights, vec![(9, 18)]);
         assert_eq!(f1.resp_highlights, vec![(20, 29)]);
 
-        let f2 = Finding::new(crate::scan::CSP_NOT_ENFORCED, crate::scan::Confidence::Certain, "a.test", "/", "no csp");
-        let f3 = Finding::new(crate::scan::PERMISSIONS_POLICY, crate::scan::Confidence::Certain, "a.test", "/", "no pp");
+        let f2 = Finding::new(crate::findings::CSP_NOT_ENFORCED, crate::findings::Confidence::Certain, "a.test", "/", "no csp");
+        let f3 = Finding::new(crate::findings::PERMISSIONS_POLICY, crate::findings::Confidence::Certain, "a.test", "/", "no pp");
 
         let html = report(&[f1.clone(), f2.clone(), f3.clone()], ReportFormat::Html);
         assert!(html.contains("<mark>fpzmarker</mark>"), "HTML highlights matched offsets");
@@ -1536,25 +1536,25 @@ mod tests {
 
     #[test]
     fn sarif_markdown_filtering_and_baseline_diff_work() {
-        use crate::scan::{Confidence, Severity};
+        use crate::findings::{Confidence, Severity};
         assert_eq!(ReportFormat::of_path(Path::new("/tmp/out.sarif")), ReportFormat::Sarif);
         assert_eq!(ReportFormat::of_path(Path::new("/tmp/out.sarif.json")), ReportFormat::Sarif);
         assert_eq!(ReportFormat::of_path(Path::new("/tmp/out.md")), ReportFormat::Markdown);
         assert_eq!(ReportFormat::of_path(Path::new("/tmp/out.markdown")), ReportFormat::Markdown);
 
-        let mut f_high = Finding::new(crate::scan::SQL_INJECTION, Confidence::Certain, "api.test", "/v1/items", "db error");
+        let mut f_high = Finding::new(crate::findings::SQL_INJECTION, Confidence::Certain, "api.test", "/v1/items", "db error");
         f_high.point = "query parameter \"id\"".into();
         f_high.payload = "probe1".into();
         f_high.request = "GET /v1/items?id=probe1 HTTP/1.1\nHost: api.test\n\n".into();
         f_high.response = "HTTP/1.1 500 Internal Server Error\n\nsyntax error".into();
-        f_high.status = crate::scan::FindingStatus::Confirmed;
+        f_high.status = crate::findings::FindingStatus::Confirmed;
 
-        let mut f_low = Finding::new(crate::scan::HSTS_NOT_ENFORCED, Confidence::Tentative, "api.test", "/", "no hsts");
-        f_low.status = crate::scan::FindingStatus::New;
+        let mut f_low = Finding::new(crate::findings::HSTS_NOT_ENFORCED, Confidence::Tentative, "api.test", "/", "no hsts");
+        f_low.status = crate::findings::FindingStatus::New;
 
-        let mut f_fp = Finding::new(crate::scan::CSP_NOT_ENFORCED, Confidence::Certain, "api.test", "/", "dismissed");
+        let mut f_fp = Finding::new(crate::findings::CSP_NOT_ENFORCED, Confidence::Certain, "api.test", "/", "dismissed");
         f_fp.severity = Severity::FalsePositive;
-        f_fp.status = crate::scan::FindingStatus::FalsePositive;
+        f_fp.status = crate::findings::FindingStatus::FalsePositive;
 
         let all = [f_high.clone(), f_low.clone(), f_fp.clone()];
         let meta = ReportMeta {
@@ -1570,7 +1570,7 @@ mod tests {
             min_severity: Severity::Medium,
             min_confidence: Confidence::Firm,
             include_false_positives: false,
-            statuses: vec![crate::scan::FindingStatus::Confirmed],
+            statuses: vec![crate::findings::FindingStatus::Confirmed],
         };
         let kept = filter_findings(&all, &filt);
         assert_eq!(kept.len(), 1);
@@ -1602,7 +1602,7 @@ mod tests {
 
         // Baseline diffing from both SARIF and JSON reports
         let sarif_keys = parse_baseline_keys(&sarif_str).expect("parse sarif baseline");
-        let f_new = Finding::new(crate::scan::OPEN_REDIRECT, Confidence::Firm, "api.test", "/go", "redirects");
+        let f_new = Finding::new(crate::findings::OPEN_REDIRECT, Confidence::Firm, "api.test", "/go", "redirects");
         let current = [f_high.clone(), f_low.clone(), f_new.clone()];
         let new_only = diff_baseline(&current, &sarif_keys);
         assert_eq!(new_only.len(), 1);

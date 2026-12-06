@@ -456,7 +456,7 @@ impl Cond {
             Field::Method => Some(row.method.as_str().into()),
             Field::Host => Some(row.host.as_str().into()),
             Field::Path => Some(row.path.as_str().into()),
-            Field::Url => Some(crate::actions::entry_url(row).into()),
+            Field::Url => Some(crate::http::entry_url(row).into()),
             Field::Mime => Some(row.mime.as_str().into()),
             Field::Operation => Some(row.graphql.as_str().into()),
             Field::Protocol => Some(row.protocol_label().into()),
@@ -520,12 +520,12 @@ fn contains_ignore_case(hay: &str, needle: &str) -> bool {
 
 /// What follows the head of a message (empty when it has no body).
 fn body_of(message: &str) -> &str {
-    crate::actions::split_head_body(message).1
+    crate::http::split_head_body(message).1
 }
 
 /// The value of the first header called `name` in a message's head (`None` when it has none).
 fn header_of(message: &str, name: &str) -> Option<String> {
-    let (head, _) = crate::actions::split_head_body(message);
+    let (head, _) = crate::http::split_head_body(message);
     head.lines().skip(1).find_map(|line| {
         let (k, v) = line.split_once(':')?;
         k.trim().eq_ignore_ascii_case(name.trim()).then(|| v.trim().to_string())

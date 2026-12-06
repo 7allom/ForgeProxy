@@ -135,15 +135,7 @@ pub struct Options {
     pub light: bool,
 }
 
-/// The part of the command line the app has to know about as it starts, before the proxy
-/// listener is up and before anything is drawn.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Startup {
-    pub bind: Option<String>,
-    pub port: Option<u16>,
-    pub target: Option<String>,
-    pub project: Option<String>,
-}
+pub use crate::settings::Startup;
 
 impl Options {
     /// Where settings.json is read from and written to for this run.
@@ -405,12 +397,12 @@ fn tool_list(tools: &[ExternalTool]) -> String {
 
 /// The settings for this run, saying on `err` when the file could not be read (the defaults
 /// stand in that case, exactly as they do for the app).
-fn settings_of(opts: &Options, err: &mut dyn Write) -> crate::state::UserSettings {
-    match crate::state::UserSettings::load(&opts.config_dir()) {
+fn settings_of(opts: &Options, err: &mut dyn Write) -> crate::settings::UserSettings {
+    match crate::settings::UserSettings::load(&opts.config_dir()) {
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(err, "{e}");
-            crate::state::UserSettings::default()
+            crate::settings::UserSettings::default()
         }
     }
 }
@@ -460,7 +452,7 @@ fn import_bundle(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i3
     };
     let mut settings = settings_of(opts, err);
     let policy = opts.conflict_policy();
-    let report = bundle.merge_into(&mut settings, policy);
+    let report = bundle.merge_into(&mut settings.external_tools, &mut settings.automation_plans, policy);
     let dir = opts.config_dir();
     if let Err(e) = settings.save(&dir) {
         let _ = writeln!(err, "Couldn't save the settings in {}: {e}", dir.display());
@@ -479,7 +471,7 @@ fn import_bundle(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i3
         "{} of {} registered in {}.",
         report.taken(),
         report.tools.len() + report.plans.len(),
-        dir.join(crate::state::SETTINGS_FILE).display()
+        dir.join(crate::settings::SETTINGS_FILE).display()
     );
     EXIT_OK
 }
@@ -529,7 +521,7 @@ fn list_plans(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(
             out,
             "No pipelines are saved in {}.",
-            opts.config_dir().join(crate::state::SETTINGS_FILE).display()
+            opts.config_dir().join(crate::settings::SETTINGS_FILE).display()
         );
         return EXIT_OK;
     }
@@ -574,7 +566,7 @@ fn setup(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> Result<Run
     };
     let request = read("request", opts.req.as_ref())?;
     let response = read("response", opts.res.as_ref())?;
-    let mut ctx = crate::actions::tool_context(&target, &request, &response);
+    let mut ctx = crate::tooling::tool_context(&target, &request, &response);
     ctx.vars = opts.vars.clone();
 
     let mut project: Option<(String, crate::project::ProjectFile)> = None;
@@ -970,9 +962,9 @@ fn read_request_file(path: &str) -> Result<String, String> {
 /// the one the request's own Host header implies over plain HTTP.
 fn request_origin(raw: &str, target: Option<&str>) -> Result<String, String> {
     if let Some(t) = target.map(str::trim).filter(|t| !t.is_empty()) {
-        return Ok(crate::actions::origin_of(t));
+        return Ok(crate::http::origin_of(t));
     }
-    match crate::actions::host_header(raw) {
+    match crate::http::host_header(raw) {
         Some(host) => Ok(format!("http://{}", host.trim())),
         None => Err("No --target was given and the request has no Host header to take one from.".to_string()),
     }
@@ -981,7 +973,7 @@ fn request_origin(raw: &str, target: Option<&str>) -> Result<String, String> {
 /// The full URL a raw request is sent to: its origin and the path on its request line.
 fn request_url(raw: &str, target: Option<&str>) -> Result<String, String> {
     let origin = request_origin(raw, target)?;
-    let (_, path, _, _) = crate::actions::parse_raw_request(raw);
+    let (_, path, _, _) = crate::http::parse_raw_request(raw);
     let path = if path.starts_with('/') { path } else { format!("/{path}") };
     Ok(format!("{origin}{path}"))
 }
@@ -1103,7 +1095,7 @@ Options:
 
 /// The resource pool a run uses: the settings file's, with `--delay-ms`, `--retries` and
 /// `--no-backoff` over it.
-fn pool_options(parsed: &SubArgs, settings: &crate::state::UserSettings, concurrency: usize, delay_ms: u64) -> Result<crate::pool::PoolSettings, String> {
+fn pool_options(parsed: &SubArgs, settings: &crate::settings::UserSettings, concurrency: usize, delay_ms: u64) -> Result<crate::pool::PoolSettings, String> {
     let mut pool = settings.pool(concurrency, delay_ms);
     if parsed.value("--delay-ms").is_some() {
         pool.delay_ms = parsed.number("--delay-ms", 0)? as u64;
@@ -1665,7 +1657,7 @@ fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
 
     // the request as it is sent, after any rewrite rules act on it
     let sent = crate::rewrite::apply_first_line_of(&rules, &raw);
-    let (method, _, headers, body) = crate::actions::parse_raw_request(&sent);
+    let (method, _, headers, body) = crate::http::parse_raw_request(&sent);
     let htext = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
     let (htext, body) = crate::rewrite::apply(&rules, true, &htext, &body);
     let mut hv: Vec<(String, String)> = htext
@@ -2011,7 +2003,7 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let baseline: std::sync::Arc<Option<crate::intruder::BaselineRef>> = if compare_baseline {
         let base_raw = plan.baseline_request();
-        let (method, path, _, body) = crate::actions::parse_raw_request(&base_raw);
+        let (method, path, _, body) = crate::http::parse_raw_request(&base_raw);
         let mut headers = crate::intruder::dispatch_headers(&base_raw, update_host);
         let path = if path.starts_with('/') { path } else { format!("/{path}") };
         let full = format!("{origin}{path}");
@@ -2055,7 +2047,7 @@ fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
                     break;
                 }
                 let (payload, raw) = plan.request(i);
-                let (method, path, _, body) = crate::actions::parse_raw_request(&raw);
+                let (method, path, _, body) = crate::http::parse_raw_request(&raw);
                 let mut headers = crate::intruder::dispatch_headers(&raw, update_host);
                 let path = if path.starts_with('/') { path } else { format!("/{path}") };
                 let full = format!("{origin}{path}");
@@ -2539,7 +2531,7 @@ fn sub_proxy_until(
     if let Some(v) = &file.overrides.platform_auth { effective.platform_auth = v.clone(); }
     if let Some(v) = &file.overrides.client_certs { effective.client_certs = v.clone(); }
     if let Some(v) = file.overrides.verify_upstream_tls { effective.protocol.verify_upstream_tls = v; }
-    let shared = crate::proxy::Shared::headless(history.clone(), next_id.clone(), rules, &effective, tls, ws_messages.clone());
+    let shared = crate::proxy::Shared::headless(history.clone(), next_id.clone(), rules, &effective.headless_proxy_config(), tls, ws_messages.clone());
     *shared.ws_next_id.lock().unwrap_or_else(|e| e.into_inner()) = next_ws_id;
     *shared.scope.lock().unwrap_or_else(|e| e.into_inner()) = file.scope();
     *shared.tls_passthrough.lock().unwrap_or_else(|e| e.into_inner()) = file.tls_passthrough.clone();
@@ -2714,7 +2706,7 @@ fn collect_tokens(
     url: &str,
     extract: &str,
     count: usize,
-    settings: &crate::state::UserSettings,
+    settings: &crate::settings::UserSettings,
     err: &mut dyn Write,
 ) -> Result<Vec<String>, String> {
     let location = if extract.contains('(') {
@@ -2978,12 +2970,12 @@ fn apply_transform(t: Transform, data: &[u8], key: Option<&[u8]>) -> Result<Vec<
 
 /// Settings for a subcommand, from `--config` (already set into the environment) or the usual
 /// place, warning on `err` if the file could not be read.
-fn settings_of_config(parsed: &SubArgs, err: &mut dyn Write) -> crate::state::UserSettings {
-    match crate::state::UserSettings::load(&config_dir_of(parsed)) {
+fn settings_of_config(parsed: &SubArgs, err: &mut dyn Write) -> crate::settings::UserSettings {
+    match crate::settings::UserSettings::load(&config_dir_of(parsed)) {
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(err, "{e}");
-            crate::state::UserSettings::default()
+            crate::settings::UserSettings::default()
         }
     }
 }
@@ -3246,7 +3238,7 @@ mod tests {
     /// Settings saved in `dir`, holding `tools` and `plans`, as `--config` would find them.
     #[cfg(unix)]
     fn saved_settings(dir: &Path, tools: Vec<ExternalTool>, plans: Vec<AutomationPlan>) {
-        let settings = crate::state::UserSettings {
+        let settings = crate::settings::UserSettings {
             external_tools: tools,
             automation_plans: plans,
             ..Default::default()
@@ -3604,7 +3596,7 @@ mod tests {
         let saved = crate::project::read_all(&project.display().to_string()).expect("the project");
         assert_eq!(saved.imported_findings.len(), 2);
         // nothing was registered by running it
-        let after = crate::state::UserSettings::load(&mine).expect("still readable");
+        let after = crate::settings::UserSettings::load(&mine).expect("still readable");
         assert!(after.external_tools.is_empty() && after.automation_plans.is_empty(), "a run registers nothing");
 
         // the same bundle imported, and then the pipeline run by name from the registry
@@ -3613,7 +3605,7 @@ mod tests {
         assert!(out.contains("Program \"note\": added"), "{out}");
         assert!(out.contains("Pipeline \"Nightly\": added"), "{out}");
         assert!(out.contains("3 of 3 registered in"), "{out}");
-        let after = crate::state::UserSettings::load(&mine).expect("the settings were written");
+        let after = crate::settings::UserSettings::load(&mine).expect("the settings were written");
         assert_eq!(after.external_tools.len(), 2);
         assert_eq!(after.automation_plans.len(), 1);
         assert_eq!(after.automation_plans[0].description, "Looks, then reports.", "the words came with it");
@@ -3658,7 +3650,7 @@ mod tests {
             let into = dir.join(format!("into-{word}"));
             let _ = std::fs::remove_dir_all(&into);
             std::fs::create_dir_all(&into).expect("a place to work");
-            std::fs::copy(cfg.join(crate::state::SETTINGS_FILE), into.join(crate::state::SETTINGS_FILE))
+            std::fs::copy(cfg.join(crate::settings::SETTINGS_FILE), into.join(crate::settings::SETTINGS_FILE))
                 .expect("the settings");
             let (code, out, err) = headless(&format!(
                 "--config {} --import {} --on-conflict {word}",
@@ -3667,7 +3659,7 @@ mod tests {
             ));
             assert_eq!(code, Some(EXIT_OK), "case #{idx} ({word}): out: {out}\nerr: {err}");
             assert!(out.contains(says), "case #{idx} ({word}): {out}");
-            let after = crate::state::UserSettings::load(&into).expect("readable");
+            let after = crate::settings::UserSettings::load(&into).expect("readable");
             assert_eq!(after.external_tools.len(), tools, "case #{idx} ({word}): programs");
             assert_eq!(after.automation_plans.len(), plans, "case #{idx} ({word}): pipelines");
             // whatever happened, every step still runs a program that is there
@@ -4301,7 +4293,7 @@ mod subcommand_tests {
     /// --delay-ms, --retries and --no-backoff over it, held to sane bounds.
     #[test]
     fn pool_options_override_the_settings() {
-        let settings = crate::state::UserSettings { pool_retries: 4, pool_back_off: true, ..Default::default() };
+        let settings = crate::settings::UserSettings { pool_retries: 4, pool_back_off: true, ..Default::default() };
         let parse = |args: &[&str]| SubArgs::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &["--delay-ms", "--retries"], &["--no-backoff"], &[]).unwrap();
         let p = pool_options(&parse(&[]), &settings, 3, 250).unwrap();
         assert_eq!((p.concurrency, p.delay_ms, p.retries, p.back_off), (3, 250, 4, true));

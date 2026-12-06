@@ -737,7 +737,7 @@ fn new_project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
         }
         Some(NewChoice::Temporary) => {
             app.show_new_project_dialog = false;
-            crate::project::reset(app);
+            crate::project_app::reset(app);
             crate::proxy::log(&app.proxy.events, "Started a new temporary project");
         }
         Some(NewChoice::Cancel) => app.show_new_project_dialog = false,
@@ -767,7 +767,7 @@ pub fn save_project_as_native(app: &mut App) {
 pub fn save_project(app: &mut App) {
     match app.project_path.clone() {
         Some(path) => {
-            app.project_msg = match crate::project::save(app, &path) {
+            app.project_msg = match crate::project_app::save(app, &path) {
                 Ok(()) => format!("Saved to {path}"),
                 Err(e) => format!("Couldn't save: {e}"),
             };
@@ -863,8 +863,8 @@ fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
             let fresh = crate::project::ProjectFile::fresh(&name);
             crate::project::create(&fresh, &path)
                 .and_then(|()| {
-                    crate::project::reset(app);
-                    crate::project::open(app, &path)
+                    crate::project_app::reset(app);
+                    crate::project_app::open(app, &path)
                 })
                 .map(|()| {
                     app.project_name = name;
@@ -873,11 +873,11 @@ fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
                 .map_err(|e| format!("Couldn't save: {e}"))
         }
         ProjectDialog::SaveAs => {
-            crate::project::save(app, &path).map(|()| format!("Saved to {path}")).map_err(|e| format!("Couldn't save: {e}"))
+            crate::project_app::save(app, &path).map(|()| format!("Saved to {path}")).map_err(|e| format!("Couldn't save: {e}"))
         }
-        ProjectDialog::Open => crate::project::open(app, &path).map(|()| format!("Opened {path}")),
+        ProjectDialog::Open => crate::project_app::open(app, &path).map(|()| format!("Opened {path}")),
         ProjectDialog::LoadConfig => crate::project::read(&path).map(|f| {
-            crate::project::apply_settings(app, &f);
+            crate::project_app::apply_settings(app, &f);
             format!("Loaded configuration from {path}")
         }),
     };
@@ -2363,13 +2363,13 @@ mod chrome_tests {
 
             // Comparer diff window (Words & Bytes)
             app.tab = Tab::Comparer;
-            crate::comparer::add_text(&mut app, "A", "GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
-            crate::comparer::add_text(&mut app, "B", "POST /b HTTP/1.1\r\nHost: x\r\n\r\n");
+            crate::ui_comparer::add_text(&mut app, "A", "GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
+            crate::ui_comparer::add_text(&mut app, "B", "POST /b HTTP/1.1\r\nHost: x\r\n\r\n");
             app.comparer_sel_a = Some(0);
             app.comparer_sel_b = Some(1);
-            crate::comparer::compare_selected(&mut app, crate::comparer::DiffMode::Words);
+            crate::ui_comparer::compare_selected(&mut app, crate::comparer::DiffMode::Words);
             frame(&ctx, &mut app);
-            crate::comparer::compare_selected(&mut app, crate::comparer::DiffMode::Bytes);
+            crate::ui_comparer::compare_selected(&mut app, crate::comparer::DiffMode::Bytes);
             frame(&ctx, &mut app);
             app.comparer_active_diff = None;
 
@@ -2520,8 +2520,8 @@ mod kittest_ui_tests {
         );
         app.org_sel = Some(1);
 
-        crate::comparer::add_text(app, "Before", "GET /v1/a HTTP/1.1\r\nHost: app.example.test\r\n\r\n");
-        crate::comparer::add_text(app, "After", "GET /v1/b HTTP/1.1\r\nHost: app.example.test\r\n\r\n");
+        crate::ui_comparer::add_text(app, "Before", "GET /v1/a HTTP/1.1\r\nHost: app.example.test\r\n\r\n");
+        crate::ui_comparer::add_text(app, "After", "GET /v1/b HTTP/1.1\r\nHost: app.example.test\r\n\r\n");
         app.comparer_sel_a = Some(0);
         app.comparer_sel_b = Some(1);
 

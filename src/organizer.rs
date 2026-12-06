@@ -4,8 +4,56 @@
 //! The UI is in `ui_organizer`. Everything here is a plain value or a pure function over
 //! one, so what the table shows and what a row stands for can be tested without drawing it.
 
-use crate::state::{OrgItem, OrgStatus};
-use crate::theme::HIGHLIGHTS;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OrgStatus {
+    New,
+    InProgress,
+    Postponed,
+    Done,
+    Ignored,
+}
+
+impl OrgStatus {
+    pub const ALL: [OrgStatus; 5] = [
+        OrgStatus::New,
+        OrgStatus::InProgress,
+        OrgStatus::Postponed,
+        OrgStatus::Done,
+        OrgStatus::Ignored,
+    ];
+    pub fn label(&self) -> &'static str {
+        match self {
+            OrgStatus::New => "New",
+            OrgStatus::InProgress => "In progress",
+            OrgStatus::Postponed => "Postponed",
+            OrgStatus::Done => "Done",
+            OrgStatus::Ignored => "Ignored",
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct OrgItem {
+    /// Identifies the item for as long as the project lives.
+    #[serde(default)]
+    pub id: usize,
+    /// The collection the item is in, by id.
+    #[serde(default)]
+    pub collection: usize,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub note: String,
+    pub highlight: Option<usize>,
+    pub status: OrgStatus,
+    #[serde(default)]
+    pub request: String,
+    #[serde(default)]
+    pub response: String,
+    #[serde(default)]
+    pub url: String,
+}
+use crate::highlights::HIGHLIGHT_DEFS as HIGHLIGHTS;
 
 /// The collection every item arrives in, which cannot be renamed or deleted. Its id is fixed:
 /// an item saved before collections existed has no collection of its own and reads back as
@@ -187,7 +235,7 @@ pub fn status_code(response: &str) -> Option<u16> {
 /// How long a stored response's body is, in bytes: what follows the blank line that ends the
 /// head. A response with no blank line in it has no body to measure.
 pub fn body_length(response: &str) -> usize {
-    let (_, body) = crate::actions::split_head_body(response);
+    let (_, body) = crate::http::split_head_body(response);
     body.len()
 }
 

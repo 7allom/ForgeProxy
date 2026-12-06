@@ -245,7 +245,7 @@ pub fn extract_request_params(url: &str, raw_request: &str) -> Vec<(String, &'st
     for p in extract_query_params(url) {
         push(p, "query");
     }
-    let (_, _, headers, body) = crate::actions::parse_raw_request(raw_request);
+    let (_, _, headers, body) = crate::http::parse_raw_request(raw_request);
     let mut content_type = String::new();
     for (k, v) in &headers {
         if k.eq_ignore_ascii_case("cookie") {
@@ -350,7 +350,7 @@ fn resolve_script_url(base: &str, src: &str) -> String {
 }
 
 /// True when `finding` belongs to `branch_url` (same host and segment-aligned path prefix).
-pub fn finding_under_branch(finding: &crate::scan::Finding, branch_url: &str) -> bool {
+pub fn finding_under_branch(finding: &crate::findings::Finding, branch_url: &str) -> bool {
     let (origin, bpath) = split_origin_path(branch_url);
     let bhost = origin.split("://").nth(1).unwrap_or(&origin);
     let fhost = finding.host.trim().to_ascii_lowercase();
@@ -370,9 +370,9 @@ pub fn finding_under_branch(finding: &crate::scan::Finding, branch_url: &str) ->
 }
 
 /// Count findings and return highest severity under `branch_url` for tree badges (C8).
-pub fn node_issue_summary(branch_url: &str, findings: &[&crate::scan::Finding]) -> Option<(usize, crate::scan::Severity)> {
+pub fn node_issue_summary(branch_url: &str, findings: &[&crate::findings::Finding]) -> Option<(usize, crate::findings::Severity)> {
     let mut count = 0usize;
-    let mut max_sev: Option<crate::scan::Severity> = None;
+    let mut max_sev: Option<crate::findings::Severity> = None;
     for f in findings {
         if finding_under_branch(f, branch_url) {
             count += 1;
@@ -392,7 +392,7 @@ pub struct BranchInsights {
     /// Distinct `(parameter_name, source)` pairs discovered across requests in this branch.
     pub parameters: Vec<(String, &'static str)>,
     /// All scanner / imported findings matching this branch.
-    pub issues: Vec<crate::scan::Finding>,
+    pub issues: Vec<crate::findings::Finding>,
     /// Annotated rows `(history_id, url, note_summary)` under this branch.
     pub comments: Vec<(usize, String, String)>,
     /// Script URLs (`.js` resources and `<script src>` references) under this branch.
@@ -407,7 +407,7 @@ pub fn collect_branch_insights(
     branch_url: &str,
     history_ids: &[usize],
     store: &crate::store::Store,
-    all_findings: &[&crate::scan::Finding],
+    all_findings: &[&crate::findings::Finding],
 ) -> BranchInsights {
     const MAX_ENTRIES: usize = 200;
     let mut out = BranchInsights::default();
@@ -422,7 +422,7 @@ pub fn collect_branch_insights(
     let start = history_ids.len().saturating_sub(MAX_ENTRIES);
     for &id in &history_ids[start..] {
         if let Some(row) = store.row(id) {
-            let url = crate::actions::entry_url(&row);
+            let url = crate::http::entry_url(&row);
             let note = row.note_summary();
             if !note.is_empty() {
                 out.comments.push((id, url.clone(), note));
@@ -454,7 +454,7 @@ pub fn collect_branch_insights(
                             }
                         }
                     }
-                    for ep in crate::scan::extract_js_endpoints(&url, body) {
+                    for ep in crate::http::extract_js_endpoints(&url, body) {
                         if !out.js_endpoints.contains(&ep) {
                             out.js_endpoints.push(ep);
                         }
@@ -723,7 +723,7 @@ mod tests {
         let mut findings = Vec::new();
         findings.extend(crate::scan::passive_checks(&e1.host, &e1.path, false, "Content-Type: text/html", "<input type=\"password\">"));
         findings.extend(crate::scan::passive_checks(&e2.host, &e2.path, true, "Content-Type: text/html", "Contact admin@shop.test at 10.0.0.42"));
-        let findings = crate::scan::consolidate(findings);
+        let findings = crate::findings::consolidate(findings);
 
         let assoc_cases = [
             ("http://shop.test/account/login", "Cleartext submission of password", true),
@@ -762,25 +762,25 @@ mod tests {
         e2.row.mime = "application/javascript".into();
         store.push(e2);
 
-        let mut f_in = crate::scan::Finding::new(
-            crate::scan::REFLECTED_XSS,
-            crate::scan::Confidence::Firm,
+        let mut f_in = crate::findings::Finding::new(
+            crate::findings::REFLECTED_XSS,
+            crate::findings::Confidence::Firm,
             "shop.test",
             "/api/v1/orders?page=2",
             "test",
         );
-        f_in.severity = crate::scan::Severity::High;
-        let f_out = crate::scan::Finding::new(
-            crate::scan::REFLECTED_XSS,
-            crate::scan::Confidence::Firm,
+        f_in.severity = crate::findings::Severity::High;
+        let f_out = crate::findings::Finding::new(
+            crate::findings::REFLECTED_XSS,
+            crate::findings::Confidence::Firm,
             "shop.test",
             "/other/page",
             "test",
         );
         let findings = [&f_in, &f_out];
 
-        assert_eq!(node_issue_summary("https://shop.test/api/v1", &findings), Some((1, crate::scan::Severity::High)));
-        assert_eq!(node_issue_summary("https://shop.test/other", &findings), Some((1, crate::scan::Severity::High)));
+        assert_eq!(node_issue_summary("https://shop.test/api/v1", &findings), Some((1, crate::findings::Severity::High)));
+        assert_eq!(node_issue_summary("https://shop.test/other", &findings), Some((1, crate::findings::Severity::High)));
 
         let ins = collect_branch_insights("https://shop.test/api/v1", &[1, 2], &store, &findings);
         assert!(ins.parameters.contains(&("page".into(), "query")));

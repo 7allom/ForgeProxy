@@ -16,6 +16,17 @@ use crate::tooling::{
 use eframe::egui;
 use egui::{RichText, Ui};
 
+/// The status colour for an automation run, sourced from the active palette.
+fn run_status_colour(status: crate::tooling::RunStatus, p: &Palette) -> egui::Color32 {
+    match status {
+        crate::tooling::RunStatus::Running => p.badge_info,
+        crate::tooling::RunStatus::Succeeded => p.success,
+        crate::tooling::RunStatus::Failed => p.error,
+        crate::tooling::RunStatus::TimedOut => p.warning,
+        crate::tooling::RunStatus::Cancelled => p.disabled,
+    }
+}
+
 /// What the editor is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutomationSel {
@@ -201,7 +212,7 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
                         &[("Name", w[0]), ("Program", w[1]), ("Arguments", w[2]), ("Given on input", w[3]), ("Status", w[4])],
                     );
                     for (n, tool) in b.tools.iter().enumerate() {
-                        let (word, colour) = badge(AutomationBundle::tool_is_registered(&app.settings, &tool.name));
+                        let (word, colour) = badge(AutomationBundle::tool_is_registered(&app.settings.external_tools, &tool.name));
                         let cells = [
                             (tool.display_name(), w[0], None),
                             (tool.command.clone(), w[1], None),
@@ -230,7 +241,7 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
                 theme::fitted_table(ui, p, "import_preview_plans", h, &PREVIEW_PLAN_COLS, |ui, w| {
                     theme::table_header(ui, p, &[("Name", w[0]), ("Steps", w[1]), ("Runs", w[2]), ("Status", w[3])]);
                     for (n, plan) in b.plans.iter().enumerate() {
-                        let (word, colour) = badge(AutomationBundle::plan_is_registered(&app.settings, &plan.name));
+                        let (word, colour) = badge(AutomationBundle::plan_is_registered(&app.settings.automation_plans, &plan.name));
                         let steps = match plan.steps.len() {
                             1 => "1 step".to_string(),
                             k => format!("{k} steps"),
@@ -332,7 +343,7 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
     let closed = modal.should_close();
     match modal.inner.or_else(|| closed.then_some(Choice::Cancel)) {
         Some(Choice::Import(policy)) => {
-            let report = preview.bundle.merge_into(&mut app.settings, policy);
+            let report = preview.bundle.merge_into(&mut app.settings.external_tools, &mut app.settings.automation_plans, policy);
             app.automation_import = None;
             app.automation_sel = AutomationSel::None;
             app.automation_msg = format!(
@@ -1717,7 +1728,7 @@ fn run_history(
                     ui,
                     p,
                     &[
-                        (run.status_text(), w[0], Some(run.status.colour(p))),
+                        (run.status_text(), w[0], Some(run_status_colour(run.status, p))),
                         (run.label.clone(), w[1], None),
                         (run.target_url.clone(), w[2], muted),
                         (run.elapsed_text(), w[3], muted),

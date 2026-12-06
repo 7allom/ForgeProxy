@@ -88,7 +88,7 @@ pub fn default_commands() -> Vec<PaletteCommand> {
                 let n = a.comparer_items.len();
                 a.comparer_sel_a = Some(n - 2);
                 a.comparer_sel_b = Some(n - 1);
-                crate::comparer::compare_selected(a, crate::comparer::DiffMode::Words);
+                crate::ui_comparer::compare_selected(a, crate::comparer::DiffMode::Words);
                 a.tab = Tab::Comparer;
             },
             |a| a.comparer_items.len() >= 2),

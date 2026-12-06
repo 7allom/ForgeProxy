@@ -7,7 +7,8 @@
 //!   steps as plain HTTP (rules, Intercept, history). Otherwise the tunnel is passed through
 //!   unchanged and recorded as one CONNECT entry.
 
-use crate::http::{EntryRow, HttpEntry, History};
+use crate::http::{EntryRow, HttpEntry};
+use crate::store::History;
 use crate::rewrite::{self, Rule};
 use crate::rules;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -137,47 +138,8 @@ pub struct Shared {
     pub ws_live: crate::websocket::LiveLinks,
 }
 
-/// TLS client settings for connections to real servers: Mozilla's root certificates
-/// (webpki-roots), ALPN http/1.1. Cached once per process so HTTPS requests don't rebuild
-/// the root store on every call.
-pub fn upstream_client_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            client_config_with(roots)
-        })
-        .clone()
-}
-
-pub fn client_config_with(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(cfg)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level { Info, Warning, Error }
-
-impl Level {
-    pub fn label(self) -> &'static str {
-        match self { Level::Info => "Info", Level::Warning => "Warning", Level::Error => "Error" }
-    }
-}
-
-/// One Event log line.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Event {
-    /// "HH:MM:SS", UTC.
-    pub time: String,
-    pub level: Level,
-    pub message: String,
-}
+pub use crate::events::{Event, Events, Level, log, log_error, log_warning};
+pub use crate::upstream::upstream_client_config;
 
 /// True when the listener interface only accepts connections from this machine: a loopback
 /// address (127.0.0.0/8, ::1) or "localhost". Anything else (0.0.0.0, ::, a LAN address, a
@@ -191,35 +153,6 @@ pub fn is_loopback_interface(host: &str) -> bool {
 /// The warning shown and logged for a listener that isn't on loopback.
 pub fn exposed_listener_warning(host: &str) -> String {
     format!("The proxy listens on {}, not only on this machine: other devices on the network can send traffic through it and see what it records. Use 127.0.0.1 unless you need this.", host.trim())
-}
-
-/// The Event log: the newest `MAX_EVENTS` entries (oldest dropped first).
-pub type Events = Arc<Mutex<std::collections::VecDeque<Event>>>;
-
-/// Entries the Event log keeps, so a long session can't grow it without bound.
-pub const MAX_EVENTS: usize = 10_000;
-
-pub fn log(events: &Events, msg: impl Into<String>) {
-    log_level(events, Level::Info, msg);
-}
-
-pub fn log_warning(events: &Events, msg: impl Into<String>) {
-    log_level(events, Level::Warning, msg);
-}
-
-pub fn log_error(events: &Events, msg: impl Into<String>) {
-    log_level(events, Level::Error, msg);
-}
-
-fn log_level(events: &Events, level: Level, msg: impl Into<String>) {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let (h, m, s) = ((t / 3600) % 24, (t / 60) % 60, t % 60);
-    // a thread that panicked holding the log mustn't take logging down with it
-    let mut log = events.lock().unwrap_or_else(|e| e.into_inner());
-    while log.len() >= MAX_EVENTS {
-        log.pop_front();
-    }
-    log.push_back(Event { time: format!("{h:02}:{m:02}:{s:02}"), level, message: msg.into() });
 }
 
 /// Start listening on `addr`. Returns an error text if the port can't be opened.
@@ -394,6 +327,29 @@ pub fn listen_with(
     Ok(Listener { stop: stop_ret, accept_loop, in_flight })
 }
 
+/// Narrow configuration slice needed to construct a headless [`Shared`] proxy state without
+/// depending on application settings or UI state.
+#[derive(Clone, Debug)]
+pub struct HeadlessProxyConfig {
+    pub max_entries: usize,
+    pub max_body_kib: usize,
+    pub pause_when_full: bool,
+    pub intercept_requests: bool,
+    pub intercept_responses: bool,
+    pub intercept_response_skip_media: bool,
+    pub intercept_ws_c2s: bool,
+    pub intercept_ws_s2c: bool,
+    pub intercept_rules: bool,
+    pub fix_length: bool,
+    pub proxy_read_timeout_secs: u64,
+    pub upstream_proxy: crate::upstream::UpstreamProxyConfig,
+    pub platform_auth: Vec<crate::auth::PlatformAuthRule>,
+    pub client_certs: Vec<crate::auth::ClientCertRule>,
+    pub verify_upstream_tls: bool,
+    pub enable_http2: bool,
+    pub scripts: Vec<crate::script::UserScript>,
+}
+
 impl Shared {
     /// A proxy to run with no window behind it, from the saved settings.
     ///
@@ -406,7 +362,7 @@ impl Shared {
         history: History,
         next_id: Arc<Mutex<usize>>,
         rules: Vec<Rule>,
-        settings: &crate::state::UserSettings,
+        settings: &HeadlessProxyConfig,
         tls: Option<Arc<crate::ca::TlsConfigCache>>,
         ws_messages: crate::websocket::MessageLog,
     ) -> Self {
@@ -442,8 +398,8 @@ impl Shared {
             upstream_proxy: Arc::new(Mutex::new(settings.upstream_proxy.clone())),
             platform_auth: Arc::new(Mutex::new(settings.platform_auth.clone())),
             client_certs: Arc::new(Mutex::new(settings.client_certs.clone())),
-            verify_upstream_tls: Arc::new(AtomicBool::new(settings.protocol.verify_upstream_tls)),
-            enable_http2: Arc::new(AtomicBool::new(settings.protocol.enable_http2)),
+            verify_upstream_tls: Arc::new(AtomicBool::new(settings.verify_upstream_tls)),
+            enable_http2: Arc::new(AtomicBool::new(settings.enable_http2)),
             scripts: Arc::new(Mutex::new(settings.scripts.clone())),
             tls: Arc::new(Mutex::new(tls)),
             upstream_tls: upstream_client_config(),
@@ -451,8 +407,8 @@ impl Shared {
     }
 
     /// The traffic store, as the recording path takes it.
-    fn recorder(&self) -> crate::http::Recorder {
-        crate::http::Recorder {
+    fn recorder(&self) -> crate::store::Recorder {
+        crate::store::Recorder {
             history: self.history.clone(),
             next_id: self.next_id.clone(),
             paused: self.capture_paused.clone(),
@@ -3146,6 +3102,8 @@ fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, lat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::MAX_EVENTS;
+    use crate::upstream::client_config_with;
     use crate::test_utils::{assert_table, MockAppBuilder};
 
     fn shared() -> Shared {

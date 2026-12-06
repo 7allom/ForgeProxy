@@ -1,11 +1,85 @@
 //! Comparer tab: pick Item 1 and Item 2 from the captured items, then compare them by words
 //! or bytes in a side-by-side window whose two panes scroll together.
 
-use crate::comparer::{self, Change, DiffMode, Row, BYTES_PER_ROW};
+use crate::comparer::{self, Change, ComparerItem, DiffMode, DiffView, Row, BYTES_PER_ROW};
 use crate::state::App;
 use crate::theme::{self, bold, Palette};
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Ui};
+
+/// Add a byte buffer as an item (see `push`).
+pub fn add(app: &mut App, label: impl Into<String>, data: &[u8]) {
+    push(app, |id| ComparerItem::from_bytes(id, label, data));
+}
+
+/// Add text as an item (see `push`).
+pub fn add_text(app: &mut App, label: impl Into<String>, text: &str) {
+    push(app, |id| ComparerItem::from_text(id, label, text));
+}
+
+/// Add an item and select the two newest ones, ready to compare.
+fn push(app: &mut App, make: impl FnOnce(usize) -> ComparerItem) {
+    app.comparer_next_id += 1;
+    app.comparer_items.push(make(app.comparer_next_id));
+    let n = app.comparer_items.len();
+    app.comparer_sel_b = Some(n - 1);
+    app.comparer_sel_a = Some(n.saturating_sub(2));
+}
+
+/// Remove item `i`, keeping the selections pointing at the same items.
+pub fn remove(app: &mut App, i: usize) {
+    if i >= app.comparer_items.len() {
+        return;
+    }
+    app.comparer_items.remove(i);
+    let fix = |sel: Option<usize>| match sel {
+        Some(s) if s == i => None,
+        Some(s) if s > i => Some(s - 1),
+        other => other,
+    };
+    app.comparer_sel_a = fix(app.comparer_sel_a);
+    app.comparer_sel_b = fix(app.comparer_sel_b);
+}
+
+/// Remove the item selected in the active Comparer pane (0 = Item 1, 1 = Item 2), falling back to the other pane.
+pub fn remove_selected(app: &mut App) {
+    let target = if app.comparer_active_pane == 1 {
+        app.comparer_sel_b.or(app.comparer_sel_a)
+    } else {
+        app.comparer_sel_a.or(app.comparer_sel_b)
+    };
+    if let Some(idx) = target {
+        if idx < app.comparer_items.len() {
+            remove(app, idx);
+        } else {
+            let len = app.comparer_items.len();
+            let clamp = |sel: Option<usize>| match sel {
+                Some(_) if len == 0 => None,
+                Some(s) if s >= len => Some(len - 1),
+                other => other,
+            };
+            app.comparer_sel_a = clamp(app.comparer_sel_a);
+            app.comparer_sel_b = clamp(app.comparer_sel_b);
+        }
+    }
+}
+
+/// Open a comparison of the selected items (they must be two different items).
+pub fn compare_selected(app: &mut App, mode: DiffMode) -> bool {
+    match (app.comparer_sel_a, app.comparer_sel_b) {
+        (Some(a), Some(b))
+            if a != b && a < app.comparer_items.len() && b < app.comparer_items.len() =>
+        {
+            app.comparer_active_diff = Some(DiffView::new(
+                app.comparer_items[a].clone(),
+                app.comparer_items[b].clone(),
+                mode,
+            ));
+            true
+        }
+        _ => false,
+    }
+}
 
 fn background(change: Change, colors: [Color32; 3]) -> Color32 {
     match change {
@@ -33,16 +107,16 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
             let why = "Select two different items, one in each list";
             if theme::action_button(ui, p, "Compare words", ready, egui::vec2(126.0, theme::CONTROL_H))
                 .on_disabled_hover_text(why).clicked() {
-                comparer::compare_selected(app, DiffMode::Words);
+                compare_selected(app, DiffMode::Words);
             }
             if theme::action_button(ui, p, "Compare bytes", ready, egui::vec2(126.0, theme::CONTROL_H))
                 .on_disabled_hover_text(why).clicked() {
-                comparer::compare_selected(app, DiffMode::Bytes);
+                compare_selected(app, DiffMode::Bytes);
             }
             theme::chrome_divider(ui, p);
             let can_remove = app.comparer_sel_a.is_some() || app.comparer_sel_b.is_some();
             if theme::plain_button(ui, p, "Remove", can_remove).on_hover_text("Remove the selected item").clicked() {
-                comparer::remove_selected(app);
+                remove_selected(app);
             }
             if theme::plain_button(ui, p, "Clear", !app.comparer_items.is_empty()).clicked() {
                 app.comparer_items.clear();
@@ -66,7 +140,7 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
             if theme::plain_button(ui, p, "Add", !app.comparer_paste.is_empty()).clicked() {
                 let text = std::mem::take(&mut app.comparer_paste);
                 let label = format!("Manual item ({} bytes)", text.len());
-                comparer::add_text(app, label, &text);
+                add_text(app, label, &text);
             }
         });
     });
@@ -102,7 +176,7 @@ fn item_list(app: &mut App, ui: &mut Ui, p: &Palette, second: bool, h: f32) {
                     }
                 }
                 if row.double_clicked() {
-                    comparer::compare_selected(app, DiffMode::Words);
+                    compare_selected(app, DiffMode::Words);
                 }
             }
         });
@@ -573,9 +647,9 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, Some("/dev/null".into()), Some(crate::state::Tab::Comparer), false);
         app.force_exit = false;
-        comparer::add_text(&mut app, "Resp A", "HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2026 00:00:00 GMT\r\n\r\n{\"role\":\"user\",\"ok\":true}\n");
-        comparer::add_text(&mut app, "Resp B", "HTTP/1.1 200 OK\r\nDate: Tue, 02 Jan 2026 00:00:00 GMT\r\n\r\n{\"role\":\"admin\",\"ok\":true}\n");
-        assert!(comparer::compare_selected(&mut app, DiffMode::Words));
+        add_text(&mut app, "Resp A", "HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2026 00:00:00 GMT\r\n\r\n{\"role\":\"user\",\"ok\":true}\n");
+        add_text(&mut app, "Resp B", "HTTP/1.1 200 OK\r\nDate: Tue, 02 Jan 2026 00:00:00 GMT\r\n\r\n{\"role\":\"admin\",\"ok\":true}\n");
+        assert!(compare_selected(&mut app, DiffMode::Words));
         if let Some(view) = app.comparer_active_diff.as_mut() {
             view.set_ignore_dynamic(true);
             for _ in 0..200 {

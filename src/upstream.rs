@@ -124,28 +124,7 @@ impl Route {
     }
 }
 
-/// Match a destination hostname against an upstream rule pattern (`*`, `*.example.com`,
-/// `.example.com`, or an exact hostname / IP literal). Case-insensitive.
-pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
-    let norm = |s: &str| s.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
-    let pat = pattern.trim().to_ascii_lowercase();
-    if pat.is_empty() {
-        return false;
-    }
-    if pat == "*" {
-        return true;
-    }
-    let h = norm(host);
-    if h.is_empty() {
-        return false;
-    }
-    if let Some(domain) = pat.strip_prefix("*.").or_else(|| pat.strip_prefix('.')) {
-        let domain = norm(domain);
-        !domain.is_empty() && (h == domain || (h.len() > domain.len() + 1 && h.ends_with(&format!(".{domain}"))))
-    } else {
-        norm(&pat) == h
-    }
-}
+pub use crate::auth::host_matches_pattern;
 
 impl UpstreamProxyConfig {
     /// The default route (ignoring per-host rules): None for direct connections; Err when the
@@ -447,6 +426,30 @@ pub fn client_tls_config(
 }
 
 /// TLS client configuration for `host` with custom ALPN protocol list (e.g. `&[b"h2", b"http/1.1"]`).
+/// TLS client settings for connections to real servers: Mozilla's root certificates
+/// (webpki-roots), ALPN http/1.1. Cached once per process so HTTPS requests don't rebuild
+/// the root store on every call.
+pub fn upstream_client_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            client_config_with(roots)
+        })
+        .clone()
+}
+
+pub fn client_config_with(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
 /// Honours server certificate verification (`verify`) and attaches a per-host client certificate
 /// when a matching enabled [`crate::auth::ClientCertRule`] is configured.
 pub fn client_tls_config_with_alpn(
@@ -459,7 +462,7 @@ pub fn client_tls_config_with_alpn(
     if crate::auth::matching_cert(certs, host).is_none() {
         if alpn == [b"http/1.1"] {
             return Ok(if verify {
-                crate::proxy::upstream_client_config()
+                upstream_client_config()
             } else {
                 insecure_client_config()
             });

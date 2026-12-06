@@ -12,6 +12,16 @@ use crate::ui_core::method_color;
 use crate::{actions, editor};
 use eframe::egui::{self, Color32, RichText, Ui};
 
+fn org_status_color(status: OrgStatus, p: &Palette) -> Color32 {
+    match status {
+        OrgStatus::New => p.st_new,
+        OrgStatus::InProgress => p.st_progress,
+        OrgStatus::Postponed => p.st_postponed,
+        OrgStatus::Done => p.st_done,
+        OrgStatus::Ignored => p.st_ignored,
+    }
+}
+
 /// Minimum width and share of the leftover space for each column of the table. Path and
 /// Notes take the slack: an address and a note are the two that are never long enough.
 const COLS: [(f32, f32); 9] = [
@@ -355,7 +365,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                 // chooser and leaves the row's own selection alone.
                 let status_id = ui.id().with(("org_status", id));
                 let status_cell = chooser(ui, p, cells[1], status_id, &format!("Status of #{id}: {}", item_status.label()), |ui, area| {
-                    let colour = item_status.color(p);
+                    let colour = org_status_color(item_status, p);
                     ui.painter().circle_filled(egui::pos2(area.left() + 4.0, area.center().y), 3.5, colour);
                     let text = egui::Rect::from_min_max(egui::pos2(area.left() + 13.0, area.top()), area.max);
                     theme::cell_text(ui, text, item_status.label(), if selected { p.selection_text } else { colour });
@@ -371,7 +381,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     |ui| {
                         ui.set_min_width(132.0);
                         for st in OrgStatus::ALL {
-                            if menu_entry(ui, p, Mark::Dot(st.color(p)), st.label(), st.color(p), st == item_status) {
+                            if menu_entry(ui, p, Mark::Dot(org_status_color(st, p)), st.label(), org_status_color(st, p), st == item_status) {
                                 *action = Some(RowAction::Status(id, st));
                             }
                         }
@@ -446,7 +456,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     ui.menu_button("Status", |ui| {
                         ui.set_min_width(132.0);
                         for st in OrgStatus::ALL {
-                            if menu_entry(ui, p, Mark::Dot(st.color(p)), st.label(), st.color(p), item_status == st) {
+                            if menu_entry(ui, p, Mark::Dot(org_status_color(st, p)), st.label(), org_status_color(st, p), item_status == st) {
                                 *action = Some(RowAction::Status(id, st));
                                 ui.close_menu();
                             }
@@ -636,7 +646,7 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                     .clicked()
                 {
                     let data = if response.is_empty() { request.as_bytes() } else { response.as_bytes() };
-                    crate::comparer::add(app, name.clone(), data);
+                    crate::ui_comparer::add(app, name.clone(), data);
                     app.tab = Tab::Comparer;
                 }
                 if theme::plain_button(ui, p, "Send to Decoder", true).clicked() {

@@ -17,7 +17,7 @@ const HEX_SHOWN: usize = 256;
 
 /// Every card that applies to `input`, most specific first. Empty for empty input.
 pub fn decode_cards(input: &str) -> Vec<Card> {
-    let s = crate::editor::capped(input, MAX_INPUT);
+    let s = crate::codec::capped(input, MAX_INPUT);
     let t = s.trim();
     if t.is_empty() {
         return Vec::new();

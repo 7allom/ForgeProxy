@@ -21,7 +21,7 @@ struct RepeaterSendSpec {
     unpack: bool,
     opts: http::SendOptions,
     tx: std::sync::mpsc::Sender<Job>,
-    rec: http::Recorder,
+    rec: crate::store::Recorder,
     session: Arc<std::sync::Mutex<crate::session::SessionManager>>,
     events: crate::proxy::Events,
 }
@@ -442,10 +442,7 @@ pub fn ws_iterator_start(app: &mut App) {
     });
 }
 
-/// Non-empty payload lines.
-pub fn payload_lines(s: &str) -> Vec<String> {
-    s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect()
-}
+pub use crate::codec::payload_lines;
 
 /// How many payload sets are active for the current Intruder attack type and template.
 pub fn intruder_set_count(app: &App) -> usize {
@@ -1036,224 +1033,13 @@ fn start_scan_of(
     });
 }
 
-pub fn origin_of(url: &str) -> String {
-    let scheme_end = url.find("://").map(|i| i + 3).unwrap_or(0);
-    match url[scheme_end..].find('/') {
-        Some(i) => url[..scheme_end + i].to_string(),
-        None => url.trim_end_matches('/').to_string(),
-    }
-}
-
-/// An absolute URL split into (scheme, authority, path-and-query). The path defaults to "/",
-/// a missing scheme comes back empty and any #fragment is dropped.
-pub fn url_parts(url: &str) -> (String, String, String) {
-    let url = url.trim();
-    let url = url.split('#').next().unwrap_or(url);
-    let (scheme, rest) = match url.find("://") {
-        Some(i) => (url[..i].to_ascii_lowercase(), &url[i + 3..]),
-        None => (String::new(), url),
-    };
-    let cut = rest.find(['/', '?']).unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(cut);
-    let path = if path.is_empty() { "/".to_string() } else if path.starts_with('?') { format!("/{path}") } else { path.to_string() };
-    (scheme, authority.to_string(), path)
-}
-
-/// Index of each header line of a raw request (between the request line and the blank line).
-fn header_lines(lines: &[&str]) -> std::ops::Range<usize> {
-    let end = lines.iter().skip(1).position(|l| l.trim().is_empty()).map(|i| i + 1).unwrap_or(lines.len());
-    1.min(end)..end
-}
-
-/// Value of the request's Host header, if it has a non-empty one.
-pub fn host_header(raw: &str) -> Option<String> {
-    let lines: Vec<&str> = raw.split('\n').collect();
-    lines[header_lines(&lines)].iter().find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        (k.trim().eq_ignore_ascii_case("host") && !v.trim().is_empty()).then(|| v.trim().to_string())
-    })
-}
-
-/// What the Host header should say for an origin: the authority, less the port when it is the
-/// default for the scheme (RFC 9110 7.2). A non-standard port stays, so 8080 and 8443 are sent
-/// as `host:8080` and `host:8443`; so is a port on a scheme we don't recognise.
-pub fn host_header_value(scheme: &str, authority: &str) -> String {
-    let (host, port) = split_host_port(authority);
-    match port {
-        Some("80") if scheme.eq_ignore_ascii_case("http") => host.to_string(),
-        Some("443") if scheme.eq_ignore_ascii_case("https") => host.to_string(),
-        _ => authority.trim().to_string(),
-    }
-}
-
-/// Set the Host header (replacing the first one, or adding it after the request line).
-pub fn set_host_header(raw: &str, authority: &str) -> String {
-    let mut lines: Vec<String> = raw.split('\n').map(String::from).collect();
-    let refs: Vec<&str> = lines.iter().map(|l| l.as_str()).collect();
-    let range = header_lines(&refs);
-    let found = range.clone().find(|&i| lines[i].split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("host")));
-    match found {
-        Some(i) => {
-            let cr = if lines[i].ends_with('\r') { "\r" } else { "" };
-            lines[i] = format!("Host: {authority}{cr}");
-        }
-        None if !lines.is_empty() => {
-            let cr = if lines[0].ends_with('\r') { "\r" } else { "" };
-            lines.insert(1, format!("Host: {authority}{cr}"));
-        }
-        None => {}
-    }
-    lines.join("\n")
-}
-
-/// The request-line target ("/path?query", or an absolute URL), if the line has one.
-pub fn request_target(raw: &str) -> Option<String> {
-    raw.lines().next()?.split_whitespace().nth(1).map(String::from)
-}
-
-/// The request line's method ("GET"), if it has one.
-pub fn request_method(raw: &str) -> Option<String> {
-    raw.lines().next()?.split_whitespace().next().map(String::from)
-}
-
-/// Replace the request-line method, keeping the target, version and everything else.
-pub fn set_request_method(raw: &str, method: &str) -> String {
-    let (first, rest) = match raw.split_once('\n') { Some((f, r)) => (f, Some(r)), None => (raw, None) };
-    let cr = if first.ends_with('\r') { "\r" } else { "" };
-    let line = first.trim_end_matches('\r');
-    let after = line.trim_start().split_once(char::is_whitespace).map(|(_, a)| a).unwrap_or("");
-    let line = if after.is_empty() { method.to_string() } else { format!("{method} {after}") };
-    match rest {
-        Some(r) => format!("{line}{cr}\n{r}"),
-        None => format!("{line}{cr}"),
-    }
-}
-
-/// Replace the request-line target, keeping the method and HTTP version.
-pub fn set_request_target(raw: &str, target: &str) -> String {
-    let (first, rest) = match raw.split_once('\n') { Some((f, r)) => (f, Some(r)), None => (raw, None) };
-    let cr = if first.ends_with('\r') { "\r" } else { "" };
-    let parts: Vec<&str> = first.trim_end_matches('\r').split_whitespace().collect();
-    if parts.len() < 2 {
-        return raw.to_string();
-    }
-    let mut line = format!("{} {target}", parts[0]);
-    for p in &parts[2..] {
-        line.push(' ');
-        line.push_str(p);
-    }
-    match rest {
-        Some(r) => format!("{line}{cr}\n{r}"),
-        None => format!("{line}{cr}"),
-    }
-}
-
-/// Where a Repeater request goes: the address bar's scheme and authority, and the path from
-/// the request line (an absolute-form request line wins outright). The address bar decides
-/// where the connection is made, so the Host header can say something else -- which is how a
-/// virtual host, a cache key or a back end that trusts the Host header is tested. Only when the
-/// bar names no host (empty, or still the untouched example) does the Host header stand in;
-/// its port then picks the scheme when it is 80 or 443.
-pub fn repeater_target(raw: &str, url: &str) -> String {
-    let (bar_scheme, bar_authority, bar_path) = url_parts(url);
-    let target = request_target(raw).unwrap_or_default();
-    if target.starts_with("http://") || target.starts_with("https://") {
-        let (s, a, p) = url_parts(&target);
-        return format!("{s}://{a}{p}");
-    }
-    // origin-form path; authority-form (CONNECT host:port) and "*" fall back to the address bar
-    let path = if target.starts_with('/') { target } else { bar_path };
-    let bar_names_a_host = !bar_authority.is_empty() && url.trim() != crate::state::DEFAULT_REP_URL;
-    if bar_names_a_host && !bar_scheme.is_empty() {
-        return format!("{bar_scheme}://{bar_authority}{path}");
-    }
-    let authority = host_header(raw).unwrap_or(bar_authority);
-    let scheme = match authority.rsplit_once(':').map(|(_, port)| port) {
-        Some("443") => "https".to_string(),
-        Some("80") => "http".to_string(),
-        _ if !bar_scheme.is_empty() => bar_scheme,
-        _ => "http".to_string(),
-    };
-    format!("{scheme}://{authority}{path}")
-}
-
-/// Split a raw HTTP request into `(head, body)` at the earliest blank line (`\r\n\r\n`, `\n\n`,
-/// `\r\n\n`, or `\n\r\n`), so both LF-edited and CRLF-framed requests keep their bodies intact.
-pub fn split_head_body(raw: &str) -> (&str, &str) {
-    let candidates = [
-        raw.find("\r\n\r\n").map(|i| (i, 4)),
-        raw.find("\n\n").map(|i| (i, 2)),
-        raw.find("\r\n\n").map(|i| (i, 3)),
-        raw.find("\n\r\n").map(|i| (i, 3)),
-    ];
-    match candidates.into_iter().flatten().min_by_key(|(i, _)| *i) {
-        Some((i, sep_len)) => (&raw[..i], &raw[i + sep_len..]),
-        None => (raw, ""),
-    }
-}
-
-pub fn parse_raw_request(raw: &str) -> (String, String, Vec<(String, String)>, String) {
-    let (head, body) = split_head_body(raw);
-    let mut lines = head.lines().map(|l| l.trim_end_matches('\r'));
-    let first = lines.next().unwrap_or("GET / HTTP/1.1");
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts.next().unwrap_or("/").to_string();
-    let headers = lines
-        .filter_map(|l| l.split_once(':'))
-        .filter(|(k, _)| !k.trim().eq_ignore_ascii_case("host") && !k.trim().eq_ignore_ascii_case("content-length"))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect();
-    (method, path, headers, body.to_string())
-}
-
-pub fn parse_headers(s: &str) -> Vec<(String, String)> {
-    s.lines().filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect()
-}
-
-/// Record a request sent by a tool, storing `request` verbatim: the full raw HTTP request (request line,
-/// headers and body) actually sent, so the history viewer shows exactly what went over the
-/// wire rather than just "METHOD url".
-///
-/// This is the one path every background sender records through -- Repeater, Intruder, the
-/// scan workers and Sequencer's live capture -- so Logger's capture switch and the store's
-/// limit hold for all of them alike.
-pub fn record_bg_full(
-    rec: &http::Recorder,
-    tool: &str,
-    method: &str,
-    url: &str,
-    request: String,
-    elapsed: Duration,
-    r: &http::SendResult,
-) -> usize {
-    let (host, path) = http::split_url(url);
-    let graphql = crate::graphql::operation_label(&request);
-    rec.record(|id| HttpEntry {
-        row: EntryRow {
-            id,
-            tool: tool.into(),
-            method: method.into(),
-            host,
-            path,
-            status: r.status.clone(),
-            length: r.length,
-            mime: r.mime.clone(),
-            url: url.to_string(),
-            truncated: false,
-            time: http::now_ms(),
-            elapsed_ms: elapsed.as_millis() as u64,
-            graphql,
-            protocol: if r.version.is_empty() { "HTTP/1.1".into() } else { r.version.clone() },
-            ..Default::default()
-        },
-        request: request.into(),
-        // the status line, the headers, then the body after a blank line -- and, when the
-        // connection failed instead, the note `http::send` puts in place of a response
-        response: r.recorded_response(),
-    })
-    .unwrap_or(0)
-}
+pub use crate::http::{
+    HttpTarget, entry_url, host_header, host_header_value, origin_of, parse_headers,
+    parse_raw_request, repeater_target, request_method, request_target, set_host_header,
+    set_request_method, set_request_target, split_head_body, split_host_port, url_parts,
+};
+pub use crate::store::record_bg_full;
+pub use crate::tooling::tool_context;
 
 /// "Send to Decoder": the text becomes the Decoder's input (a JWT is also loaded into the
 /// JWT Inspector, and the Transform view offers to open it).
@@ -1285,163 +1071,6 @@ pub enum SendTo {
     /// A program the user registered, by its place in `UserSettings::external_tools`. Open
     /// rather than closed, so a tool can be added without the menus knowing what it is.
     External(usize),
-}
-
-/// Split an authority (`host:port`, `[::1]:8888`, or `host`) into `(hostname, Option<port>)`.
-pub fn split_host_port(auth: &str) -> (&str, Option<&str>) {
-    let auth = auth.trim();
-    if let Some(rest) = auth.strip_prefix('[') {
-        if let Some(idx) = rest.find(']') {
-            let host = &auth[..=idx + 1];
-            let port = rest[idx + 1..].strip_prefix(':').filter(|p| !p.is_empty());
-            return (host, port);
-        }
-    }
-    match auth.rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') && !p.is_empty() => (h, Some(p)),
-        _ => (auth, None),
-    }
-}
-
-/// Unified HTTP/HTTPS target endpoint (`scheme://host[:port]`) resolved across all tools.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpTarget {
-    pub is_tls: bool,
-    pub host: String,
-    pub port: u16,
-}
-
-impl HttpTarget {
-    /// Format this target as an origin URL (`http://host[:port]` or `https://host[:port]`),
-    /// omitting the port only when it matches the scheme's default (80 for HTTP, 443 for HTTPS).
-    pub fn to_url(&self) -> String {
-        let scheme = if self.is_tls { "https" } else { "http" };
-        let default_port = if self.is_tls { 443 } else { 80 };
-        let bare = self.host.trim_start_matches('[').trim_end_matches(']');
-        let host_fmt = if bare.contains(':') {
-            format!("[{bare}]")
-        } else {
-            bare.to_string()
-        };
-        if self.port == default_port {
-            format!("{scheme}://{host_fmt}")
-        } else {
-            format!("{scheme}://{host_fmt}:{}", self.port)
-        }
-    }
-
-    /// Resolve an [`HttpTarget`] from a source URL, raw HTTP request bytes, and an optional
-    /// fallback target context.
-    ///
-    /// Resolution precedence:
-    /// 1. An absolute-form request line (`GET http://...` or `GET https://...`) in `raw_http`.
-    /// 2. Explicit `url` scheme (`http://` vs `https://`) combined with `Host:` header / URL
-    ///    authority, ignoring Repeater's untouched `DEFAULT_REP_URL` placeholder when `Host:`
-    ///    points to a different host.
-    /// 3. Port-inferred scheme (`443` -> `https`, `80`/`8080`/`8888`/etc. -> `http`) or
-    ///    inheritance from `fallback` when targeting the same host.
-    pub fn parse_or_infer(url: &str, raw_http: &[u8], fallback: Option<&HttpTarget>) -> Self {
-        let raw_str = String::from_utf8_lossy(raw_http);
-        let clean_req = raw_str.replace('§', "");
-
-        if let Some(req_target) = request_target(&clean_req) {
-            if req_target.starts_with("http://") || req_target.starts_with("https://") {
-                let (s, a, _) = url_parts(&req_target);
-                let (h, p_opt) = split_host_port(&a);
-                let bare_h = h.trim_start_matches('[').trim_end_matches(']').to_string();
-                if !bare_h.is_empty() {
-                    let is_tls = s == "https";
-                    let default_port = if is_tls { 443 } else { 80 };
-                    let port = p_opt.and_then(|p| p.parse::<u16>().ok()).unwrap_or(default_port);
-                    return HttpTarget {
-                        is_tls,
-                        host: bare_h,
-                        port,
-                    };
-                }
-            }
-        }
-
-        let req_host_raw = host_header(&clean_req)
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty());
-        let req_parsed: Option<(String, Option<u16>)> = req_host_raw.as_deref().and_then(|rh| {
-            let (h, p_opt) = split_host_port(rh);
-            let bare = h.trim_start_matches('[').trim_end_matches(']').to_string();
-            (!bare.is_empty()).then(|| (bare, p_opt.and_then(|p| p.parse::<u16>().ok())))
-        });
-
-        let (bar_scheme, bar_authority, _) = url_parts(url);
-        let (bar_h_raw, bar_p_str) = split_host_port(&bar_authority);
-        let bar_host = bar_h_raw.trim_start_matches('[').trim_end_matches(']').to_string();
-        let bar_port: Option<u16> = bar_p_str.and_then(|p| p.parse::<u16>().ok());
-
-        let is_stale_default_rep = url.trim() == crate::state::DEFAULT_REP_URL
-            && req_parsed
-                .as_ref()
-                .is_some_and(|(rh, _)| !rh.eq_ignore_ascii_case("example.com"));
-
-        let bar_matches_req_host = match (&req_parsed, bar_host.is_empty()) {
-            (Some((rh, _)), false) => rh.eq_ignore_ascii_case(&bar_host),
-            (None, false) => true,
-            _ => false,
-        };
-
-        let (host, explicit_port) = if let Some((rh, rp)) = req_parsed {
-            let port = if rp.is_some() {
-                rp
-            } else if !is_stale_default_rep && bar_matches_req_host && bar_port.is_some() {
-                bar_port
-            } else if let Some(fb) = fallback.filter(|fb| fb.host.eq_ignore_ascii_case(&rh)) {
-                Some(fb.port)
-            } else {
-                None
-            };
-            (rh, port)
-        } else if !bar_host.is_empty() && !is_stale_default_rep {
-            let port = bar_port.or_else(|| {
-                fallback
-                    .filter(|fb| fb.host.eq_ignore_ascii_case(&bar_host))
-                    .map(|fb| fb.port)
-            });
-            (bar_host, port)
-        } else if let Some(fb) = fallback {
-            return fb.clone();
-        } else {
-            return HttpTarget {
-                is_tls: false,
-                host: "localhost".to_string(),
-                port: 80,
-            };
-        };
-
-        let has_known_bar_scheme =
-            !is_stale_default_rep && (bar_scheme == "http" || bar_scheme == "https");
-
-        if has_known_bar_scheme && (bar_matches_req_host || req_host_raw.is_none()) {
-            let is_tls = bar_scheme == "https";
-            let default_port = if is_tls { 443 } else { 80 };
-            let port = explicit_port.unwrap_or(default_port);
-            return HttpTarget { is_tls, host, port };
-        }
-
-        let fb_match = fallback.filter(|fb| {
-            fb.host.eq_ignore_ascii_case(&host)
-                && (explicit_port.is_none() || explicit_port == Some(fb.port))
-        });
-
-        let (is_tls, port) = match explicit_port {
-            Some(443) => (fb_match.map_or(true, |fb| fb.is_tls), 443),
-            Some(80) => (fb_match.map_or(false, |fb| fb.is_tls), 80),
-            Some(p) => (fb_match.map_or(false, |fb| fb.is_tls), p),
-            None => match fb_match {
-                Some(fb) => (fb.is_tls, fb.port),
-                None => (false, 80),
-            },
-        };
-
-        HttpTarget { is_tls, host, port }
-    }
 }
 
 fn active_fallback_for(app: &App, request: &str) -> Option<HttpTarget> {
@@ -1629,13 +1258,6 @@ pub fn entry_as_curl(e: &HttpEntry) -> String {
     crate::export::to_curl(&raw_request(e), &origin_of(&entry_url(e)))
 }
 
-pub fn entry_url(e: &EntryRow) -> String {
-    if !e.url.is_empty() {
-        return e.url.clone();
-    }
-    format!("http://{}{}", e.host, if e.path.is_empty() { "/" } else { &e.path })
-}
-
 pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
     use crate::state::Tab;
     match to {
@@ -1643,11 +1265,11 @@ pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
         SendTo::Intruder => send_to_intruder(app, &entry_url(e), &raw_request(e)),
         SendTo::Sequencer => send_to_sequencer(app, &entry_url(e), &raw_request(e)),
         SendTo::Comparer => {
-            crate::comparer::add(app, format!("{} #{} (Response)", history_name(e), e.id), e.response.bytes());
+            crate::ui_comparer::add(app, format!("{} #{} (Response)", history_name(e), e.id), e.response.bytes());
             app.tab = Tab::Comparer;
         }
         SendTo::ComparerRequest => {
-            crate::comparer::add(app, format!("{} #{} (Request)", history_name(e), e.id), raw_request(e).as_bytes());
+            crate::ui_comparer::add(app, format!("{} #{} (Request)", history_name(e), e.id), raw_request(e).as_bytes());
             app.tab = Tab::Comparer;
         }
         SendTo::Decoder => {
@@ -1686,25 +1308,6 @@ pub fn send_message_to(app: &mut App, to: SendTo, url: &str, request: &str, resp
         SendTo::Scanner => scan_request(app, &repeater_target(request, url), request),
         // the rest need an entry of their own, and the menus route them directly
         SendTo::Comparer | SendTo::ComparerRequest | SendTo::Scope => {}
-    }
-}
-
-/// What one message is, for filling a program's argument template in.
-pub fn tool_context(url: &str, request: &str, response: &str) -> crate::tooling::ToolContext {
-    let (scheme, host, path) = url_parts(url);
-    // the port the exchange actually used, worked out from the address and the request
-    let port = HttpTarget::parse_or_infer(url, request.as_bytes(), None).port.to_string();
-    crate::tooling::ToolContext {
-        url: url.to_string(),
-        scheme,
-        host,
-        port,
-        method: request_method(request).unwrap_or_default(),
-        path,
-        request: request.to_string(),
-        response: response.to_string(),
-        prev_out_file: String::new(),
-        vars: Default::default(),
     }
 }
 

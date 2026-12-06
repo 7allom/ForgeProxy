@@ -206,7 +206,7 @@ impl BaseRequest {
     /// If the raw request contains paired `§...§` custom markers, they are stripped from the
     /// baseline request and recorded in `custom_points`.
     pub fn from_raw(url: &str, raw: &str) -> Self {
-        let (method, _, headers, body) = crate::actions::parse_raw_request(raw);
+        let (method, _, headers, body) = crate::http::parse_raw_request(raw);
         let mut custom_points = Vec::new();
         let (url, url_spans) = extract_marked_spans(url, CustomTarget::Url, &mut custom_points);
         let _ = url_spans;

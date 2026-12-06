@@ -5,7 +5,8 @@
 //! already observed in the [`crate::target::SiteMap`], with configurable directory recursion and
 //! per-directory soft-404 baseline filtering.
 
-use crate::http::{self, Recorder, SendOptions, SendResult};
+use crate::http::{self, SendOptions, SendResult};
+use crate::store::Recorder;
 use crate::intruder::{InputSet, InputSource};
 use crate::pool::{PoolSettings, ResourcePool};
 use crate::scope::TargetScope;
@@ -406,7 +407,7 @@ where
                             body: String::new(),
                         }
                         .to_raw();
-                        crate::actions::record_bg_full(rec, "Discovery", "GET", &url, raw_req, r.elapsed, &r)
+                        crate::store::record_bg_full(rec, "Discovery", "GET", &url, raw_req, r.elapsed, &r)
                     });
                     let hit = DiscoveryHit {
                         url: url.clone(),

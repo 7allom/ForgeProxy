@@ -9,12 +9,137 @@
 //! another project points the same handle at another database, so every recorder already
 //! holding it carries on recording into the right place.
 
-use crate::http::{EntryRow, HttpEntry, Message};
+use crate::http::{self, EntryRow, HttpEntry, Message};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// Recorded traffic: rows in memory, requests and responses on disk.
+pub type History = Store;
+
+/// The traffic store every tool records into -- Proxy, Repeater, Intruder, Scanner and
+/// Sequencer -- with the ids it hands out and the switch that pauses recording. Workers are
+/// given a clone of it and keep it for as long as they run.
+#[derive(Clone)]
+pub struct Recorder {
+    pub history: History,
+    /// Hands out entry ids, counting up for the life of the project.
+    pub next_id: Arc<Mutex<usize>>,
+    /// Logger's capture switch. While it is set nothing is recorded at all, and every tool
+    /// goes on sending exactly as it was: pausing stops the record, not the work.
+    pub paused: Arc<std::sync::atomic::AtomicBool>,
+    /// How many entries the store keeps. Shared, so changing it in Settings reaches the
+    /// senders already running rather than only the next one to start.
+    pub limit: Arc<std::sync::atomic::AtomicUsize>,
+    /// What to do once the store is full: hold the capture rather than drop the oldest. The
+    /// choice between keeping the start of an engagement and keeping the end of it.
+    pub pause_when_full: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Recorder {
+    /// A store nothing else can reach, for a tool that is being tested on its own.
+    #[cfg(test)]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            history: Store::temporary(),
+            next_id: Arc::new(Mutex::new(0)),
+            paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            limit: Arc::new(std::sync::atomic::AtomicUsize::new(limit)),
+            pause_when_full: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// The same, but holding the capture once full instead of dropping the oldest.
+    #[cfg(test)]
+    pub fn new_pausing(limit: usize) -> Self {
+        let r = Self::new(limit);
+        r.pause_when_full
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    /// Is recording paused?
+    pub fn paused(&self) -> bool {
+        self.paused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record one request and whatever came back, if anything. The entry is built with the id
+    /// it is given, so a paused store spends none, and the oldest entry is dropped once the
+    /// store is full. Returns the id the entry was recorded under, or `None` when it was not
+    /// recorded at all.
+    pub fn record(&self, entry: impl FnOnce(usize) -> HttpEntry) -> Option<usize> {
+        if self.paused() {
+            return None;
+        }
+        let id = {
+            let mut next = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
+            *next += 1;
+            *next
+        };
+        // built before the store is locked: formatting a large response must not hold up the
+        // window's snapshot of the history, nor every other tool recording at the same time
+        let built = entry(id);
+        let limit = self
+            .limit
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1);
+        let keep_oldest = self
+            .pause_when_full
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if !self.history.push_bounded(built, limit, !keep_oldest) {
+            // the store is full and the oldest entries are the ones worth keeping: stop
+            // recording instead, and say so by setting the capture switch the Logger shows
+            self.paused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        Some(id)
+    }
+}
+
+/// Record a request sent by a tool, storing `request` verbatim: the full raw HTTP request
+/// (request line, headers and body) actually sent.
+pub fn record_bg_full(
+    rec: &Recorder,
+    tool: &str,
+    method: &str,
+    url: &str,
+    request: String,
+    elapsed: Duration,
+    r: &http::SendResult,
+) -> usize {
+    let (host, path) = http::split_url(url);
+    let graphql = crate::graphql::operation_label(&request);
+    rec.record(|id| HttpEntry {
+        row: EntryRow {
+            id,
+            tool: tool.into(),
+            method: method.into(),
+            host,
+            path,
+            status: r.status.clone(),
+            length: r.length,
+            mime: r.mime.clone(),
+            url: url.to_string(),
+            truncated: false,
+            time: http::now_ms(),
+            elapsed_ms: elapsed.as_millis() as u64,
+            graphql,
+            protocol: if r.version.is_empty() {
+                "HTTP/1.1".into()
+            } else {
+                r.version.clone()
+            },
+            ..Default::default()
+        },
+        request: request.into(),
+        response: r.recorded_response(),
+    })
+    .unwrap_or(0)
+}
 
 /// How many bytes of opened requests and responses the cache keeps (the newest one opened is
 /// kept whatever its size).

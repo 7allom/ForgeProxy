@@ -53,7 +53,7 @@ pub fn lookup(cwe: u32) -> Option<&'static Weakness> {
 pub fn title(cwe: u32) -> String {
     match lookup(cwe) {
         Some(w) => format!("CWE-{}: {}", w.id, w.name),
-        None => crate::scan::cwe_label(cwe),
+        None => crate::findings::cwe_label(cwe),
     }
 }
 

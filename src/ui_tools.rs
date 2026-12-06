@@ -3532,7 +3532,7 @@ enum ExportFormat {
 
 /// Pick a file and write the chosen rows to it, returning a status line to show. `None` when
 /// the save dialog is dismissed.
-fn run_export(fmt: ExportFormat, rows: &[std::sync::Arc<crate::http::EntryRow>], store: &crate::http::History) -> Option<String> {
+fn run_export(fmt: ExportFormat, rows: &[std::sync::Arc<crate::http::EntryRow>], store: &crate::store::History) -> Option<String> {
     let (ext, name) = match fmt {
         ExportFormat::Har => ("har", "history.har"),
         ExportFormat::Csv => ("csv", "history.csv"),
@@ -3564,7 +3564,7 @@ fn run_export(fmt: ExportFormat, rows: &[std::sync::Arc<crate::http::EntryRow>],
 }
 
 /// The HTTP history "Export" dropdown: HAR or CSV, of the filtered rows or of everything.
-fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::EntryRow>], history: &crate::http::History) {
+fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::EntryRow>], history: &crate::store::History) {
     let msg_id = egui::Id::new("history_export_msg");
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -3929,7 +3929,7 @@ pub fn show_traffic_context_menu(
                         Some(s) => format!("{label} selection ({} bytes)", s.len()),
                         None => label.to_string(),
                     };
-                    crate::comparer::add(app, item_label, payload_text.as_bytes());
+                    crate::ui_comparer::add(app, item_label, payload_text.as_bytes());
                     app.tab = Tab::Comparer;
                     ui.close_menu();
                 }

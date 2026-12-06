@@ -2,7 +2,22 @@
 //! (Sniper, Battering ram, Pitchfork, Cluster bomb). The template marks each payload
 //! position with § on both sides, like the original (ProjectDefaults intercept rules use §).
 
-use crate::state::IntResult;
+/// One row of the Intruder attack results.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntResult {
+    pub request: usize,
+    pub payload: String,
+    pub status: String,
+    pub length: usize,
+    pub elapsed_ms: u64,
+    pub differs_from_baseline: bool,
+    pub grep_matches: Vec<String>,
+    pub extracts: Vec<String>,
+    pub error: String,
+    /// The request/response as recorded in history, or 0 when it was not recorded because
+    /// Logger's capture was paused.
+    pub history_id: usize,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AttackType {
@@ -549,7 +564,7 @@ impl InputSource {
     /// Build an [`InputSet`], resolving [`InputSource::Script`] against registered user scripts.
     pub fn build_with_scripts(&self, list: &str, scripts: &[crate::script::UserScript]) -> Result<InputSet, String> {
         Ok(match self {
-            InputSource::List => InputSet::List(crate::actions::payload_lines(list)),
+            InputSource::List => InputSet::List(crate::codec::payload_lines(list)),
             InputSource::Numbers { from, to, step, pad, prefix } => InputSet::numbers(*from, *to, *step, *pad, prefix),
             InputSource::Characters { charset, min_len, max_len, prefix } => InputSet::characters(charset, *min_len, *max_len, prefix),
             InputSource::Combinations { slots, separator } => InputSet::combinations(
@@ -1366,9 +1381,9 @@ impl AttackPlan {
 /// target; with `update_host` the HTTP client writes the target's host as the Host header,
 /// otherwise the request's own Host header (if it has one) is sent as written.
 pub fn dispatch_headers(raw: &str, update_host: bool) -> Vec<(String, String)> {
-    let (_, _, mut headers, _) = crate::actions::parse_raw_request(raw);
+    let (_, _, mut headers, _) = crate::http::parse_raw_request(raw);
     if !update_host {
-        if let Some(host) = crate::actions::host_header(raw) {
+        if let Some(host) = crate::http::host_header(raw) {
             headers.insert(0, ("Host".to_string(), host));
         }
     }
@@ -1841,7 +1856,7 @@ mod tests {
         }
         body.extend_from_slice(&[b'x', 0xff, b'\n']);
         std::fs::write(&path, &body).unwrap();
-        let expected: Vec<String> = crate::actions::payload_lines(&String::from_utf8_lossy(&body)).into_iter().map(|l| l.trim_end_matches('\r').to_string()).collect();
+        let expected: Vec<String> = crate::codec::payload_lines(&String::from_utf8_lossy(&body)).into_iter().map(|l| l.trim_end_matches('\r').to_string()).collect();
 
         let set = InputSource::File { path: path.display().to_string() }.build("").expect("it opens");
         assert_eq!(set.len(), expected.len());
