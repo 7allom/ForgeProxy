@@ -452,8 +452,14 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                     });
                 });
                 ui.add_space(4.0);
-                let h = (ui.available_height() - 4.0).max(60.0);
-                let _ = crate::editor::message_view(ui, p, "ws_payload", &m.payload, h);
+                egui::ScrollArea::vertical()
+                    .id_salt("ws_detail_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let h = (ui.available_height() - 4.0).max(60.0);
+                        let _ = crate::editor::message_view(ui, p, "ws_payload", &m.payload, h);
+                    });
             });
     }
 

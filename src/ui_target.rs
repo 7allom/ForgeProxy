@@ -458,7 +458,11 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                     let name = format!("{} #{}", actions::history_name(&e), e.id);
                     // Bound the message columns inside a vertical ScrollArea so the TopBottomPanel
                     // holds whatever height it was dragged to without content-driven drift.
-                    egui::ScrollArea::vertical().id_salt("site_map_detail_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("site_map_detail_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                         let view_h = (ui.available_height() - 24.0).max(60.0);
                         let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
                             cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));

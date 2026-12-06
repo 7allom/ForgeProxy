@@ -455,6 +455,7 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
         .height_range(120.0..=350.0)
         .frame(egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).inner_margin(egui::Margin::symmetric(10, 4)))
         .show(ctx, |ui| {
+            ui.set_min_height(ui.max_rect().height());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 theme::underline_tabs(ui, p, &[(DrawerTab::EventLog, "Event log"), (DrawerTab::AllIssues, "All issues")], &mut tab, theme::TOOLBAR_H);
@@ -1944,6 +1945,187 @@ mod chrome_tests {
                 );
             }
         });
+    }
+
+    fn panel_rect_id(ctx: &egui::Context, id: egui::Id) -> egui::Rect {
+        egui::containers::panel::PanelState::load(ctx, id)
+            .map(|s| s.rect)
+            .unwrap_or_else(|| panic!("no panel {id:?} on screen"))
+    }
+
+    /// Closing the Inspector (or letting idle frames pass with Inspector hidden) must never
+    /// cause a bottom request/response detail pane to walk down or up on its own.
+    #[test]
+    fn closing_inspector_and_idle_frames_do_not_drift_bottom_detail_panes() {
+        struct Case {
+            name: &'static str,
+            panel_id: fn() -> egui::Id,
+            open: fn(&mut App),
+        }
+        let cases = [
+            Case {
+                name: "Proxy HTTP history",
+                panel_id: || egui::Id::new(("traffic_detail", crate::ui_tools::View::ProxyHistory as u8)),
+                open: |app| {
+                    app.tab = Tab::Proxy;
+                    app.proxy_sub = 1;
+                    with_traffic(app);
+                    app.history_sel = Some(1);
+                },
+            },
+            Case {
+                name: "Logger",
+                panel_id: || egui::Id::new(("traffic_detail", crate::ui_tools::View::Logger as u8)),
+                open: |app| {
+                    app.tab = Tab::Logger;
+                    with_traffic(app);
+                    app.history_sel = Some(1);
+                },
+            },
+            Case {
+                name: "Target Site map",
+                panel_id: || egui::Id::new("site_map_detail"),
+                open: |app| {
+                    app.tab = Tab::Target;
+                    app.target_sub = 0;
+                    with_traffic(app);
+                    crate::actions::sync_site_map(app);
+                    app.target_selected_node = app.site_map.roots.keys().next().cloned();
+                    app.target_selected_history_id = Some(2);
+                },
+            },
+            Case {
+                name: "Organizer",
+                panel_id: || egui::Id::new("org_detail"),
+                open: |app| {
+                    app.tab = Tab::Organizer;
+                    let request = "GET /cart HTTP/1.1\nHost: shop.test\n\n";
+                    crate::actions::send_to_organizer(app, "http://shop.test/cart", request, "HTTP/1.1 200 OK\n\nok");
+                    app.tab = Tab::Organizer;
+                    app.org_sel = Some(1);
+                },
+            },
+            Case {
+                name: "Proxy WebSockets history",
+                panel_id: || egui::Id::new("ws_detail"),
+                open: |app| {
+                    app.tab = Tab::Proxy;
+                    app.proxy_sub = 2;
+                    app.proxy.ws_messages.lock().unwrap().push(crate::websocket::WsMessage {
+                        id: 1,
+                        entry_id: 1,
+                        time: 0,
+                        host: "shop.test".into(),
+                        path: "/ws".into(),
+                        direction: crate::websocket::Direction::ClientToServer,
+                        opcode: crate::websocket::Opcode::Text,
+                        length: 5,
+                        frames: 1,
+                        compressed: false,
+                        truncated: false,
+                        payload: "hello".into(),
+                    }.into());
+                    app.ws_sel = Some(1);
+                },
+            },
+            Case {
+                name: "Target Discovery",
+                panel_id: || egui::Id::new("disc_detail"),
+                open: |app| {
+                    app.tab = Tab::Target;
+                    app.target_sub = 3;
+                    with_traffic(app);
+                    app.disc_hits.push(crate::discovery::DiscoveryHit {
+                        url: "http://shop.test/".into(),
+                        status: "200 OK".into(),
+                        status_code: 200,
+                        length: 2,
+                        mime: "text/html".into(),
+                        is_dir: false,
+                        depth: 0,
+                        history_id: 1,
+                    });
+                    app.disc_sel = Some(1);
+                },
+            },
+            Case {
+                name: "Bottom drawer (Event log)",
+                panel_id: || egui::Id::new("drawer"),
+                open: |app| {
+                    app.drawer = Some(crate::state::DrawerTab::EventLog);
+                },
+            },
+        ];
+        let mut failures = Vec::new();
+        for case in cases {
+            let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Dashboard).build_with_ctx();
+            ctx.enable_accesskit();
+            (case.open)(&mut app);
+            app.inspector.show_inspector = true;
+            frame(&ctx, &mut app);
+            frame(&ctx, &mut app);
+            let id = (case.panel_id)();
+            let open_h = panel_rect_id(&ctx, id).height();
+
+            // Close Inspector and let 12 idle frames run.
+            app.inspector.show_inspector = false;
+            frame(&ctx, &mut app);
+            let after_close = panel_rect_id(&ctx, id).height();
+            for _ in 0..12 {
+                frame(&ctx, &mut app);
+            }
+            let settled = panel_rect_id(&ctx, id).height();
+            if (after_close - open_h).abs() >= 0.5 || (settled - open_h).abs() >= 0.5 {
+                failures.push(format!(
+                    "{}: open={open_h}, frame1={after_close}, frame13={settled}",
+                    case.name,
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "bottom panes drifted:\n{}", failures.join("\n"));
+
+        // Also verify Proxy HTTP history holds its height after dragging both ways with Inspector closed.
+        for (direction, dy) in [("shrinking", 90.0_f32), ("growing", -90.0)] {
+            let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Proxy).build_with_ctx();
+            ctx.enable_accesskit();
+            app.proxy_sub = 1;
+            with_traffic(&mut app);
+            app.history_sel = Some(1);
+            app.inspector.show_inspector = false;
+            frame(&ctx, &mut app);
+            frame(&ctx, &mut app);
+            let id = egui::Id::new(("traffic_detail", crate::ui_tools::View::ProxyHistory as u8));
+            let r = panel_rect_id(&ctx, id);
+            let before = r.height();
+            let grip = egui::pos2(r.center().x, r.top());
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            events(&ctx, &mut app, vec![egui::Event::PointerMoved(grip)]);
+            events(&ctx, &mut app, vec![button(grip, true)]);
+            for step in 1..=4 {
+                let to = egui::pos2(grip.x, grip.y + dy * (step as f32 / 4.0));
+                events(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+            }
+            events(&ctx, &mut app, vec![button(egui::pos2(grip.x, grip.y + dy), false)]);
+            let released = panel_rect_id(&ctx, id).height();
+            for _ in 0..8 {
+                frame(&ctx, &mut app);
+            }
+            let settled = panel_rect_id(&ctx, id).height();
+            if dy > 0.0 {
+                assert!(released < before - 50.0, "Proxy history ({direction}): did not shrink ({before} -> {released})");
+            } else {
+                assert!(released > before + 50.0, "Proxy history ({direction}): did not grow ({before} -> {released})");
+            }
+            assert!(
+                (settled - released).abs() < 0.5,
+                "Proxy history ({direction}): drifted after release ({released} -> {settled})"
+            );
+        }
     }
 
     /// Press and release the primary button at `at`, a frame each, with the pointer moved

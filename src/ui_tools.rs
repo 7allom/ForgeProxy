@@ -569,18 +569,24 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                         ui.add_space(4.0);
                         let (req_t, resp_t) = (e.request.text(), e.response.text());
-                        let h = (ui.available_height() - 22.0).max(40.0);
-                        let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
-                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                            let req_v = editor::message_view_bytes(&mut cols[0], p, "disc_req", &req_t, e.request.bytes(), h);
-                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                            let resp_v = editor::message_view_bytes(&mut cols[1], p, "disc_resp", &resp_t, e.response.bytes(), h);
-                            (req_v, resp_v)
-                        });
-                        let e_url = actions::entry_url(&e);
-                        let e_req = actions::raw_request(&e);
-                        attach_view_context_menu(&out_req, &req_t, app, Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("Discovery #{} request", e.id));
-                        attach_view_context_menu(&out_resp, &resp_t, app, Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("Discovery #{} response", e.id));
+                        egui::ScrollArea::vertical()
+                            .id_salt("disc_detail_scroll")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let h = (ui.available_height() - 22.0).max(40.0);
+                                let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
+                                    cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                                    let req_v = editor::message_view_bytes(&mut cols[0], p, "disc_req", &req_t, e.request.bytes(), h);
+                                    cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                                    let resp_v = editor::message_view_bytes(&mut cols[1], p, "disc_resp", &resp_t, e.response.bytes(), h);
+                                    (req_v, resp_v)
+                                });
+                                let e_url = actions::entry_url(&e);
+                                let e_req = actions::raw_request(&e);
+                                attach_view_context_menu(&out_req, &req_t, app, Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("Discovery #{} request", e.id));
+                                attach_view_context_menu(&out_resp, &resp_t, app, Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("Discovery #{} response", e.id));
+                            });
                     });
             }
             const DISC_COLS: [(f32, f32); 6] = [(168.0, 0.0), (70.0, 0.0), (58.0, 0.0), (54.0, 0.0), (110.0, 0.0), (200.0, 1.0)];
@@ -1306,21 +1312,30 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                 }
                             });
                             ui.add_space(4.0);
-                            let h = (ui.available_height() - 24.0).max(40.0);
                             let (req_t, resp_t) = (e.request.text(), e.response.text());
-                            let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
-                                cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                                let req_v = editor::message_view_bytes(&mut cols[0], p, "int_req", &req_t, e.request.bytes(), h);
-                                cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                                let resp_v = editor::message_view_bytes(&mut cols[1], p, "int_resp", &resp_t, e.response.bytes(), h);
-                                (req_v, resp_v)
-                            });
-                            let e_url = actions::entry_url(&e);
-                            let e_req = actions::raw_request(&e);
-                            attach_view_context_menu(&out_req, &req_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} request", e.id));
-                            attach_view_context_menu(&out_resp, &resp_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} response", e.id));
+                            egui::ScrollArea::vertical()
+                                .id_salt("int_detail_scroll")
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let h = (ui.available_height() - 24.0).max(40.0);
+                                    let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
+                                        cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                                        let req_v = editor::message_view_bytes(&mut cols[0], p, "int_req", &req_t, e.request.bytes(), h);
+                                        cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                                        let resp_v = editor::message_view_bytes(&mut cols[1], p, "int_resp", &resp_t, e.response.bytes(), h);
+                                        (req_v, resp_v)
+                                    });
+                                    let e_url = actions::entry_url(&e);
+                                    let e_req = actions::raw_request(&e);
+                                    attach_view_context_menu(&out_req, &req_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} request", e.id));
+                                    attach_view_context_menu(&out_resp, &resp_t, app, Tab::Intruder, &e_url, &e_req, Some(&resp_t), &format!("Intruder #{} response", e.id));
+                                });
                         }
-                        None => { ui.label(RichText::new("This request is no longer in history.").size(theme::FONT_UI).color(p.disabled)); }
+                        None => {
+                            ui.set_min_height(ui.max_rect().height());
+                            ui.label(RichText::new("This request is no longer in history.").size(theme::FONT_UI).color(p.disabled));
+                        }
                     });
             }
             egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
@@ -2064,8 +2079,14 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                             });
                         });
                         ui.add_space(2.0);
-                        let ph = (ui.available_height() - 2.0).max(36.0);
-                        let _ = editor::message_view(ui, p, "ws_rep_sel_payload", &m.payload, ph);
+                        egui::ScrollArea::vertical()
+                            .id_salt("ws_rep_preview_scroll")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let ph = (ui.available_height() - 2.0).max(36.0);
+                                let _ = editor::message_view(ui, p, "ws_rep_sel_payload", &m.payload, ph);
+                            });
                     });
             }
             const WS_REP_COLS: [(f32, f32); 6] = [(48.0, 0.0), (70.0, 0.0), (84.0, 0.0), (74.0, 0.0), (62.0, 0.0), (180.0, 1.0)];
@@ -3752,18 +3773,26 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                 // Inspector sits outside any ScrollArea as a sibling right panel
                 let (req_t, resp_t) = (e.request.text(), e.response.text());
                 crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, view_tag, &e.id.to_string(), &req_t, Some(&resp_t));
-                let h = (ui.available_height() - 24.0).max(40.0);
-                let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
-                    cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                    let req_v = editor::message_view_bytes(&mut cols[0], p, &format!("tv_req_{view_tag}"), &req_t, e.request.bytes(), h);
-                    cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                    let resp_v = editor::message_view_bytes(&mut cols[1], p, &format!("tv_resp_{view_tag}"), &resp_t, e.response.bytes(), h);
-                    (req_v, resp_v)
-                });
-                let e_url = actions::entry_url(&e);
-                let e_req = actions::raw_request(&e);
-                attach_view_context_menu(&out_req, &req_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
-                attach_view_context_menu(&out_resp, &resp_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
+                // Bound the message columns inside an auto_shrink([false, false]) ScrollArea so
+                // closing the Inspector (or dragging the splitter) never drifts the panel height.
+                egui::ScrollArea::vertical()
+                    .id_salt(("traffic_detail_scroll", view as u8))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let h = (ui.available_height() - 24.0).max(40.0);
+                        let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
+                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                            let req_v = editor::message_view_bytes(&mut cols[0], p, &format!("tv_req_{view_tag}"), &req_t, e.request.bytes(), h);
+                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                            let resp_v = editor::message_view_bytes(&mut cols[1], p, &format!("tv_resp_{view_tag}"), &resp_t, e.response.bytes(), h);
+                            (req_v, resp_v)
+                        });
+                        let e_url = actions::entry_url(&e);
+                        let e_req = actions::raw_request(&e);
+                        attach_view_context_menu(&out_req, &req_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
+                        attach_view_context_menu(&out_resp, &resp_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
+                    });
             });
     }
 
