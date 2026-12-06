@@ -1,0 +1,17 @@
+[package]
+name = "forgeproxy-script"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+forgeproxy-core.workspace = true
+forgeproxy-net.workspace = true
+md-5.workspace = true
+regex.workspace = true
+rhai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+forgeproxy-net = { path = "../forgeproxy-net", features = ["test-support"] }

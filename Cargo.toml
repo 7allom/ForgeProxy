@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/forgeproxy-core", "crates/forgeproxy-net"]
+members = [
+    "crates/forgeproxy-core",
+    "crates/forgeproxy-net",
+    "crates/forgeproxy-store",
+    "crates/forgeproxy-script",
+]
 resolver = "2"
 
 [workspace.package]
@@ -9,6 +14,8 @@ edition = "2021"
 [workspace.dependencies]
 forgeproxy-core = { path = "crates/forgeproxy-core" }
 forgeproxy-net = { path = "crates/forgeproxy-net" }
+forgeproxy-store = { path = "crates/forgeproxy-store" }
+forgeproxy-script = { path = "crates/forgeproxy-script" }
 eframe = { version = "0.31", default-features = true }
 egui = "0.31"
 egui_kittest = { version = "0.31", default-features = false, features = ["eframe"] }
@@ -56,6 +63,8 @@ edition.workspace = true
 [dependencies]
 forgeproxy-core.workspace = true
 forgeproxy-net.workspace = true
+forgeproxy-store.workspace = true
+forgeproxy-script.workspace = true
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true
@@ -88,6 +97,7 @@ rhai.workspace = true
 [dev-dependencies]
 egui_kittest.workspace = true
 forgeproxy-net = { path = "crates/forgeproxy-net", features = ["test-support"] }
+forgeproxy-store = { path = "crates/forgeproxy-store", features = ["test-support"] }
 
 [profile.dev]
 opt-level = 1

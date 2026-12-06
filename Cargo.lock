@@ -1545,6 +1545,8 @@ dependencies = [
  "flate2",
  "forgeproxy-core",
  "forgeproxy-net",
+ "forgeproxy-script",
+ "forgeproxy-store",
  "image",
  "md-5",
  "rand 0.10.3",
@@ -1602,6 +1604,32 @@ dependencies = [
  "ureq",
  "webpki-roots 1.0.11",
  "x509-parser",
+]
+
+[[package]]
+name = "forgeproxy-script"
+version = "1.3.0"
+dependencies = [
+ "forgeproxy-core",
+ "forgeproxy-net",
+ "md-5",
+ "regex",
+ "rhai",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "forgeproxy-store"
+version = "1.3.0"
+dependencies = [
+ "forgeproxy-core",
+ "forgeproxy-net",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

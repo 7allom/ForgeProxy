@@ -10,36 +10,31 @@ pub use forgeproxy_net::{
     api_import, auth, autodecode, ca, decoder_ops, h2, http, insertion, interactor, pool,
     upstream, websocket,
 };
+pub use forgeproxy_script::{rewrite, script};
+pub use forgeproxy_store::{export, filter, history, store, target};
 
 mod actions;
 mod cli;
 mod comparer;
 mod discovery;
 mod editor;
-mod export;
-mod filter;
 mod intruder;
 mod organizer;
 mod project;
 mod project_app;
-mod history;
 mod hotkeys;
 mod menus;
 mod windows;
 mod proxy;
-mod store;
 mod cdp;
 mod checks;
 mod crawler;
 mod repeater;
-mod rewrite;
 mod scan;
-mod script;
 mod sequencer;
 mod session;
 mod settings;
 mod state;
-mod target;
 mod theme;
 mod tooling;
 mod ui_automation;

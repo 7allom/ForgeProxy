@@ -720,9 +720,36 @@ mod tests {
         map.insert_url(&e1.url, e1.id, &e1.method, Some(&e1.status));
         map.insert_url(&e2.url, e2.id, &e2.method, Some(&e2.status));
 
-        let mut findings = Vec::new();
-        findings.extend(crate::scan::passive_checks(&e1.host, &e1.path, false, "Content-Type: text/html", "<input type=\"password\">"));
-        findings.extend(crate::scan::passive_checks(&e2.host, &e2.path, true, "Content-Type: text/html", "Contact admin@shop.test at 10.0.0.42"));
+        let findings = vec![
+            crate::findings::Finding::new(
+                crate::findings::CLEARTEXT_PASSWORD,
+                crate::findings::Confidence::Certain,
+                &e1.host,
+                &e1.path,
+                "cleartext password form",
+            ),
+            crate::findings::Finding::new(
+                crate::findings::PASSWORD_AUTOCOMPLETE,
+                crate::findings::Confidence::Firm,
+                &e1.host,
+                &e1.path,
+                "autocomplete enabled",
+            ),
+            crate::findings::Finding::new(
+                crate::findings::EMAIL_DISCLOSED,
+                crate::findings::Confidence::Certain,
+                &e2.host,
+                &e2.path,
+                "admin@shop.test",
+            ),
+            crate::findings::Finding::new(
+                crate::findings::PRIVATE_IP_DISCLOSED,
+                crate::findings::Confidence::Certain,
+                &e2.host,
+                &e2.path,
+                "10.0.0.42",
+            ),
+        ];
         let findings = crate::findings::consolidate(findings);
 
         let assoc_cases = [

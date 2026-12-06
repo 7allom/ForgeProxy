@@ -41,7 +41,7 @@ pub struct Recorder {
 
 impl Recorder {
     /// A store nothing else can reach, for a tool that is being tested on its own.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(limit: usize) -> Self {
         Self {
             history: Store::temporary(),
@@ -53,7 +53,7 @@ impl Recorder {
     }
 
     /// The same, but holding the capture once full instead of dropping the oldest.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_pausing(limit: usize) -> Self {
         let r = Self::new(limit);
         r.pause_when_full
@@ -522,7 +522,7 @@ impl Store {
     }
 
     /// Empty the store (the database stays where it is).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn clear(&self) {
         let mut rows = self.rows();
         let ids: Vec<usize> = rows.iter().map(|r| r.id).collect();
@@ -600,7 +600,7 @@ impl Store {
 
     /// Every entry, whole. For the small stores of tests and one-off tools: an app session
     /// goes through [`Store::for_each`] or [`Store::load`] instead.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn entries(&self) -> Vec<HttpEntry> {
         let mut out = Vec::new();
         self.for_each(|e| out.push(e));
