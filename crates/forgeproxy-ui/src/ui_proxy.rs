@@ -1150,8 +1150,12 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(12.0);
         theme::section_title(ui, p, "Additional listeners", "Configured in Settings > Proxy.");
         ui.add_space(4.0);
-        for (idx, l) in app.settings.extra_listeners.iter().enumerate() {
-            let live = app.extra_listeners.get(idx).is_some_and(|rt| rt.running.load(Ordering::SeqCst));
+        for l in &app.settings.extra_listeners {
+            let live = app
+                .extra_listeners
+                .iter()
+                .find(|rt| rt.id == l.id)
+                .is_some_and(|rt| rt.running.load(Ordering::SeqCst));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{}:{}", l.host, l.port)).monospace().color(p.text));
                 theme::status_badge(ui, p, if live { "Running" } else { "Stopped" }, if live { p.success } else { p.disabled });

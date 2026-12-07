@@ -313,7 +313,11 @@ pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write
         } else {
             None
         };
-    let settings = settings_of_config(&parsed, err);
+    let base_settings = settings_of_config(&parsed, err);
+    let settings = project
+        .as_ref()
+        .map(|(_, f)| base_settings.with_overrides(&f.overrides))
+        .unwrap_or(base_settings);
     let base_delay = selected_profile
         .as_ref()
         .map(|p| p.delay_ms)

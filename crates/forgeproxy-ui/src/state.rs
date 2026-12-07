@@ -1069,7 +1069,7 @@ impl App {
     }
 
     /// Copy the persisted former-session settings into the live `App`/proxy fields (on startup).
-    fn apply_user_settings(&mut self) {
+    pub(crate) fn apply_user_settings(&mut self) {
         let s = &self.settings;
         self.proxy_host = s.proxy_host.clone();
         self.proxy_port = s.proxy_port.clone();
@@ -1080,6 +1080,7 @@ impl App {
         self.rep_follow = s.rep_follow;
         self.rep_unpack = s.rep_unpack;
         self.sequencer_threads = s.sequencer_threads;
+        self.proxy.decrypt_https.store(s.decrypt_https, std::sync::atomic::Ordering::SeqCst);
         self.proxy.use_rules.store(s.intercept_rules, std::sync::atomic::Ordering::SeqCst);
         self.proxy.intercept_requests.store(s.intercept_requests, std::sync::atomic::Ordering::SeqCst);
         self.proxy.intercept_responses.store(s.intercept_responses, std::sync::atomic::Ordering::SeqCst);
@@ -1087,6 +1088,9 @@ impl App {
         self.proxy.intercept_ws_c2s.store(s.intercept_ws_c2s, std::sync::atomic::Ordering::SeqCst);
         self.proxy.intercept_ws_s2c.store(s.intercept_ws_s2c, std::sync::atomic::Ordering::SeqCst);
         self.proxy.fix_length.store(s.fix_length, std::sync::atomic::Ordering::SeqCst);
+        if !s.interactor_default_server.trim().is_empty() {
+            self.interactor_server = s.interactor_default_server.trim().to_string();
+        }
         // an empty setting means nobody has chosen a folder yet, so the usual one stands
         if !s.ca_export_dir.trim().is_empty() {
             self.ca_export_dir = s.ca_export_dir.clone();
@@ -1095,7 +1099,7 @@ impl App {
 
     /// Copy the live former-session settings back into `settings` (before saving on exit).
     /// One-off CLI `--bind`/`--port` overrides are not persisted unless the user edits them.
-    fn collect_user_settings(&mut self) {
+    pub(crate) fn collect_user_settings(&mut self) {
         if self.cli_proxy_host.as_deref() != Some(self.proxy_host.as_str()) {
             self.cli_proxy_host = None;
             self.settings.proxy_host = self.proxy_host.clone();
@@ -1111,6 +1115,7 @@ impl App {
         self.settings.rep_follow = self.rep_follow;
         self.settings.rep_unpack = self.rep_unpack;
         self.settings.sequencer_threads = self.sequencer_threads;
+        self.settings.decrypt_https = self.proxy.decrypt_https.load(std::sync::atomic::Ordering::SeqCst);
         self.settings.intercept_rules = self.proxy.use_rules.load(std::sync::atomic::Ordering::SeqCst);
         self.settings.intercept_requests = self.proxy.intercept_requests.load(std::sync::atomic::Ordering::SeqCst);
         self.settings.intercept_responses = self.proxy.intercept_responses.load(std::sync::atomic::Ordering::SeqCst);

@@ -243,7 +243,11 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
     // one row per request, gathered off the worker threads and then put back in order
     let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<IntruderRow>::new()));
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let opts = settings.send_options();
+    let effective_settings = project
+        .as_ref()
+        .map(|(_, f)| settings.with_overrides(&f.overrides))
+        .unwrap_or_else(|| settings.clone());
+    let opts = effective_settings.send_options();
     let update_host = cfg_update_host.unwrap_or(settings.int_update_host);
     let keep_bodies = project.is_some();
     let workers = threads.min(total);
@@ -549,7 +553,11 @@ pub(super) fn sub_discover(argv: &[String], out: &mut dyn Write, err: &mut dyn W
         respect_scope: false,
         scripts: settings.scripts.clone(),
     };
-    let opts = settings.send_options();
+    let effective_settings = project
+        .as_ref()
+        .map(|f| settings.with_overrides(&f.overrides))
+        .unwrap_or_else(|| settings.clone());
+    let opts = effective_settings.send_options();
     let hits = match crate::discovery::run_discovery(
         &cfg,
         sitemap_names,

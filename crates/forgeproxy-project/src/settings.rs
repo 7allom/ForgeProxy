@@ -132,6 +132,8 @@ pub struct UserSettings {
     pub proxy_invisible: bool,
     #[serde(default)]
     pub extra_listeners: Vec<crate::proxy::ListenerConfig>,
+    #[serde(default = "default_true")]
+    pub decrypt_https: bool,
     pub intercept_rules: bool,
     pub intercept_requests: bool,
     pub intercept_responses: bool,
@@ -177,6 +179,10 @@ pub struct UserSettings {
     pub browser_start_url: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_zoom_factor() -> f32 {
     1.0
 }
@@ -205,6 +211,7 @@ impl Default for UserSettings {
             proxy_port: crate::rules::PROXY_PORT.to_string(),
             proxy_invisible: false,
             extra_listeners: Vec::new(),
+            decrypt_https: true,
             intercept_rules: true,
             intercept_requests: true,
             intercept_responses: false,
@@ -348,6 +355,33 @@ impl UserSettings {
         crate::paths::create_private_dir(dir)?;
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         crate::paths::write_private(&dir.join(SETTINGS_FILE), json.as_bytes())
+    }
+
+    /// Apply per-project [`Overrides`] on top of these user settings and clamp the result.
+    pub fn with_overrides(&self, o: &Overrides) -> Self {
+        let mut eff = self.clone();
+        if let Some(t) = o.theme {
+            eff.theme = t;
+        }
+        if let Some(v) = o.http_timeout_secs {
+            eff.http_timeout_secs = v;
+        }
+        if let Some(v) = o.proxy_read_timeout_secs {
+            eff.proxy_read_timeout_secs = v;
+        }
+        if let Some(v) = &o.upstream_proxy {
+            eff.upstream_proxy = v.clone();
+        }
+        if let Some(v) = &o.platform_auth {
+            eff.platform_auth = v.clone();
+        }
+        if let Some(v) = &o.client_certs {
+            eff.client_certs = v.clone();
+        }
+        if let Some(v) = o.verify_upstream_tls {
+            eff.protocol.verify_upstream_tls = v;
+        }
+        eff.clamped()
     }
 
     /// The network options a request uses, built from these settings alone.

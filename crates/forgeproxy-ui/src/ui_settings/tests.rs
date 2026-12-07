@@ -284,4 +284,68 @@ mod tests {
         assert_eq!(app.tab, Tab::Automation);
         assert!(!app.show_settings, "and the Settings window is out of the way");
     }
+
+    #[test]
+    fn decrypt_https_and_interactor_default_server_sync_with_user_settings() {
+        let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        assert!(app.settings.decrypt_https, "decrypt_https defaults to true");
+        app.proxy.decrypt_https.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.collect_user_settings();
+        assert!(!app.settings.decrypt_https, "collect_user_settings persists decrypt_https=false");
+
+        app.settings.interactor_default_server = "relay.internal.example".into();
+        app.proxy.decrypt_https.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.apply_user_settings();
+        assert!(!app.proxy.decrypt_https.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(app.interactor_server, "relay.internal.example");
+
+        // Older settings.json without decrypt_https still defaults to true.
+        let legacy: crate::state::UserSettings = serde_json::from_str("{}").expect("legacy settings parse");
+        assert!(legacy.decrypt_https);
+    }
+
+    #[test]
+    fn project_settings_apply_and_reset_all_project_scoped_cards() {
+        let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        let mut f = crate::project::ProjectFile::default();
+        f.intercept_at_startup = true;
+        f.scan_login_user = "alice".into();
+        f.scan_login_password = "secret".into();
+        let mut prof = crate::scan::ScanProfile::default();
+        prof.name = "Custom".into();
+        prof.depth = 5;
+        f.scan_profiles = vec![prof];
+
+        crate::project_app::apply_settings(&mut app, &f);
+        assert!(app.intercept_default);
+        assert_eq!(app.scan_login_user, "alice");
+        assert_eq!(app.scan_login_password, "secret");
+        assert_eq!(app.scan_profiles.len(), 1);
+        assert_eq!(app.scan_profiles[0].name, "Custom");
+
+        crate::project_app::reset(&mut app);
+        assert_eq!(app.intercept_default, crate::rules::INTERCEPT_AT_STARTUP);
+    }
+
+    #[test]
+    fn user_settings_with_overrides_applies_and_clamps() {
+        let base = crate::state::UserSettings::default();
+        let ov = crate::state::Overrides {
+            http_timeout_secs: Some(9999),
+            verify_upstream_tls: Some(false),
+            ..Default::default()
+        };
+        let eff = base.with_overrides(&ov);
+        assert_eq!(eff.http_timeout_secs, *crate::state::UserSettings::HTTP_TIMEOUT_RANGE.end());
+        assert!(!eff.protocol.verify_upstream_tls);
+    }
+
+    #[test]
+    fn shadowed_scanner_cards_are_removed_in_favour_of_scan_profiles() {
+        let titles: Vec<&str> = info(SettingsPage::Scanner).cards.iter().map(|c| c.title).collect();
+        assert!(titles.contains(&"Scan profiles & checks"));
+        for removed in ["Audit intensity", "Crawl limits", "Request pacing"] {
+            assert!(!titles.contains(&removed), "{removed} was shadowed by scan profiles and should stay removed");
+        }
+    }
 }
