@@ -1,54 +1,51 @@
 # Getting Started
 
-## Installation
+This chapter walks you from zero to capturing and modifying live HTTPS traffic in under two minutes.
 
-### Pre-built Binaries
+## 1. Install or Build
 
-Download the release archive for your platform from GitHub Releases and extract the `forgeproxy` executable (`forgeproxy.exe` on Windows) onto your `PATH`. ForgeProxy ships as a single native binary with no external runtime dependencies.
-
-### Building from Source
-
-Building from source requires a stable Rust toolchain. On Debian/Ubuntu Linux, install the desktop windowing headers first:
+Download a release archive for Linux or Windows and place `forgeproxy` (`forgeproxy.exe`) on your `PATH`, or build from source:
 
 ```bash
+# Debian/Ubuntu windowing libraries (not needed on Windows or macOS)
 sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
-```
 
-Then compile a release binary:
-
-```bash
 cargo build --release
+./target/release/forgeproxy --version
 ```
 
-The compiled executable is placed at `target/release/forgeproxy` (`target/release/forgeproxy.exe` on Windows).
+## 2. First Capture in 60 Seconds
 
-## First Launch
+1. Start ForgeProxy:
+   ```bash
+   forgeproxy
+   ```
+   On startup, ForgeProxy automatically binds the proxy listener to `127.0.0.1:8080` and creates a local root CA (`ca.crt` and `ca.key`, mode `0600` on Unix) in your configuration directory.
+2. Click the **globe icon** in the top bar (or press `Ctrl+K` / `Cmd+K` and run **Open browser**).
+   - ForgeProxy launches an isolated Chromium-based browser profile preconfigured with `--proxy-server=127.0.0.1:8080` and an SPKI pin for your local CA.
+   - Your personal browser profile and OS certificate store are untouched.
+3. Browse to your target application (for example `https://app.example.test`).
+4. Open **Target > Scope** (`Ctrl+Shift+T`, then **Scope**), click **Add** under **Include**, and enter `https://app.example.test`.
+5. Open **Proxy > HTTP history** (`Ctrl+Shift+P`, then **HTTP history**) and check **Only in scope** to hide unrelated browser traffic.
+6. Press `Ctrl+S` (`Cmd+S` on macOS) to save the session as a single-file SQLite project (`engagement.forge`).
 
-Run `forgeproxy` with no arguments to open the desktop workstation:
+## 3. Proxying Another Browser or CLI Client
 
-1. ForgeProxy loads `settings.json` from the configuration directory (or creates defaults on first run).
-2. The proxy listener starts automatically on `127.0.0.1:8080` (configurable under **Settings > Tools > Proxy** or via `--bind` / `--port`).
-3. A local root CA key pair (`ca.crt` and `ca.key`) is generated once in the configuration directory with private file permissions (`0600` on Unix).
+If you want to capture traffic from Firefox, a mobile device, or `curl`:
 
-## Built-in Isolated Browser
+1. Point the client's HTTP and HTTPS proxy to `127.0.0.1:8080`.
+2. While proxied, download your local CA certificate directly from:
+   ```text
+   http://forgeproxy/
+   ```
+   (Or export `ca.crt` from **Settings > Proxy**.)
+3. Trust `ca.crt` in your client:
+   - **curl:**
+     ```bash
+     curl --proxy http://127.0.0.1:8080 --cacert ~/.config/forgeproxy/ca.crt https://app.example.test/api/health
+     ```
+   - **Firefox:** *Settings > Privacy & Security > Certificates > View Certificates > Authorities > Import* → select `ca.crt` → check *Trust this CA to identify websites*.
+   - **macOS:** Open *Keychain Access*, drag `ca.crt` into *login*, double-click it, expand *Trust*, and set *When using this certificate* to *Always Trust*.
+   - **Windows:** Double-click `ca.crt` → *Install Certificate* → *Current User* → *Place all certificates in the following store* → *Trusted Root Certification Authorities*.
 
-The fastest way to inspect HTTPS traffic without modifying your everyday browser or OS trust store is the built-in browser launcher:
-
-- Click the globe icon on the top command bar, click **Open browser** on the [Dashboard](dashboard.md), or run **Open browser** from the command palette (`Ctrl+K` / `Cmd+K`).
-- ForgeProxy launches an isolated Chromium-based browser profile preconfigured with the active proxy address and an SPKI pin for the local root CA.
-- Because the profile is isolated, your personal cookies, bookmarks, and system trust store remain untouched.
-
-## Installing the CA Certificate Manually
-
-If you prefer to route a separate browser, mobile device, or CLI client through ForgeProxy:
-
-1. Point the client's HTTP and HTTPS proxy to `127.0.0.1:8080` (or your configured listener).
-2. Download the CA certificate from `http://forgeproxy/` while proxied, or export `ca.crt` from **Settings > Tools > Proxy**.
-3. Import `ca.crt` into your client or OS trust store:
-   - **Firefox:** Open *Settings > Privacy & Security > Certificates > View Certificates > Authorities > Import*, select `ca.crt`, and trust it to identify websites.
-   - **Chromium / Chrome (Linux):** Open `chrome://certificate-manager` (or *Settings > Privacy and security > Security > Manage certificates*), select *Authorities*, and import `ca.crt`.
-   - **macOS:** Open *Keychain Access*, drag `ca.crt` into the *login* or *System* keychain, double-click it, and set *When using this certificate* to *Always Trust*.
-   - **Windows:** Double-click `ca.crt`, click *Install Certificate*, choose *Current User*, place it in *Trusted Root Certification Authorities*, and confirm.
-   - **CLI tools (`curl`):** Pass `--proxy http://127.0.0.1:8080 --cacert /path/to/ca.crt`.
-
-> **Security note:** Never share `ca.key` or commit it to version control. You can regenerate the local CA at any time from **Settings > Tools > Proxy**.
+> **Never share `ca.key`:** Your local CA private key can sign certificates for any host trusted by that client. You can regenerate the CA pair at any time under **Settings > Proxy**.

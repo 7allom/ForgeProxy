@@ -1,58 +1,55 @@
 # Proxy
 
-The **Proxy** tab is the core traffic engine of ForgeProxy. It intercepts, decrypts, modifies, and records HTTP/1.1, HTTP/2, and WebSocket traffic while keeping captured bodies disk-backed in your `.forge` SQLite project file.
+## Recipe: Intercept and Edit a Request in Flight
 
-## How Interception Works
+1. Add your target origin under **Target > Scope** (e.g. `https://app.example.test`).
+2. Switch to **Proxy > Intercept** (`Ctrl+Shift+P`).
+3. Enable **Only in scope** so background browser requests pass through uninterrupted.
+4. Toggle **Intercept** on (`Ctrl+T` / `Cmd+T`).
+5. Trigger an action in the browser (such as submitting a form or calling an API endpoint). The request pauses in the editor:
+   ```http
+   POST /api/profile HTTP/1.1
+   Host: app.example.test
+   Content-Type: application/json
+   Content-Length: 27
 
-When a client connects to a ForgeProxy listener (`127.0.0.1:8080` by default):
+   {"role":"user","name":"qa"}
+   ```
+6. Edit the request directly in the editor — or press `Ctrl+Shift+N` to open the **Inspector**, expand **Body parameters**, and edit a field there. ForgeProxy automatically recalculates `Content-Length` when `fix_length` is enabled (the default).
+7. Press `Ctrl+F` (`Cmd+F`) to **Forward** the edited request, or `Ctrl+D` (`Cmd+D`) to **Drop** it.
 
-1. **Plain HTTP** requests are parsed directly, checked against scope, Match & Replace rules, and Rhai traffic hooks, optionally held in **Intercept**, and forwarded upstream.
-2. **HTTPS (`CONNECT`)** tunnels check the **TLS Pass-Through** list first. Pass-through hosts are tunnelled opaquely without decryption. For all other hosts, ForgeProxy dynamically signs an in-memory leaf certificate using your local root CA (`rcgen`) and negotiates either `h2` (HTTP/2) or `http/1.1` over TLS ALPN (`rustls`).
-3. **WebSocket upgrades** (`101 Switching Protocols`) transition the tunnel into a frame-by-frame WebSocket relay that records and optionally intercepts text and binary frames in both directions.
-4. **Special host `http://forgeproxy/`:** Visiting `http://forgeproxy/` through the proxy serves your local root CA certificate (`ca.crt`) directly for quick browser or device import.
+## Recipe: Automatic Header or Body Rewrites (Match & Replace)
 
-## Intercept
+When you need to inject a header or rewrite a value on every request without pausing each one:
 
-Use **Proxy > Intercept** to pause live requests and responses before they continue:
+1. Open **Proxy > Match and replace** (or **Settings > Proxy** for global rules).
+2. Add a rule, choosing:
+   - **Target:** Request first line, Request header, Request body, Response header, or Response body.
+   - **Match:** Literal text or regular expression.
+   - **Replace:** Replacement text (supports regex capture groups).
+   - **Scope:** All traffic, In-scope only, or a specific host pattern.
+3. Enable the rule. It runs automatically on proxied traffic, **Repeater** requests, and `forgeproxy repeat --project engagement.forge`.
 
-- Toggle interception with the **Intercept** switch or `Ctrl+T` (`Cmd+T` on macOS).
-- Enable **Only in scope** so background browser noise passes straight through while requests matching [Target > Scope](target.md#scope) are held.
-- While a message is held:
-  - Edit headers, method, path, or body directly in the [Message Editor](editor-inspector.md), or tweak parsed fields in the **Inspector** (`Ctrl+Shift+N`).
-  - Press **Forward** (`Ctrl+F` / `Cmd+F`) to send the modified message onward.
-  - Press **Drop** (`Ctrl+D` / `Cmd+D`) to abort the exchange cleanly.
-  - Use the action menu to send the held request straight to **Repeater**, **Intruder**, or **Organizer** before forwarding.
+## Filtering & Searching HTTP History {#http-history}
 
-## HTTP History
+**Proxy > HTTP history** stores all captured traffic in your `.forge` SQLite database and loads full bodies from disk only when you click a row:
 
-Every proxied exchange is written into the `.forge` SQLite database and shown in **Proxy > HTTP history**:
+- Filter by host, path, status class (`2xx`/`3xx`/`4xx`/`5xx`), MIME type, **Only in scope**, or free-text search.
+- For programmatic filtering (for example, showing only `/api/` JSON responses larger than 1 KB), enable a **Traffic filter** script under **Automation > Scripts** (see [Scripting (Rhai)](scripting.md#traffic-filters)).
+- Press `Ctrl+R`, `Ctrl+I`, or `Ctrl+O` on any selected row to send it straight to **Repeater**, **Intruder**, or **Organizer**.
 
-- **Live filtering:** Filter by text search, host, status code class (`2xx`, `3xx`, `4xx`, `5xx`), MIME type, **Only in scope**, or any enabled [Rhai Traffic Filter](scripting.md#traffic-filters) script.
-- **Sorting & inspection:** Click any column header (`#`, Host, Method, URL, Status, Length, MIME, Time) to sort. Selecting a row loads its full request and response from disk into the split viewer below.
-- **Color highlights & notes:** Tag notable rows with colors or comments, or send them to **Repeater** (`Ctrl+R`), **Intruder** (`Ctrl+I`), **Organizer** (`Ctrl+O`), or **Comparer**.
-- **Low memory footprint:** Because full message bodies stay on disk in SQLite and are loaded only when selected, long sessions with tens of thousands of requests remain well under 100 MB of RAM.
+## WebSockets & HTTP/2
 
-## WebSockets History
+- **HTTP/2:** When both the client and upstream server support ALPN `h2`, ForgeProxy negotiates HTTP/2 automatically and records exchanges in **HTTP history** with `HTTP/2` in the protocol column.
+- **WebSockets:** Upgraded `101 Switching Protocols` connections appear in **Proxy > WebSockets** frame by frame. Toggle client-to-server (`intercept_ws_c2s`) or server-to-client (`intercept_ws_s2c`) frame interception in **Settings > Proxy**, or send a connection to **Repeater** to craft and send custom frames.
 
-The **WebSockets** sub-tab logs every WebSocket frame captured through the proxy:
+## Headless Proxy Capture (CLI)
 
-- Shows direction (client → server or server → client), opcode (text/binary), payload length, and timestamp.
-- Selecting a frame displays its payload in Pretty/Raw/Hex views and lets you send the connection to **Repeater** for interactive frame replay.
+To capture traffic on a remote host or inside a CI container without a GUI:
 
-## Match and Replace
+```bash
+# Capture for 5 minutes on port 8081 into a .forge SQLite project
+forgeproxy proxy --project capture.forge --bind 127.0.0.1 --port 8081 --duration 300
+```
 
-**Proxy > Match and replace** automates repetitive request/response edits without manually holding traffic in Intercept:
-
-- **Targets:** Request first line, request header, request body, response header, or response body.
-- **Matching:** Literal substring or regular expression (with capture-group replacement).
-- **Scoping:** Apply to all traffic, in-scope traffic only, or a specific host pattern.
-- **Enable/disable:** Toggle individual rules on or off live; rules are also honored by **Repeater** and `forgeproxy repeat --project <file>`.
-
-## Listeners, Upstream Proxies & HTTP/2
-
-Configure advanced proxy routing under **Settings > Proxy** and **Settings > Network**:
-
-- **Multiple & invisible listeners:** Listen on additional interfaces or ports, or enable invisible mode for clients that cannot use an explicit HTTP proxy setting.
-- **Upstream HTTP CONNECT & SOCKS5:** Chain ForgeProxy to a corporate proxy, SSH tunnel, or local router with Basic, Bearer, Digest, or NTLMv2 authentication.
-- **mTLS client certificates:** Attach per-host client certificates for upstream servers requiring mutual TLS.
-- **Headless capture:** Run `forgeproxy proxy --project capture.forge --port 8080` to capture traffic on a server or CI runner without a GUI (see [CLI Reference](cli.md#cli-proxy)).
+Omit `--duration` to run until `Ctrl+C` or `SIGTERM` (ForgeProxy flushes a snapshot every few seconds and performs a final clean save on shutdown, exiting `0`). Open `capture.forge` later in the desktop UI with `forgeproxy capture.forge`.
