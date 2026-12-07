@@ -10,9 +10,15 @@ const BOOK_TITLE: &str = "ForgeProxy Manual";
 
 struct Chapter {
     title: String,
+    number: Option<String>,
     md_rel: String,
     html_rel: String,
     depth: usize,
+}
+
+struct PageSection {
+    id: String,
+    title: String,
 }
 
 enum SummaryEntry {
@@ -85,11 +91,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let markdown = fs::read_to_string(&md_path)
             .map_err(|e| format!("failed to read chapter {}: {e}", md_path.display()))?;
 
-        let (content_html, chapter_docs) =
+        let (content_html, chapter_docs, sections) =
             render_markdown(&markdown, &chapter.title, &chapter.html_rel);
         search_docs.extend(chapter_docs);
 
-        let nav_html = render_nav(&entries, &chapters, idx);
+        let nav_html = render_nav(&entries, &chapters, idx, &sections);
         let prev = idx.checked_sub(1).and_then(|i| chapters.get(i));
         let next = chapters.get(idx + 1);
 
@@ -207,6 +213,8 @@ fn parse_summary(
     let mut entries = Vec::new();
     let mut chapters = Vec::new();
     let mut seen_html = HashSet::new();
+    let mut top_num = 0usize;
+    let mut sub_num = 0usize;
 
     for (line_no, raw_line) in summary_md.lines().enumerate() {
         let trimmed = raw_line.trim();
@@ -245,12 +253,24 @@ fn parse_summary(
                 )
                 .into());
             }
+            let depth = usize::from(indent >= 2);
+            let number = if target == "index.md" {
+                None
+            } else if depth == 0 {
+                top_num += 1;
+                sub_num = 0;
+                Some(format!("{top_num}."))
+            } else {
+                sub_num += 1;
+                Some(format!("{top_num}.{sub_num}."))
+            };
             let idx = chapters.len();
             chapters.push(Chapter {
                 title: title.to_string(),
+                number,
                 md_rel: target.to_string(),
                 html_rel,
-                depth: usize::from(indent >= 2),
+                depth,
             });
             entries.push(SummaryEntry::Chapter(idx));
         }
@@ -276,7 +296,7 @@ fn render_markdown(
     markdown: &str,
     chapter_title: &str,
     html_rel: &str,
-) -> (String, Vec<SearchDoc>) {
+) -> (String, Vec<SearchDoc>, Vec<PageSection>) {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -287,6 +307,7 @@ fn render_markdown(
 
     let mut out_events: Vec<Event<'_>> = Vec::with_capacity(raw_events.len());
     let mut used_ids: HashSet<String> = HashSet::new();
+    let mut sections: Vec<PageSection> = Vec::new();
 
     // Search document chunking per heading section.
     let mut docs: Vec<SearchDoc> = Vec::new();
@@ -313,6 +334,18 @@ fn render_markdown(
                         Event::End(TagEnd::Heading(_)) => {
                             i += 1;
                             break;
+                        }
+                        Event::Start(Tag::Table(_)) => {
+                            out_events.push(Event::Html(CowStr::Borrowed(
+                                "<div class=\"table-wrapper\">",
+                            )));
+                            out_events.push(raw_events[i].clone());
+                            i += 1;
+                        }
+                        Event::End(TagEnd::Table) => {
+                            out_events.push(raw_events[i].clone());
+                            out_events.push(Event::Html(CowStr::Borrowed("</div>")));
+                            i += 1;
                         }
                         ev => {
                             match ev {
@@ -354,6 +387,12 @@ fn render_markdown(
                     cur_title = heading_text.trim().to_string();
                     cur_breadcrumbs = format!("{chapter_title} \u{00bb} {}", cur_title);
                     cur_url = format!("{html_rel}#{resolved_id}");
+                    if *level == HeadingLevel::H2 {
+                        sections.push(PageSection {
+                            id: resolved_id.clone(),
+                            title: cur_title.clone(),
+                        });
+                    }
                 }
 
                 let mut inner_html = String::new();
@@ -378,6 +417,18 @@ fn render_markdown(
                     title: title.clone(),
                     id: id.clone(),
                 }));
+                i += 1;
+            }
+            Event::Start(Tag::Table(_)) => {
+                out_events.push(Event::Html(CowStr::Borrowed(
+                    "<div class=\"table-wrapper\">",
+                )));
+                out_events.push(raw_events[i].clone());
+                i += 1;
+            }
+            Event::End(TagEnd::Table) => {
+                out_events.push(raw_events[i].clone());
+                out_events.push(Event::Html(CowStr::Borrowed("</div>")));
                 i += 1;
             }
             ev => {
@@ -406,7 +457,7 @@ fn render_markdown(
 
     let mut html_out = String::new();
     pulldown_cmark::html::push_html(&mut html_out, out_events.into_iter());
-    (html_out, docs)
+    (html_out, docs, sections)
 }
 
 fn heading_tag(level: HeadingLevel) -> &'static str {
@@ -461,31 +512,56 @@ fn rewrite_md_href(url: &str) -> String {
     url.to_string()
 }
 
-fn render_nav(entries: &[SummaryEntry], chapters: &[Chapter], current: usize) -> String {
+fn render_nav(
+    entries: &[SummaryEntry],
+    chapters: &[Chapter],
+    current: usize,
+    sections: &[PageSection],
+) -> String {
     let mut out = String::from("<ol class=\"chapter\">");
-    for entry in entries {
+    for (entry_idx, entry) in entries.iter().enumerate() {
         match entry {
             SummaryEntry::PartTitle(title) => {
+                if entry_idx > 0 {
+                    out.push_str("<li class=\"spacer\"></li>");
+                }
                 let _ = write!(out, "<li class=\"part-title\">{}</li>", escape_html(title));
             }
             SummaryEntry::Chapter(idx) => {
                 let ch = &chapters[*idx];
-                let item_class = if ch.depth > 0 {
-                    "chapter-item expanded sub-chapter"
-                } else {
-                    "chapter-item expanded"
+                let item_class = match (ch.number.is_none(), ch.depth > 0) {
+                    (true, _) => "chapter-item expanded affix",
+                    (false, true) => "chapter-item expanded sub-chapter",
+                    (false, false) => "chapter-item expanded",
                 };
                 let active = if *idx == current {
                     " class=\"active\""
                 } else {
                     ""
                 };
+                let num_html = match &ch.number {
+                    Some(n) => format!("<strong aria-hidden=\"true\">{}</strong> ", escape_html(n)),
+                    None => String::new(),
+                };
                 let _ = write!(
                     out,
-                    "<li class=\"{item_class}\"><a href=\"{href}\"{active}>{title}</a></li>",
+                    "<li class=\"{item_class}\"><a href=\"{href}\"{active}>{num_html}{title}</a>",
                     href = escape_html(&ch.html_rel),
                     title = escape_html(&ch.title),
                 );
+                if *idx == current && !sections.is_empty() {
+                    out.push_str("<ol class=\"section on-this-page\">");
+                    for sec in sections {
+                        let _ = write!(
+                            out,
+                            "<li class=\"header-item\"><a href=\"#{id}\">{title}</a></li>",
+                            id = escape_html(&sec.id),
+                            title = escape_html(&sec.title),
+                        );
+                    }
+                    out.push_str("</ol>");
+                }
+                out.push_str("</li>");
             }
         }
     }
@@ -520,7 +596,7 @@ fn render_nav_link(target: Option<&Chapter>, is_prev: bool, wide: bool) -> Strin
         format!("mobile-nav-chapters {dir_class}")
     };
     format!(
-        "<a rel=\"{rel}\" href=\"{href}\" class=\"{cls}\" title=\"{label}: {title}\" aria-label=\"{label}\" aria-keyshortcuts=\"{key}\"><svg class=\"fa-svg\" width=\"20\" height=\"20\" viewBox=\"0 0 16 16\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"{svg_path}\"/></svg></a>",
+        "<a rel=\"{rel}\" href=\"{href}\" class=\"{cls}\" title=\"{label}: {title}\" aria-label=\"{label}\" aria-keyshortcuts=\"{key}\"><span class=\"fa-svg\"><svg viewBox=\"0 0 16 16\" aria-hidden=\"true\"><path d=\"{svg_path}\"/></svg></span></a>",
         href = escape_html(&ch.html_rel),
         title = escape_html(&ch.title),
     )

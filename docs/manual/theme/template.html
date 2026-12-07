@@ -23,6 +23,7 @@
         const default_light_theme = "light";
         const default_dark_theme = "navy";
         window.path_to_searchindex_js = "searchindex.js";
+        window.playground_copyable = true;
     </script>
 </head>
 <body>
@@ -39,6 +40,11 @@
 </div>
 <div id="mdbook-body-container">
     <script>
+        const __forgeParams = new URLSearchParams(window.location.search);
+        const __forgeUrlTheme = __forgeParams.get('theme');
+        const __forgeUrlSidebar = __forgeParams.get('sidebar');
+        const __forgeValidThemes = ['light', 'rust', 'coal', 'navy', 'ayu', 'default_theme'];
+
         try {
             let theme = localStorage.getItem('mdbook-theme');
             let sidebar = localStorage.getItem('mdbook-sidebar');
@@ -49,12 +55,31 @@
                 localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
             }
         } catch (e) { }
+
+        if (__forgeUrlTheme && __forgeValidThemes.includes(__forgeUrlTheme)) {
+            try {
+                if (__forgeUrlTheme === 'default_theme') {
+                    localStorage.removeItem('mdbook-theme');
+                } else {
+                    localStorage.setItem('mdbook-theme', __forgeUrlTheme);
+                }
+            } catch (e) { }
+        }
+        if (__forgeUrlSidebar === 'visible' || __forgeUrlSidebar === 'hidden') {
+            try {
+                localStorage.setItem('mdbook-sidebar', __forgeUrlSidebar);
+            } catch (e) { }
+        }
     </script>
 
     <script>
         const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
-        let theme;
-        try { theme = localStorage.getItem('mdbook-theme'); } catch (e) { }
+        let theme = null;
+        if (__forgeUrlTheme && __forgeValidThemes.includes(__forgeUrlTheme)) {
+            theme = __forgeUrlTheme === 'default_theme' ? default_theme : __forgeUrlTheme;
+        } else {
+            try { theme = localStorage.getItem('mdbook-theme'); } catch (e) { }
+        }
         if (theme === null || theme === undefined) { theme = default_theme; }
         const html = document.documentElement;
         html.classList.remove('light');
@@ -68,7 +93,11 @@
         let sidebar = null;
         const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
         if (document.body.clientWidth >= 1080) {
-            try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch (e) { }
+            if (__forgeUrlSidebar === 'visible' || __forgeUrlSidebar === 'hidden') {
+                sidebar = __forgeUrlSidebar;
+            } else {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch (e) { }
+            }
             sidebar = sidebar || 'visible';
         } else {
             sidebar = 'hidden';
@@ -93,13 +122,13 @@
     <div id="mdbook-page-wrapper" class="page-wrapper">
         <div class="page">
             <div id="mdbook-menu-bar-hover-placeholder"></div>
-            <div id="mdbook-menu-bar" class="menu-bar sticky">
+            <div id="mdbook-menu-bar" class="menu-bar sticky bordered">
                 <div class="left-buttons">
                     <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
-                        <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 2.75A.75.75 0 0 1 1.75 2h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 2.75Zm0 5A.75.75 0 0 1 1.75 7h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 7.75ZM1.75 12h12.5a.75.75 0 0 1 0 1.5H1.75a.75.75 0 0 1 0-1.5Z"/></svg>
+                        <span class="fa-svg"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 2.75A.75.75 0 0 1 1.75 2h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 2.75Zm0 5A.75.75 0 0 1 1.75 7h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 7.75ZM1.75 12h12.5a.75.75 0 0 1 0 1.5H1.75a.75.75 0 0 1 0-1.5Z"/></svg></span>
                     </label>
                     <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
-                        <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1a7 7 0 1 0 0 14h.5a1.5 1.5 0 0 0 1.1-2.52 1.25 1.25 0 0 1 .9-2.11H12a3 3 0 0 0 3-3C15 3.9 11.87 1 8 1ZM4.5 7.5a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm2-3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm3.5 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm2 3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></svg>
+                        <span class="fa-svg"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1a7 7 0 1 0 0 14h.5a1.5 1.5 0 0 0 1.1-2.52 1.25 1.25 0 0 1 .9-2.11H12a3 3 0 0 0 3-3C15 3.9 11.87 1 8 1ZM4.5 7.5a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm2-3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm3.5 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm2 3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></svg></span>
                     </button>
                     <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
                         <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
@@ -110,7 +139,7 @@
                         <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
                     </ul>
                     <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
-                        <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M10.68 11.74a6 6 0 0 1-7.922-8.982 6 6 0 0 1 8.982 7.922l3.04 3.04a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215l-3.04-3.04ZM11.5 7a4.5 4.5 0 1 0-9 0 4.5 4.5 0 0 0 9 0Z"/></svg>
+                        <span class="fa-svg"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.68 11.74a6 6 0 0 1-7.922-8.982 6 6 0 0 1 8.982 7.922l3.04 3.04a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215l-3.04-3.04ZM11.5 7a4.5 4.5 0 1 0-9 0 4.5 4.5 0 0 0 9 0Z"/></svg></span>
                     </button>
                 </div>
 
@@ -118,7 +147,7 @@
 
                 <div class="right-buttons">
                     <button id="forge-print-button" class="icon-button" type="button" title="Print this chapter" aria-label="Print this chapter" onclick="window.print()">
-                        <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2h1.5A1.5 1.5 0 0 1 15 5.5v4A1.5 1.5 0 0 1 13.5 11H12v3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-3H2.5A1.5 1.5 0 0 1 1 9.5v-4A1.5 1.5 0 0 1 2.5 4H4V2Zm1.5 0v2h5V2h-5Zm0 7.5V13.5h5V9.5h-5Z"/></svg>
+                        <span class="fa-svg"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2h1.5A1.5 1.5 0 0 1 15 5.5v4A1.5 1.5 0 0 1 13.5 11H12v3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-3H2.5A1.5 1.5 0 0 1 1 9.5v-4A1.5 1.5 0 0 1 2.5 4H4V2Zm1.5 0v2h5V2h-5Zm0 7.5V13.5h5V9.5h-5Z"/></svg></span>
                     </button>
                 </div>
             </div>
@@ -128,7 +157,7 @@
                     <div class="search-wrapper">
                         <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this manual ..." aria-controls="mdbook-searchresults-outer" aria-describedby="mdbook-searchresults-header">
                         <div class="spinner-wrapper">
-                            <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="28" stroke-dashoffset="8"/></svg>
+                            <span class="fa-svg"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="28" stroke-dashoffset="8"/></svg></span>
                         </div>
                     </div>
                 </form>
@@ -165,7 +194,7 @@
         </nav>
     </div>
 
-    <template id="fa-copy"><svg class="fa-svg" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25v-7.5Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25v-7.5Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25h-7.5Z"/></svg></template>
+    <template id="fa-copy"><span class="fa-svg"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25v-7.5Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25v-7.5Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25h-7.5Z"/></svg></span></template>
 
     <script src="searcher/elasticlunr.min.js"></script>
     <script src="searcher/mark.min.js"></script>

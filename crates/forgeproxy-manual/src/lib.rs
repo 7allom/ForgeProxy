@@ -601,4 +601,50 @@ mod tests {
         assert!(installed.join("index.html").is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn the_forge_theme_is_applied() {
+        let css_file = files()
+            .iter()
+            .find(|f| f.path == "theme/forge.css")
+            .expect("theme/forge.css must be embedded");
+        let index = page("index").expect("index.html must exist");
+        assert!(
+            index.contains("theme/forge.css"),
+            "index.html must reference theme/forge.css"
+        );
+        let css = std::str::from_utf8(css_file.bytes).expect("forge.css must be UTF-8");
+        let light_pos = css.find(".light").expect("forge.css must style .light");
+        let navy_pos = css.find(".navy").expect("forge.css must style .navy");
+        assert!(
+            css[light_pos..].contains("--bg:"),
+            "forge.css must define --bg under .light"
+        );
+        assert!(
+            css[navy_pos..].contains("--bg:"),
+            "forge.css must define --bg under .navy"
+        );
+    }
+
+    #[test]
+    fn theme_persists_across_file_urls_via_query_params() {
+        let index = page("index").expect("index.html must exist");
+        assert!(
+            index.contains("URLSearchParams") && index.contains("__forgeUrlTheme"),
+            "pages must restore theme/sidebar state from URL query params across file:// navigations"
+        );
+        assert!(
+            index.contains("window.playground_copyable = true"),
+            "code block copy buttons must be enabled"
+        );
+        let boot = files()
+            .iter()
+            .find(|f| f.path == "assets/search-boot.js")
+            .expect("assets/search-boot.js must exist");
+        let boot_js = std::str::from_utf8(boot.bytes).expect("search-boot.js must be UTF-8");
+        assert!(
+            boot_js.contains("mdbook-theme-list") && boot_js.contains("applyPrefsToHref"),
+            "search-boot.js must propagate theme query params to internal .html links"
+        );
+    }
 }
