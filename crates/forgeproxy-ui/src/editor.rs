@@ -608,8 +608,18 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
     effective_mode(chosen, has_graphql)
 }
 
+/// Strip any per-mode suffix (`:Raw`, `:Pretty`, `:Hex`, `:GraphQL`) so Find and Wrap state
+/// stay shared between `mode_switch` (base id) and `show_text` (mode-suffixed widget id).
+fn pane_base_id(pane: &str) -> &str {
+    pane.strip_suffix(":Raw")
+        .or_else(|| pane.strip_suffix(":Pretty"))
+        .or_else(|| pane.strip_suffix(":Hex"))
+        .or_else(|| pane.strip_suffix(":GraphQL"))
+        .unwrap_or(pane)
+}
+
 fn wrap_id(pane: &str) -> egui::Id {
-    egui::Id::new(("message_wrap", pane))
+    egui::Id::new(("message_wrap", pane_base_id(pane)))
 }
 
 fn wrap_enabled(ctx: &egui::Context, pane: &str) -> bool {
@@ -844,7 +854,7 @@ enum ReplaceAction {
 }
 
 fn find_state_id(pane: &str) -> egui::Id {
-    egui::Id::new(("message_find", pane))
+    egui::Id::new(("message_find", pane_base_id(pane)))
 }
 
 /// The pane a find was asked for (its text widget's id), until that pane takes it.
@@ -1139,8 +1149,10 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
         )
     });
     let soft_wrap = !matches!(style, Style::Hex) && wrap_enabled(ui.ctx(), id);
+    let scroll_bar_w = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + 14.0;
+    let wrap_limit = (ui.available_width() - scroll_bar_w).max(60.0);
 
-    let mut layouter = move |ui: &Ui, s: &str, wrap: f32| {
+    let mut layouter = move |ui: &Ui, s: &str, _wrap: f32| {
         let mut job = match style {
             Style::Http { positions } => highlight(&pal, s, positions),
             Style::Pretty(kind) => crate::viewer::pretty_job(&pal, s, kind, size),
@@ -1159,13 +1171,13 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
         }
         // Soft-wrap only when the operator toggled Wrap for this pane; default is no wrap so
         // lines stay aligned with the line-number gutter and tokens never break mid-line.
-        job.wrap.max_width = if soft_wrap { wrap.max(40.0) } else { f32::INFINITY };
+        job.wrap.max_width = if soft_wrap { wrap_limit } else { f32::INFINITY };
         ui.fonts(|f| f.layout_job(job))
     };
     let gutter = !matches!(style, Style::Hex) && !soft_wrap;
     let text_now: &str = match &buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
     let hex_width = if soft_wrap {
-        ui.available_width().max(40.0)
+        wrap_limit
     } else if gutter {
         f32::INFINITY
     } else if text_now.is_empty() {
@@ -1221,7 +1233,12 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
             // so a line wider than the pane gets a horizontal scrollbar instead of being cut
             // off at the edge. `max_height` keeps that box to the height the caller asked for.
             ui.spacing_mut().scroll.floating = false;
-            let area = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).max_height(inner_h).show(ui, |ui| {
+            let scroll_area = if soft_wrap {
+                egui::ScrollArea::vertical()
+            } else {
+                egui::ScrollArea::both()
+            };
+            let area = scroll_area.id_salt(id).auto_shrink([false, false]).max_height(inner_h).show(ui, |ui| {
                 let row_h = ui.fonts(|f| f.row_height(&FontId::monospace(size))).max(1.0);
                 let bar = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin;
                 let rows = ((inner_h - 6.0 - bar) / row_h).floor().max(1.0) as usize;
@@ -1567,5 +1584,40 @@ mod tests {
         let code_pos = rjob.text.find("404").unwrap();
         let code_col = rjob.sections.iter().find(|s| s.byte_range.contains(&code_pos)).unwrap().format.color;
         assert_eq!(code_col, p.warning);
+    }
+
+    #[test]
+    fn find_and_wrap_share_state_across_mode_switch_and_text_pane() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let p = crate::theme::palette(crate::theme::ThemeMode::DarkWorkstation);
+        let long = format!("GET /{} HTTP/1.1\nHost: a.test\n\n", "segment_".repeat(40));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 260.0));
+
+        // Unwrapped by default: first line stays on one visual row.
+        let mut rows_unwrapped = 0;
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let view = message_view(ui, &p, "demo_pane", &long, 200.0);
+                rows_unwrapped = view.out.galley.rows.len();
+            });
+        });
+
+        // Toggling Wrap and Find on the base pane id affects the mode-suffixed text pane.
+        set_wrap_enabled(&ctx, "demo_pane", true);
+        let mut st: FindState = ctx.data(|d| d.get_temp(find_state_id("demo_pane"))).unwrap_or_default();
+        st.open = true;
+        st.query = "segment".into();
+        ctx.data_mut(|d| d.insert_temp(find_state_id("demo_pane"), st));
+
+        let mut rows_wrapped = 0;
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let view = message_view(ui, &p, "demo_pane", &long, 200.0);
+                rows_wrapped = view.out.galley.rows.len();
+            });
+        });
+        assert!(rows_wrapped > rows_unwrapped, "Wrap should split long line into multiple visual rows ({rows_unwrapped} -> {rows_wrapped})");
+        assert!(ctx.data(|d| d.get_temp::<FindState>(find_state_id("demo_pane:Raw"))).is_some_and(|f| f.open));
     }
 }
