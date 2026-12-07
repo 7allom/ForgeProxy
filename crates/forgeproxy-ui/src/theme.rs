@@ -176,75 +176,74 @@ pub const DARK_WORKSTATION: Palette = Palette {
     scrim: Color32::from_black_alpha(120),
 };
 
-/// Light Workstation: the dark theme read in daylight. The same cool slate family and the
-/// same cyan accent, turned over -- panels in a low-chroma blue-grey so the eye rests on
-/// them, and white kept for the wells where text is actually read, which is what keeps the
-/// screen's overall brightness down.
+/// Light Workstation: clean daylight neutral surfaces with crisp layered elevation,
+/// subtle hairlines, and vivid sky-blue accents that preserve WCAG AA contrast.
 pub const LIGHT_WORKSTATION: Palette = Palette {
     corner: CORNER,
-    // the surface ladder, deepest first, mirroring the dark theme step for step
-    deep: c(0xDFE4EB),
-    panel: c(0xEAEEF3),
-    header: c(0xF2F5F8),
-    hover: c(0xFBFCFD),
-    banner: c(0xE3EDF6),
-    selection: c(0xCFE0EF),
-    selection_text: c(0x11202B),
-    selection_soft: c(0xCFE0EF),
-    // white is reserved for what is read: fields, editors and list rows
+    // Layered neutral surfaces: recessed canvas -> airy workspace panel -> crisp raised controls
+    // -> bright white hover lift (strictly monotonic: deep < panel < header < hover).
+    deep: c(0xEBF0F6),
+    panel: c(0xF2F5F9),
+    header: c(0xF8FAFC),
+    hover: c(0xFFFFFF),
+    banner: c(0xE8F2FC),
+    selection: c(0xD6E8FA),
+    selection_text: c(0x0B1E33),
+    selection_soft: c(0xE0EEFC),
+    // Pure white for reading wells: fields, editors, and table rows.
     bg_input: c(0xFFFFFF),
     row_bg: c(0xFFFFFF),
-    row_stripe: c(0xF5F7FA),
-    border_subtle: c(0xC3CCD8),
-    border_focus: c(0x0A6C9B),
-    text: c(0x2A3340),
-    strong: c(0x111820),
-    disabled: c(0x626D7C),
-    link: c(0x0A6C9B),
-    // the dark theme's cyan, taken down until white text sits safely on it
-    accent: c(0x0A6C9B),
-    accent_hover: c(0x0A77AC),
-    accent_active: c(0x07557A),
+    row_stripe: c(0xF5F8FC),
+    border_subtle: c(0xD4DCE6),
+    border_focus: c(0x0284C7),
+    text: c(0x1F2937),
+    strong: c(0x0F172A),
+    disabled: c(0x5B6778),
+    link: c(0x0369A1),
+    // Crisp sky-blue primary action with high-contrast white text across resting, hover, and press.
+    accent: c(0x0369A1),
+    accent_hover: c(0x0277BD),
+    accent_active: c(0x075985),
     accent_text: c(0xFFFFFF),
-    badge_info: c(0x0A6C9B),
-    success: c(0x18703F),
-    warning: c(0x855C00),
-    error: c(0xAE2531),
-    get: c(0x18703F),
-    post: c(0x5347B8),
-    other_method: c(0x0A6C9B),
-    high: c(0xAE2531),
-    medium: c(0x855C00),
-    low: c(0x2A6098),
-    info: c(0x5A6472),
-    ed_text: c(0x2A3340),
-    ed_header_name: c(0x0A6C9B),
-    ed_header_value: c(0x3B4654),
-    ed_first_line: c(0x111820),
-    ed_line_numbers: c(0x6D7988),
-    ed_param_name: c(0x5347B8),
-    ed_param_value: c(0x18703F),
-    syn_key: c(0x0A5C94),
-    syn_string: c(0x9B2A2A),
-    syn_number: c(0x15664A),
-    syn_literal: c(0x7B3193),
-    ed_gutter: c(0xF2F5F8),
-    ed_lozenge: c(0xE6EBF1),
-    st_new: c(0x2A6098),
-    st_progress: c(0x5347B8),
-    st_postponed: c(0x855C00),
-    st_done: c(0x18703F),
-    st_ignored: c(0xAE2531),
-    diff_add: c(0xCBEED6),
-    diff_del: c(0xF7CDD2),
-    diff_mod: c(0xF7E8B5),
-    diff_text: c(0x111820),
-    find_match: c(0xFFF1A8),
+    badge_info: c(0x0369A1),
+    success: c(0x15803D),
+    warning: c(0x9A5B00),
+    error: c(0xBE123C),
+    get: c(0x15803D),
+    post: c(0x4F46E5),
+    other_method: c(0x0369A1),
+    high: c(0xBE123C),
+    medium: c(0x9A5B00),
+    low: c(0x1D4ED8),
+    info: c(0x475569),
+    ed_text: c(0x1F2937),
+    ed_header_name: c(0x0369A1),
+    ed_header_value: c(0x334155),
+    ed_first_line: c(0x0F172A),
+    ed_line_numbers: c(0x64748B),
+    ed_param_name: c(0x4F46E5),
+    ed_param_value: c(0x15803D),
+    syn_key: c(0x0369A1),
+    syn_string: c(0xB42318),
+    syn_number: c(0x0F766E),
+    syn_literal: c(0x7E22CE),
+    ed_gutter: c(0xF1F5F9),
+    ed_lozenge: c(0xE2E8F0),
+    st_new: c(0x1D4ED8),
+    st_progress: c(0x4F46E5),
+    st_postponed: c(0x9A5B00),
+    st_done: c(0x15803D),
+    st_ignored: c(0xBE123C),
+    diff_add: c(0xDCFCE7),
+    diff_del: c(0xFFE4E6),
+    diff_mod: c(0xFEF3C7),
+    diff_text: c(0x0F172A),
+    find_match: c(0xFEF08A),
     find_current: c(0xFCD34D),
-    jwt_header: c(0xAE2531),
-    jwt_payload: c(0x5347B8),
-    jwt_sig: c(0x0A6C9B),
-    scrim: Color32::from_black_alpha(64),
+    jwt_header: c(0xBE123C),
+    jwt_payload: c(0x6D28D9),
+    jwt_sig: c(0x0369A1),
+    scrim: Color32::from_black_alpha(56),
 };
 
 /// Highlight colours (ui.highlight.0..8, same in both themes).
@@ -317,7 +316,8 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     v.widgets.inactive.bg_fill = p.header;
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.hover;
-    v.widgets.active.weak_bg_fill = p.hover;
+    v.widgets.active.weak_bg_fill = p.selection_soft;
+    v.widgets.active.bg_fill = p.selection_soft;
     v.widgets.open.weak_bg_fill = p.header;
     // every control carries the same 1px frame, which brightens on hover and again for focus
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
@@ -325,7 +325,7 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.border_focus);
     v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
     // a menu, a dropdown list or a tooltip floats over the work: a soft shadow is what says so
-    let shade = if mode.is_dark() { Color32::from_black_alpha(96) } else { Color32::from_black_alpha(40) };
+    let shade = if mode.is_dark() { Color32::from_black_alpha(96) } else { Color32::from_black_alpha(28) };
     v.popup_shadow = egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: shade };
     v.window_shadow = egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: shade };
     // the surface floating popups sit on
@@ -897,7 +897,11 @@ pub fn table_row_cells(
     let base = if selected {
         p.selection
     } else if resp.hovered() {
-        p.hover
+        if p.hover == p.row_bg {
+            p.banner
+        } else {
+            p.hover
+        }
     } else if stripe {
         p.row_stripe
     } else {
