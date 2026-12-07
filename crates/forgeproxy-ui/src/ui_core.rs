@@ -557,6 +557,14 @@ fn ellipsize_left(text: &str, max: usize) -> String {
 /// dragging its top edge.
 fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
     let Some(mut tab) = app.drawer else { return };
+    if !ctx.wants_keyboard_input()
+        && !ctx.memory(|m| m.any_popup_open())
+        && !app.has_modal_or_overlay()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        app.drawer = None;
+        return;
+    }
     let mut close = false;
     egui::TopBottomPanel::bottom("drawer")
         .resizable(true)

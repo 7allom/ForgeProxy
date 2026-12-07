@@ -472,13 +472,26 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
         }
         return;
     }
-    let sel = app.finding_sel.min(filtered.len() - 1);
+    let mut sel = app.finding_sel.min(filtered.len() - 1);
+    let mut scroll_to_idx: Option<usize> = None;
+    let in_drawer = task.is_none();
+    let allow_nav = !app.has_modal_or_overlay() && (!in_drawer || ui.rect_contains_pointer(ui.max_rect()));
+    if allow_nav {
+        if let Some(next_idx) = theme::table_arrow_nav(ui, filtered.len(), Some(sel)) {
+            app.finding_sel = next_idx;
+            sel = next_idx;
+            scroll_to_idx = Some(next_idx);
+        }
+    }
     let table_h = ui.available_height().max(120.0);
     const ISSUE_COLS: [(f32, f32); 3] = [(150.0, 0.55), (105.0, 0.45), (104.0, 0.0)];
     theme::columns(ui, 2, |cols| {
         theme::fitted_table(&mut cols[0], p, ("issues_tbl", task), table_h, &ISSUE_COLS, |ui, w| {
             theme::table_header(ui, p, &[("Issue", w[0]), ("Host", w[1]), ("Severity", w[2])]);
             egui::ScrollArea::vertical().id_salt(("issues", task)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, filtered.len(), |ui, range| {
+                if let Some(idx) = scroll_to_idx {
+                    theme::scroll_row_into_view(ui, idx);
+                }
                 for k in range {
                     let (_, _, f) = &filtered[k];
                     let r = theme::table_row(ui, p, &[
@@ -496,7 +509,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.label(bold(&f.name, theme::FONT_TITLE).color(p.strong));
                 ui.horizontal(|ui| {
-                    ui.colored_label(sev_color(p, f.severity), format!("Severity: {}", f.severity.label()));
+                    theme::status_badge(ui, p, f.severity.label(), sev_color(p, f.severity));
                     ui.label(RichText::new(format!("Confidence: {}", f.confidence.label())).color(p.text));
                 });
                 ui.label(RichText::new(format!("{}{}", f.host, f.path)).monospace().color(p.disabled));

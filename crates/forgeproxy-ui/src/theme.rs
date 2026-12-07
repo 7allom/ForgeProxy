@@ -1777,6 +1777,88 @@ pub fn render_toasts(ctx: &egui::Context, p: &Palette, pending: &mut Vec<(Notice
     }
 }
 
+/// A full-width menu item with an optional right-aligned dimmed shortcut hint.
+pub fn menu_item(ui: &mut Ui, p: &Palette, label: &str, shortcut: Option<&str>) -> egui::Response {
+    let sc_galley = shortcut.map(|s| ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(FONT_CAPTION), p.disabled));
+    let right_pad = sc_galley.as_ref().map(|g| g.size().x + 16.0).unwrap_or(8.0);
+    let label_measure = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_UI), p.text);
+    let needed_w = 8.0 + label_measure.size().x + right_pad;
+    // Size against `min_rect().width()` (initialized by `bar_popup` to 220px) rather than
+    // `available_width()`, which is the full screen width inside an unconstrained `egui::Area`.
+    let w = ui.min_rect().width().max(needed_w).max(160.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, CONTROL_H), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), p.hover);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, egui::CornerRadius::same(p.corner), Stroke::new(1.0_f32, p.border_focus), egui::StrokeKind::Inside);
+    }
+    let fg = if resp.hovered() || resp.has_focus() { p.strong } else { p.text };
+    let mid = rect.center().y;
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 8.0, rect.top()),
+        egui::pos2((rect.right() - right_pad).max(rect.left() + 8.0), rect.bottom()),
+    )
+    .intersect(ui.clip_rect());
+    if clip.is_positive() {
+        let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_UI), fg);
+        ui.painter().with_clip_rect(clip).galley(
+            egui::Align2::LEFT_CENTER.anchor_size(egui::pos2(rect.left() + 8.0, mid), galley.size()).min,
+            galley,
+            fg,
+        );
+    }
+    if let Some(sc) = sc_galley {
+        ui.painter().galley(
+            egui::Align2::RIGHT_CENTER.anchor_size(egui::pos2(rect.right() - 8.0, mid), sc.size()).min,
+            sc,
+            p.disabled,
+        );
+    }
+    resp
+}
+
+/// Step a table selection with Up/Down arrow keys when no text field or popup owns keyboard focus.
+/// Consumes the pressed arrow key and returns `Some(new_index)` when moved.
+pub fn table_arrow_nav(ui: &Ui, len: usize, current: Option<usize>) -> Option<usize> {
+    if len == 0 || ui.ctx().wants_keyboard_input() || ui.memory(|m| m.any_popup_open()) {
+        return None;
+    }
+    let (up, down) = ui.input_mut(|i| (
+        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+        i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+    ));
+    if !up && !down {
+        return None;
+    }
+    let next = match current {
+        Some(idx) if down => (idx + 1).min(len - 1),
+        Some(idx) if up => idx.saturating_sub(1),
+        None if down => 0,
+        None => len - 1,
+        Some(idx) => idx,
+    };
+    Some(next)
+}
+
+/// Scroll a virtualized `show_rows` table so `row_idx` is visible.
+pub fn scroll_row_into_view(ui: &mut Ui, row_idx: usize) {
+    let spacing_y = ui.spacing().item_spacing.y;
+    let y = row_idx as f32 * (ROW_HEIGHT + spacing_y);
+    ui.scroll_to_rect(
+        egui::Rect::from_min_size(egui::pos2(ui.min_rect().left(), ui.min_rect().top() + y), egui::vec2(1.0, ROW_HEIGHT)),
+        None,
+    );
+}
+
+/// True when Escape was pressed with no text input or popup open (consuming Escape).
+pub fn detail_escape_pressed(ui: &Ui) -> bool {
+    !ui.ctx().wants_keyboard_input()
+        && !ui.memory(|m| m.any_popup_open())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
 mod icons;
 pub use icons::*;
 

@@ -290,13 +290,37 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let h = (ui.available_height() - 24.0).max(40.0);
-                        let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
-                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                            let req_v = editor::message_view_bytes(&mut cols[0], p, &format!("tv_req_{view_tag}"), &req_t, e.request.bytes(), h);
-                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                            let resp_v = editor::message_view_bytes(&mut cols[1], p, &format!("tv_resp_{view_tag}"), &resp_t, e.response.bytes(), h);
+                        let w = ui.available_width().max(0.0);
+                        let (out_req, out_resp) = if w < 180.0 {
+                            theme::columns(ui, 2, |cols| {
+                                cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                                let req_v = editor::message_view_bytes(&mut cols[0], p, &format!("tv_req_{view_tag}"), &req_t, e.request.bytes(), h);
+                                cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                                let resp_v = editor::message_view_bytes(&mut cols[1], p, &format!("tv_resp_{view_tag}"), &resp_t, e.response.bytes(), h);
+                                (req_v, resp_v)
+                            })
+                        } else {
+                            let min_w = (w * 0.25).max(80.0).min(w);
+                            let max_w = (w * 0.75).max(min_w).min(w);
+                            let resp_v = egui::SidePanel::right(egui::Id::new(("tv_resp_split", view as u8)))
+                                .resizable(true)
+                                .default_width((w / 2.0).clamp(min_w, max_w))
+                                .width_range(min_w..=max_w)
+                                .frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() }))
+                                .show_inside(ui, |ui| {
+                                    ui.label(bold("Response", theme::FONT_UI).color(p.strong));
+                                    editor::message_view_bytes(ui, p, &format!("tv_resp_{view_tag}"), &resp_t, e.response.bytes(), h)
+                                })
+                                .inner;
+                            let req_v = egui::CentralPanel::default()
+                                .frame(egui::Frame::new().inner_margin(egui::Margin { right: 6, ..Default::default() }))
+                                .show_inside(ui, |ui| {
+                                    ui.label(bold("Request", theme::FONT_UI).color(p.strong));
+                                    editor::message_view_bytes(ui, p, &format!("tv_req_{view_tag}"), &req_t, e.request.bytes(), h)
+                                })
+                                .inner;
                             (req_v, resp_v)
-                        });
+                        };
                         let e_url = actions::entry_url(&e);
                         let e_req = actions::raw_request(&e);
                         attach_view_context_menu(&out_req, &req_t, app, source_tab, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
@@ -317,11 +341,29 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
             }
             if hist.is_empty() {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-                    ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                        if !app.history_filter.is_default_filter() && theme::compact_button(ui, p, "Reset filters", true).clicked() {
+                            app.history_filter.reset_filter();
+                        }
+                    });
                 });
                 return;
             }
+            let cur_idx = sel_id.and_then(|id| hist.iter().position(|e| e.id == id));
+            let mut scroll_to_idx: Option<usize> = None;
+            if !app.has_modal_or_overlay() {
+                if let Some(next_idx) = theme::table_arrow_nav(ui, hist.len(), cur_idx) {
+                    clicked = Some((hist[next_idx].id, false));
+                    scroll_to_idx = Some(next_idx);
+                } else if sel_id.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
+                    close_detail = true;
+                }
+            }
             egui::ScrollArea::vertical().id_salt(("traffic", view as u8)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, hist.len(), |ui, range| {
+                if let Some(idx) = scroll_to_idx {
+                    theme::scroll_row_into_view(ui, idx);
+                }
                 for (i, e) in hist.iter().enumerate().skip(range.start).take(range.len()) {
                     let selected = sel_id == Some(e.id);
                     let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);

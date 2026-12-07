@@ -424,6 +424,9 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let url = actions::entry_url(&e);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane (Esc)").clicked() {
+                                app.target_selected_history_id = None;
+                            }
                             crate::ui_inspector::toggle_button(ui, &mut app.inspector);
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
@@ -442,6 +445,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 });
                                 if theme::plain_button(ui, p, "Copy cURL", true).clicked() {
                                     ui.ctx().copy_text(actions::entry_as_curl(&e));
+                                    theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
                                 }
                                 if ui.available_width() > 40.0 {
                                     ui.add(egui::Label::new(RichText::new(&url).monospace().size(theme::FONT_CAPTION).color(p.disabled)).truncate())
@@ -464,13 +468,37 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                         let view_h = (ui.available_height() - 24.0).max(60.0);
-                        let (out_req, out_resp) = theme::columns(ui, 2, |cols| {
-                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                            let req_v = editor::message_view_bytes(&mut cols[0], p, "sm_req", &req_t, e.request.bytes(), view_h);
-                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                            let resp_v = editor::message_view_bytes(&mut cols[1], p, "sm_resp", &resp_t, e.response.bytes(), view_h);
+                        let w = ui.available_width().max(0.0);
+                        let (out_req, out_resp) = if w < 180.0 {
+                            theme::columns(ui, 2, |cols| {
+                                cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                                let req_v = editor::message_view_bytes(&mut cols[0], p, "sm_req", &req_t, e.request.bytes(), view_h);
+                                cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                                let resp_v = editor::message_view_bytes(&mut cols[1], p, "sm_resp", &resp_t, e.response.bytes(), view_h);
+                                (req_v, resp_v)
+                            })
+                        } else {
+                            let min_w = (w * 0.25).max(80.0).min(w);
+                            let max_w = (w * 0.75).max(min_w).min(w);
+                            let resp_v = egui::SidePanel::right(egui::Id::new("sm_resp_split"))
+                                .resizable(true)
+                                .default_width((w / 2.0).clamp(min_w, max_w))
+                                .width_range(min_w..=max_w)
+                                .frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() }))
+                                .show_inside(ui, |ui| {
+                                    ui.label(bold("Response", theme::FONT_UI).color(p.strong));
+                                    editor::message_view_bytes(ui, p, "sm_resp", &resp_t, e.response.bytes(), view_h)
+                                })
+                                .inner;
+                            let req_v = egui::CentralPanel::default()
+                                .frame(egui::Frame::new().inner_margin(egui::Margin { right: 6, ..Default::default() }))
+                                .show_inside(ui, |ui| {
+                                    ui.label(bold("Request", theme::FONT_UI).color(p.strong));
+                                    editor::message_view_bytes(ui, p, "sm_req", &req_t, e.request.bytes(), view_h)
+                                })
+                                .inner;
                             (req_v, resp_v)
-                        });
+                        };
                         let e_url = actions::entry_url(&e);
                         let e_req = actions::raw_request(&e);
                         crate::ui_tools::attach_view_context_menu(&out_req, &req_t, app, crate::state::Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
@@ -521,20 +549,79 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
             // as tall as the space the viewer below has left, never taller
             let table_h = ui.available_height().max(0.0);
+            let sort_id = egui::Id::new("site_map_sort");
+            let mut sort_state: (Option<crate::history::HistorySortColumn>, bool) =
+                ui.ctx().data(|d| d.get_temp(sort_id)).unwrap_or((None, true));
+            let mut rows = rows;
+            if let Some(col) = sort_state.0 {
+                let asc = sort_state.1;
+                rows.sort_by(|a, b| {
+                    use crate::history::HistorySortColumn as C;
+                    let status_num = |s: &str| s.split_whitespace().next().and_then(|t| t.parse::<u16>().ok()).unwrap_or(0);
+                    let ord = match col {
+                        C::Id => a.id.cmp(&b.id),
+                        C::Time => a.time.cmp(&b.time),
+                        C::Method => a.method.cmp(&b.method),
+                        C::Host => a.host.cmp(&b.host),
+                        C::Path => a.path.cmp(&b.path),
+                        C::Operation => a.graphql.cmp(&b.graphql),
+                        C::Status => status_num(&a.status).cmp(&status_num(&b.status)).then_with(|| a.status.cmp(&b.status)),
+                        C::Length => a.length.cmp(&b.length),
+                        C::Note => a.note_summary().cmp(&b.note_summary()),
+                        _ => a.id.cmp(&b.id),
+                    }
+                    .then_with(|| a.id.cmp(&b.id));
+                    if asc { ord } else { ord.reverse() }
+                });
+            }
             theme::fitted_table(ui, p, "site_map_table", table_h, &SITE_MAP_COLS, |ui, w| {
-                use crate::history::time_of_day;
-                theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Method", w[2]), ("Host", w[3]), ("Path", w[4]),
-                    ("Operation", w[5]), ("Status code", w[6]), ("Length", w[7]), ("Note", w[8])]);
+                use crate::history::{time_of_day, HistorySortColumn as C};
+                let cols: &[(&str, f32, C)] = &[
+                    ("#", w[0], C::Id), ("Time", w[1], C::Time), ("Method", w[2], C::Method),
+                    ("Host", w[3], C::Host), ("Path", w[4], C::Path), ("Operation", w[5], C::Operation),
+                    ("Status code", w[6], C::Status), ("Length", w[7], C::Length), ("Note", w[8], C::Note),
+                ];
+                if let Some(col) = theme::sort_header(ui, p, cols, sort_state.0, sort_state.1) {
+                    if sort_state.0 == Some(col) {
+                        sort_state.1 = !sort_state.1;
+                    } else {
+                        sort_state = (Some(col), true);
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(sort_id, sort_state));
+                }
                 if rows.is_empty() {
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-                        ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                            if (!app.site_map_search.is_empty() || !app.site_map_expression.is_empty() || !app.site_map_global_search.is_empty() || app.site_map_scope_only)
+                                && theme::compact_button(ui, p, "Reset filters", true).clicked()
+                            {
+                                app.site_map_search.clear();
+                                app.site_map_expression.clear();
+                                app.site_map_global_search.clear();
+                                app.site_map_scope_only = false;
+                            }
+                        });
                     });
                     return;
                 }
                 let sel = app.target_selected_history_id;
                 let mut clicked = None;
                 let mut right_clicked = None;
+                let mut scroll_to_idx: Option<usize> = None;
+                if !app.has_modal_or_overlay() {
+                    let cur_idx = sel.and_then(|id| rows.iter().position(|e| e.id == id));
+                    if let Some(next_idx) = theme::table_arrow_nav(ui, rows.len(), cur_idx) {
+                        right_clicked = Some(rows[next_idx].id);
+                        scroll_to_idx = Some(next_idx);
+                    } else if sel.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
+                        app.target_selected_history_id = None;
+                    }
+                }
                 egui::ScrollArea::vertical().id_salt("site_map_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
+                    if let Some(idx) = scroll_to_idx {
+                        theme::scroll_row_into_view(ui, idx);
+                    }
                     for (i, e) in rows.iter().enumerate().skip(range.start).take(range.len()) {
                         let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
                         let (row, cells) = theme::table_row_cells(ui, p, ("sm_row", e.id), w, theme::ROW_HEIGHT, sel == Some(e.id), i % 2 == 1, tint);

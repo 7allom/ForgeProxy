@@ -33,7 +33,7 @@ pub fn overflow(app: &mut App, ui: &mut Ui) {
     theme::menu_section(ui, p, "Help", false);
     help_items(app, ui, p);
     theme::menu_section(ui, p, "Session", false);
-    if ui.button("Exit").clicked() {
+    if theme::menu_item(ui, p, "Exit", None).clicked() {
         close(ui);
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -41,66 +41,67 @@ pub fn overflow(app: &mut App, ui: &mut Ui) {
 
 /// The Project menu: what the chip naming the open project opens.
 pub fn project_items(app: &mut App, ui: &mut Ui) {
-    {
-        use crate::ui_core::{load_config_native, open_project_native, save_project, save_project_as_native};
-        if ui.button("New project...").clicked() {
-            close(ui);
-            app.show_new_project_dialog = true;
-        }
-        if ui.button("Open project...").clicked() {
-            close(ui);
-            open_project_native(app);
-        }
-        if ui.button("Save project").clicked() {
-            close(ui);
-            save_project(app);
-        }
-        if ui.button("Save project as...").clicked() {
-            close(ui);
-            save_project_as_native(app);
-        }
-        if ui.button("Load configuration file...").clicked() {
-            close(ui);
-            load_config_native(app);
-        }
-        ui.separator();
-        if ui.button("Scope").clicked() {
-            app.tab = Tab::Target;
-            app.target_sub = 1;
-            close(ui);
-        }
+    let look = if ui.visuals().dark_mode { ThemeMode::DarkWorkstation } else { ThemeMode::LightWorkstation };
+    let p = &theme::palette(look);
+    let save_sc = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::SaveProject);
+    use crate::ui_core::{load_config_native, open_project_native, save_project, save_project_as_native};
+    if theme::menu_item(ui, p, "New project...", None).clicked() {
+        close(ui);
+        app.show_new_project_dialog = true;
+    }
+    if theme::menu_item(ui, p, "Open project...", None).clicked() {
+        close(ui);
+        open_project_native(app);
+    }
+    if theme::menu_item(ui, p, "Save project", save_sc.as_deref()).clicked() {
+        close(ui);
+        save_project(app);
+    }
+    if theme::menu_item(ui, p, "Save project as...", None).clicked() {
+        close(ui);
+        save_project_as_native(app);
+    }
+    if theme::menu_item(ui, p, "Load configuration file...", None).clicked() {
+        close(ui);
+        load_config_native(app);
+    }
+    ui.separator();
+    if theme::menu_item(ui, p, "Scope", None).clicked() {
+        app.tab = Tab::Target;
+        app.target_sub = 1;
+        close(ui);
     }
 }
 
 /// The View menu. The twelve tools are not listed: the rail shows every one of them, and the
 /// command palette finds them by name.
 pub fn view_items(app: &mut App, ui: &mut Ui) {
-    {
-        let chord = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::ToggleInspector)
-            .unwrap_or_else(|| crate::hotkeys::command_chord("Shift+N"));
-        let label = format!("Inspector panel   {chord}");
-        ui.checkbox(&mut app.inspector.show_inspector, label)
-            .on_hover_text("The request/response Inspector in Repeater, Intercept and HTTP history");
-        let current = app.eff().theme;
-        let other = if current == ThemeMode::DarkWorkstation { "Light theme" } else { "Dark theme" };
-        if ui.button(other).clicked() {
-            app.set_theme(if current == ThemeMode::DarkWorkstation { ThemeMode::LightWorkstation } else { ThemeMode::DarkWorkstation });
-            theme::apply_theme(ui.ctx(), app.eff().theme);
-            close(ui);
-        }
+    let look = if ui.visuals().dark_mode { ThemeMode::DarkWorkstation } else { ThemeMode::LightWorkstation };
+    let p = &theme::palette(look);
+    let chord = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::ToggleInspector)
+        .unwrap_or_else(|| crate::hotkeys::command_chord("Shift+N"));
+    let label = format!("Inspector panel   {chord}");
+    ui.checkbox(&mut app.inspector.show_inspector, label)
+        .on_hover_text("The request/response Inspector in Repeater, Intercept and HTTP history");
+    let current = app.eff().theme;
+    let other = if current == ThemeMode::DarkWorkstation { "Light theme" } else { "Dark theme" };
+    if theme::menu_item(ui, p, other, None).clicked() {
+        app.set_theme(if current == ThemeMode::DarkWorkstation { ThemeMode::LightWorkstation } else { ThemeMode::DarkWorkstation });
+        theme::apply_theme(ui.ctx(), app.eff().theme);
+        close(ui);
     }
 }
 
 pub fn help_items(app: &mut App, ui: &mut Ui, p: &theme::Palette) {
-    {
-        if ui.button("Keyboard shortcuts").clicked() {
-            app.show_settings = true;
-            app.settings_page = crate::state::SettingsPage::Hotkeys;
-            close(ui);
-        }
-        // the build this is, stated rather than linked: there is no page of its own to open
-        ui.label(egui::RichText::new(about_line()).size(theme::FONT_CAPTION).color(p.disabled));
+    let settings_sc = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::OpenSettings);
+    if theme::menu_item(ui, p, "Keyboard shortcuts", settings_sc.as_deref()).clicked() {
+        app.show_settings = true;
+        app.settings_page = crate::state::SettingsPage::Hotkeys;
+        close(ui);
     }
+    // the build this is, stated rather than linked: there is no page of its own to open
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(about_line()).size(theme::FONT_CAPTION).color(p.disabled));
 }
 
 /// "About ForgeProxy v1.0.0": the name and version this binary was built as.
