@@ -9,6 +9,14 @@ pub(super) fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
             if theme::side_button(ui, p, if editing { "Done" } else { "Edit" }, true).clicked() {
                 editing = !editing;
             }
+            if theme::side_button(ui, p, if running { "Stop" } else { "Start" }, true).clicked() {
+                if running {
+                    app.proxy.stop.store(true, Ordering::SeqCst);
+                    app.proxy.running.store(false, Ordering::SeqCst);
+                } else {
+                    ui_proxy::start_listener(app);
+                }
+            }
         });
         // (minimum width, share of the spare width) for Running, Interface, Mode, Status
         const COLS: [(f32, f32); 4] = [(70.0, 0.0), (150.0, 0.55), (86.0, 0.0), (96.0, 0.45)];
@@ -16,9 +24,15 @@ pub(super) fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::table_header(ui, p, &[("Running", w[0]), ("Interface", w[1]), ("Mode", w[2]), ("Status", w[3])]);
             let (_, cells) = theme::table_row_cells(ui, p, "proxy_listener_row", w, theme::WIDGET_ROW_HEIGHT, false, false, None);
             let mut on = running;
-            let cb = egui::Rect::from_center_size(cells[0].center(), egui::vec2(18.0, 18.0));
-            if ui.put(cb, egui::Checkbox::without_text(&mut on)).changed() {
-                if on { ui_proxy::start_listener(app); } else { app.proxy.stop.store(true, Ordering::SeqCst); }
+            let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt("proxy_listener_cb").max_rect(cells[0]));
+            cb_ui.spacing_mut().interact_size.y = 18.0;
+            if cb_ui.centered_and_justified(|ui| ui.checkbox(&mut on, "")).inner.changed() {
+                if on {
+                    ui_proxy::start_listener(app);
+                } else {
+                    app.proxy.stop.store(true, Ordering::SeqCst);
+                    app.proxy.running.store(false, Ordering::SeqCst);
+                }
             }
             let iface = format!("{}:{}", app.proxy_host.trim(), app.proxy_port.trim());
             let mode = if app.settings.proxy_invisible { "Invisible" } else { "Standard" };
@@ -71,13 +85,35 @@ pub(super) fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut sel: Option<usize> = ui.data(|d| d.get_temp(extra_sel_id));
     sel = sel.filter(|&i| i < app.settings.extra_listeners.len());
     let mut toggle_action: Option<(usize, bool)> = None;
+    let selected_running = sel
+        .and_then(|i| app.settings.extra_listeners.get(i))
+        .is_some_and(|cfg| {
+            app.extra_listeners
+                .iter()
+                .find(|r| r.id == cfg.id)
+                .is_some_and(|r| r.running.load(Ordering::SeqCst))
+        });
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             if theme::side_button(ui, p, "Add", true).clicked() {
                 let next_id = app.settings.extra_listeners.iter().map(|l| l.id).max().unwrap_or(0) + 1;
-                let next_port = app.settings.extra_listeners.iter().map(|l| l.port).max().unwrap_or(8080).saturating_add(1);
+                let primary_port = app.proxy_port.trim().parse::<u16>().unwrap_or(crate::rules::PROXY_PORT);
+                let max_port = app
+                    .settings
+                    .extra_listeners
+                    .iter()
+                    .map(|l| l.port)
+                    .max()
+                    .unwrap_or(primary_port)
+                    .max(primary_port);
+                let next_port = if max_port < u16::MAX { max_port + 1 } else { max_port };
                 app.settings.extra_listeners.push(crate::proxy::ListenerConfig { id: next_id, port: next_port, ..Default::default() });
                 sel = Some(app.settings.extra_listeners.len() - 1);
+            }
+            if theme::side_button(ui, p, if selected_running { "Stop" } else { "Start" }, sel.is_some()).clicked() {
+                if let Some(i) = sel {
+                    toggle_action = Some((i, !selected_running));
+                }
             }
             if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
                 if let Some(i) = sel {
@@ -101,8 +137,11 @@ pub(super) fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
                     let rt_running = app.extra_listeners.iter().find(|r| r.id == cfg.id).is_some_and(|r| r.running.load(Ordering::SeqCst));
                     let (row, cells) = theme::table_row_cells(ui, p, ("extra_l", cfg.id), w, theme::WIDGET_ROW_HEIGHT, sel == Some(i), i % 2 == 1, None);
                     let mut on = rt_running;
-                    let cb = egui::Rect::from_center_size(cells[0].center(), egui::vec2(18.0, 18.0));
-                    if ui.put(cb, egui::Checkbox::without_text(&mut on)).changed() {
+                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt(("extra_l_cb", cfg.id)).max_rect(cells[0]));
+                    cb_ui.spacing_mut().interact_size.y = 18.0;
+                    let cb_resp = cb_ui.centered_and_justified(|ui| ui.checkbox(&mut on, "")).inner;
+                    if cb_resp.changed() {
+                        sel = Some(i);
                         toggle_action = Some((i, on));
                     }
                     let iface = crate::upstream::authority(cfg.host.trim(), cfg.port);
@@ -120,7 +159,7 @@ pub(super) fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
                     theme::cell_text(ui, cells[3], &redir, fg);
                     let st_col = if rt_running { p.st_done } else if sel == Some(i) { p.selection_text } else { p.disabled };
                     theme::cell_text(ui, cells[4], if rt_running { "Running" } else { "Stopped" }, st_col);
-                    if row.clicked() {
+                    if !cb_resp.clicked() && row.clicked() {
                         sel = Some(i);
                     }
                 }

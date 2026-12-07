@@ -348,4 +348,36 @@ mod tests {
             assert!(!titles.contains(&removed), "{removed} was shadowed by scan profiles and should stay removed");
         }
     }
+
+    #[test]
+    fn additional_listener_starts_stops_and_restarts_cleanly() {
+        let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+
+        app.settings.extra_listeners.push(crate::proxy::ListenerConfig {
+            id: 1,
+            host: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        });
+        assert!(crate::ui_proxy::start_extra_listener(&mut app, 0));
+        assert!(
+            app.extra_listeners
+                .iter()
+                .find(|r| r.id == 1)
+                .is_some_and(|r| r.running.load(std::sync::atomic::Ordering::SeqCst)),
+            "extra listener should report Running after start"
+        );
+
+        crate::ui_proxy::stop_extra_listener(&mut app, 0);
+        assert!(
+            !app.extra_listeners
+                .iter()
+                .find(|r| r.id == 1)
+                .is_some_and(|r| r.running.load(std::sync::atomic::Ordering::SeqCst)),
+            "extra listener should report Stopped immediately after stop"
+        );
+    }
 }

@@ -179,8 +179,13 @@ pub fn extra_listener_runtime(app: &mut App, id: u64) -> usize {
 pub fn start_extra_listener(app: &mut App, idx: usize) -> bool {
     let Some(cfg) = app.settings.extra_listeners.get(idx).cloned() else { return false };
     let rt_idx = extra_listener_runtime(app, cfg.id);
-    let running = app.extra_listeners[rt_idx].running.clone();
-    let stop = app.extra_listeners[rt_idx].stop.clone();
+    // Stop any previous thread and allocate fresh flags so an exiting accept loop
+    // from an earlier run can never overwrite the new listener's `running` flag.
+    app.extra_listeners[rt_idx].stop.store(true, Ordering::SeqCst);
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.extra_listeners[rt_idx].running = running.clone();
+    app.extra_listeners[rt_idx].stop = stop.clone();
     let addr = crate::upstream::authority(cfg.host.trim(), cfg.port);
     let opts = proxy::ListenerOptions::from(&cfg);
     match proxy::start_with(app.proxy.clone(), addr, opts, running, stop) {
@@ -204,6 +209,7 @@ pub fn stop_extra_listener(app: &mut App, idx: usize) {
     let Some(id) = app.settings.extra_listeners.get(idx).map(|c| c.id) else { return };
     if let Some(rt) = app.extra_listeners.iter().find(|l| l.id == id) {
         rt.stop.store(true, Ordering::SeqCst);
+        rt.running.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1150,7 +1156,8 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(12.0);
         theme::section_title(ui, p, "Additional listeners", "Configured in Settings > Proxy.");
         ui.add_space(4.0);
-        for l in &app.settings.extra_listeners {
+        let mut extra_toggle: Option<(usize, bool)> = None;
+        for (idx, l) in app.settings.extra_listeners.iter().enumerate() {
             let live = app
                 .extra_listeners
                 .iter()
@@ -1162,7 +1169,17 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
                 if l.invisible {
                     theme::status_badge(ui, p, "Invisible", p.badge_info);
                 }
+                if theme::compact_button(ui, p, if live { "Stop" } else { "Start" }, true).clicked() {
+                    extra_toggle = Some((idx, !live));
+                }
             });
+        }
+        if let Some((idx, start_it)) = extra_toggle {
+            if start_it {
+                start_extra_listener(app, idx);
+            } else {
+                stop_extra_listener(app, idx);
+            }
         }
     }
     ui.add_space(14.0);
