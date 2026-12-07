@@ -897,6 +897,20 @@ fn command_substitution_vector(canary: &str) -> String {
 /// Submit `login` to the first password form on `page`, given the response `pre` that page was
 /// fetched with. Returns the Cookie header to carry for the rest of the scan, or None when the
 /// page holds no login form.
+enum LoginOutcome {
+    NoForm,
+    Succeeded {
+        cookies: Vec<(String, String)>,
+        action: String,
+        final_status: String,
+        cookie_count: usize,
+    },
+    Failed {
+        action: String,
+        reason: String,
+    },
+}
+
 ///
 /// The session-fixation check lives here because it needs both sides of the exchange: a session
 /// identifier that was already set before the login and is unchanged after it is one an attacker
@@ -907,37 +921,120 @@ fn attempt_login(
     pre: &crate::http::SendResult,
     login: &Login,
     net: &ScanNet<'_>,
+    has_explicit_scope: bool,
     in_scope: &dyn Fn(&str) -> bool,
     history: &mut Vec<crate::http::HttpEntry>,
     next_id: &mut usize,
     sink: &mut ScanSink<'_>,
     findings: &mut Vec<Finding>,
-) -> Option<Vec<(String, String)>> {
+) -> LoginOutcome {
     let page_origin = origin_of_url(page);
     // the form that most looks like a sign-in form, never a sign-up or change-password one
-    let form = crate::crawler::parse_forms(page, &pre.body)
+    let Some(form) = crate::crawler::parse_forms(page, &pre.body)
         .into_iter()
-        .filter(|f| origin_of_url(&f.action) == page_origin && in_scope(&f.action))
+        .filter(|f| {
+            if has_explicit_scope {
+                in_scope(&f.action)
+            } else {
+                origin_of_url(&f.action) == page_origin && in_scope(&f.action)
+            }
+        })
         .filter_map(|f| crate::crawler::login_score(&f).map(|score| (score, f)))
         .max_by_key(|(score, _)| *score)
-        .map(|(_, f)| f)?;
+        .map(|(_, f)| f)
+    else {
+        return LoginOutcome::NoForm;
+    };
+    let form_sig = form.signature();
+    let action = form.action.clone();
     let pre_all = all_set_cookies(&pre.headers);
     let pre_ids = session_ids(&pre.headers);
     let mut req = crate::crawler::login_request(&form, &login.username, &login.password);
-    // Carry any pre-login cookies (such as session-bound CSRF cookies) onto the login POST.
-    if !pre_all.is_empty() {
-        let joined = pre_all.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
-        req.headers.push(("Cookie".to_string(), joined));
+
+    // Follow up to 5 redirect hops manually with follow_redirects = false so Set-Cookie headers
+    // on intermediate 302/303 hops are never lost.
+    let mut jar = pre_all.clone();
+    let mut new_cookies: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut post_ids: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut cur_method = req.method.clone();
+    let mut cur_url = req.url.clone();
+    let mut cur_headers = req.headers.clone();
+    let mut cur_body = req.body.clone();
+    let mut first_status = String::new();
+    let mut redirected = false;
+    let mut final_resp: Option<crate::http::SendResult> = None;
+
+    for hop in 0..=5usize {
+        if net.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return LoginOutcome::Failed { action, reason: "scan stopped".into() };
+        }
+        cur_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        let cookie_str = jar
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(n, v)| format!("{n}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !cookie_str.is_empty() {
+            cur_headers.push(("Cookie".to_string(), cookie_str));
+        }
+        let resp = net.pool.send(net.stop, || {
+            crate::http::send(&cur_method, &cur_url, &cur_headers, &cur_body, false, true, net.opts)
+        });
+        let elapsed = resp.elapsed;
+        let raw = crate::insertion::PreparedRequest {
+            method: cur_method.clone(),
+            url: cur_url.clone(),
+            headers: cur_headers.clone(),
+            body: cur_body.clone(),
+        }
+        .to_raw();
+        record_exchange(history, next_id, &cur_method, &cur_url, &raw, elapsed, &resp);
+        sink(&cur_method, &cur_url, &raw, elapsed, &resp);
+        if hop == 0 {
+            first_status = resp.status.clone();
+        }
+        for (n, v) in all_set_cookies(&resp.headers) {
+            if v.is_empty() {
+                jar.remove(&n);
+            } else {
+                jar.insert(n.clone(), v.clone());
+            }
+            new_cookies.insert(n, v);
+        }
+        for (n, v) in session_ids(&resp.headers) {
+            post_ids.insert(n, v);
+        }
+        let code = crate::http::status_code(&resp.status).unwrap_or(0);
+        let next_loc = if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            crate::checks::header_value(&resp.headers, "location")
+                .and_then(|loc| crate::crawler::resolve_url(&cur_url, &loc))
+                .filter(|u| {
+                    if has_explicit_scope {
+                        in_scope(u)
+                    } else {
+                        origin_of_url(u) == page_origin && in_scope(u)
+                    }
+                })
+        } else {
+            None
+        };
+        final_resp = Some(resp);
+        if let Some(next_url) = next_loc {
+            redirected = true;
+            if matches!(code, 301 | 302 | 303) {
+                cur_method = "GET".into();
+                cur_body.clear();
+                cur_headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
+                });
+            }
+            cur_url = next_url;
+        } else {
+            break;
+        }
     }
-    // Sent without following redirects: a login almost always answers 303/302 to the landing
-    // page, and the session is set by *that* response. Followed, the Set-Cookie is left behind
-    // on a hop the caller never sees and the scan carries on anonymously.
-    let post = net.pool.send(net.stop, || crate::http::send(&req.method, &req.url, &req.headers, &req.body, false, true, net.opts));
-    let elapsed = post.elapsed;
-    let raw = crate::insertion::PreparedRequest { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: req.body.clone() }.to_raw();
-    record_exchange(history, next_id, &req.method, &req.url, &raw, elapsed, &post);
-    sink(&req.method, &req.url, &raw, elapsed, &post);
-    let post_ids = session_ids(&post.headers);
+
     let (host, path) = crate::http::split_url(page);
     for (name, before) in &pre_ids {
         if post_ids.get(name) == Some(before) {
@@ -949,14 +1046,103 @@ fn attempt_login(
             findings.push(f);
         }
     }
-    // Merge all cookies set by the login response over pre-login cookies so non-standard session
-    // cookie names (e.g., `token`, `jwt`, `csrftoken`) also stay authenticated.
-    let mut carry = pre_all;
-    for (n, v) in all_set_cookies(&post.headers) {
-        carry.insert(n, v);
+
+    let Some(final_resp) = final_resp else {
+        return LoginOutcome::Failed { action, reason: "login request did not run".into() };
+    };
+    if let Some(err) = &final_resp.error {
+        return LoginOutcome::Failed { action, reason: err.clone() };
     }
-    let joined = carry.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
-    (!joined.is_empty()).then(|| vec![("Cookie".to_string(), joined)])
+    let first_code = crate::http::status_code(&first_status).unwrap_or(0);
+    let final_code = crate::http::status_code(&final_resp.status).unwrap_or(0);
+    if matches!(first_code, 401 | 403) || matches!(final_code, 401 | 403) {
+        return LoginOutcome::Failed {
+            action,
+            reason: format!("server rejected credentials ({})", if matches!(first_code, 401 | 403) { first_status } else { final_resp.status }),
+        };
+    }
+    let out_ind = login.logged_out_indicator.trim();
+    if !out_ind.is_empty() && final_resp.body.contains(out_ind) {
+        return LoginOutcome::Failed {
+            action,
+            reason: format!("response matched logged-out indicator {out_ind:?}"),
+        };
+    }
+    let in_ind = login.logged_in_indicator.trim();
+    if !in_ind.is_empty() && !final_resp.body.contains(in_ind) {
+        return LoginOutcome::Failed {
+            action,
+            reason: format!("logged-in indicator {in_ind:?} not found in post-login response"),
+        };
+    }
+
+    let cookie_changed = new_cookies.iter().any(|(k, v)| !v.is_empty() && pre_all.get(k) != Some(v));
+    let same_form_returned = crate::crawler::parse_forms(&cur_url, &final_resp.body)
+        .iter()
+        .any(|f| f.signature() == form_sig);
+
+    let active_cookies: Vec<(&String, &String)> = jar.iter().filter(|(_, v)| !v.is_empty()).collect();
+    if active_cookies.is_empty() {
+        return LoginOutcome::Failed {
+            action,
+            reason: format!("no session cookie returned ({})", final_resp.status),
+        };
+    }
+    if in_ind.is_empty() && !cookie_changed && (!redirected || same_form_returned) {
+        return LoginOutcome::Failed {
+            action,
+            reason: format!("no new session cookie was issued ({})", final_resp.status),
+        };
+    }
+    if in_ind.is_empty() && same_form_returned && !cookie_changed {
+        return LoginOutcome::Failed {
+            action,
+            reason: "login form re-appeared after submission with no new session cookie".into(),
+        };
+    }
+    let joined = active_cookies.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
+    let _ = &mut req;
+    LoginOutcome::Succeeded {
+        cookies: vec![("Cookie".to_string(), joined)],
+        action,
+        final_status: final_resp.status,
+        cookie_count: active_cookies.len(),
+    }
+}
+
+/// Test [`Login`] credentials against `target_url` (or `login.login_url` when set) and return
+/// a concise human-readable status message for Settings UI verification.
+pub fn test_login(target_url: &str, login: &Login, opts: &crate::http::SendOptions) -> Result<String, String> {
+    if !login.is_set() {
+        return Err("Enter both a username and a password first.".into());
+    }
+    let page = if !login.login_url.trim().is_empty() {
+        login.login_url.trim()
+    } else {
+        target_url.trim()
+    };
+    let low = page.to_ascii_lowercase();
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        return Err("Enter a full http:// or https:// URL to test.".into());
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings::default());
+    let net = ScanNet { opts, pool: &pool, stop: &stop };
+    let pre = crate::http::send("GET", page, &[], "", true, true, opts);
+    if let Some(err) = pre.error {
+        return Err(format!("Could not fetch {page}: {err}"));
+    }
+    let mut history = Vec::new();
+    let mut next_id = 0usize;
+    let mut findings = Vec::new();
+    let mut sink = |_: &str, _: &str, _: &str, _: std::time::Duration, _: &crate::http::SendResult| {};
+    match attempt_login(page, &pre, login, &net, false, &|_| true, &mut history, &mut next_id, &mut sink, &mut findings) {
+        LoginOutcome::NoForm => Err(format!("No login form found at {page} ({}).", pre.status)),
+        LoginOutcome::Failed { action, reason } => Err(format!("Submitted to {action}, but login failed: {reason}.")),
+        LoginOutcome::Succeeded { action, final_status, cookie_count, .. } => {
+            Ok(format!("Logged in via {action} ({final_status}, {cookie_count} cookie(s) captured)."))
+        }
+    }
 }
 
 /// A scanner request, sent on the shared crawl agent when one could be built (so a long crawl
@@ -1030,6 +1216,12 @@ fn record_exchange(
 pub struct Login {
     pub username: String,
     pub password: String,
+    /// Optional explicit login page URL to authenticate at before crawling `start`.
+    pub login_url: String,
+    /// Optional substring expected in the post-login response body when authenticated.
+    pub logged_in_indicator: String,
+    /// Optional substring indicating the session is logged out or expired.
+    pub logged_out_indicator: String,
 }
 
 impl Login {
@@ -1137,17 +1329,36 @@ pub fn run_scan(
     // what every request carries: the user's headers, then the session's cookies
     let carried = |cookies: &[(String, String)]| -> Vec<(String, String)> { extra.iter().chain(cookies.iter()).cloned().collect() };
     let mut logged_in = false;
+    let mut login_failed_msg: Option<String> = None;
+    let mut login_page_url: Option<String> = None;
+    let mut relogin_count = 0usize;
+    let has_explicit_scope = ctx.scope.is_some();
     if wants_login && !stop.load(Ordering::Relaxed) {
-        let sent_at = std::time::Instant::now();
-        let pre = pool.send(stop, || scan_send(&agent, "GET", start, &carried(&cookie_header), "", opts));
-        let elapsed = sent_at.elapsed();
-        let raw = get_raw(start, &carried(&cookie_header));
-        record_exchange(&mut history, &mut next_id, "GET", start, &raw, elapsed, &pre);
-        sink("GET", start, &raw, elapsed, &pre);
         let login = ctx.login.as_ref().expect("checked by wants_login");
-        if let Some(c) = attempt_login(start, &pre, login, &net, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
-            cookie_header = c;
-            logged_in = true;
+        let target_login_url = if !login.login_url.trim().is_empty() {
+            login.login_url.trim()
+        } else {
+            start
+        };
+        let sent_at = std::time::Instant::now();
+        let pre = pool.send(stop, || scan_send(&agent, "GET", target_login_url, &carried(&cookie_header), "", opts));
+        let elapsed = sent_at.elapsed();
+        let raw = get_raw(target_login_url, &carried(&cookie_header));
+        record_exchange(&mut history, &mut next_id, "GET", target_login_url, &raw, elapsed, &pre);
+        sink("GET", target_login_url, &raw, elapsed, &pre);
+        match attempt_login(target_login_url, &pre, login, &net, has_explicit_scope, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
+            LoginOutcome::Succeeded { cookies, .. } => {
+                cookie_header = cookies;
+                logged_in = true;
+                login_page_url = Some(target_login_url.to_string());
+            }
+            LoginOutcome::Failed { action, reason } => {
+                login_failed_msg = Some(format!(
+                    "Login credentials were submitted to {action}, but authentication appears to have failed ({reason}). \
+                     The scan continued without an authenticated session."
+                ));
+            }
+            LoginOutcome::NoForm => {}
         }
     }
 
@@ -1406,20 +1617,55 @@ pub fn run_scan(
         }
 
         // Still anonymous: this page may be the one holding the login form.
-        if wants_login && !logged_in {
+        if wants_login && !logged_in && login_failed_msg.is_none() {
             let login = ctx.login.as_ref().expect("checked by wants_login");
-            if let Some(c) = attempt_login(&page, &r, login, &net, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
-                cookie_header = c;
-                logged_in = true;
-                // Walk the site again with the session in hand. Pages that answered the
-                // anonymous visitor with a redirect to the login form now return their real
-                // content, and the links on them have never been seen. `max_pages` still bounds
-                // the whole crawl, and this happens at most once.
-                seen.clear();
-                seen.insert(start.to_string());
-                queue.clear();
-                queue.push_back((start.to_string(), 0));
-                continue;
+            match attempt_login(&page, &r, login, &net, has_explicit_scope, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
+                LoginOutcome::Succeeded { cookies, .. } => {
+                    cookie_header = cookies;
+                    logged_in = true;
+                    login_page_url = Some(page.clone());
+                    // Walk the site again with the session in hand. Pages that answered the
+                    // anonymous visitor with a redirect to the login form now return their real
+                    // content, and the links on them have never been seen. Reset `requests` so
+                    // pre-login discovery doesn't starve the authenticated crawl budget.
+                    requests = 0;
+                    seen.clear();
+                    seen.insert(start.to_string());
+                    queue.clear();
+                    queue.push_back((start.to_string(), 0));
+                    continue;
+                }
+                LoginOutcome::Failed { action, reason } => {
+                    login_failed_msg = Some(format!(
+                        "Login credentials were submitted to {action}, but authentication appears to have failed ({reason}). \
+                         The scan continued without an authenticated session."
+                    ));
+                }
+                LoginOutcome::NoForm => {}
+            }
+        } else if logged_in && relogin_count < 2 {
+            if let (Some(login), Some(lp)) = (ctx.login.as_ref(), login_page_url.as_deref()) {
+                let out_ind = login.logged_out_indicator.trim();
+                if !out_ind.is_empty() && r.body.contains(out_ind) && !stop.load(Ordering::Relaxed) {
+                    relogin_count += 1;
+                    let pre = pool.send(stop, || scan_send(&agent, "GET", lp, &carried(&cookie_header), "", opts));
+                    if let LoginOutcome::Succeeded { cookies, .. } = attempt_login(
+                        lp,
+                        &pre,
+                        login,
+                        &net,
+                        has_explicit_scope,
+                        &in_scope,
+                        &mut history,
+                        &mut next_id,
+                        sink,
+                        &mut findings,
+                    ) {
+                        cookie_header = cookies;
+                        queue.push_front((page.clone(), depth));
+                        continue;
+                    }
+                }
             }
         }
 
@@ -1485,12 +1731,16 @@ pub fn run_scan(
     // everything behind the login is missing from what it reports. Said plainly, because the
     // alternative is a clean-looking report of half a site.
     if wants_login && !logged_in {
-        push_warning(
-            "Login credentials were set but never submitted: no login form was found on the start \
-             page or on any page the crawl reached. The scan ran without signing in, so nothing \
-             behind the login was crawled or audited."
-                .to_string(),
-        );
+        if let Some(msg) = login_failed_msg {
+            push_warning(msg);
+        } else {
+            push_warning(
+                "Login credentials were set but never submitted: no login form was found on the start \
+                 page or on any page the crawl reached. The scan ran without signing in, so nothing \
+                 behind the login was crawled or audited."
+                    .to_string(),
+            );
+        }
     }
 
     // the start page, audited actively: each insertion point is probed, the request as a whole

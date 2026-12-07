@@ -853,6 +853,46 @@ pub fn test_platform_auth(app: &mut App, mut rule: crate::auth::PlatformAuthRule
     });
 }
 
+/// Test Scanner form login credentials against `url` (or `app.scan_login_url` when set) on a
+/// background worker thread so verifying credentials in Settings never stalls the UI loop.
+pub fn test_scanner_login(app: &mut App, url: String) {
+    if app.scan_login_test_running {
+        return;
+    }
+    let login = scan::Login {
+        username: app.scan_login_user.clone(),
+        password: app.scan_login_password.clone(),
+        login_url: app.scan_login_url.clone(),
+        logged_in_indicator: app.scan_login_in_indicator.clone(),
+        logged_out_indicator: app.scan_login_out_indicator.clone(),
+    };
+    if !login.is_set() {
+        app.scan_login_test_msg = "Enter both a username and a password first.".into();
+        return;
+    }
+    let target = if !login.login_url.trim().is_empty() {
+        login.login_url.trim().to_string()
+    } else {
+        url.trim().to_string()
+    };
+    let low = target.to_ascii_lowercase();
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        app.scan_login_test_msg = "Enter a full http:// or https:// Login URL or Test URL.".into();
+        return;
+    }
+    app.scan_login_test_running = true;
+    app.scan_login_test_msg = format!("Testing form login at {target}...");
+    let opts = app.send_options();
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let msg = match scan::test_login(&target, &login, &opts) {
+            Ok(ok) => ok,
+            Err(err) => err,
+        };
+        let _ = tx.send(Job::ScanLoginTestDone(msg));
+    });
+}
+
 /// Audit the traffic already captured in the proxy history with the passive checks, making no
 /// new requests, and show the findings as a finished task. A quick way to surface the passive
 /// issues in whatever has been browsed without starting a crawl.
@@ -1014,7 +1054,13 @@ fn start_scan_of(
     // scope leaves the same-origin rule to do the bounding.
     let scope = scope_override
         .or_else(|| (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone()));
-    let login = scan::Login { username: app.scan_login_user.clone(), password: app.scan_login_password.clone() };
+    let login = scan::Login {
+        username: app.scan_login_user.clone(),
+        password: app.scan_login_password.clone(),
+        login_url: app.scan_login_url.clone(),
+        logged_in_indicator: app.scan_login_in_indicator.clone(),
+        logged_out_indicator: app.scan_login_out_indicator.clone(),
+    };
     let login = login.is_set().then_some(login);
     let session = app.session.clone();
     let browser_crawl = crawl && app.new_scan_browser_crawl;

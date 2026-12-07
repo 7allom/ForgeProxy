@@ -60,6 +60,9 @@ pub fn snapshot(app: &App) -> ProjectFile {
         interactor_session: app.interactor_session.clone(),
         scan_login_user: app.scan_login_user.clone(),
         scan_login_password: app.scan_login_password.clone(),
+        scan_login_url: app.scan_login_url.clone(),
+        scan_login_in_indicator: app.scan_login_in_indicator.clone(),
+        scan_login_out_indicator: app.scan_login_out_indicator.clone(),
         interactor_payloads: app.interactor_payloads.clone(),
         interactor_interactions: app.interactor_interactions.clone(),
         intercept_at_startup: app.intercept_default,
@@ -140,6 +143,9 @@ pub fn apply_settings(app: &mut App, f: &ProjectFile) {
     }
     app.scan_login_user = f.scan_login_user.clone();
     app.scan_login_password = f.scan_login_password.clone();
+    app.scan_login_url = f.scan_login_url.clone();
+    app.scan_login_in_indicator = f.scan_login_in_indicator.clone();
+    app.scan_login_out_indicator = f.scan_login_out_indicator.clone();
     if let Ok(mut ses) = app.session.lock() {
         *ses = f.session.clone();
     }
@@ -281,6 +287,11 @@ pub fn reset(app: &mut App) {
     app.interactor_session = None;
     app.scan_login_user.clear();
     app.scan_login_password.clear();
+    app.scan_login_url.clear();
+    app.scan_login_in_indicator.clear();
+    app.scan_login_out_indicator.clear();
+    app.scan_login_test_msg.clear();
+    app.scan_login_test_running = false;
     app.interactor_registering = false;
     app.interactor_sel = None;
     app.interactor_payloads.clear();
@@ -424,6 +435,9 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.interactor_session = f.interactor_session;
     app.scan_login_user = f.scan_login_user;
     app.scan_login_password = f.scan_login_password;
+    app.scan_login_url = f.scan_login_url;
+    app.scan_login_in_indicator = f.scan_login_in_indicator;
+    app.scan_login_out_indicator = f.scan_login_out_indicator;
     app.interactor_registering = false;
     app.interactor_sel = None;
     app.interactor_payloads = f.interactor_payloads;

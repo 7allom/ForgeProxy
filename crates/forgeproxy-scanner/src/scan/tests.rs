@@ -580,7 +580,7 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let ctx = ScanContext {
             scope: None,
-            login: Some(Login { username: "agent".into(), password: "secret".into() }),
+            login: Some(Login { username: "agent".into(), password: "secret".into(), ..Default::default() }),
             ..Default::default()
         };
         let outcome = run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
@@ -625,7 +625,7 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let ctx = ScanContext {
             scope: None,
-            login: Some(Login { username: "agent".into(), password: "secret".into() }),
+            login: Some(Login { username: "agent".into(), password: "secret".into(), ..Default::default() }),
             ..Default::default()
         };
         let outcome = run_scan(&base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
@@ -634,6 +634,111 @@ mod tests {
         let w = &outcome.warnings[0];
         assert!(w.contains("login"), "the warning names what went unused: {w}");
         assert!(w.to_lowercase().contains("no login form"), "the warning says why: {w}");
+    }
+
+    /// A rejected login that already had a pre-login CSRF cookie must NOT be treated as logged in;
+    /// it reports a clear authentication-failed warning instead of silently continuing.
+    #[test]
+    fn failed_login_with_prelogin_csrf_cookie_warns_instead_of_false_success() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for mut stream in listener.incoming().flatten() {
+                let (req, _body) = crate::test_utils::read_http_request(&stream);
+                let form = r#"<html><body><form action="/login" method="post"><input type="hidden" name="csrf" value="tok"><input type="text" name="user"><input type="password" name="pass"></form></body></html>"#;
+                let resp = if req.starts_with("POST /login") {
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+                        form.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: csrftoken=pre123; Path=/\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+                        form.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let limits = ScanLimits {
+            depth: 1,
+            max_pages: 5,
+            oast_settle: std::time::Duration::from_millis(10),
+            intensity: crate::checks::Intensity::PassiveOnly,
+            ..Default::default()
+        };
+        let opts = crate::http::SendOptions::default();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ctx = ScanContext {
+            login: Some(Login { username: "agent".into(), password: "wrong".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let outcome = run_scan(&base, false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        assert!(
+            outcome.warnings.iter().any(|w| w.contains("appears to have failed") && w.contains("401")),
+            "expected failed-login warning: {:?}",
+            outcome.warnings
+        );
+    }
+
+    /// Multi-hop redirect login (/login -> 302 /callback setting session cookie -> 302 /app)
+    /// and explicit `login_url` capture the session cookie from the intermediate hop.
+    #[test]
+    fn explicit_login_url_and_multihop_redirect_capture_session_cookie() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for mut stream in listener.incoming().flatten() {
+                let (req, _body) = crate::test_utils::read_http_request(&stream);
+                let first_line = req.lines().next().unwrap_or("");
+                let has_sess = req.lines().any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=hop_ok"));
+                let resp = if first_line.starts_with("GET /auth/signin") {
+                    let body = r#"<form action="/auth/signin" method="post"><input name="user"><input type="password" name="pass"></form>"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else if first_line.starts_with("POST /auth/signin") {
+                    "HTTP/1.1 302 Found\r\nLocation: /auth/callback\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if first_line.starts_with("GET /auth/callback") {
+                    "HTTP/1.1 302 Found\r\nSet-Cookie: sid=hop_ok; Path=/\r\nLocation: /app\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if first_line.starts_with("GET /app") && has_sess {
+                    let body = "<html><body>Welcome dashboard Sign out</body></html>";
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else {
+                    let body = "<html><body>Public landing (no link to signin)</body></html>";
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let login = Login {
+            username: "agent".into(),
+            password: "secret".into(),
+            login_url: format!("{base}/auth/signin"),
+            logged_in_indicator: "Sign out".into(),
+            ..Default::default()
+        };
+        let opts = crate::http::SendOptions::default();
+        let tested = test_login(&base, &login, &opts).expect("test_login should succeed across 2 hops");
+        assert!(tested.contains("1 cookie(s) captured"), "{tested}");
+
+        let limits = ScanLimits {
+            depth: 1,
+            max_pages: 5,
+            oast_settle: std::time::Duration::from_millis(10),
+            intensity: crate::checks::Intensity::PassiveOnly,
+            ..Default::default()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let ctx = ScanContext { login: Some(login), ..Default::default() };
+        let outcome = run_scan(&format!("{base}/app"), false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        assert!(outcome.warnings.is_empty(), "no warnings expected: {:?}", outcome.warnings);
+        assert!(
+            outcome.history.iter().any(|e| e.row.path == "/app" && e.response.text().contains("Welcome dashboard")),
+            "start URL /app should be fetched with the multi-hop session cookie"
+        );
     }
 
     /// Database error messages are recognised across the engines a tester actually meets, not

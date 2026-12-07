@@ -4,14 +4,58 @@ use super::*;
 pub(super) fn scanner_form_login(app: &mut App, ui: &mut Ui, p: &Palette) {
     egui::Grid::new("settings_scan_login").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         theme::grid_label(ui, p, "Username:");
-        ui.add(egui::TextEdit::singleline(&mut app.scan_login_user).desired_width(220.0).hint_text("account the crawler logs in as"));
+        ui.add(egui::TextEdit::singleline(&mut app.scan_login_user).desired_width(240.0).hint_text("account the crawler logs in as"));
         ui.end_row();
         theme::grid_label(ui, p, "Password:");
-        ui.add(egui::TextEdit::singleline(&mut app.scan_login_password).password(true).desired_width(220.0));
+        ui.add(egui::TextEdit::singleline(&mut app.scan_login_password).password(true).desired_width(240.0));
+        ui.end_row();
+        theme::grid_label(ui, p, "Login URL:");
+        ui.add(
+            egui::TextEdit::singleline(&mut app.scan_login_url)
+                .desired_width(280.0)
+                .hint_text("optional (e.g. https://target/login; else first form found)"),
+        );
+        ui.end_row();
+        theme::grid_label(ui, p, "Logged-in indicator:");
+        ui.add(
+            egui::TextEdit::singleline(&mut app.scan_login_in_indicator)
+                .desired_width(240.0)
+                .hint_text("optional text expected after login (e.g. Sign out)"),
+        );
+        ui.end_row();
+        theme::grid_label(ui, p, "Logged-out indicator:");
+        ui.add(
+            egui::TextEdit::singleline(&mut app.scan_login_out_indicator)
+                .desired_width(240.0)
+                .hint_text("optional text that triggers re-login (e.g. Session expired)"),
+        );
         ui.end_row();
     });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let has_login_url = !app.scan_login_url.trim().is_empty();
+        if !has_login_url {
+            ui.label(RichText::new("Test URL:").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.add(
+                egui::TextEdit::singleline(&mut app.scan_login_test_url)
+                    .desired_width(240.0)
+                    .hint_text("https://target/login"),
+            );
+        }
+        let creds_ready = !app.scan_login_user.trim().is_empty() && !app.scan_login_password.trim().is_empty();
+        let url_ready = has_login_url || !app.scan_login_test_url.trim().is_empty();
+        let can_test = !app.scan_login_test_running && creds_ready && url_ready;
+        if theme::plain_button(ui, p, if app.scan_login_test_running { "Testing..." } else { "Test login" }, can_test).clicked() {
+            let url = app.scan_login_test_url.clone();
+            crate::actions::test_scanner_login(app, url);
+        }
+    });
+    if !app.scan_login_test_msg.is_empty() {
+        ui.add_space(2.0);
+        ui.label(RichText::new(&app.scan_login_test_msg).size(theme::FONT_CAPTION).color(p.disabled));
+    }
     ui.add_space(2.0);
-    ui.label(RichText::new("Leave blank to crawl without logging in.").size(theme::FONT_CAPTION).color(p.disabled));
+    ui.label(RichText::new("Leave username and password blank to crawl without logging in.").size(theme::FONT_CAPTION).color(p.disabled));
 }
 
 /// Project-scoped cookie jar and automatic session-handling rules.

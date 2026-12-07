@@ -21,6 +21,7 @@ Options:
                          The password can come from FORGEPROXY_LOGIN_PASSWORD or
                          --login-password-file instead to keep it out of argv/shell history.
   --login-password-file <p> Read the login password from this file (trailing newline trimmed).
+  --login-url <url>      Optional explicit login page URL to authenticate at before crawling.
   --header \"Name: value\" Send this header with every request (repeatable), e.g. an API token.
   --cookie <cookies>     Start the scan with these cookies (\"a=1; b=2\"), e.g. a session.
   --include <prefix>     Add a scope include prefix rule (repeatable), e.g. https://api.test.
@@ -130,7 +131,7 @@ pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write
         &[
             "--depth", "--max-pages", "--project", "--report", "--config", "--interactor",
             "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user",
-            "--login-password", "--login-password-file", "--fail-on", "--min-confidence",
+            "--login-password", "--login-password-file", "--login-url", "--fail-on", "--min-confidence",
             "--profile", "--baseline", "--proxy", "--timeout", "--cookie", "--delay-ms",
             "--retries", "--req", "--session-file", "--compare-cookie", "--compare-auth",
             "--from-openapi", "--from-postman", "--from-har", "--from-graphql", "--jwt-keys",
@@ -366,7 +367,12 @@ pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write
             None => std::env::var("FORGEPROXY_LOGIN_PASSWORD").unwrap_or_default(),
         },
     };
-    let login = crate::scan::Login { username: parsed.value("--login-user").unwrap_or("").to_string(), password };
+    let login = crate::scan::Login {
+        username: parsed.value("--login-user").unwrap_or("").to_string(),
+        password,
+        login_url: parsed.value("--login-url").unwrap_or("").to_string(),
+        ..Default::default()
+    };
     let mut headers: Vec<(String, String)> = Vec::new();
     for h in parsed.multi.get("--header").into_iter().flatten() {
         match h.split_once(':') {
