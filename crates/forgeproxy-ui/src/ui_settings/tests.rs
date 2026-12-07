@@ -19,6 +19,7 @@ mod tests {
             SettingsPage::NetworkConnections,
             SettingsPage::NetworkTls,
             SettingsPage::Display,
+            SettingsPage::Authentication,
             SettingsPage::Hotkeys,
         ] {
             assert_eq!(PAGES.iter().filter(|i| i.page == page).count(), 1, "{page:?}");
@@ -347,6 +348,28 @@ mod tests {
         for removed in ["Audit intensity", "Crawl limits", "Request pacing"] {
             assert!(!titles.contains(&removed), "{removed} was shadowed by scan profiles and should stay removed");
         }
+    }
+
+    #[test]
+    fn authentication_page_consolidates_auth_and_session_cards() {
+        let auth_titles: Vec<&str> = info(SettingsPage::Authentication).cards.iter().map(|c| c.title).collect();
+        assert_eq!(
+            auth_titles,
+            vec![
+                "Platform authentication",
+                "Scanner form login",
+                "Login macros",
+                "Session handling",
+                "User identities",
+            ]
+        );
+        let conn_titles: Vec<&str> = info(SettingsPage::NetworkConnections).cards.iter().map(|c| c.title).collect();
+        assert_eq!(conn_titles, vec!["Upstream proxy"]);
+        let auth_page = info(SettingsPage::Authentication);
+        assert!(page_visible(auth_page, "ntlm"));
+        assert!(page_visible(auth_page, "login form"));
+        assert!(page_visible(auth_page, "cookie jar"));
+        assert!(page_visible(auth_page, "idor"));
     }
 
     #[test]

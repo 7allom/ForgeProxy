@@ -148,6 +148,7 @@ pub enum SettingsPage {
     Intruder,
     Repeater,
     Sequencer,
+    Authentication,
     NetworkConnections,
     NetworkTls,
     Interactor,

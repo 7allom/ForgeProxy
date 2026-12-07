@@ -1,0 +1,532 @@
+use super::*;
+
+/// Settings > Authentication > Scanner form login: username & password for the authenticated crawl.
+pub(super) fn scanner_form_login(app: &mut App, ui: &mut Ui, p: &Palette) {
+    egui::Grid::new("settings_scan_login").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        theme::grid_label(ui, p, "Username:");
+        ui.add(egui::TextEdit::singleline(&mut app.scan_login_user).desired_width(220.0).hint_text("account the crawler logs in as"));
+        ui.end_row();
+        theme::grid_label(ui, p, "Password:");
+        ui.add(egui::TextEdit::singleline(&mut app.scan_login_password).password(true).desired_width(220.0));
+        ui.end_row();
+    });
+    ui.add_space(2.0);
+    ui.label(RichText::new("Leave blank to crawl without logging in.").size(theme::FONT_CAPTION).color(p.disabled));
+}
+
+/// Project-scoped cookie jar and automatic session-handling rules.
+pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+    let macro_names: Vec<String> = mgr.macros.iter().map(|m| m.name.clone()).collect();
+    ui.horizontal(|ui| {
+        ui.label(bold(format!("Cookie jar ({} cookies)", mgr.cookie_jar.entries.len()), theme::FONT_UI).color(p.strong));
+        if theme::plain_button(ui, p, "Clear jar", !mgr.cookie_jar.entries.is_empty()).clicked() {
+            mgr.cookie_jar.clear();
+        }
+    });
+    if !mgr.cookie_jar.entries.is_empty() {
+        ui.add_space(4.0);
+        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("settings_cookie_jar").max_height(100.0).min_scrolled_height(80.0).auto_shrink([false, true]).show(ui, |ui| {
+                for c in &mgr.cookie_jar.entries {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} = {} ({}{}){}{}",
+                            c.name,
+                            if c.value.len() > 28 { format!("{}…", &c.value[..c.value.floor_char_boundary(28)]) } else { c.value.clone() },
+                            c.domain,
+                            c.path,
+                            if c.secure { " [Secure]" } else { "" },
+                            if c.http_only { " [HttpOnly]" } else { "" },
+                        ))
+                        .size(theme::FONT_CAPTION)
+                        .monospace()
+                        .color(p.text),
+                    );
+                }
+            });
+        });
+    }
+    if !mgr.vars.is_empty() {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(bold(format!("Extracted variables ({})", mgr.vars.len()), theme::FONT_UI).color(p.strong));
+            if theme::plain_button(ui, p, "Clear vars", true).clicked() {
+                mgr.vars.clear();
+            }
+        });
+        let mut pairs: Vec<(&String, &String)> = mgr.vars.iter().collect();
+        pairs.sort_by_key(|(k, _)| *k);
+        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("settings_extracted_vars").max_height(100.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (k, v) in pairs {
+                    ui.label(
+                        RichText::new(format!(
+                            "{{{{{k}}}}} = {}",
+                            if v.len() > 36 { format!("{}…", &v[..v.floor_char_boundary(36)]) } else { v.clone() },
+                        ))
+                        .size(theme::FONT_CAPTION)
+                        .monospace()
+                        .color(p.text),
+                    );
+                }
+            });
+        });
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(bold("Session rules", theme::FONT_UI).color(p.strong));
+        if theme::plain_button(ui, p, "Add rule", true).clicked() {
+            let n = mgr.rules.len() + 1;
+            mgr.rules.push(crate::session::SessionRule { name: format!("Rule {n}"), ..Default::default() });
+        }
+    });
+    let mut remove_idx = None;
+    for (idx, rule) in mgr.rules.iter_mut().enumerate() {
+        ui.add_space(4.0);
+        ui.push_id(("sess_rule_card", idx), |ui| {
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut rule.enabled, "");
+                        ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(130.0).hint_text("Rule name"));
+                        ui.label(RichText::new("Host:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut rule.host_pattern).desired_width(110.0).hint_text("* or *.host"));
+                        egui::ComboBox::from_id_salt(("sess_rule_macro", idx))
+                            .selected_text(if rule.macro_name.is_empty() { "No macro" } else { &rule.macro_name })
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut rule.macro_name, String::new(), "No macro");
+                                for mn in &macro_names {
+                                    ui.selectable_value(&mut rule.macro_name, mn.clone(), mn);
+                                }
+                            });
+                        if theme::plain_button(ui, p, "Remove", true).clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut rule.use_cookie_jar, "Cookie jar");
+                        ui.checkbox(&mut rule.apply_scanner, "Scanner");
+                        ui.checkbox(&mut rule.apply_repeater, "Repeater");
+                        ui.checkbox(&mut rule.apply_intruder, "Intruder");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Status codes:").size(theme::FONT_CAPTION).color(p.disabled));
+                        // Keep a raw draft in ctx.data so typing partial numbers or trailing commas
+                        // isn't wiped on the next frame before a valid 3-digit code is finished.
+                        let draft_id = egui::Id::new(("sess_rule_codes_draft", idx));
+                        let canonical = crate::session::format_status_codes(&rule.invalid_status_codes);
+                        let mut draft: (String, String) = ui
+                            .data(|d| d.get_temp(draft_id))
+                            .unwrap_or((canonical.clone(), canonical.clone()));
+                        if draft.1 != canonical {
+                            draft = (canonical.clone(), canonical.clone());
+                        }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut draft.0)
+                                .id_salt(("sess_rule_codes_edit", idx))
+                                .desired_width(96.0)
+                                .hint_text("401, 403"),
+                        );
+                        if resp.changed() {
+                            let parsed = crate::session::parse_status_codes(&draft.0);
+                            draft.1 = crate::session::format_status_codes(&parsed);
+                            rule.invalid_status_codes = parsed;
+                        }
+                        if resp.lost_focus() {
+                            draft.0 = draft.1.clone();
+                        }
+                        ui.data_mut(|d| d.insert_temp(draft_id, draft));
+                        ui.label(RichText::new("Location:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut rule.invalid_location_contains).desired_width(90.0).hint_text("/login"));
+                        ui.label(RichText::new("Body:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut rule.invalid_body_contains).desired_width(100.0).hint_text("Sign in"));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Inject header:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut rule.inject_header_name).desired_width(100.0).hint_text("Authorization"));
+                        ui.add(egui::TextEdit::singleline(&mut rule.inject_header_template).desired_width(150.0).hint_text("Bearer {{token}}"));
+                    });
+                });
+        });
+    }
+    if let Some(i) = remove_idx {
+        let old_len = mgr.rules.len();
+        mgr.rules.remove(i);
+        ui.data_mut(|d| {
+            for k in i..old_len {
+                d.remove_temp::<(String, String)>(egui::Id::new(("sess_rule_codes_draft", k)));
+            }
+        });
+    }
+}
+
+/// Recorded login macros with response extractors (regex, header, JSON pointer).
+pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let mut run_macro: Option<crate::session::LoginMacro> = None;
+    let mut record_from_history = false;
+    {
+        let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if !mgr.macros.is_empty() {
+                app.sess_macro_sel = app.sess_macro_sel.min(mgr.macros.len() - 1);
+                let cur = mgr.macros[app.sess_macro_sel].name.clone();
+                egui::ComboBox::from_id_salt("settings_login_macro_sel")
+                    .selected_text(&cur)
+                    .width(160.0)
+                    .show_ui(ui, |ui| {
+                        for (idx, m) in mgr.macros.iter().enumerate() {
+                            ui.selectable_value(&mut app.sess_macro_sel, idx, &m.name);
+                        }
+                    });
+            }
+            ui.add(egui::TextEdit::singleline(&mut app.sess_new_macro_name).desired_width(130.0).hint_text("New macro name"));
+            if theme::plain_button(ui, p, "Add", !app.sess_new_macro_name.trim().is_empty()).clicked() {
+                mgr.macros.push(crate::session::LoginMacro { name: app.sess_new_macro_name.trim().to_string(), steps: Vec::new() });
+                app.sess_macro_sel = mgr.macros.len() - 1;
+                app.sess_new_macro_name.clear();
+            }
+            if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Delete", true).clicked() {
+                let removed_idx = app.sess_macro_sel;
+                let max_steps = mgr.macros.iter().map(|m| m.steps.len()).max().unwrap_or(0);
+                let old_macros = mgr.macros.len();
+                mgr.macros.remove(removed_idx);
+                ui.data_mut(|d| {
+                    for mi in removed_idx..old_macros {
+                        for si in 0..max_steps {
+                            d.remove_temp::<(String, String)>(egui::Id::new(("macro_step_hdr_draft", mi, si)));
+                        }
+                    }
+                });
+                app.sess_macro_sel = app.sess_macro_sel.min(mgr.macros.len().saturating_sub(1));
+            }
+            if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Add last Proxy req", true).clicked() {
+                record_from_history = true;
+            }
+            if !mgr.macros.is_empty()
+                && theme::plain_button(
+                    ui,
+                    p,
+                    if app.sess_macro_running { "Running..." } else { "Test macro" },
+                    !app.sess_macro_running && !mgr.macros[app.sess_macro_sel].steps.is_empty(),
+                )
+                .clicked()
+            {
+                run_macro = Some(mgr.macros[app.sess_macro_sel].clone());
+            }
+        });
+        if !app.sess_msg.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(&app.sess_msg).size(theme::FONT_CAPTION).color(p.disabled));
+        }
+        if let Some(m) = mgr.macros.get_mut(app.sess_macro_sel) {
+            ui.add_space(6.0);
+            if theme::plain_button(ui, p, "Add step", true).clicked() {
+                m.steps.push(crate::session::MacroStep { method: "POST".into(), ..Default::default() });
+            }
+            let mut rem_step = None;
+            for (si, step) in m.steps.iter_mut().enumerate() {
+                ui.add_space(4.0);
+                ui.push_id(("macro_step_card", app.sess_macro_sel, si), |ui| {
+                    egui::Frame::new()
+                        .fill(p.deep)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(egui::CornerRadius::same(p.corner))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut step.method).desired_width(54.0).hint_text("POST"));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if theme::plain_button(ui, p, "×", true).on_hover_text("Remove step").clicked() {
+                                        rem_step = Some(si);
+                                    }
+                                    let url_w = (ui.available_width() - 4.0).max(80.0);
+                                    ui.add(egui::TextEdit::singleline(&mut step.url).desired_width(url_w).hint_text("https://target/login"));
+                                });
+                            });
+                            // Preserve raw header draft while typing so partial header names and trailing
+                            // newlines are not stripped on the next frame before `:` is entered.
+                            let hdr_draft_id = egui::Id::new(("macro_step_hdr_draft", app.sess_macro_sel, si));
+                            let canonical_hdr = crate::session::format_header_lines(&step.headers);
+                            let mut hdr_draft: (String, String) = ui
+                                .data(|d| d.get_temp(hdr_draft_id))
+                                .unwrap_or((canonical_hdr.clone(), canonical_hdr.clone()));
+                            if hdr_draft.1 != canonical_hdr {
+                                hdr_draft = (canonical_hdr.clone(), canonical_hdr.clone());
+                            }
+                            let hdr_resp = ui.add(
+                                egui::TextEdit::multiline(&mut hdr_draft.0)
+                                    .id_salt(("macro_step_hdr_edit", app.sess_macro_sel, si))
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Headers (one Name: value per line, e.g. Content-Type: application/json)"),
+                            );
+                            if hdr_resp.changed() {
+                                let parsed = crate::session::parse_header_lines(&hdr_draft.0);
+                                hdr_draft.1 = crate::session::format_header_lines(&parsed);
+                                step.headers = parsed;
+                            }
+                            if hdr_resp.lost_focus() {
+                                hdr_draft.0 = hdr_draft.1.clone();
+                            }
+                            ui.data_mut(|d| d.insert_temp(hdr_draft_id, hdr_draft));
+                            ui.add(egui::TextEdit::singleline(&mut step.body).desired_width(f32::INFINITY).hint_text("Body (may use {{var}} from earlier steps)"));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Extractors:").size(theme::FONT_CAPTION).color(p.disabled));
+                                if theme::plain_button(ui, p, "+ Extractor", true).clicked() {
+                                    step.extractors.push(crate::session::MacroExtractor::default());
+                                }
+                            });
+                            let mut rem_ext = None;
+                            for (ei, ext) in step.extractors.iter_mut().enumerate() {
+                                ui.push_id(("macro_ext_row", si, ei), |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut ext.var_name).desired_width(78.0).hint_text("var"));
+                                        egui::ComboBox::from_id_salt(("macro_ext_tgt", si, ei))
+                                            .selected_text(ext.target.label())
+                                            .width(105.0)
+                                            .show_ui(ui, |ui| {
+                                                for t in [
+                                                    crate::session::ExtractorTarget::BodyRegex,
+                                                    crate::session::ExtractorTarget::Header,
+                                                    crate::session::ExtractorTarget::JsonPointer,
+                                                ] {
+                                                    ui.selectable_value(&mut ext.target, t, t.label());
+                                                }
+                                            });
+                                        ui.add(egui::TextEdit::singleline(&mut ext.pattern).desired_width(140.0).hint_text("regex / header / /ptr"));
+                                        if theme::plain_button(ui, p, "×", true).clicked() {
+                                            rem_ext = Some(ei);
+                                        }
+                                    });
+                                });
+                            }
+                            if let Some(ei) = rem_ext {
+                                step.extractors.remove(ei);
+                            }
+                        });
+                });
+            }
+            if let Some(si) = rem_step {
+                let old_len = m.steps.len();
+                m.steps.remove(si);
+                ui.data_mut(|d| {
+                    for k in si..old_len {
+                        d.remove_temp::<(String, String)>(egui::Id::new(("macro_step_hdr_draft", app.sess_macro_sel, k)));
+                    }
+                });
+            }
+        }
+    }
+    if record_from_history {
+        if let Some(row) = app.history.rows().iter().rev().find(|r| r.tool == "Proxy").cloned() {
+            if let Some(entry) = app.history.load(row.id) {
+                let raw = entry.request.text();
+                let base = crate::insertion::BaseRequest::from_raw(&entry.url, &raw);
+                let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = mgr.macros.get_mut(app.sess_macro_sel) {
+                    m.steps.push(crate::session::MacroStep {
+                        method: base.method,
+                        url: base.url,
+                        headers: base.headers,
+                        body: base.body,
+                        extractors: Vec::new(),
+                    });
+                    app.sess_msg = format!("Added step {} {} from Proxy history.", entry.method, entry.path);
+                }
+            }
+        } else {
+            app.sess_msg = "No Proxy history request found to record.".into();
+        }
+    }
+    if let Some(m) = run_macro {
+        crate::actions::test_login_macro(app, m);
+    }
+}
+
+/// Secondary user and anonymous identities for multi-user access-control comparison.
+pub(super) fn user_identities(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+    let macro_names: Vec<String> = mgr.macros.iter().map(|m| m.name.clone()).collect();
+    ui.horizontal_wrapped(|ui| {
+        if theme::plain_button(ui, p, "Add identity", true).clicked() {
+            let n = mgr.identities.len() + 1;
+            mgr.identities.push(crate::session::UserIdentity {
+                name: format!("User {n}"),
+                enabled: true,
+                role: "low-priv".into(),
+                ..Default::default()
+            });
+        }
+        if theme::plain_button(ui, p, "Add Anonymous", true).clicked() {
+            mgr.identities.push(crate::session::UserIdentity {
+                name: "Anonymous".into(),
+                enabled: true,
+                role: "anonymous".into(),
+                ..Default::default()
+            });
+        }
+    });
+    let mut rem = None;
+    for (idx, id) in mgr.identities.iter_mut().enumerate() {
+        ui.add_space(4.0);
+        ui.push_id(("user_identity_card", idx), |ui| {
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut id.enabled, "");
+                        ui.add(egui::TextEdit::singleline(&mut id.name).desired_width(110.0).hint_text("Name"));
+                        ui.add(egui::TextEdit::singleline(&mut id.role).desired_width(85.0).hint_text("role"));
+                        egui::ComboBox::from_id_salt(("user_id_macro", idx))
+                            .selected_text(if id.macro_name.is_empty() { "Static creds" } else { &id.macro_name })
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut id.macro_name, String::new(), "Static creds");
+                                for mn in &macro_names {
+                                    ui.selectable_value(&mut id.macro_name, mn.clone(), mn);
+                                }
+                            });
+                        if theme::plain_button(ui, p, "Remove", true).clicked() {
+                            rem = Some(idx);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Cookie:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut id.cookie_header).desired_width(140.0).hint_text("sid=user_b"));
+                        ui.label(RichText::new("Auth:").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.add(egui::TextEdit::singleline(&mut id.auth_header).desired_width(140.0).hint_text("Bearer ..."));
+                    });
+                });
+        });
+    }
+    if let Some(i) = rem {
+        mgr.identities.remove(i);
+    }
+}
+
+/// Settings > Authentication > Platform authentication: per-host Basic/Bearer/Digest/NTLM.
+pub(super) fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
+    use crate::auth::{AuthScheme, PlatformAuthRule};
+    let rules = match &mut app.overrides.platform_auth {
+        Some(v) => v,
+        None => &mut app.settings.platform_auth,
+    };
+    let sel_id = egui::Id::new("platform_auth_sel");
+    let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id));
+    sel = sel.filter(|&i| i < rules.len());
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            if theme::side_button(ui, p, "Add", true).clicked() {
+                rules.push(PlatformAuthRule::default());
+                sel = Some(rules.len() - 1);
+            }
+            if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
+                if let Some(i) = sel {
+                    rules.remove(i);
+                    sel = None;
+                }
+            }
+            if theme::side_button(ui, p, "Up", sel.is_some_and(|i| i > 0)).clicked() {
+                if let Some(i) = sel {
+                    rules.swap(i, i - 1);
+                    sel = Some(i - 1);
+                }
+            }
+            if theme::side_button(ui, p, "Down", sel.is_some_and(|i| i + 1 < rules.len())).clicked() {
+                if let Some(i) = sel {
+                    rules.swap(i, i + 1);
+                    sel = Some(i + 1);
+                }
+            }
+        });
+        const COLS: [(f32, f32); 4] = [(56.0, 0.0), (160.0, 0.5), (90.0, 0.0), (140.0, 0.5)];
+        theme::fitted_table(ui, p, "platform_auth_table", 140.0, &COLS, |ui, w| {
+            theme::table_header(ui, p, &[("On", w[0]), ("Host", w[1]), ("Scheme", w[2]), ("Identity", w[3])]);
+            egui::ScrollArea::vertical().id_salt("platform_auth_rows").max_height(116.0).min_scrolled_height(116.0).auto_shrink([false, false]).show(ui, |ui| {
+                if rules.is_empty() {
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        ui.label(RichText::new("No platform authentication rules configured.").size(theme::FONT_CAPTION).color(p.disabled));
+                    });
+                }
+                for (i, r) in rules.iter_mut().enumerate() {
+                    let is_sel = sel == Some(i);
+                    let fg = if is_sel { p.selection_text } else { p.text };
+                    let ident = match r.scheme {
+                        AuthScheme::Bearer => if r.token.trim().is_empty() { "(unset)".into() } else { "Bearer token".into() },
+                        AuthScheme::Ntlm if !r.domain.trim().is_empty() => format!("{}\\{}", r.domain.trim(), r.username),
+                        _ => r.username.clone(),
+                    };
+                    let (row, cells) = theme::table_row_cells(ui, p, ("pa_row", i), w, theme::WIDGET_ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt(("pa_cb", i)).max_rect(cells[0]));
+                    cb_ui.spacing_mut().interact_size.y = 18.0;
+                    let cb_resp = cb_ui.centered_and_justified(|ui| ui.checkbox(&mut r.enabled, "")).inner;
+                    theme::cell_text(ui, cells[1], &r.host, fg);
+                    theme::cell_text(ui, cells[2], r.scheme.label(), fg);
+                    theme::cell_text(ui, cells[3], &ident, fg);
+                    if !cb_resp.clicked() && row.clicked() {
+                        sel = Some(i);
+                    }
+                }
+            });
+        });
+    });
+    if let Some(i) = sel.filter(|&i| i < rules.len()) {
+        let r = &mut rules[i];
+        ui.add_space(6.0);
+        egui::Grid::new(("platform_auth_edit", i)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            theme::grid_label(ui, p, "Enabled:");
+            ui.checkbox(&mut r.enabled, "");
+            ui.end_row();
+            theme::grid_label(ui, p, "Destination host:");
+            ui.add(egui::TextEdit::singleline(&mut r.host).desired_width(220.0).hint_text("api.internal, *.corp.local, or *"));
+            ui.end_row();
+            theme::grid_label(ui, p, "Scheme:");
+            egui::ComboBox::from_id_salt(("platform_auth_scheme", i))
+                .selected_text(r.scheme.label())
+                .show_ui(ui, |ui| {
+                    for s in AuthScheme::ALL {
+                        ui.selectable_value(&mut r.scheme, s, s.label());
+                    }
+                });
+            ui.end_row();
+            if r.scheme == AuthScheme::Bearer {
+                theme::grid_label(ui, p, "Token:");
+                ui.add(egui::TextEdit::singleline(&mut r.token).password(true).desired_width(240.0).hint_text("eyJ..."));
+                ui.end_row();
+            } else {
+                if r.scheme == AuthScheme::Ntlm {
+                    theme::grid_label(ui, p, "Domain:");
+                    ui.add(egui::TextEdit::singleline(&mut r.domain).desired_width(180.0).hint_text("optional (e.g. CORP)"));
+                    ui.end_row();
+                }
+                theme::grid_label(ui, p, "Username:");
+                ui.add(egui::TextEdit::singleline(&mut r.username).desired_width(180.0));
+                ui.end_row();
+                theme::grid_label(ui, p, "Password:");
+                ui.add(egui::TextEdit::singleline(&mut r.password).password(true).desired_width(180.0));
+                ui.end_row();
+            }
+        });
+    }
+    ui.data_mut(|d| match sel {
+        Some(i) => d.insert_temp(sel_id, i),
+        None => {
+            d.remove_temp::<usize>(sel_id);
+        }
+    });
+}
