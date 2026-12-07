@@ -48,7 +48,6 @@ const PAGES: &[PageInfo] = &[
     ]},
     PageInfo { page: SettingsPage::Scanner, group: Some("Tools"), name: "Scanner", cards: &[
         card("Scan profiles & checks", "Named scan configurations saved with the project: audit intensity, crawl limits, request delay, and per-check enable/disable toggles.", Home::Project),
-        card("Login credentials", "Credentials the crawler submits to the first login form it finds, so it can audit pages behind a login. Kept with this project.", Home::Project),
         card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
     ]},
     PageInfo { page: SettingsPage::Intruder, group: Some("Tools"), name: "Intruder", cards: &[
@@ -72,10 +71,6 @@ const PAGES: &[PageInfo] = &[
     ]},
     PageInfo { page: SettingsPage::NetworkConnections, group: Some("Network"), name: "Connections", cards: &[
         card("Upstream proxy", "Send outgoing traffic through another proxy: the Proxy's connections to targets (including HTTPS and pass-through tunnels) and requests from Repeater, Intruder, Scanner and Sequencer.", Home::Override),
-        card("Platform authentication", "Per-host HTTP authentication (Basic, Bearer, Digest, or NTLM) applied automatically by the Proxy and tools.", Home::Override),
-        card("Session handling", "Project cookie jar and automatic session rules that detect logged-out responses, re-run a login macro, and retry for Scanner, Repeater, and Intruder.", Home::Project),
-        card("Login macros", "Recorded multi-step login sequences with response extractors (regex, header, JSON pointer) feeding {{var}} placeholders.", Home::Project),
-        card("User identities", "Secondary user and anonymous identities used by the Scanner for access-control (IDOR) comparison.", Home::Project),
     ]},
     PageInfo { page: SettingsPage::NetworkTls, group: Some("Network"), name: "TLS / Protocols", cards: &[
         card("Upstream TLS", "How ForgeProxy treats the certificates of the servers it connects to.", Home::Override),
@@ -87,6 +82,13 @@ const PAGES: &[PageInfo] = &[
         card("Editor font size", "Text size in the HTTP request and response editors.", Home::User),
         card("Default message view", "Which way a request or response pane opens before it is switched.", Home::User),
         card("Theme", "Dark Workstation or Light Workstation.", Home::Override),
+    ]},
+    PageInfo { page: SettingsPage::Authentication, group: None, name: "Authentication", cards: &[
+        card("Platform authentication", "Per-host HTTP authentication (Basic, Bearer, Digest, NTLM, or API Key) applied automatically by the Proxy and tools.", Home::Override),
+        card("Scanner form login", "Credentials the Scanner crawler submits to the first login form it finds, so it can audit pages behind a login. Kept with this project.", Home::Project),
+        card("Login macros", "Recorded multi-step login sequences with response extractors (regex, header, JSON pointer) feeding {{var}} placeholders.", Home::Project),
+        card("Session handling", "Project cookie jar and automatic session rules that detect logged-out responses, re-run a login macro, and retry for Scanner, Repeater, and Intruder.", Home::Project),
+        card("User identities", "Secondary user and anonymous identities used by the Scanner for access-control (IDOR) comparison.", Home::Project),
     ]},
     PageInfo { page: SettingsPage::Hotkeys, group: None, name: "Hotkeys", cards: &[
         card("Keyboard shortcuts", "Keys for the actions this app supports. Copy, paste, undo, redo and select-all also work in every text box.", Home::User),
@@ -347,6 +349,21 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
                 if focus == Some(c.title) {
                     ui.scroll_to_rect(egui::Rect::from_min_size(top, egui::vec2(10.0, 60.0)), Some(egui::Align::TOP));
                 }
+            }
+            if info.page == SettingsPage::Scanner && !any_card_matches {
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Looking for Scanner form login, Login macros, or User identities?")
+                            .size(theme::FONT_CAPTION)
+                            .color(p.disabled),
+                    );
+                    if theme::plain_button(ui, p, "Open Authentication settings", true).clicked() {
+                        app.settings_page = SettingsPage::Authentication;
+                        app.settings_focus = Some("Scanner form login");
+                    }
+                });
             }
         });
     });
@@ -611,18 +628,6 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                     });
             });
         }
-        (SettingsPage::Scanner, "Login credentials") => {
-            egui::Grid::new("settings_scan_login").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                theme::grid_label(ui, p, "Username:");
-                ui.add(egui::TextEdit::singleline(&mut app.scan_login_user).desired_width(220.0).hint_text("account the crawler logs in as"));
-                ui.end_row();
-                theme::grid_label(ui, p, "Password:");
-                ui.add(egui::TextEdit::singleline(&mut app.scan_login_password).password(true).desired_width(220.0));
-                ui.end_row();
-            });
-            ui.add_space(2.0);
-            ui.label(RichText::new("Leave blank to crawl without logging in.").size(theme::FONT_CAPTION).color(p.disabled));
-        }
         (SettingsPage::Scanner | SettingsPage::Intruder, "Retries and backing off") => {
             egui::Grid::new(("settings_pool", title)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 theme::grid_label(ui, p, "Retries on network failure:");
@@ -682,10 +687,11 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             });
         }
         (SettingsPage::NetworkConnections, "Upstream proxy") => upstream_proxy(app, ui, p),
-        (SettingsPage::NetworkConnections, "Platform authentication") => platform_auth(app, ui, p),
-        (SettingsPage::NetworkConnections, "Session handling") => session_handling(app, ui, p),
-        (SettingsPage::NetworkConnections, "Login macros") => login_macros(app, ui, p),
-        (SettingsPage::NetworkConnections, "User identities") => user_identities(app, ui, p),
+        (SettingsPage::Authentication, "Platform authentication") => platform_auth(app, ui, p),
+        (SettingsPage::Authentication, "Scanner form login") => scanner_form_login(app, ui, p),
+        (SettingsPage::Authentication, "Login macros") => login_macros(app, ui, p),
+        (SettingsPage::Authentication, "Session handling") => session_handling(app, ui, p),
+        (SettingsPage::Authentication, "User identities") => user_identities(app, ui, p),
         (SettingsPage::NetworkTls, "Client TLS certificates") => client_certs(app, ui, p),
         (SettingsPage::NetworkTls, "Upstream TLS") => {
             let verify = match &mut app.overrides.verify_upstream_tls {
@@ -793,13 +799,14 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
 
 
 mod app_pages;
+mod auth_pages;
 mod network_pages;
 
 use app_pages::{browser_profile, ca_controls, external_tools, hotkeys_editor, storage_limits};
-use network_pages::{
-    client_certs, login_macros, platform_auth, proxy_listeners, session_handling,
-    skip_extensions, tls_passthrough, upstream_proxy, user_identities,
+use auth_pages::{
+    login_macros, platform_auth, scanner_form_login, session_handling, user_identities,
 };
+use network_pages::{client_certs, proxy_listeners, skip_extensions, tls_passthrough, upstream_proxy};
 
 #[cfg(test)]
 mod tests;

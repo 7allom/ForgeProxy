@@ -791,4 +791,58 @@ mod client_tests {
         assert_eq!(r.body, "mtls-ok");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn send_with_applies_platform_auth_api_key_path_prefix_and_overwrite() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().take(3).flatten() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    req.len(),
+                    req
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut opts = SendOptions::default();
+        opts.net.platform_auth.push(crate::auth::PlatformAuthRule {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            path_prefix: "/api".into(),
+            scheme: crate::auth::AuthScheme::ApiKey,
+            header_name: "X-API-Key".into(),
+            token: "secret-key".into(),
+            overwrite_existing: true,
+            ..Default::default()
+        });
+        let a = agent(false, &opts).unwrap();
+
+        // 1. Matching path gets X-API-Key injected on pooled send_with
+        let r1 = send_with(&a, "GET", &format!("http://127.0.0.1:{port}/api/items"), &[], "", true, &opts);
+        assert!(r1.body.to_ascii_lowercase().contains("x-api-key: secret-key"), "expected injected API key: {}", r1.body);
+
+        // 2. Existing header is overwritten when overwrite_existing = true
+        let r2 = send_with(
+            &a,
+            "GET",
+            &format!("http://127.0.0.1:{port}/api/items"),
+            &[("X-API-Key".into(), "stale".into())],
+            "",
+            true,
+            &opts,
+        );
+        assert!(r2.body.to_ascii_lowercase().contains("x-api-key: secret-key"), "expected overwritten API key: {}", r2.body);
+        assert!(!r2.body.contains("stale"), "old header should be replaced: {}", r2.body);
+
+        // 3. Non-matching path does not receive the header
+        let r3 = send_with(&a, "GET", &format!("http://127.0.0.1:{port}/public"), &[], "", true, &opts);
+        assert!(!r3.body.to_ascii_lowercase().contains("x-api-key"), "non-matching path should not get key: {}", r3.body);
+    }
 }

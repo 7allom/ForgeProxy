@@ -1399,6 +1399,7 @@ mod chrome_tests {
                 SettingsPage::NetworkConnections,
                 SettingsPage::NetworkTls,
                 SettingsPage::Display,
+                SettingsPage::Authentication,
                 SettingsPage::Hotkeys,
             ] {
                 app.settings_page = page;

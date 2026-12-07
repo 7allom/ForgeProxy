@@ -271,7 +271,7 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
         }
         let agent = crate::http::agent(false, &opts).ok();
         let r = pool.send(&never, || match &agent {
-            Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+            Some(a) => crate::http::send_with(a, &method, &full, &headers, &body, true, &opts),
             None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
         });
         std::sync::Arc::new(r.error.is_none().then(|| crate::intruder::BaselineRef::from_response(&r.status, r.length, &r.body)))
@@ -316,7 +316,7 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
                     }
                 });
                 let mut r = pool.send(&never, || match &agent {
-                    Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                    Some(a) => crate::http::send_with(a, &method, &full, &headers, &body, true, &opts),
                     None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
                 });
                 if session_active {
@@ -331,7 +331,7 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
                                 .unwrap_or_else(|e| e.into_inner())
                                 .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
                             r = pool.send(&never, || match &agent {
-                                Some(a) => crate::http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                                Some(a) => crate::http::send_with(a, &method, &full, &headers, &body, true, &opts),
                                 None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
                             });
                         }

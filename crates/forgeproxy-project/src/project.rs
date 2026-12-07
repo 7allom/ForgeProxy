@@ -87,12 +87,19 @@ pub struct ProjectFile {
     pub interactor_token: String,
     #[serde(default)]
     pub interactor_session: Option<crate::interactor::OastSession>,
-    /// Settings > Scanner credentials for the authenticated crawl, kept per project with the
-    /// other secrets. Empty (and absent from older files) means the crawl does not log in.
+    /// Settings > Authentication > Scanner form login credentials for the authenticated crawl,
+    /// kept per project with the other secrets. Empty (and absent from older files) means the
+    /// crawl does not log in.
     #[serde(default)]
     pub scan_login_user: String,
     #[serde(default)]
     pub scan_login_password: String,
+    #[serde(default)]
+    pub scan_login_url: String,
+    #[serde(default)]
+    pub scan_login_in_indicator: String,
+    #[serde(default)]
+    pub scan_login_out_indicator: String,
     #[serde(default)]
     pub interactor_payloads: Vec<String>,
     #[serde(default)]

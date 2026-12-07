@@ -122,6 +122,8 @@ pub enum Job {
     InteractorSession(Result<crate::interactor::OastSession, String>),
     /// Result message from running a login macro asynchronously in Settings > Network.
     SessionMacroDone(String),
+    PlatformAuthTestDone(String),
+    ScanLoginTestDone(String),
     /// Event from a standalone WebSocket Replay client connection (C12).
     WsReplay { conn_id: u64, event: crate::websocket::WsReplayEvent },
     /// Progress and completion of a WebSocket Iterator run (C12).
@@ -148,6 +150,7 @@ pub enum SettingsPage {
     Intruder,
     Repeater,
     Sequencer,
+    Authentication,
     NetworkConnections,
     NetworkTls,
     Interactor,
@@ -581,6 +584,9 @@ pub struct App {
     pub sess_new_macro_name: String,
     pub sess_msg: String,
     pub sess_macro_running: bool,
+    pub pa_test_url: String,
+    pub pa_test_msg: String,
+    pub pa_test_running: bool,
 
     // interactor
     pub interactor_server: String,
@@ -593,9 +599,15 @@ pub struct App {
     pub interactor_self_host_domain: String,
     /// Generated or user-edited token in the "Self-host Interactsh" helper modal.
     pub interactor_self_host_token: String,
-    /// Settings > Scanner: credentials for the authenticated crawl, kept with the project.
+    /// Settings > Authentication: credentials for the authenticated crawl, kept with the project.
     pub scan_login_user: String,
     pub scan_login_password: String,
+    pub scan_login_url: String,
+    pub scan_login_in_indicator: String,
+    pub scan_login_out_indicator: String,
+    pub scan_login_test_url: String,
+    pub scan_login_test_msg: String,
+    pub scan_login_test_running: bool,
     /// The session registered with the relay: the correlation id payloads are built from and
     /// the key the interactions come back encrypted to.
     pub interactor_session: Option<crate::interactor::OastSession>,
@@ -966,6 +978,9 @@ impl App {
             sess_new_macro_name: String::new(),
             sess_msg: String::new(),
             sess_macro_running: false,
+            pa_test_url: String::new(),
+            pa_test_msg: String::new(),
+            pa_test_running: false,
             interactor_server: crate::interactor::DEFAULT_SERVER.into(),
             interactor_token: String::new(),
             show_interactor_self_host: false,
@@ -973,6 +988,12 @@ impl App {
             interactor_self_host_token: String::new(),
             scan_login_user: String::new(),
             scan_login_password: String::new(),
+            scan_login_url: String::new(),
+            scan_login_in_indicator: String::new(),
+            scan_login_out_indicator: String::new(),
+            scan_login_test_url: String::new(),
+            scan_login_test_msg: String::new(),
+            scan_login_test_running: false,
             interactor_session: None,
             interactor_registering: false,
             interactor_sel: None,
@@ -1591,6 +1612,14 @@ impl eframe::App for App {
                 Job::SessionMacroDone(msg) => {
                     self.sess_msg = msg;
                     self.sess_macro_running = false;
+                }
+                Job::PlatformAuthTestDone(msg) => {
+                    self.pa_test_msg = msg;
+                    self.pa_test_running = false;
+                }
+                Job::ScanLoginTestDone(msg) => {
+                    self.scan_login_test_msg = msg;
+                    self.scan_login_test_running = false;
                 }
                 Job::WsReplay { conn_id, event } => {
                     if conn_id == self.ws_rep_conn_id {

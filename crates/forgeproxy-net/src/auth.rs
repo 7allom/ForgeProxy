@@ -17,10 +17,17 @@ pub enum AuthScheme {
     Bearer,
     Digest,
     Ntlm,
+    ApiKey,
 }
 
 impl AuthScheme {
-    pub const ALL: [AuthScheme; 4] = [AuthScheme::Basic, AuthScheme::Bearer, AuthScheme::Digest, AuthScheme::Ntlm];
+    pub const ALL: [AuthScheme; 5] = [
+        AuthScheme::Basic,
+        AuthScheme::Bearer,
+        AuthScheme::Digest,
+        AuthScheme::Ntlm,
+        AuthScheme::ApiKey,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -28,6 +35,7 @@ impl AuthScheme {
             AuthScheme::Bearer => "Bearer",
             AuthScheme::Digest => "Digest",
             AuthScheme::Ntlm => "NTLM",
+            AuthScheme::ApiKey => "API Key",
         }
     }
 }
@@ -39,13 +47,21 @@ pub struct PlatformAuthRule {
     pub enabled: bool,
     /// Destination host pattern: exact host, `*.domain`, or `*`.
     pub host: String,
+    /// Optional path prefix scope (e.g. `/api/`). Empty matches all paths on the host.
+    pub path_prefix: String,
     pub scheme: AuthScheme,
     pub username: String,
     pub password: String,
     /// Optional domain name for NTLM (`CORP`).
     pub domain: String,
-    /// Token value for Bearer authentication (without the `"Bearer "` prefix).
+    /// Optional workstation name for NTLM (defaults to `FORGEPROXY`).
+    pub workstation: String,
+    /// Token value for Bearer authentication (without the `"Bearer "` prefix) or API key value.
     pub token: String,
+    /// Header name for [`AuthScheme::ApiKey`] (defaults to `X-API-Key`).
+    pub header_name: String,
+    /// When true, replace an existing matching header instead of preserving what the client sent.
+    pub overwrite_existing: bool,
 }
 
 impl Default for PlatformAuthRule {
@@ -53,11 +69,15 @@ impl Default for PlatformAuthRule {
         PlatformAuthRule {
             enabled: true,
             host: String::new(),
+            path_prefix: String::new(),
             scheme: AuthScheme::Basic,
             username: String::new(),
             password: String::new(),
             domain: String::new(),
+            workstation: String::new(),
             token: String::new(),
+            header_name: "X-API-Key".into(),
+            overwrite_existing: false,
         }
     }
 }
@@ -116,11 +136,35 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     }
 }
 
+/// Match a request path against an optional path prefix (empty matches all paths).
+pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let pref = prefix.trim();
+    if pref.is_empty() || pref == "/" {
+        return true;
+    }
+    let normalized = if pref.starts_with('/') {
+        std::borrow::Cow::Borrowed(pref)
+    } else {
+        std::borrow::Cow::Owned(format!("/{pref}"))
+    };
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    if normalized.ends_with('/') {
+        clean.starts_with(normalized.as_ref())
+    } else {
+        clean == normalized.as_ref() || clean.starts_with(&format!("{normalized}/"))
+    }
+}
+
 /// First enabled platform auth rule whose host pattern matches `host`.
 pub fn matching_auth<'a>(rules: &'a [PlatformAuthRule], host: &str) -> Option<&'a PlatformAuthRule> {
+    matching_auth_for(rules, host, "/")
+}
+
+/// First enabled platform auth rule whose host pattern and optional path prefix match.
+pub fn matching_auth_for<'a>(rules: &'a [PlatformAuthRule], host: &str, path: &str) -> Option<&'a PlatformAuthRule> {
     rules
         .iter()
-        .find(|r| r.enabled && host_matches_pattern(host, &r.host))
+        .find(|r| r.enabled && host_matches_pattern(host, &r.host) && path_matches_prefix(path, &r.path_prefix))
 }
 
 /// First enabled client certificate rule whose host pattern matches `host`.
@@ -130,16 +174,56 @@ pub fn matching_cert<'a>(rules: &'a [ClientCertRule], host: &str) -> Option<&'a 
         .find(|r| r.enabled && !r.cert_path.trim().is_empty() && host_matches_pattern(host, &r.host))
 }
 
-/// Preemptive `Authorization` header value for schemes that need no server challenge
-/// (Basic and Bearer). Returns `None` for Digest and NTLM, which answer `401` challenges.
-pub fn preemptive_header(rule: &PlatformAuthRule) -> Option<String> {
+/// Effective NTLM workstation name for a rule.
+pub fn ntlm_workstation(rule: &PlatformAuthRule) -> &str {
+    let w = rule.workstation.trim();
+    if w.is_empty() { "FORGEPROXY" } else { w }
+}
+
+/// Effective API key header name for a rule.
+pub fn api_key_header_name(rule: &PlatformAuthRule) -> &str {
+    let h = rule.header_name.trim();
+    if h.is_empty() || h.contains(['\r', '\n', ':']) { "X-API-Key" } else { h }
+}
+
+/// Return a short validation warning if an enabled rule is missing required fields.
+pub fn validate_platform_auth(rule: &PlatformAuthRule) -> Option<&'static str> {
+    if rule.host.trim().is_empty() {
+        return Some("Destination host is empty (use a hostname, *.domain, or *).");
+    }
+    match rule.scheme {
+        AuthScheme::Basic | AuthScheme::Digest | AuthScheme::Ntlm => {
+            if rule.username.is_empty() && rule.password.is_empty() {
+                return Some("Username and password are both empty.");
+            }
+        }
+        AuthScheme::Bearer => {
+            if rule.token.trim().is_empty() {
+                return Some("Bearer token is empty.");
+            }
+        }
+        AuthScheme::ApiKey => {
+            if rule.token.trim().is_empty() {
+                return Some("API key value is empty.");
+            }
+        }
+    }
+    None
+}
+
+/// Preemptive `(header_name, header_value)` pair for schemes that need no server challenge
+/// (Basic, Bearer, and ApiKey). Returns `None` for Digest and NTLM, which answer `401` challenges.
+pub fn preemptive_header_entry(rule: &PlatformAuthRule) -> Option<(String, String)> {
     match rule.scheme {
         AuthScheme::Basic => {
             if rule.username.is_empty() && rule.password.is_empty() {
                 return None;
             }
             let creds = format!("{}:{}", rule.username, rule.password);
-            Some(format!("Basic {}", crate::codec::base64_encode(creds.as_bytes(), false, true)))
+            Some((
+                "Authorization".to_string(),
+                format!("Basic {}", crate::codec::base64_encode(creds.as_bytes(), false, true)),
+            ))
         }
         AuthScheme::Bearer => {
             let tok = rule.token.trim();
@@ -147,10 +231,32 @@ pub fn preemptive_header(rule: &PlatformAuthRule) -> Option<String> {
                 return None;
             }
             let bare = tok.strip_prefix("Bearer ").or_else(|| tok.strip_prefix("bearer ")).unwrap_or(tok);
-            Some(format!("Bearer {bare}"))
+            Some(("Authorization".to_string(), format!("Bearer {bare}")))
+        }
+        AuthScheme::ApiKey => {
+            let tok = rule.token.trim();
+            if tok.is_empty() {
+                return None;
+            }
+            Some((api_key_header_name(rule).to_string(), tok.to_string()))
         }
         AuthScheme::Digest | AuthScheme::Ntlm => None,
     }
+}
+
+/// Preemptive `Authorization` header value for Basic/Bearer schemes.
+pub fn preemptive_header(rule: &PlatformAuthRule) -> Option<String> {
+    match rule.scheme {
+        AuthScheme::Basic | AuthScheme::Bearer => preemptive_header_entry(rule).map(|(_, v)| v),
+        AuthScheme::ApiKey | AuthScheme::Digest | AuthScheme::Ntlm => None,
+    }
+}
+
+/// Whether a `WWW-Authenticate: Digest ...` challenge indicates `stale=true`.
+pub fn digest_is_stale(www_authenticate: &str) -> bool {
+    parse_digest_params(www_authenticate)
+        .and_then(|p| p.get("stale").cloned())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
 // ---- HTTP Digest authentication (RFC 2617 / RFC 7616) ------------------------------------
@@ -697,5 +803,33 @@ mod tests {
         assert_eq!(preemptive_header(&bearer).as_deref(), Some("Bearer tok123"));
         let digest = PlatformAuthRule { scheme: AuthScheme::Digest, ..Default::default() };
         assert_eq!(preemptive_header(&digest), None);
+    }
+
+    #[test]
+    fn api_key_path_prefix_stale_and_validation() {
+        let api = PlatformAuthRule {
+            host: "api.test".into(),
+            path_prefix: "/v1".into(),
+            scheme: AuthScheme::ApiKey,
+            header_name: "X-Custom-Key".into(),
+            token: "k123".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            preemptive_header_entry(&api),
+            Some(("X-Custom-Key".into(), "k123".into()))
+        );
+        assert!(matching_auth_for(std::slice::from_ref(&api), "api.test", "/v1/items").is_some());
+        assert!(matching_auth_for(std::slice::from_ref(&api), "api.test", "/v1?a=1").is_some());
+        assert!(matching_auth_for(std::slice::from_ref(&api), "api.test", "/v10/items").is_none());
+        assert!(path_matches_prefix("/api/v1/users", "api/v1"));
+        assert!(!path_matches_prefix("/apiv2/users", "api"));
+        assert!(validate_platform_auth(&api).is_none());
+
+        let incomplete = PlatformAuthRule { scheme: AuthScheme::Bearer, host: "a.test".into(), ..Default::default() };
+        assert!(validate_platform_auth(&incomplete).is_some());
+        assert!(digest_is_stale(r#"Digest realm="r", nonce="n", stale=true"#));
+        assert!(!digest_is_stale(r#"Digest realm="r", nonce="n""#));
+        assert_eq!(ntlm_workstation(&api), "FORGEPROXY");
     }
 }
