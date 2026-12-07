@@ -40,6 +40,7 @@ Subcommands (each takes --help of its own):
   sequence   Measure the randomness of a set of tokens.
   decode     Run text through a chain of decoder transforms.
   discover   Enumerate routes under a base URL with soft-404 filtering.
+  docs       Open the bundled offline user manual in the default browser.
 
 With no subcommand, the flags below open the app or run an automation, as before:
 
@@ -794,7 +795,7 @@ fn run_one_tool(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32
 // ======================================================================
 
 /// The subcommand names this build knows.
-pub const SUBCOMMANDS: [&str; 7] = ["scan", "intruder", "repeat", "proxy", "sequence", "decode", "discover"];
+pub const SUBCOMMANDS: [&str; 8] = ["scan", "intruder", "repeat", "proxy", "sequence", "decode", "discover", "docs"];
 
 /// The subcommand `args` names, if its first argument is one. The caller runs it with
 /// [`run_subcommand`]; a first argument that is a flag or a bare path is not a subcommand, so
@@ -821,6 +822,7 @@ pub fn run_subcommand(args: &[String], out: &mut dyn Write, err: &mut dyn Write)
         "sequence" => sub_sequence(rest, out, err),
         "decode" => sub_decode(rest, out, err),
         "discover" => sub_discover(rest, out, err),
+        "docs" => sub_docs(rest, out, err),
         _ => unreachable!("subcommand_of only returns a known name"),
     };
     Some(code)
@@ -1028,6 +1030,7 @@ fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::htt
 
 
 mod decode_cmd;
+mod docs_cmd;
 mod intruder_cmd;
 mod proxy_cmd;
 mod repeat_cmd;
@@ -1037,6 +1040,9 @@ mod sequence_cmd;
 use decode_cmd::sub_decode;
 #[cfg(test)]
 use decode_cmd::{parse_transforms, run_chain};
+pub use docs_cmd::sub_docs;
+#[cfg(test)]
+use docs_cmd::sub_docs_with;
 use intruder_cmd::{sub_discover, sub_intruder};
 use proxy_cmd::sub_proxy;
 #[cfg(test)]

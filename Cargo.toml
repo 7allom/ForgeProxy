@@ -34,6 +34,7 @@ edition = "2021"
 
 [workspace.dependencies]
 forgeproxy-core = { path = "crates/forgeproxy-core" }
+forgeproxy-manual = { path = "crates/forgeproxy-manual" }
 forgeproxy-net = { path = "crates/forgeproxy-net" }
 forgeproxy-store = { path = "crates/forgeproxy-store" }
 forgeproxy-script = { path = "crates/forgeproxy-script" }

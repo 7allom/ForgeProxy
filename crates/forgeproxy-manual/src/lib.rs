@@ -284,10 +284,15 @@ pub fn file_url_for(path: &str, os: &str) -> String {
     out
 }
 
+/// Open a URL (typically a `file://` URL from [`file_url`]) in the default browser.
+pub fn open_url(url: &str) -> io::Result<()> {
+    webbrowser::open(url)
+}
+
 /// Install the manual locally and open `slug` (or `index` when `None`) in the
 /// user's default web browser. Returns the local HTML file path on success.
 pub fn open(slug: Option<&str>) -> Result<PathBuf, String> {
-    open_with(slug, webbrowser::open)
+    open_with(slug, open_url)
 }
 
 /// Testable implementation of [`open`] accepting a custom browser launcher.

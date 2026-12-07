@@ -1549,6 +1549,7 @@ version = "1.3.0"
 dependencies = [
  "ctrlc",
  "forgeproxy-core",
+ "forgeproxy-manual",
  "forgeproxy-net",
  "forgeproxy-project",
  "forgeproxy-proxy",

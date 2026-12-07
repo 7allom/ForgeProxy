@@ -1612,4 +1612,67 @@ mod subcommand_tests {
         assert!(md.contains("## Executive Summary"), "{md}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn docs_no_open_prints_an_existing_index() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-cli-docs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+
+        let args: Vec<String> = vec!["--no-open".into(), "--dir".into(), dir_s];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = sub_docs(&args, &mut out, &mut err);
+        let out_s = String::from_utf8_lossy(&out);
+        let err_s = String::from_utf8_lossy(&err);
+        assert_eq!(code, EXIT_OK, "stderr: {err_s}");
+        assert!(err_s.is_empty(), "unexpected stderr: {err_s}");
+        let path_str = out_s
+            .lines()
+            .find_map(|l| l.strip_prefix("Manual: "))
+            .unwrap_or_else(|| panic!("missing Manual: line in stdout: {out_s}"));
+        let index_path = Path::new(path_str.trim());
+        assert!(index_path.is_file(), "expected index file to exist: {}", index_path.display());
+        assert!(index_path.ends_with("index.html"));
+
+        // Browser launch failure still prints Manual: <path>, warns to stderr, and exits 0.
+        let args_open: Vec<String> = vec!["--dir".into(), dir.to_string_lossy().to_string()];
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = sub_docs_with(&args_open, &mut out2, &mut err2, |_url| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no browser"))
+        });
+        assert_eq!(code2, EXIT_OK);
+        assert!(String::from_utf8_lossy(&out2).contains("Manual: "));
+        let err2_s = String::from_utf8_lossy(&err2);
+        assert!(err2_s.contains("Could not open a browser (no browser). Open the file above manually."), "{err2_s}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docs_unknown_page_exits_2_and_lists_pages() {
+        let args: Vec<String> = vec!["nonexistent-page".into(), "--no-open".into()];
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = sub_docs(&args, &mut out, &mut err);
+        let err_s = String::from_utf8_lossy(&err);
+        assert_eq!(code, 2, "expected exit code 2, got {code}; stderr={err_s}");
+        assert!(err_s.contains("nonexistent-page"), "{err_s}");
+        assert!(err_s.contains("index"), "should list available pages: {err_s}");
+        assert!(err_s.contains("cli"), "should list available pages: {err_s}");
+    }
+
+    #[test]
+    fn every_subcommand_is_documented() {
+        let html = forgeproxy_manual::page("cli").expect("manual should contain cli.html");
+        for name in SUBCOMMANDS {
+            let anchor = format!("id=\"cli-{name}\"");
+            assert!(
+                html.contains(&anchor),
+                "cli.html is missing heading anchor {anchor} for subcommand {name}"
+            );
+        }
+    }
 }

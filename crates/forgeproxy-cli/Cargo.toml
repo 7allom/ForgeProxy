@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 ctrlc.workspace = true
 forgeproxy-core.workspace = true
+forgeproxy-manual.workspace = true
 forgeproxy-net.workspace = true
 forgeproxy-project.workspace = true
 forgeproxy-proxy.workspace = true
