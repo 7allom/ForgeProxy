@@ -490,6 +490,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the message being read, and the handshake it belongs to
     let selected = app.ws_sel.and_then(|id| messages.iter().find(|m| m.id == id)).cloned();
     let mut clicked = None;
+    let mut close_ws = false;
     let mut send_to_ws_replay: Option<(String, String, String, bool)> = None;
     let avail = ui.available_height();
     if let Some(m) = &selected {
@@ -503,6 +504,9 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane (Esc)").clicked() {
+                            close_ws = true;
+                        }
                         if theme::plain_button(ui, p, "WebSocket Replay", true).on_hover_text("Open this endpoint and message in WebSocket Replay").clicked() {
                             let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
                             send_to_ws_replay = Some((m.host.clone(), m.path.clone(), m.payload.clone(), is_bin));
@@ -543,7 +547,20 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Host", w[2]), ("Path", w[3]),
                 ("Direction", w[4]), ("Opcode", w[5]), ("Length", w[6]), ("Payload", w[7])]);
             let sel = app.ws_sel;
+            let mut scroll_to_idx: Option<usize> = None;
+            if !app.has_modal_or_overlay() {
+                let cur_idx = sel.and_then(|id| messages.iter().position(|m| m.id == id));
+                if let Some(next_idx) = theme::table_arrow_nav(ui, messages.len(), cur_idx) {
+                    clicked = Some(messages[next_idx].id);
+                    scroll_to_idx = Some(next_idx);
+                } else if sel.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
+                    close_ws = true;
+                }
+            }
             egui::ScrollArea::vertical().id_salt("ws_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, messages.len(), |ui, range| {
+                if let Some(idx) = scroll_to_idx {
+                    theme::scroll_row_into_view(ui, idx);
+                }
                 for (i, m) in messages.iter().enumerate().skip(range.start).take(range.len()) {
                     let direction = m.direction.label();
                     let opcode = m.opcode.label();
@@ -591,7 +608,9 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
     });
     // applied after the drawing, which borrows the app
-    if let Some(id) = clicked {
+    if close_ws {
+        app.ws_sel = None;
+    } else if let Some(id) = clicked {
         app.ws_sel = Some(id);
     }
     if let Some((host, path, payload, is_bin)) = send_to_ws_replay {

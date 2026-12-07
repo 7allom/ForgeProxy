@@ -27,6 +27,10 @@ pub enum Action {
     PreviousTab,
     ToggleInspector,
     FindInMessage,
+    SaveProject,
+    OpenSettings,
+    ToggleRail,
+    ToggleDrawer,
     GoTo(Tab),
 }
 
@@ -188,6 +192,10 @@ pub const ACTIONS: &[ActionInfo] = &[
     info(Action::CommandPalette, "command_palette", "Open command palette", Binding::ctrl(Key::K)),
     info(Action::ToggleInspector, "toggle_inspector", "Toggle Inspector panel", Binding::ctrl_shift(Key::N)),
     info(Action::FindInMessage, "find_in_message", "Find in message", Binding::ctrl_shift(Key::F)),
+    info(Action::SaveProject, "save_project", "Save project", Binding::ctrl(Key::S)),
+    info(Action::OpenSettings, "open_settings", "Open Settings", Binding::ctrl(Key::Comma)),
+    info(Action::ToggleRail, "toggle_rail", "Toggle navigation rail", Binding::ctrl(Key::B)),
+    info(Action::ToggleDrawer, "toggle_drawer", "Toggle bottom drawer", Binding::ctrl(Key::J)),
     info(Action::NextTab, "next_tab", "Go to next tab", Binding::ctrl(Key::Equals)),
     info(Action::PreviousTab, "previous_tab", "Go to previous tab", Binding::ctrl(Key::Minus)),
     info(Action::GoTo(Tab::Dashboard), "go_dashboard", "Switch to Dashboard", Binding::ctrl_shift(Key::D)),
@@ -274,9 +282,18 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     // which shortcuts were pressed, read before anything acts: running an action can change
     // the tab, and the rest of this frame's keys belong to the tab they were pressed on.
     // While the command palette is open, only its own toggle shortcut is honoured.
+    // While Settings is open (without the palette on top), only OpenSettings (Ctrl/Cmd+,) is honoured.
     let fired: Vec<Action> = bindings(&app.settings.hotkeys)
         .into_iter()
-        .filter(|(a, _)| !app.show_palette || a.action == Action::CommandPalette)
+        .filter(|(a, _)| {
+            if app.show_palette {
+                a.action == Action::CommandPalette
+            } else if app.show_settings {
+                a.action == Action::OpenSettings
+            } else {
+                true
+            }
+        })
         .filter(|(_, b)| ctx.input_mut(|i| i.consume_shortcut(&b.shortcut())))
         .map(|(a, _)| a.action)
         .collect();
@@ -311,6 +328,16 @@ pub fn perform(app: &mut App, action: Action) {
         Action::ToggleInspector => app.inspector.show_inspector = !app.inspector.show_inspector,
         // the pane is found by the window, which this has no hold of: see `App::update`
         Action::FindInMessage => app.find_in_message = true,
+        Action::SaveProject => crate::ui_core::save_project(app),
+        Action::OpenSettings => app.show_settings = !app.show_settings,
+        Action::ToggleRail => app.rail_collapsed = !app.rail_collapsed,
+        Action::ToggleDrawer => {
+            app.drawer = if app.drawer.is_some() {
+                None
+            } else {
+                Some(crate::state::DrawerTab::EventLog)
+            };
+        }
         Action::CommandPalette => {
             app.show_palette = !app.show_palette;
             app.palette_query.clear();
@@ -326,6 +353,20 @@ pub fn perform(app: &mut App, action: Action) {
             app.tab = Tab::ALL[(idx + step) % Tab::ALL.len()];
         }
     }
+}
+
+/// Whether the current tab has a message that `SendTo*` hotkeys / palette commands can act on.
+pub fn has_sendable_message(app: &App) -> bool {
+    if app.tab == Tab::Repeater {
+        return !app.rep().request.trim().is_empty();
+    }
+    if app.tab == Tab::Proxy && app.proxy_sub == 0 {
+        return !app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    }
+    if app.tab == Tab::Organizer {
+        return app.org_sel.is_some_and(|id| app.organizer.iter().any(|it| it.id == id));
+    }
+    selected(app).is_some()
 }
 
 /// Hand whatever the current tab counts as "the message" to another tool: the Repeater tab's

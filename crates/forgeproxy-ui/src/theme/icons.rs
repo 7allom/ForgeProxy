@@ -599,7 +599,8 @@ pub fn bar_popup(ui: &Ui, id: egui::Id, anchor: &egui::Response, edge: PopupEdge
             });
         });
     let outside = anchor.clicked_elsewhere() && area.response.clicked_elsewhere();
-    if outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if outside || esc {
         ui.memory_mut(|m| m.close_popup());
     }
 }

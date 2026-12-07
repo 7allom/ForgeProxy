@@ -1197,6 +1197,20 @@ impl App {
         self.pending_toasts.push((kind, text.into()));
     }
 
+    /// True when any modal dialog, floating settings window, command palette, or overlay rail is open.
+    pub fn has_modal_or_overlay(&self) -> bool {
+        self.show_palette
+            || self.show_settings
+            || self.rail_overlay
+            || self.show_new_scan
+            || self.automation_import.is_some()
+            || self.project_dialog.is_some()
+            || self.show_exit_save_dialog
+            || self.show_new_project_dialog
+            || self.ca_confirm_regenerate
+            || self.decoder_pending_delete.is_some()
+    }
+
     /// Whether any traffic has been captured yet, so a passive audit of it has something to read.
     pub fn has_traffic(&self) -> bool {
         !self.history.is_empty()
