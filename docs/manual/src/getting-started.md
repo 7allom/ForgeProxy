@@ -27,7 +27,7 @@ cargo build --release
 3. Browse to your target application (for example `https://app.example.test`).
 4. Open **Target > Scope** (`Ctrl+Shift+T`, then **Scope**), click **Add** under **Include**, and enter `https://app.example.test`.
 5. Open **Proxy > HTTP history** (`Ctrl+Shift+P`, then **HTTP history**) and check **Only in scope** to hide unrelated browser traffic.
-6. Press `Ctrl+S` (`Cmd+S` on macOS) to save the session as a single-file SQLite project (`engagement.forge`).
+6. Press `Ctrl+S` (`Cmd+S` on macOS) to save the session to a `.forge` project file (`engagement.forge`).
 
 ## 3. Proxying Another Browser or CLI Client
 

@@ -1,6 +1,6 @@
 # ForgeProxy Manual
 
-ForgeProxy is a single-binary, native cross-platform desktop and headless CLI intercepting proxy and web-testing workbench written in Rust. It captures, inspects, replays, and audits HTTP/1.1, HTTP/2, and WebSocket traffic while keeping captured message bodies disk-backed in SQLite `.forge` project files so runtime memory stays under 100 MB.
+ForgeProxy is a single-binary, native cross-platform desktop and headless CLI intercepting proxy and web-testing workbench. It captures, inspects, replays, and audits HTTP/1.1, HTTP/2, and WebSocket traffic while keeping captured message bodies disk-backed in `.forge` project files.
 
 > **Responsible use:** Only test systems you own or have explicit written authorization to test.
 
