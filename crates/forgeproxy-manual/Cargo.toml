@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+forgeproxy-core.workspace = true
+webbrowser.workspace = true
 
 [build-dependencies]
 pulldown-cmark.workspace = true

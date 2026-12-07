@@ -83,6 +83,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }  # the project store: tr
 rhai = { version = "1.21", default-features = false, features = ["std", "sync", "only_i64"] }
 # offline manual markdown renderer (build-dependency of forgeproxy-manual)
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+webbrowser = "1.2"
 
 [package]
 name = "forgeproxy"

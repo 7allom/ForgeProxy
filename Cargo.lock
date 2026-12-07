@@ -1576,8 +1576,10 @@ dependencies = [
 name = "forgeproxy-manual"
 version = "1.3.0"
 dependencies = [
+ "forgeproxy-core",
  "pulldown-cmark",
  "sha2 0.10.9",
+ "webbrowser",
 ]
 
 [[package]]
