@@ -46,3 +46,43 @@ window.forgeManualBuildSearchIndex = function () {
     };
     window.search = search;
 };
+
+// Persist selected theme and sidebar state in window.name so preferences survive
+// navigation between local file:// pages in browsers with per-file localStorage
+// isolation (such as Firefox's strict_origin_policy).
+(function persistFileUrlPrefs() {
+    function readState() {
+        try {
+            if (window.name && window.name.startsWith('{"forgeManual":true')) {
+                return JSON.parse(window.name);
+            }
+        } catch (e) { }
+        return { forgeManual: true };
+    }
+
+    function writeState(patch) {
+        try {
+            const state = Object.assign(readState(), patch, { forgeManual: true });
+            window.name = JSON.stringify(state);
+        } catch (e) { }
+    }
+
+    const themeList = document.getElementById('mdbook-theme-list');
+    if (themeList) {
+        themeList.addEventListener('click', function (e) {
+            const btn = e.target && e.target.closest ? e.target.closest('button.theme') : null;
+            if (!btn || !btn.id) {
+                return;
+            }
+            const chosen = btn.id.replace(/^mdbook-theme-/, '');
+            writeState({ theme: chosen });
+        });
+    }
+
+    const sidebarToggle = document.getElementById('mdbook-sidebar-toggle-anchor');
+    if (sidebarToggle) {
+        sidebarToggle.addEventListener('change', function () {
+            writeState({ sidebar: sidebarToggle.checked ? 'visible' : 'hidden' });
+        });
+    }
+})();
