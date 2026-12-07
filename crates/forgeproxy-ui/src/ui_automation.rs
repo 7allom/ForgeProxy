@@ -792,13 +792,18 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .min_scrolled_height(editor_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let mut layouter = |ui: &Ui, s: &str, _wrap: f32| {
+                            let job = rhai_highlight_job(p, s, font_size);
+                            ui.fonts(|f| f.layout_job(job))
+                        };
                         let te = egui::TextEdit::multiline(&mut script.source)
                             .id_salt(("script_source", script.id))
                             .code_editor()
                             .desired_rows(14)
                             .desired_width(f32::INFINITY)
                             .font(egui::FontId::monospace(font_size))
-                            .frame(false);
+                            .frame(false)
+                            .layouter(&mut layouter);
                         if ui.add(te).changed() {
                             edited = true;
                         }
@@ -1749,37 +1754,135 @@ fn run_history(
     });
 }
 
+fn rhai_highlight_job(p: &Palette, src: &str, font_size: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |color: egui::Color32| egui::TextFormat {
+        font_id: egui::FontId::monospace(font_size),
+        color,
+        ..Default::default()
+    };
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    let flush_plain = |job: &mut egui::text::LayoutJob, start: usize, end: usize| {
+        if end > start {
+            job.append(&src[start..end], 0.0, fmt(p.ed_text));
+        }
+    };
+    while i < n {
+        // Line comment `// ...`
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            flush_plain(&mut job, plain_start, i);
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            job.append(&src[start..i], 0.0, fmt(p.disabled));
+            plain_start = i;
+            continue;
+        }
+        // String literal `"..."` or `'...'`
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            flush_plain(&mut job, plain_start, i);
+            let start = i;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            job.append(&src[start..i], 0.0, fmt(p.syn_string));
+            plain_start = i;
+            continue;
+        }
+        // Identifier or keyword
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            let col = match word {
+                "fn" | "let" | "const" | "if" | "else" | "for" | "in" | "while" | "loop"
+                | "break" | "continue" | "return" | "switch" | "try" | "catch" | "throw"
+                | "import" | "export" | "as" | "private" => Some(p.syn_key),
+                "true" | "false" | "null" => Some(p.syn_literal),
+                _ => None,
+            };
+            if let Some(c) = col {
+                flush_plain(&mut job, plain_start, start);
+                job.append(word, 0.0, fmt(c));
+                plain_start = i;
+            }
+            continue;
+        }
+        // Number literal
+        if bytes[i].is_ascii_digit() {
+            flush_plain(&mut job, plain_start, i);
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_') {
+                i += 1;
+            }
+            job.append(&src[start..i], 0.0, fmt(p.syn_number));
+            plain_start = i;
+            continue;
+        }
+        i += 1;
+    }
+    flush_plain(&mut job, plain_start, n);
+    if job.text.is_empty() {
+        job.append("", 0.0, fmt(p.ed_text));
+    }
+    job
+}
+
 fn output_pane(app: &mut App, ui: &mut Ui, p: &Palette, run: Option<&ToolRun>, height: f32) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::horizontal()
-        .id_salt("automation_output_tabs")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let items: Vec<(ConsoleTab, &str)> = ConsoleTab::ALL.iter().map(|t| (*t, t.label())).collect();
-                theme::underline_tabs(ui, p, &items, &mut app.automation_console, theme::TOOLBAR_H);
-            });
+    let active_text = run.map(|r| match app.automation_console {
+        ConsoleTab::Stdout => r.stdout.clone(),
+        ConsoleTab::Stderr => r.stderr.clone(),
+        ConsoleTab::Imported => {
+            if r.imported.is_empty() {
+                String::new()
+            } else {
+                r.imported.join("\n")
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let items: Vec<(ConsoleTab, &str)> = ConsoleTab::ALL.iter().map(|t| (*t, t.label())).collect();
+        theme::underline_tabs(ui, p, &items, &mut app.automation_console, theme::TOOLBAR_H);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let has_text = active_text.as_deref().is_some_and(|t| !t.trim().is_empty());
+            if theme::compact_button(ui, p, "Copy", has_text)
+                .on_hover_text("Copy active console output to clipboard")
+                .clicked()
+            {
+                if let Some(ref t) = active_text {
+                    ui.ctx().copy_text(t.clone());
+                    theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied console output");
+                }
+            }
         });
+    });
     let body_h = (height - theme::TOOLBAR_H).max(30.0);
     theme::table_well(ui, p, body_h, |ui| {
-        let Some(run) = run else {
+        let Some(text) = active_text else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("No run selected — run a program or pipeline to view its output.").size(theme::FONT_CAPTION).color(p.disabled));
             });
             return;
-        };
-        let text = match app.automation_console {
-            ConsoleTab::Stdout => run.stdout.clone(),
-            ConsoleTab::Stderr => run.stderr.clone(),
-            ConsoleTab::Imported => {
-                if run.imported.is_empty() {
-                    String::new()
-                } else {
-                    run.imported.join("\n")
-                }
-            }
         };
         let empty = match app.automation_console {
             ConsoleTab::Stdout => "Nothing on standard output yet.",
@@ -1810,3 +1913,21 @@ pub fn open(app: &mut App) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+
+    #[test]
+    fn rhai_highlight_preserves_text_and_colours_tokens() {
+        let p = &theme::DARK_WORKSTATION;
+        let src = "// comment\nfn check(req) {\n    let n = 42;\n    let s = \"ok\";\n    return true;\n}\n";
+        let job = rhai_highlight_job(p, src, 12.0);
+        assert_eq!(job.text, src);
+        assert!(job.sections.iter().any(|s| s.format.color == p.disabled));
+        assert!(job.sections.iter().any(|s| s.format.color == p.syn_key));
+        assert!(job.sections.iter().any(|s| s.format.color == p.syn_number));
+        assert!(job.sections.iter().any(|s| s.format.color == p.syn_string));
+        assert!(job.sections.iter().any(|s| s.format.color == p.syn_literal));
+    }
+}

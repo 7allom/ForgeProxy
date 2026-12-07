@@ -757,19 +757,21 @@ pub(super) fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.label(RichText::new("No platform authentication rules configured.").size(theme::FONT_CAPTION).color(p.disabled));
                     });
                 }
-                for (i, r) in rules.iter().enumerate() {
+                for (i, r) in rules.iter_mut().enumerate() {
+                    let is_sel = sel == Some(i);
+                    let fg = if is_sel { p.selection_text } else { p.text };
                     let ident = match r.scheme {
                         AuthScheme::Bearer => if r.token.trim().is_empty() { "(unset)".into() } else { "Bearer token".into() },
                         AuthScheme::Ntlm if !r.domain.trim().is_empty() => format!("{}\\{}", r.domain.trim(), r.username),
                         _ => r.username.clone(),
                     };
-                    let cells = [
-                        (if r.enabled { "Yes" } else { "" }.to_string(), w[0], None),
-                        (r.host.clone(), w[1], None),
-                        (r.scheme.label().to_string(), w[2], None),
-                        (ident, w[3], None),
-                    ];
-                    if theme::table_row(ui, p, &cells, sel == Some(i), i % 2 == 1).clicked() {
+                    let (row, cells) = theme::table_row_cells(ui, p, ("pa_row", i), w, theme::ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().max_rect(cells[0]));
+                    let cb_resp = cb_ui.centered_and_justified(|ui| ui.checkbox(&mut r.enabled, "")).inner;
+                    theme::cell_text(ui, cells[1], &r.host, fg);
+                    theme::cell_text(ui, cells[2], r.scheme.label(), fg);
+                    theme::cell_text(ui, cells[3], &ident, fg);
+                    if !cb_resp.clicked() && row.clicked() {
                         sel = Some(i);
                     }
                 }
@@ -849,13 +851,15 @@ pub(super) fn client_certs(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.label(RichText::new("No client TLS certificates configured.").size(theme::FONT_CAPTION).color(p.disabled));
                     });
                 }
-                for (i, c) in certs.iter().enumerate() {
-                    let cells = [
-                        (if c.enabled { "Yes" } else { "" }.to_string(), w[0], None),
-                        (c.host.clone(), w[1], None),
-                        (c.cert_path.clone(), w[2], None),
-                    ];
-                    if theme::table_row(ui, p, &cells, sel == Some(i), i % 2 == 1).clicked() {
+                for (i, c) in certs.iter_mut().enumerate() {
+                    let is_sel = sel == Some(i);
+                    let fg = if is_sel { p.selection_text } else { p.text };
+                    let (row, cells) = theme::table_row_cells(ui, p, ("cc_row", i), w, theme::ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().max_rect(cells[0]));
+                    let cb_resp = cb_ui.centered_and_justified(|ui| ui.checkbox(&mut c.enabled, "")).inner;
+                    theme::cell_text(ui, cells[1], &c.host, fg);
+                    theme::cell_text(ui, cells[2], &c.cert_path, fg);
+                    if !cb_resp.clicked() && row.clicked() {
                         sel = Some(i);
                     }
                 }

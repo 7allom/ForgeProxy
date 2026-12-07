@@ -73,11 +73,11 @@ fn run_export(fmt: ExportFormat, rows: &[std::sync::Arc<crate::http::EntryRow>],
 }
 
 /// The HTTP history "Export" dropdown: HAR or CSV, of the filtered rows or of everything.
-fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::EntryRow>], history: &crate::store::History) {
-    let msg_id = egui::Id::new("history_export_msg");
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt("history_export").selected_text("Export").width(90.0).show_ui(ui, |ui| {
+fn export_dropdown(ui: &mut Ui, filtered: &[std::sync::Arc<crate::http::EntryRow>], history: &crate::store::History) {
+    egui::ComboBox::from_id_salt("history_export")
+        .selected_text("Export")
+        .width(86.0)
+        .show_ui(ui, |ui| {
             let options = [
                 ("HAR — filtered rows...", ExportFormat::Har, false),
                 ("HAR — all requests...", ExportFormat::Har, true),
@@ -95,21 +95,17 @@ fn export_bar(ui: &mut Ui, p: &Palette, filtered: &[std::sync::Arc<crate::http::
                         filtered
                     };
                     if let Some(m) = run_export(fmt, src, history) {
-                        ui.data_mut(|d| d.insert_temp(msg_id, m));
+                        let kind = if m.starts_with("Couldn't") {
+                            theme::NoticeKind::Error
+                        } else {
+                            theme::NoticeKind::Success
+                        };
+                        theme::push_toast(ui.ctx(), kind, m);
                     }
                     ui.close_menu();
                 }
             }
         });
-        let msg: String = ui.data(|d| d.get_temp(msg_id)).unwrap_or_default();
-        if !msg.is_empty() {
-            ui.add(egui::Label::new(RichText::new(&msg).size(theme::FONT_CAPTION).color(p.disabled)).truncate())
-                .on_hover_text(&msg);
-            if theme::compact_button(ui, p, "×", true).on_hover_text("Dismiss").clicked() {
-                ui.data_mut(|d| d.remove::<String>(msg_id));
-            }
-        }
-    });
 }
 
 /// What the filtered, sorted traffic table was last built from. While none of it changes the
@@ -206,7 +202,12 @@ pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHit
 pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
     let (hist, in_view_len, searching) = traffic_rows(app, ui.ctx(), view);
     let hist: &[std::sync::Arc<crate::http::EntryRow>] = &hist;
-    crate::ui_proxy::filter_ribbon(app, ui, p, hist.len(), in_view_len, searching);
+    let history_handle = app.history.clone();
+    crate::ui_proxy::filter_ribbon_with_trailing(app, ui, p, hist.len(), in_view_len, searching, |ui| {
+        if view == View::ProxyHistory {
+            export_dropdown(ui, hist, &history_handle);
+        }
+    });
     if crate::script::has_active_traffic_filters(&app.settings.scripts) {
         let names: Vec<&str> = app
             .settings
@@ -225,9 +226,6 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                 app.automation_subtab = 1;
             }
         });
-    }
-    if view == View::ProxyHistory {
-        export_bar(ui, p, hist, &app.history);
     }
     ui.add_space(4.0);
     let source_tab = match view {
@@ -261,6 +259,20 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                         crate::ui_inspector::toggle_button(ui, &mut app.inspector);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
+                            ui.label(bold(&e.method, theme::FONT_CAPTION).color(method_color(p, &e.method)));
+                            if !e.status.is_empty() {
+                                let short_st = e.status.split_whitespace().next().unwrap_or(&e.status);
+                                theme::status_badge(ui, p, short_st, crate::ui_core::status_color(p, &e.status))
+                                    .on_hover_text(&e.status);
+                            }
+                            if e.elapsed_ms > 0 {
+                                ui.label(
+                                    RichText::new(format!("{} ms", e.elapsed_ms))
+                                        .size(theme::FONT_CAPTION)
+                                        .monospace()
+                                        .color(p.disabled),
+                                );
+                            }
                             if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() { actions::send_to(app, &e, actions::SendTo::Repeater); }
                             if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() { actions::send_to(app, &e, actions::SendTo::Intruder); }
                             theme::menu_button(ui, p, ("tv_send_to", view as u8), "Send to", |ui| {
@@ -270,8 +282,19 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                                 if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); theme::close_bar_popup(ui); }
                                 if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); theme::close_bar_popup(ui); }
                             });
-                            if theme::plain_button(ui, p, "Copy cURL", true).on_hover_text("Copy request as curl").clicked() { ui.ctx().copy_text(actions::entry_as_curl(&e)); }
+                            if theme::plain_button(ui, p, "Copy cURL", true).on_hover_text("Copy request as curl").clicked() {
+                                ui.ctx().copy_text(actions::entry_as_curl(&e));
+                                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
+                            }
                             if theme::plain_button(ui, p, "Add to scope", true).on_hover_text("Add host to Target > Scope").clicked() { actions::send_to(app, &e, actions::SendTo::Scope); }
+                            if ui.available_width() > 60.0 {
+                                let url = actions::entry_url(&e);
+                                ui.add(
+                                    egui::Label::new(RichText::new(&url).monospace().size(theme::FONT_CAPTION).color(p.disabled))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&url);
+                            }
                         });
                     });
                 });

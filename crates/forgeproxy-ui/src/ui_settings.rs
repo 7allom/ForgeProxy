@@ -145,7 +145,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
             sidebar(app, &mut side_ui, p, &mut search);
             let mut main_ui = ui.new_child(egui::UiBuilder::new().max_rect(main));
             main_ui.set_clip_rect(main.intersect(ui.clip_rect()));
-            main_area(app, &mut main_ui, p);
+            main_area(app, &mut main_ui, p, &search);
             ui.allocate_rect(rect, Sense::hover());
         });
     ctx.data_mut(|d| {
@@ -257,8 +257,14 @@ fn set_override(app: &mut App, title: &str, project: bool) {
     }
 }
 
-fn main_area(app: &mut App, ui: &mut Ui, p: &Palette) {
+fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
     let info = info(app.settings_page);
+    let q = search.trim().to_ascii_lowercase();
+    let card_matches = |c: &Card| -> bool {
+        !q.is_empty()
+            && (c.title.to_ascii_lowercase().contains(&q) || c.description.to_ascii_lowercase().contains(&q))
+    };
+    let any_card_matches = !q.is_empty() && info.cards.iter().any(card_matches);
     ui.horizontal(|ui| {
         let crumb = match info.group { Some(g) => format!("{g}  >  {}", info.name), None => info.name.to_string() };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -284,25 +290,46 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette) {
     egui::ScrollArea::vertical().id_salt(("settings_page_scroll", info.group, info.name)).hscroll(false).auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 12, top: 0, bottom: 12 }).show(ui, |ui| {
             ui.set_max_width(ui.available_width());
-            let last = info.cards.len().saturating_sub(1);
-            for (idx, c) in info.cards.iter().enumerate() {
+            let visible_cards: Vec<&Card> = if any_card_matches {
+                info.cards.iter().filter(|c| card_matches(c)).collect()
+            } else {
+                info.cards.iter().collect()
+            };
+            let last = visible_cards.len().saturating_sub(1);
+            for (idx, c) in visible_cards.iter().enumerate() {
                 let top = ui.cursor().min;
-                match c.home {
-                    Home::Override => {
-                        let mut project = card_overridden(app, c.title);
-                        let before = project;
-                        setting_card_toggle(ui, p, c.title, c.description, &mut project, |ui| card_body(app, ui, p, info.page, c.title));
-                        if project != before {
-                            set_override(app, c.title, project);
-                            if c.title == "Theme" {
-                                theme::apply_theme(ui.ctx(), app.eff().theme);
+                let matched = any_card_matches && card_matches(c);
+                let mut draw_card = |ui: &mut Ui| {
+                    match c.home {
+                        Home::Override => {
+                            let mut project = card_overridden(app, c.title);
+                            let before = project;
+                            setting_card_toggle(ui, p, c.title, c.description, &mut project, |ui| card_body(app, ui, p, info.page, c.title));
+                            if project != before {
+                                set_override(app, c.title, project);
+                                if c.title == "Theme" {
+                                    theme::apply_theme(ui.ctx(), app.eff().theme);
+                                }
                             }
                         }
+                        home => {
+                            let label = if home == Home::Project { "Project" } else { "User" };
+                            card_shell(ui, p, c.title, c.description, |ui| label_badge(ui, p, label), |ui| card_body(app, ui, p, info.page, c.title));
+                        }
                     }
-                    home => {
-                        let label = if home == Home::Project { "Project" } else { "User" };
-                        card_shell(ui, p, c.title, c.description, |ui| label_badge(ui, p, label), |ui| card_body(app, ui, p, info.page, c.title));
-                    }
+                };
+                if matched {
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(egui::Stroke::new(1.0_f32, p.accent))
+                        .corner_radius(egui::CornerRadius::same(p.corner))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            draw_card(ui);
+                        });
+                } else {
+                    draw_card(ui);
                 }
                 if idx < last {
                     ui.separator();
@@ -534,6 +561,32 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Enabled checks:").size(theme::FONT_CAPTION).color(p.disabled));
                 ui.add(egui::TextEdit::singleline(&mut app.scan_check_filter).desired_width(180.0).hint_text("Filter checks…"));
+                let needle_now = app.scan_check_filter.trim().to_ascii_lowercase();
+                let matching_names: Vec<&str> = crate::scan::ALL_CHECKS
+                    .iter()
+                    .filter(|&&(cwe, name, _)| {
+                        needle_now.is_empty()
+                            || name.to_ascii_lowercase().contains(&needle_now)
+                            || format!("cwe-{cwe}").contains(&needle_now)
+                    })
+                    .map(|&(_, name, _)| name)
+                    .collect();
+                if theme::compact_button(ui, p, "Enable all", !matching_names.is_empty())
+                    .on_hover_text("Enable all shown checks")
+                    .clicked()
+                {
+                    prof.disabled_checks.retain(|d| !matching_names.contains(&d.as_str()));
+                }
+                if theme::compact_button(ui, p, "Disable all", !matching_names.is_empty())
+                    .on_hover_text("Disable all shown checks")
+                    .clicked()
+                {
+                    for name in &matching_names {
+                        if !prof.disabled_checks.iter().any(|d| d == name) {
+                            prof.disabled_checks.push((*name).to_string());
+                        }
+                    }
+                }
                 let disabled_count = prof.disabled_checks.len();
                 ui.label(RichText::new(format!("{}/{} active", crate::scan::ALL_CHECKS.len().saturating_sub(disabled_count), crate::scan::ALL_CHECKS.len())).size(theme::FONT_CAPTION).color(p.disabled));
             });
