@@ -255,6 +255,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                             ui.label(RichText::new("Input").size(theme::FONT_CAPTION).color(p.disabled));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let hover = if i == 0 { "Reset Decoder pipeline" } else { "Delete transformation stage" };
                             let (xr, xs) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
                             if xs.hovered() {
@@ -264,6 +265,24 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                             if xs.on_hover_text(hover).clicked() {
                                 app.decoder_pending_delete = Some(i);
                             }
+                            if theme::compact_button(ui, p, "Copy", has_input)
+                                .on_hover_text("Copy this stage's output to clipboard")
+                                .clicked()
+                            {
+                                let copied = if app.dec_blocks[i].hex {
+                                    format_hex_bytes(&data)
+                                } else {
+                                    app.dec_blocks[i].text.clone()
+                                };
+                                ui.ctx().copy_text(copied);
+                                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied stage output");
+                            }
+                            ui.label(
+                                RichText::new(format!("{} B", data.len()))
+                                    .size(theme::FONT_CAPTION)
+                                    .monospace()
+                                    .color(p.disabled),
+                            );
                         });
                     });
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
@@ -530,16 +549,39 @@ fn jwt_layout(text: &str, colors: [Color32; 3], dot: Color32, size: f32) -> egui
     job
 }
 
-/// Read-only, selectable JSON viewer with bounded scroll so Header and Payload share height.
+/// Read-only, selectable JSON viewer with syntax highlighting and bounded scroll so Header and Payload share height.
 fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, json: &str) {
-    ui.label(bold(title, theme::FONT_UI).color(color));
+    ui.horizontal(|ui| {
+        ui.label(bold(title, theme::FONT_UI).color(color));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::compact_button(ui, p, "Copy", !json.is_empty())
+                .on_hover_text(format!("Copy {title} JSON"))
+                .clicked()
+            {
+                ui.ctx().copy_text(json.to_owned());
+                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, format!("Copied JWT {title}"));
+            }
+        });
+    });
     ui.add_space(2.0);
     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(220.0).auto_shrink([false, false]).show(ui, |ui| {
             let mut text: &str = json;
-            ui.add(egui::TextEdit::multiline(&mut text).id_salt(id).font(FontId::monospace(theme::FONT_CODE)).frame(false)
-                .desired_width(f32::INFINITY).desired_rows(8));
+            let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
+                let mut job = crate::viewer::pretty_job(p, s, crate::viewer::BodyKind::Json, theme::FONT_CODE);
+                job.wrap.max_width = wrap;
+                ui.fonts(|f| f.layout_job(job))
+            };
+            ui.add(
+                egui::TextEdit::multiline(&mut text)
+                    .id_salt(id)
+                    .font(FontId::monospace(theme::FONT_CODE))
+                    .frame(false)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(8)
+                    .layouter(&mut layouter),
+            );
         });
     });
 }

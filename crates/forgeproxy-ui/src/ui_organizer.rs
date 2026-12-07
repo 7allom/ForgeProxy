@@ -279,15 +279,26 @@ fn header_and_filters(app: &mut App, ui: &mut Ui, p: &Palette, showing: usize, h
         ui.checkbox(&mut app.org_view.only_notes, "Only items with notes");
     });
     ui.add_space(3.0);
+    let col_items: Vec<&crate::organizer::OrgItem> = app
+        .organizer
+        .iter()
+        .filter(|it| it.collection == app.org_collection)
+        .collect();
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(RichText::new("Status").size(theme::FONT_CAPTION).color(p.disabled));
-        if theme::pill(ui, p, "All", app.org_view.status.is_none()).clicked() {
+        let all_txt = format!("All ({})", col_items.len());
+        let all_r = theme::pill(ui, p, &all_txt, app.org_view.status.is_none());
+        all_r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "All"));
+        if all_r.clicked() {
             app.org_view.status = None;
         }
         for st in OrgStatus::ALL {
-            // the same pill as the traffic ribbon's, and clicking the one already on puts the
-            // filter back to showing every status
-            if theme::pill(ui, p, st.label(), app.org_view.status == Some(st)).clicked() {
+            let cnt = col_items.iter().filter(|it| it.status == st).count();
+            let txt = if cnt > 0 { format!("{} ({cnt})", st.label()) } else { st.label().to_string() };
+            let r = theme::pill(ui, p, &txt, app.org_view.status == Some(st));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, st.label()));
+            if r.clicked() {
                 app.org_view.status = (app.org_view.status != Some(st)).then_some(st);
             }
         }
@@ -621,9 +632,14 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane (Esc)").clicked() {
+                        app.org_sel = None;
+                    }
                     crate::ui_inspector::toggle_button(ui, &mut app.inspector);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        theme::status_badge(ui, p, it.status.label(), org_status_color(it.status, p));
                         let headline = format!("{} {}{}", it.method, it.host, it.path);
                         ui.add(egui::Label::new(bold(&headline, theme::FONT_UI).color(p.strong)).truncate())
                             .on_hover_text(&headline);
@@ -632,16 +648,17 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
             });
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
-                if theme::plain_button(ui, p, "Send to Repeater", true).clicked() {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if theme::compact_button(ui, p, "Send to Repeater", true).clicked() {
                     actions::send_to_repeater(app, &it.method, &url, &request);
                 }
-                if theme::plain_button(ui, p, "Send to Intruder", true).clicked() {
+                if theme::compact_button(ui, p, "Send to Intruder", true).clicked() {
                     actions::send_to_intruder(app, &url, &request);
                 }
-                if theme::plain_button(ui, p, "Send to Sequencer", true).clicked() {
+                if theme::compact_button(ui, p, "Send to Sequencer", true).clicked() {
                     actions::send_to_sequencer(app, &url, &request);
                 }
-                if theme::plain_button(ui, p, "Send to Comparer", true)
+                if theme::compact_button(ui, p, "Send to Comparer", true)
                     .on_hover_text("Adds the response; right-click a message for the request or a selection")
                     .clicked()
                 {
@@ -649,7 +666,7 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                     crate::ui_comparer::add(app, name.clone(), data);
                     app.tab = Tab::Comparer;
                 }
-                if theme::plain_button(ui, p, "Send to Decoder", true).clicked() {
+                if theme::compact_button(ui, p, "Send to Decoder", true).clicked() {
                     actions::send_text_to_decoder(app, request.clone());
                 }
                 theme::menu_button(ui, p, "org_move_to", "Move to", |ui| {
@@ -665,7 +682,7 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                         ui.label(RichText::new("No other collection yet").size(theme::FONT_CAPTION).color(p.disabled));
                     }
                 });
-                if theme::plain_button(ui, p, "Remove", true).clicked() {
+                if theme::compact_button(ui, p, "Remove", true).clicked() {
                     *action = Some(RowAction::Remove(it.id));
                 }
             });

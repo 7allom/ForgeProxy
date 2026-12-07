@@ -385,7 +385,19 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 ui.label(RichText::new(format!("{i:>3}")).monospace().size(theme::FONT_CAPTION).color(p.disabled));
                                 let bar_w = (ui.available_width() - 8.0).clamp(80.0, 320.0);
                                 let frac = (e / max_bits) as f32;
-                                ui.add(egui::ProgressBar::new(frac).desired_width(bar_w).text(format!("{e:.2}")));
+                                let bar_col = if frac >= 0.70 {
+                                    p.st_done
+                                } else if frac >= 0.35 {
+                                    p.medium
+                                } else {
+                                    p.high
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .fill(bar_col)
+                                        .desired_width(bar_w)
+                                        .text(format!("{e:.2}")),
+                                );
                             });
                         }
                     });

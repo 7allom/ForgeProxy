@@ -393,8 +393,19 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         theme::grid_label(ui, p, "Export folder:");
-        let w = (ui.available_width() - 210.0).clamp(120.0, 280.0);
+        let w = (ui.available_width() - 280.0).clamp(120.0, 260.0);
         ui.add(egui::TextEdit::singleline(&mut app.ca_export_dir).desired_width(w));
+        if theme::plain_button(ui, p, "Browse…", true)
+            .on_hover_text("Choose folder for exported CA certificate")
+            .clicked()
+        {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Choose CA export folder")
+                .pick_folder()
+            {
+                app.ca_export_dir = dir.to_string_lossy().into_owned();
+            }
+        }
         for (label, ext) in [("Export DER", "der"), ("Export PEM", "pem")] {
             if theme::plain_button(ui, p, label, have).on_hover_text(format!("Write forgeproxy-ca.{ext} (certificate only, never private key)")).clicked() {
                 if let Some(ca) = app.ca.clone() {

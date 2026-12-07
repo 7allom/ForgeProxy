@@ -114,6 +114,25 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
                 compare_selected(app, DiffMode::Bytes);
             }
             theme::chrome_divider(ui, p);
+            let can_swap = app.comparer_sel_a.is_some() || app.comparer_sel_b.is_some();
+            if theme::plain_button(ui, p, "Swap", can_swap)
+                .on_hover_text("Swap Item 1 and Item 2 selections")
+                .clicked()
+            {
+                std::mem::swap(&mut app.comparer_sel_a, &mut app.comparer_sel_b);
+            }
+            if theme::plain_button(ui, p, "Paste", true)
+                .on_hover_text("Focus the paste box below (or add its contents if already filled)")
+                .clicked()
+            {
+                if !app.comparer_paste.is_empty() {
+                    let text = std::mem::take(&mut app.comparer_paste);
+                    let label = format!("Manual item ({} bytes)", text.len());
+                    add_text(app, label, &text);
+                } else {
+                    ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new("cmp_paste_input")));
+                }
+            }
             let can_remove = app.comparer_sel_a.is_some() || app.comparer_sel_b.is_some();
             if theme::plain_button(ui, p, "Remove", can_remove).on_hover_text("Remove the selected item").clicked() {
                 remove_selected(app);
@@ -131,8 +150,15 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
         theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().id_salt("cmp_paste").max_height(110.0).min_scrolled_height(90.0).auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut app.comparer_paste).font(FontId::monospace(theme::FONT_CODE)).frame(false)
-                    .desired_width(f32::INFINITY).desired_rows(4).hint_text("Paste text to compare"));
+                ui.add(
+                    egui::TextEdit::multiline(&mut app.comparer_paste)
+                        .id_salt("cmp_paste_input")
+                        .font(FontId::monospace(theme::FONT_CODE))
+                        .frame(false)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(4)
+                        .hint_text("Paste text to compare"),
+                );
             });
         });
         ui.add_space(4.0);
@@ -148,7 +174,15 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// One of the two item lists (Item 1 on the left, Item 2 on the right).
 fn item_list(app: &mut App, ui: &mut Ui, p: &Palette, second: bool, h: f32) {
-    ui.label(bold(if second { "Item 2" } else { "Item 1" }, theme::FONT_UI).color(p.strong));
+    let is_active = app.comparer_active_pane == u8::from(second);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let title_col = if is_active { p.accent } else { p.strong };
+        ui.label(bold(if second { "Item 2" } else { "Item 1" }, theme::FONT_UI).color(title_col));
+        if is_active {
+            theme::status_badge(ui, p, "Active", p.accent);
+        }
+    });
     ui.add_space(2.0);
     const COLS: [(f32, f32); 3] = [(40.0, 0.0), (160.0, 1.0), (70.0, 0.0)];
     let rows_h = (h - 24.0).max(40.0);
