@@ -627,11 +627,15 @@ mod tests {
     }
 
     #[test]
-    fn theme_persists_across_file_urls_via_window_name() {
+    fn theme_persists_across_file_urls_via_query_params() {
         let index = page("index").expect("index.html must exist");
         assert!(
-            index.contains("window.name") && index.contains("forgeManual"),
-            "pages must restore theme/sidebar state from window.name across file:// navigations"
+            index.contains("URLSearchParams") && index.contains("__forgeUrlTheme"),
+            "pages must restore theme/sidebar state from URL query params across file:// navigations"
+        );
+        assert!(
+            index.contains("window.playground_copyable = true"),
+            "code block copy buttons must be enabled"
         );
         let boot = files()
             .iter()
@@ -639,8 +643,8 @@ mod tests {
             .expect("assets/search-boot.js must exist");
         let boot_js = std::str::from_utf8(boot.bytes).expect("search-boot.js must be UTF-8");
         assert!(
-            boot_js.contains("mdbook-theme-list") && boot_js.contains("window.name"),
-            "search-boot.js must persist theme selections into window.name"
+            boot_js.contains("mdbook-theme-list") && boot_js.contains("applyPrefsToHref"),
+            "search-boot.js must propagate theme query params to internal .html links"
         );
     }
 }

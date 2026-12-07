@@ -23,6 +23,7 @@
         const default_light_theme = "light";
         const default_dark_theme = "navy";
         window.path_to_searchindex_js = "searchindex.js";
+        window.playground_copyable = true;
     </script>
 </head>
 <body>
@@ -39,12 +40,10 @@
 </div>
 <div id="mdbook-body-container">
     <script>
-        let __forgeState = null;
-        try {
-            if (window.name && window.name.startsWith('{"forgeManual":true')) {
-                __forgeState = JSON.parse(window.name);
-            }
-        } catch (e) { }
+        const __forgeParams = new URLSearchParams(window.location.search);
+        const __forgeUrlTheme = __forgeParams.get('theme');
+        const __forgeUrlSidebar = __forgeParams.get('sidebar');
+        const __forgeValidThemes = ['light', 'rust', 'coal', 'navy', 'ayu', 'default_theme'];
 
         try {
             let theme = localStorage.getItem('mdbook-theme');
@@ -57,16 +56,18 @@
             }
         } catch (e) { }
 
-        if (__forgeState) {
+        if (__forgeUrlTheme && __forgeValidThemes.includes(__forgeUrlTheme)) {
             try {
-                if (__forgeState.theme === 'default_theme') {
+                if (__forgeUrlTheme === 'default_theme') {
                     localStorage.removeItem('mdbook-theme');
-                } else if (typeof __forgeState.theme === 'string' && __forgeState.theme.length > 0) {
-                    localStorage.setItem('mdbook-theme', __forgeState.theme);
+                } else {
+                    localStorage.setItem('mdbook-theme', __forgeUrlTheme);
                 }
-                if (typeof __forgeState.sidebar === 'string' && __forgeState.sidebar.length > 0) {
-                    localStorage.setItem('mdbook-sidebar', __forgeState.sidebar);
-                }
+            } catch (e) { }
+        }
+        if (__forgeUrlSidebar === 'visible' || __forgeUrlSidebar === 'hidden') {
+            try {
+                localStorage.setItem('mdbook-sidebar', __forgeUrlSidebar);
             } catch (e) { }
         }
     </script>
@@ -74,8 +75,8 @@
     <script>
         const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
         let theme = null;
-        if (__forgeState && typeof __forgeState.theme === 'string' && __forgeState.theme.length > 0) {
-            theme = __forgeState.theme === 'default_theme' ? default_theme : __forgeState.theme;
+        if (__forgeUrlTheme && __forgeValidThemes.includes(__forgeUrlTheme)) {
+            theme = __forgeUrlTheme === 'default_theme' ? default_theme : __forgeUrlTheme;
         } else {
             try { theme = localStorage.getItem('mdbook-theme'); } catch (e) { }
         }
@@ -92,8 +93,8 @@
         let sidebar = null;
         const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
         if (document.body.clientWidth >= 1080) {
-            if (__forgeState && typeof __forgeState.sidebar === 'string' && __forgeState.sidebar.length > 0) {
-                sidebar = __forgeState.sidebar;
+            if (__forgeUrlSidebar === 'visible' || __forgeUrlSidebar === 'hidden') {
+                sidebar = __forgeUrlSidebar;
             } else {
                 try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch (e) { }
             }
