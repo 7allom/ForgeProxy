@@ -1913,3 +1913,21 @@ pub fn open(app: &mut App) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+
+    #[test]
+    fn rhai_highlight_preserves_text_and_colours_tokens() {
+        let p = &theme::DARK_WORKSTATION;
+        let src = "// comment\nfn check(req) {\n    let n = 42;\n    let s = \"ok\";\n    return true;\n}\n";
+        let job = rhai_highlight_job(p, src, 12.0);
+        assert_eq!(job.text, src);
+        assert!(job.sections.iter().any(|s| s.format.color == p.disabled));
+        assert!(job.sections.iter().any(|s| s.format.color == p.syn_key));
+        assert!(job.sections.iter().any(|s| s.format.color == p.syn_number));
+        assert!(job.sections.iter().any(|s| s.format.color == p.syn_string));
+        assert!(job.sections.iter().any(|s| s.format.color == p.syn_literal));
+    }
+}

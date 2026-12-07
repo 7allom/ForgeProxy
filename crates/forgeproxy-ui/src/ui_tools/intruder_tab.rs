@@ -1020,3 +1020,34 @@ pub fn attack_window(app: &mut App, ctx: &egui::Context, p: &Palette) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intruder_csv_export_escapes_and_includes_extracts() {
+        let results = vec![crate::state::IntResult {
+            request: 1,
+            payload: "a,\"b\"".into(),
+            status: "200 OK".into(),
+            length: 42,
+            elapsed_ms: 15,
+            differs_from_baseline: true,
+            grep_matches: vec!["admin".into()],
+            extracts: vec!["tok,1".into()],
+            error: String::new(),
+            history_id: 1,
+        }];
+        let csv = export_intruder_csv(&results, &[0], &["Token".into()]);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "Request,Payload,Status,Length,Time (ms),Baseline Diff,Grep Matches,Token,Error"
+        );
+        assert_eq!(
+            lines.next().unwrap(),
+            "1,\"a,\"\"b\"\"\",200 OK,42,15,Diff,admin,\"tok,1\","
+        );
+    }
+}
+

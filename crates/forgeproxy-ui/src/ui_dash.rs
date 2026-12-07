@@ -1356,4 +1356,26 @@ mod tests {
         assert!(refused.to_lowercase().contains("couldn't"), "a failure says so: {refused}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn evidence_job_highlights_primary_and_search_spans() {
+        let p = &theme::DARK_WORKSTATION;
+        let text = "GET /search?q=alpha HTTP/1.1\r\nHost: example.test\r\n\r\nalpha";
+        let job = highlighted_evidence_job(text, &[(14, 19)], "ALPHA", p);
+        assert_eq!(job.text, text);
+        assert!(job.sections.iter().any(|s| s.format.background == p.find_current));
+        assert!(job.sections.iter().any(|s| s.format.background == p.find_match));
+    }
+
+    #[test]
+    fn clicking_severity_bar_filters_and_opens_issues() {
+        let (ctx, mut app) = issues_app();
+        app.task_sub = 0; // Summary
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let high_pos = center(find_rect(&update, "High", None));
+        click_at(&ctx, &mut app, high_pos);
+        assert_eq!(app.task_sub, 1, "clicking severity label switches to Issues");
+        assert_eq!(app.report_filter.min_severity, Severity::High);
+    }
 }
