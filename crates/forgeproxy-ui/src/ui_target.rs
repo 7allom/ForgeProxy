@@ -121,11 +121,11 @@ fn sev_color(p: &Palette, s: crate::scan::Severity) -> egui::Color32 {
 /// One tree node and its subtree. Branches are `CollapsingHeader`s; leaves are selectable rows.
 /// Out-of-scope nodes are dimmed, or left out altogether when the filter bar says so. Clicking
 /// a node selects its branch for the right pane.
-#[allow(clippy::too_many_arguments)]
 fn node_request_count(node: &SiteMapNode) -> usize {
     node.history_ids.len() + node.children.values().map(node_request_count).sum::<usize>()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_node(
     ui: &mut Ui,
     p: &Palette,

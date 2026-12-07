@@ -907,7 +907,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                 }
                 return;
             }
-            if !app.has_modal_or_overlay() {
+            if !app.has_modal_or_overlay() && (in_window || !app.show_attack) {
                 let cur_idx = app.int_result_sel.and_then(|sel_id| {
                     order.iter().position(|&k| app.int_results[k].history_id == sel_id)
                 });

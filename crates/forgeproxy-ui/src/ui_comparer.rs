@@ -102,6 +102,7 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
             item_list(app, &mut cols[1], p, true, list_h);
         });
         ui.add_space(8.0);
+        let mut focus_paste = false;
         ui.horizontal_wrapped(|ui| {
             let ready = matches!((app.comparer_sel_a, app.comparer_sel_b), (Some(a), Some(b)) if a != b);
             let why = "Select two different items, one in each list";
@@ -130,7 +131,7 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
                     let label = format!("Manual item ({} bytes)", text.len());
                     add_text(app, label, &text);
                 } else {
-                    ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new("cmp_paste_input")));
+                    focus_paste = true;
                 }
             }
             let can_remove = app.comparer_sel_a.is_some() || app.comparer_sel_b.is_some();
@@ -150,7 +151,7 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
         theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().id_salt("cmp_paste").max_height(110.0).min_scrolled_height(90.0).auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(
+                let paste_resp = ui.add(
                     egui::TextEdit::multiline(&mut app.comparer_paste)
                         .id_salt("cmp_paste_input")
                         .font(FontId::monospace(theme::FONT_CODE))
@@ -159,6 +160,9 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
                         .desired_rows(4)
                         .hint_text("Paste text to compare"),
                 );
+                if focus_paste {
+                    paste_resp.request_focus();
+                }
             });
         });
         ui.add_space(4.0);

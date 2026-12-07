@@ -225,7 +225,13 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             .default_height((avail_h / 2.0).clamp(min_h, max_h))
             .height_range(min_h..=max_h)
             .frame(egui::Frame::new().inner_margin(egui::Margin { top: GAP, ..Default::default() }))
-            .show_inside(ui, |ui| draw_response_pane(app, ui));
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("rep_resp_v_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| draw_response_pane(app, ui));
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(egui::Margin { bottom: GAP, ..Default::default() }))
             .show_inside(ui, |ui| draw_request_pane(app, ui));

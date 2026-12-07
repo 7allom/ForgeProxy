@@ -340,7 +340,11 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the toolbar may just have forwarded, dropped or released items (Intercept off), so
     // look at the queue again rather than trusting `held_count`
     if let Some(front) = sync_held(app) {
-        if held_count > 1 {
+        let (live_held_count, live_queue_preview): (usize, Vec<(HeldKind, String)>) = {
+            let held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+            (held.len(), held.iter().take(6).map(|h| (h.kind, h.url.clone())).collect())
+        };
+        if live_held_count > 1 {
             egui::Frame::new()
                 .fill(p.deep)
                 .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
@@ -355,10 +359,10 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.label(
-                                    bold(format!("Queue ({held_count}):"), theme::FONT_CAPTION)
+                                    bold(format!("Queue ({live_held_count}):"), theme::FONT_CAPTION)
                                         .color(p.accent),
                                 );
-                                for (idx, (k, u)) in queue_preview.iter().enumerate() {
+                                for (idx, (k, u)) in live_queue_preview.iter().enumerate() {
                                     let short_u = if u.chars().count() > 28 {
                                         format!("{}…", u.chars().take(27).collect::<String>())
                                     } else {
@@ -372,9 +376,9 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
                                     };
                                     theme::status_badge(ui, p, &tag, col).on_hover_text(u);
                                 }
-                                if held_count > queue_preview.len() {
+                                if live_held_count > live_queue_preview.len() {
                                     ui.label(
-                                        RichText::new(format!("+{} more", held_count - queue_preview.len()))
+                                        RichText::new(format!("+{} more", live_held_count - live_queue_preview.len()))
                                             .size(theme::FONT_CAPTION)
                                             .color(p.disabled),
                                     );
