@@ -68,6 +68,15 @@ The compiled binary is at `target/release/forgeproxy` (`forgeproxy.exe` on Windo
 
 ---
 
+## Documentation
+
+ForgeProxy ships with a full offline user manual bundled inside the binary:
+
+- **Desktop GUI:** Press `F1`, choose **Help > Documentation** from the top-bar menu, or run **Open documentation** in the command palette (`Ctrl+K` / `Cmd+K`).
+- **CLI:** Run `forgeproxy docs` (or `forgeproxy docs <page>`) to open the manual in your default browser, or `forgeproxy docs --no-open` to print its local path.
+
+---
+
 ## CLI
 
 Every subcommand runs headless and supports `--help` and `--json`.

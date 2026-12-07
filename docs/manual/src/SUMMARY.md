@@ -1,6 +1,8 @@
 # Summary
 
 - [Overview](index.md)
+- [Getting Started](getting-started.md)
+- [Projects & Configuration](projects.md)
 
 # Workbench Tools
 
@@ -17,6 +19,9 @@
 - [Organizer](organizer.md)
 - [Automation](automation.md)
 
-# Reference
+# Extending & Reference
 
+- [Scripting (Rhai)](scripting.md)
 - [CLI Reference](cli.md)
+- [Keyboard Shortcuts](shortcuts.md)
+- [Troubleshooting](troubleshooting.md)
