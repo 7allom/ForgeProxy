@@ -1,57 +1,23 @@
 # Scripting (Rhai)
 
-ForgeProxy embeds the sandboxed **Rhai** scripting engine (`forgeproxy-script`) under **Automation > Scripts**. Scripts run in-process with zero external runtimes, strict execution budgets, and per-script least-privilege permissions.
+ForgeProxy embeds a sandboxed **Rhai** engine (`forgeproxy-script`) under **Automation > Scripts**. Scripts execute in-process with bounded operation counts, call-depth limits, and string-size caps — no external interpreter required.
 
-## Script Kinds & Entry Points
+## Exact Map Fields Passed to Each Script Kind
 
-| Kind | Badge | Entry Point | Default Permissions |
-| --- | --- | --- | --- |
-| **Traffic hook** | `HOOK` | `fn on_request(req)` / `fn on_response(resp)` | `read_traffic`, `modify_traffic` |
-| **Passive check** | `PASSIVE` | `fn check_passive(exchange)` | `read_traffic`, `report_findings` |
-| **Active check** | `ACTIVE` | `fn check_active(target)` | `read_traffic`, `report_findings` (`send_requests` opt-in) |
-| **Traffic filter** | `FILTER` | `fn matches(row)` | `read_traffic` |
-| **Input generator** | `INPUT` | `fn item_at(index)` / `fn generate(count)` | None required |
+Every script kind receives a Rhai map with specific fields populated directly by ForgeProxy:
 
-## Sandbox Limits & Permissions
-
-Every script execution is bounded by Rhai operation limits, call-depth limits, and string-size caps so a runaway loop cannot freeze the proxy or UI. Each script independently declares four capability checkboxes:
-
-- **Read traffic (`read_traffic`):** Inspect request/response headers, status, path, and body.
-- **Modify traffic (`modify_traffic`):** Return mutated headers or bodies from `TrafficHook` scripts.
-- **Report findings (`report_findings`):** Call `report(...)` from `PassiveCheck` and `ActiveCheck` scripts.
-- **Send network requests (`send_requests`):** Call `send_request(...)` from `ActiveCheck` scripts.
-
-## Built-in Helper API
-
-Every script has access to these built-in functions:
-
-| Function | Description |
-| --- | --- |
-| `log(msg)` | Write a line to the script's output log. |
-| `url_encode(s)` / `url_decode(s)` | Percent-encode or decode a string. |
-| `base64_encode(s)` / `base64_decode(s)` | Standard Base64 encode/decode. |
-| `hex_encode(s)` / `hex_decode(s)` | Lowercase hexadecimal encode/decode. |
-| `sha256(s)` / `md5(s)` | Cryptographic digest as lowercase hex. |
-| `header_get(headers, name)` | Case-insensitive header lookup from a `Header: Value\r\n` block. |
-| `header_set(headers, name, value)` | Replace or append a header in a headers block. |
-| `header_remove(headers, name)` | Remove all occurrences of a header from a headers block. |
-| `regex_match(pattern, text)` | Returns `true` if `pattern` matches `text`. |
-| `json_parse(text)` | Parses a JSON string into a Rhai map/array. |
-| `report(name, severity, confidence, detail)` | *(Checks only)* Record a finding in the project issue store. |
-| `send_request(method, url, headers_text, body)` | *(Active checks with `send_requests`)* Send a live HTTP request; returns a map with `ok`, `status`, `headers`, `body`. |
-
-## Examples
-
-### Traffic Hook
+### 1. Traffic Hook (`HOOK`)
+- **`fn on_request(req)`** — return the updated `req` map (`headers` and `body` changes are applied to the live request):
+  - `req.url`, `req.method`, `req.path`, `req.headers`, `req.body`
+- **`fn on_response(resp)`** — return the updated `resp` map (`headers` and `body` changes are applied to the live response):
+  - `resp.url`, `resp.status`, `resp.headers`, `resp.body`
 
 ```rhai
-// Return the updated request map with modified `headers` or `body`.
 fn on_request(req) {
     req.headers = header_set(req.headers, "X-ForgeProxy-Trace", "1");
     req
 }
 
-// Optional response hook: inspect or modify `headers` and `body`.
 fn on_response(resp) {
     if !resp.status.starts_with("2") {
         log(`Non-2xx response (${resp.status}) for ${resp.url}`);
@@ -60,10 +26,11 @@ fn on_response(resp) {
 }
 ```
 
-### Passive Check
+### 2. Passive Check (`PASSIVE`)
+- **`fn check_passive(exchange)`** — inspect a captured exchange and call `report(...)`:
+  - `exchange.host`, `exchange.path`, `exchange.url`, `exchange.secure` (`bool`), `exchange.headers`, `exchange.body`
 
 ```rhai
-// Inspect `exchange.host`, `exchange.path`, `exchange.url`, `exchange.headers`, `exchange.body`.
 fn check_passive(exchange) {
     if exchange.path.starts_with("/api/") {
         let cc = header_get(exchange.headers, "Cache-Control").to_lower();
@@ -79,10 +46,12 @@ fn check_passive(exchange) {
 }
 ```
 
-### Active Check
+### 3. Active Check (`ACTIVE`)
+- **`fn check_active(target)`** — requires **Send network requests** enabled in the script's permissions; `send_request` automatically blocks out-of-scope URLs:
+  - `target.url`, `target.host`, `target.path`
+  - `send_request(method, url, headers_text, body)` returns a map with `ok` (`bool`), `status` (`i64`), `headers`, `body`, and `error`.
 
 ```rhai
-// Enable the "Send network requests" permission before running live active probes.
 fn check_active(target) {
     let resp = send_request("OPTIONS", target.url, "", "");
     if resp.ok {
@@ -99,19 +68,20 @@ fn check_active(target) {
 }
 ```
 
-### Traffic Filter {#traffic-filters}
+### 4. Traffic Filter (`FILTER`) {#traffic-filters}
+- **`fn matches(row)`** — return `true` to display the row in **Proxy > HTTP history** / **Logger**, `false` to hide it:
+  - `row.id` (`i64`), `row.method`, `row.host`, `row.path`, `row.url`, `row.status`, `row.status_code` (`i64`), `row.length` (`i64`), `row.mime`, `row.protocol`, `row.tool`, `row.comment` (alias `row.note`), `row.in_scope` (`bool`).
 
 ```rhai
-// Return true to keep `row` in HTTP History / Logger, false to hide it.
 fn matches(row) {
-    row.path.starts_with("/api/") && row.mime.to_lower().contains("json")
+    row.in_scope && row.path.starts_with("/api/") && row.status_code >= 400
 }
 ```
 
-### Input Generator {#input-generators}
+### 5. Input Generator (`INPUT`) {#input-generators}
+- **`fn item_at(index)`** (0-based `i64` index, evaluated lazily by Intruder) or **`fn generate(count)`** (returns an array):
 
 ```rhai
-// Called lazily for each index 0..count so large input iteration sets use minimal RAM.
 fn item_at(index) {
     let n = (index + 1).to_string();
     while n.len() < 4 {
@@ -120,3 +90,20 @@ fn item_at(index) {
     "vec-" + n
 }
 ```
+
+## Built-in Helper Reference
+
+| Function | Signature / Behavior |
+| --- | --- |
+| `log(msg)` | Appends `msg` to the script output log. |
+| `url_encode(s)` / `url_decode(s)` | Percent-encodes or decodes `s`. |
+| `base64_encode(s)` / `base64_decode(s)` | Standard Base64 encode/decode. |
+| `hex_encode(s)` / `hex_decode(s)` | Lowercase hex encode/decode. |
+| `sha256(s)` / `md5(s)` | Cryptographic digest as lowercase hex. |
+| `header_get(headers, name)` | Case-insensitive header value lookup. |
+| `header_set(headers, name, value)` | Replaces or appends `name: value`. |
+| `header_remove(headers, name)` | Removes all headers matching `name`. |
+| `regex_match(pattern, text)` | Returns `true` if `pattern` matches `text`. |
+| `json_parse(text)` | Parses JSON into a Rhai map or array. |
+| `report(name, severity, confidence, detail)` | Records a finding (`severity`: `High`/`Medium`/`Low`/`Info`; `confidence`: `Certain`/`Firm`/`Tentative`). |
+| `send_request(method, url, headers, body)` | Sends an in-scope HTTP request (Active checks with `send_requests` enabled). |

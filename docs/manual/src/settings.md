@@ -1,71 +1,37 @@
 # Settings Reference
 
-Open the **Settings** window with `Ctrl+,` (`Cmd+,` on macOS), the gear icon on the top bar, or **Open settings window** in the command palette (`Ctrl+K` / `Cmd+K`).
+Open **Settings** with `Ctrl+,` (`Cmd+,` on macOS) or the gear icon on the top bar. Settings are persisted to `settings.json` in your configuration directory (with a `1500 ms` save debounce) and can be overridden per `.forge` project file.
 
-## User Settings vs. Project Overrides
+## `settings.json` Keys & Defaults
 
-ForgeProxy maintains two layers of configuration:
+The table below maps Settings UI pages to the exact JSON keys stored in `settings.json`:
 
-1. **User settings** (`settings.json` in your configuration directory) apply across every project.
-2. **Project overrides** (stored inside the active `.forge` SQLite file) override specific settings only while that project is open, in both the desktop GUI and headless CLI subcommands.
+| Page | Key | Default | What It Controls |
+| --- | --- | --- | --- |
+| **Proxy** | `proxy_host`, `proxy_port` | `"127.0.0.1"`, `"8080"` | Primary listener bind address and port. |
+| **Proxy** | `proxy_invisible` | `false` | Invisible-proxy mode for non-proxy-aware clients. |
+| **Proxy** | `extra_listeners` | `[]` | Additional bind/port listeners. |
+| **Proxy** | `decrypt_https` | `true` | Perform MITM TLS interception (false tunnels all HTTPS). |
+| **Proxy** | `intercept_requests` / `intercept_responses` | `true` / `false` | Which HTTP directions pause when Intercept is on. |
+| **Proxy** | `intercept_response_skip_media` | `true` | Skip holding image/font/media responses. |
+| **Proxy** | `intercept_ws_c2s` / `intercept_ws_s2c` | `false` / `false` | Hold WebSocket frames client→server / server→client. |
+| **Proxy** | `fix_length` | `true` | Automatically recalculate `Content-Length` after edits. |
+| **Network > Connections** | `http_timeout_secs` | `15` | Per-request upstream HTTP timeout (seconds). |
+| **Network > Connections** | `proxy_read_timeout_secs` | `120` | Idle socket read timeout for proxied connections (seconds). |
+| **Network > Connections** | `upstream_proxy` | disabled | HTTP CONNECT or SOCKS5 upstream proxy host, port, and auth. |
+| **Network > Connections** | `pool_retries` | `2` | Retries after transient network failures. |
+| **Network > Connections** | `pool_back_off`, `pool_max_backoff_secs` | `true` | Automatic pause/retry when targets answer `429` or `503`. |
+| **Network > TLS** | `client_certs` | `[]` | Per-host mTLS client certificates. |
+| **Authentication** | `platform_auth` | `[]` | Per-host HTTP Basic, Bearer, Digest, or NTLMv2 auth rules. |
+| **Scanner** | `scan_delay_ms` | `0` | Minimum delay between scanner requests (ms). |
+| **Intruder** | `int_concurrency`, `int_delay_ms` | `10`, `0` | Worker thread count and inter-request delay (ms). |
+| **Intruder** | `int_update_host`, `int_payload_encoding` | `true`, `Auto` | Sync `Host` header to target; auto-encode delimiter bytes. |
+| **Repeater** | `rep_follow`, `rep_unpack` | `false`, `true` | Follow `3xx` redirects; unpack gzip/deflate/br/zstd bodies. |
+| **Sequencer** | `sequencer_threads` | `4` | Live token-collection concurrency. |
+| **Interactor** | `interactor_default_server`, `interactor_poll_secs` | `""`, `10` | Default OAST relay URL and auto-poll interval (seconds). |
+| **Display** | `theme`, `zoom_factor`, `editor_font_size` | `DarkWorkstation`, `1.0` | Workstation theme, UI scale, and monospace editor size. |
+| **Hotkeys** | `hotkeys` | `{}` | Map of action ID (e.g. `"open_docs"`) to key chord override. |
 
-Project-scoped cards show an override indicator and let you reset individual cards back to user defaults.
+## Project Overrides
 
-## Settings Pages
-
-### Proxy
-
-- **Primary listener:** Bind address (`127.0.0.1` by default) and port (`8080` by default).
-- **Additional listeners:** Add extra bind/port listeners (including invisible-proxy mode for non-proxy-aware clients).
-- **Root CA management:** Export `ca.crt` for manual browser/client import, view the active CA fingerprint/SPKI pin, or regenerate the local CA key pair.
-- **TLS Pass-Through:** List hostnames whose TLS traffic bypasses MITM decryption and tunnels directly to the origin.
-- **HTTP Match and Replace rules:** Global rewrite rules applied across proxied traffic (and Repeater when enabled).
-
-### Scanner
-
-- Default crawl depth (`4`), maximum crawled pages (`1500`), scan intensity (`passive`, `light`, `standard`, `thorough`), and scan profile defaults.
-- Passive and active check toggles and out-of-band (OAST) settle time (`2000 ms` default).
-
-### Intruder
-
-- Default worker concurrency (`10` threads), inter-request delay, retries (`2`), and automatic `429`/`503` backoff behavior.
-
-### Repeater
-
-- Default redirect-following policy, response decompression (`unpack`), and HTTP/2 preference.
-
-### Sequencer
-
-- Default live-capture sample count and token-extraction defaults.
-
-### Authentication
-
-- **Platform authentication profiles:** Configure HTTP Basic, Bearer, Digest, or NTLMv2 credentials scoped to target host patterns.
-- **Form login & session defaults:** Manage reusable login credentials and authentication rules shared across the proxy, Repeater, and Scanner.
-
-### Network > Connections
-
-- **Upstream proxy:** Route outbound requests through an HTTP CONNECT or SOCKS5 proxy (`host:port`) with optional authentication.
-- **DNS overrides:** Map hostnames to custom IP addresses without modifying the system `hosts` file.
-- **Timeouts & retries:** Per-request timeout (`15 s` default), retry count (`2`), and rate-limit backoff controls.
-
-### Network > TLS
-
-- **Upstream certificate verification:** Toggle strict TLS verification vs. permissive mode for lab/self-signed servers.
-- **Client certificates (mTLS):** Configure per-host PKCS#12 / PEM client certificates and private keys for mutual TLS endpoints.
-
-### Interactor
-
-- Default out-of-band relay server URL, optional authorization token, and auto-poll interval.
-
-### External Tools
-
-- Register shell-free external programs (executable path, argument template with `{url}`, `{req_file}`, `{res_file}`, `{var:KEY}`, working directory, timeout) and assemble multi-step **Automation pipelines**.
-
-### Display
-
-- Switch between **Dark Workstation** and **Light Workstation** themes and adjust **Display scaling** (`0.8x` to `2.0x`) for HiDPI screens.
-
-### Hotkeys
-
-- Interactive shortcut table backed by the single `ACTIONS` registry. Click any binding to capture a new chord, see live clash warnings if two actions share a chord, or reset individual or all shortcuts to defaults.
+Any project-scoped card in **Settings** can be overridden for the currently open `.forge` file without changing your global `settings.json`. Overrides are automatically honored when you pass `--project <file>` to headless CLI subcommands (`scan`, `intruder`, `repeat`, `proxy`, `discover`).

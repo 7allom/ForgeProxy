@@ -1,20 +1,25 @@
 # Sequencer
 
-The **Sequencer** tab evaluates the statistical randomness and predictability of session identifiers, anti-CSRF tokens, password-reset tokens, and other sensitive values.
+## Recipe: Test Session Token Entropy from the CLI
 
-## Collecting Tokens
+Collect 200 tokens directly from a login/token endpoint by extracting a response header or regex capture group, or analyze a file of pre-collected tokens (one per line):
 
-You can supply token samples in two ways:
+```bash
+# Collect 200 Set-Cookie tokens live and print JSON statistics
+forgeproxy sequence \
+  --url https://app.example.test/api/csrf \
+  --extract 'token=([A-Za-z0-9_-]+)' \
+  --count 200 \
+  --json
 
-- **Live capture:** Configure a request template, specify where to extract the token in each response (a response header name or a regular expression with one capture group), set a sample count, and click **Start**.
-- **Manual / file load:** Paste tokens (one per line) or load a text file of pre-collected tokens.
+# Or analyze tokens saved in a file (one per line)
+forgeproxy sequence --file tokens.txt
+```
 
-## Statistical Analysis
+## Interpreting the Analysis
 
-Once a sample set is collected, Sequencer computes:
+In both the CLI summary and the **Sequencer** tab:
 
-- **Overall quality summary** and estimated effective entropy bits.
-- **Character-level frequency and transition analysis** across each token position.
-- **Bit-level randomness tests** (monobit balance, runs, and serial correlation) to highlight biased or predictable bit positions.
-
-You can run the same analysis headlessly from the command line with `forgeproxy sequence` (see [CLI Reference](cli.md#cli-sequence)).
+- **Effective entropy (bits):** Estimates total unpredictability across the token sample. Session identifiers should generally exceed 64–128 bits of effective entropy.
+- **Character-level frequency & transitions:** Highlights fixed prefixes, timestamps, or low-variance positions where only a few characters ever appear.
+- **Bit-level tests (monobit, runs, serial correlation):** Surfaces biased bit positions even when tokens look superficially random in Base64 or hex.
