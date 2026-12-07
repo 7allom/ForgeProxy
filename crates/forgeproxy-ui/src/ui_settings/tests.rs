@@ -380,4 +380,62 @@ mod tests {
             "extra listener should report Stopped immediately after stop"
         );
     }
+
+    #[test]
+    fn additional_listener_selection_persists_across_frames_and_removes() {
+        use crate::state::Tab;
+        use crate::test_utils::MockAppBuilder;
+        use eframe::egui;
+
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Dashboard).build_with_ctx();
+        ctx.enable_accesskit();
+        app.show_settings = true;
+        app.settings_page = SettingsPage::Proxy;
+
+        let run_frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| crate::ui_core::frame(app, ctx)).platform_output.accesskit_update
+        };
+        let find_button = |update: &Option<egui::accesskit::TreeUpdate>, want: &str| -> egui::Pos2 {
+            let nodes = &update.as_ref().expect("accesskit output").nodes;
+            let b = nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(want))
+                .filter_map(|(_, n)| n.bounds())
+                .min_by(|a, b| a.y0.total_cmp(&b.y0))
+                .unwrap_or_else(|| panic!("no button labelled {want:?}"));
+            egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        };
+        let click = |ctx: &egui::Context, app: &mut App, at: egui::Pos2| {
+            let btn = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            run_frame(ctx, app, vec![egui::Event::PointerMoved(at), btn(true)]);
+            run_frame(ctx, app, vec![btn(false)]);
+            run_frame(ctx, app, vec![])
+        };
+
+        run_frame(&ctx, &mut app, vec![]);
+        let upd = run_frame(&ctx, &mut app, vec![]);
+        let add_pos = find_button(&upd, "Add");
+        let _ = click(&ctx, &mut app, add_pos);
+        assert_eq!(app.settings.extra_listeners.len(), 1, "Add creates one additional listener");
+
+        // Run an extra idle frame to verify selection persists across frames (regression test for
+        // the Option<usize> vs usize IdTypeMap mismatch that reset selection to None every frame).
+        let upd = run_frame(&ctx, &mut app, vec![]);
+        let remove_pos = find_button(&upd, "Remove");
+        click(&ctx, &mut app, remove_pos);
+        assert!(
+            app.settings.extra_listeners.is_empty(),
+            "clicking Remove deletes the selected additional listener"
+        );
+    }
 }

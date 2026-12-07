@@ -212,7 +212,12 @@ pub(super) fn proxy_listeners(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.label(RichText::new(rt_err).size(theme::FONT_CAPTION).color(p.error));
         }
     }
-    ui.data_mut(|d| d.insert_temp(extra_sel_id, sel));
+    ui.data_mut(|d| match sel {
+        Some(i) => d.insert_temp(extra_sel_id, i),
+        None => {
+            d.remove_temp::<usize>(extra_sel_id);
+        }
+    });
 
     ui.add_space(10.0);
     ca_controls(app, ui, p);
@@ -366,7 +371,12 @@ pub(super) fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
     }
-    ui.data_mut(|d| d.insert_temp(sel_id, sel));
+    ui.data_mut(|d| match sel {
+        Some(i) => d.insert_temp(sel_id, i),
+        None => {
+            d.remove_temp::<usize>(sel_id);
+        }
+    });
 }
 
 /// Project-scoped cookie jar and automatic session-handling rules.
@@ -878,7 +888,12 @@ pub(super) fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
     }
-    ui.data_mut(|d| d.insert_temp(sel_id, sel));
+    ui.data_mut(|d| match sel {
+        Some(i) => d.insert_temp(sel_id, i),
+        None => {
+            d.remove_temp::<usize>(sel_id);
+        }
+    });
 }
 
 /// Settings > Network > TLS / Protocols > Client TLS certificates: per-host PEM mTLS credentials.
@@ -993,7 +1008,12 @@ pub(super) fn client_certs(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
         }
     }
-    ui.data_mut(|d| d.insert_temp(sel_id, sel));
+    ui.data_mut(|d| match sel {
+        Some(i) => d.insert_temp(sel_id, i),
+        None => {
+            d.remove_temp::<usize>(sel_id);
+        }
+    });
 }
 
 /// Skipped file extensions: list + inline add input.
