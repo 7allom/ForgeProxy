@@ -47,25 +47,98 @@ window.forgeManualBuildSearchIndex = function () {
     window.search = search;
 };
 
-// Persist selected theme and sidebar state in window.name so preferences survive
-// navigation between local file:// pages in browsers with per-file localStorage
-// isolation (such as Firefox's strict_origin_policy).
+// Persist selected theme and sidebar state across local file:// chapter
+// navigations via URL query parameters (?theme=...&sidebar=...), because
+// Firefox's strict_origin_policy isolates localStorage and clears window.name
+// between separate file:// HTML files.
 (function persistFileUrlPrefs() {
-    function readState() {
-        try {
-            if (window.name && window.name.startsWith('{"forgeManual":true')) {
-                return JSON.parse(window.name);
-            }
-        } catch (e) { }
-        return { forgeManual: true };
+    const VALID_THEMES = ['light', 'rust', 'coal', 'navy', 'ayu', 'default_theme'];
+
+    function currentPrefs() {
+        const params = new URLSearchParams(window.location.search);
+        let theme = params.get('theme');
+        if (!VALID_THEMES.includes(theme)) {
+            theme = null;
+            try {
+                const saved = localStorage.getItem('mdbook-theme');
+                if (VALID_THEMES.includes(saved)) {
+                    theme = saved;
+                }
+            } catch (e) { }
+        }
+        let sidebar = params.get('sidebar');
+        if (sidebar !== 'visible' && sidebar !== 'hidden') {
+            sidebar = null;
+            try {
+                const saved = localStorage.getItem('mdbook-sidebar');
+                if (saved === 'visible' || saved === 'hidden') {
+                    sidebar = saved;
+                }
+            } catch (e) { }
+        }
+        return { theme, sidebar };
     }
 
-    function writeState(patch) {
+    function applyPrefsToHref(rawHref, prefs) {
+        if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('http://') ||
+            rawHref.startsWith('https://') || rawHref.startsWith('mailto:') ||
+            rawHref.startsWith('javascript:')) {
+            return rawHref;
+        }
+        const hashIdx = rawHref.indexOf('#');
+        const beforeHash = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+        const hashPart = hashIdx >= 0 ? rawHref.slice(hashIdx) : '';
+        const qIdx = beforeHash.indexOf('?');
+        const pathPart = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+        if (!pathPart.endsWith('.html')) {
+            return rawHref;
+        }
+        const params = new URLSearchParams(qIdx >= 0 ? beforeHash.slice(qIdx + 1) : '');
+        if (prefs.theme && prefs.theme !== 'default_theme') {
+            params.set('theme', prefs.theme);
+        } else {
+            params.delete('theme');
+        }
+        if (prefs.sidebar === 'hidden') {
+            params.set('sidebar', 'hidden');
+        } else {
+            params.delete('sidebar');
+        }
+        const qs = params.toString();
+        return pathPart + (qs ? '?' + qs : '') + hashPart;
+    }
+
+    function syncAllLinks(prefs) {
+        const links = document.querySelectorAll('a[href]');
+        for (let i = 0; i < links.length; i++) {
+            const a = links[i];
+            const raw = a.getAttribute('href');
+            const updated = applyPrefsToHref(raw, prefs);
+            if (updated !== raw) {
+                a.setAttribute('href', updated);
+            }
+        }
+    }
+
+    function syncCurrentUrl(prefs) {
         try {
-            const state = Object.assign(readState(), patch, { forgeManual: true });
-            window.name = JSON.stringify(state);
+            const url = new URL(window.location.href);
+            if (prefs.theme && prefs.theme !== 'default_theme') {
+                url.searchParams.set('theme', prefs.theme);
+            } else {
+                url.searchParams.delete('theme');
+            }
+            if (prefs.sidebar === 'hidden') {
+                url.searchParams.set('sidebar', 'hidden');
+            } else {
+                url.searchParams.delete('sidebar');
+            }
+            history.replaceState({}, document.title, url.toString());
         } catch (e) { }
     }
+
+    const prefs = currentPrefs();
+    syncAllLinks(prefs);
 
     const themeList = document.getElementById('mdbook-theme-list');
     if (themeList) {
@@ -75,14 +148,30 @@ window.forgeManualBuildSearchIndex = function () {
                 return;
             }
             const chosen = btn.id.replace(/^mdbook-theme-/, '');
-            writeState({ theme: chosen });
+            if (!VALID_THEMES.includes(chosen)) {
+                return;
+            }
+            prefs.theme = chosen;
+            syncAllLinks(prefs);
+            syncCurrentUrl(prefs);
         });
     }
 
     const sidebarToggle = document.getElementById('mdbook-sidebar-toggle-anchor');
     if (sidebarToggle) {
         sidebarToggle.addEventListener('change', function () {
-            writeState({ sidebar: sidebarToggle.checked ? 'visible' : 'hidden' });
+            prefs.sidebar = sidebarToggle.checked ? 'visible' : 'hidden';
+            syncAllLinks(prefs);
+            syncCurrentUrl(prefs);
         });
+    }
+
+    // Also propagate preferences to dynamically inserted search result links.
+    const searchResults = document.getElementById('mdbook-searchresults');
+    if (searchResults && typeof MutationObserver !== 'undefined') {
+        const observer = new MutationObserver(function () {
+            syncAllLinks(prefs);
+        });
+        observer.observe(searchResults, { childList: true });
     }
 })();
