@@ -1002,7 +1002,7 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
             egui::ScrollArea::vertical().id_salt(("mr_rows", id)).max_height(206.0).min_scrolled_height(206.0).auto_shrink([false, false]).show(ui, |ui| {
                 for i in 0..app.mr_rules.len() {
                     let is_sel = sel == Some(i);
-                    let (row, cells) = theme::table_row_cells(ui, p, ("mr_row", id, i), w, theme::ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                    let (row, cells) = theme::table_row_cells(ui, p, ("mr_row", id, i), w, theme::WIDGET_ROW_HEIGHT, is_sel, i % 2 == 1, None);
                     let r = &mut app.mr_rules[i];
                     let fg = if is_sel { p.selection_text } else { p.text };
                     let replace_col = if r.action == RuleAction::TransformCommand {
@@ -1014,7 +1014,8 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                     } else {
                         r.replace_text.clone()
                     };
-                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().max_rect(cells[0]));
+                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt(("mr_cb", id, i)).max_rect(cells[0]));
+                    cb_ui.spacing_mut().interact_size.y = 18.0;
                     let cb_resp = cb_ui
                         .centered_and_justified(|ui| ui.checkbox(&mut r.enabled, ""))
                         .inner;

@@ -257,8 +257,19 @@ fn set_override(app: &mut App, title: &str, project: bool) {
 }
 
 fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
-    let info = info(app.settings_page);
     let q = search.trim().to_ascii_lowercase();
+    if !q.is_empty() && !page_visible(info(app.settings_page), &q) {
+        if let Some(first_match) = PAGES.iter().find(|pg| page_visible(pg, &q)) {
+            app.settings_page = first_match.page;
+        } else {
+            ui.add_space(24.0);
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("No settings match your search.").size(theme::FONT_UI).color(p.disabled));
+            });
+            return;
+        }
+    }
+    let info = info(app.settings_page);
     let card_matches = |c: &Card| -> bool {
         !q.is_empty()
             && (c.title.to_ascii_lowercase().contains(&q) || c.description.to_ascii_lowercase().contains(&q))
@@ -726,11 +737,12 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::Proxy, "Browser") => browser_profile(app, ui, p),
         (SettingsPage::ExternalTools, _) => external_tools(app, ui, p),
         (SettingsPage::Interactor, "Default relay server") => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 theme::grid_label(ui, p, "Relay:");
+                let w = (ui.available_width() - 90.0).clamp(120.0, 240.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.settings.interactor_default_server)
-                        .desired_width(240.0)
+                        .desired_width(w)
                         .hint_text("relay.example.com"),
                 );
                 if theme::plain_button(ui, p, "Clear", !app.settings.interactor_default_server.is_empty()).clicked() {
