@@ -371,7 +371,7 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
             HeldKind::Request | HeldKind::Response => {
                 if front.kind == HeldKind::Request {
-                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "intercept", &held, &app.held_edit, None);
+                    crate::ui_inspector::inspector_panel_editable(ui, p, &mut app.inspector, "intercept", &held, &mut app.held_edit, None);
                 } else {
                     crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "intercept", &held, "", Some(&app.held_edit));
                 }

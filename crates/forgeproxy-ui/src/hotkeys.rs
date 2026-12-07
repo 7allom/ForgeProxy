@@ -297,7 +297,16 @@ pub fn perform(app: &mut App, action: Action) {
         Action::SendToIntruder => send_somewhere(app, SendTo::Intruder),
         Action::SendToOrganizer => send_somewhere(app, SendTo::Organizer),
         Action::ToggleIntercept => ui_proxy::toggle_intercept(app),
-        Action::ForwardHeld => ui_proxy::forward(app),
+        Action::ForwardHeld => {
+            let has_held = app.tab == Tab::Proxy
+                && app.proxy_sub == 0
+                && !app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            if has_held {
+                ui_proxy::forward(app);
+            } else {
+                app.find_in_message = true;
+            }
+        }
         Action::DropHeld => ui_proxy::drop_held(app),
         Action::ToggleInspector => app.inspector.show_inspector = !app.inspector.show_inspector,
         // the pane is found by the window, which this has no hold of: see `App::update`

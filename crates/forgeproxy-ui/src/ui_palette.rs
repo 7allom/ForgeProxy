@@ -186,32 +186,36 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 .show(ui, |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    // search row: magnifier, input, close
+                    // search row: magnifier, input, close (explicit height so it never expands inside Area)
                     egui::Frame::new().fill(p.bg_input).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                        ui.horizontal_centered(|ui| {
-                            let (mr, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
-                            crate::theme::paint_search(ui.painter(), mr.center(), 5.5, p.disabled);
-                            let edit = ui.add(egui::TextEdit::singleline(&mut app.palette_query)
-                                .desired_width((width - 68.0).max(120.0))
-                                .frame(false)
-                                .hint_text("Type a command..."));
-                            edit.request_focus();
-                            if edit.changed() {
-                                commands = matching(default_commands(), &app.palette_query);
-                                avail = commands.iter().map(|c| (c.is_available)(app)).collect();
-                                app.palette_sel = first_available(&avail);
-                                run = None;
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (xr, xs) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
-                                if xs.hovered() {
-                                    ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2((width - 20.0).max(120.0), crate::theme::TOOLBAR_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let (mr, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+                                crate::theme::paint_search(ui.painter(), mr.center(), 5.5, p.disabled);
+                                let edit = ui.add(egui::TextEdit::singleline(&mut app.palette_query)
+                                    .desired_width((width - 68.0).max(120.0))
+                                    .frame(false)
+                                    .hint_text("Type a command..."));
+                                edit.request_focus();
+                                if edit.changed() {
+                                    commands = matching(default_commands(), &app.palette_query);
+                                    avail = commands.iter().map(|c| (c.is_available)(app)).collect();
+                                    app.palette_sel = first_available(&avail);
+                                    run = None;
                                 }
-                                let xcol = if xs.hovered() { p.strong } else { p.disabled };
-                                ui.painter().text(xr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(crate::theme::FONT_TITLE), xcol);
-                                if xs.on_hover_text("Close (Esc)").clicked() { close = true; }
-                            });
-                        });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let (xr, xs) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                                    if xs.hovered() {
+                                        ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
+                                    }
+                                    let xcol = if xs.hovered() { p.strong } else { p.disabled };
+                                    ui.painter().text(xr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(crate::theme::FONT_TITLE), xcol);
+                                    if xs.on_hover_text("Close (Esc)").clicked() { close = true; }
+                                });
+                            },
+                        );
                     });
                     ui.separator();
                     if commands.is_empty() {
@@ -220,7 +224,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         });
                         return;
                     }
-                    egui::ScrollArea::vertical().max_height(ROW_H * MAX_ROWS as f32).auto_shrink([false, true]).show(ui, |ui| {
+                    let max_list_h = (screen.bottom() - top - 64.0).clamp(ROW_H * 3.0, ROW_H * MAX_ROWS as f32);
+                    egui::ScrollArea::vertical().max_height(max_list_h).auto_shrink([false, true]).show(ui, |ui| {
                         for (i, c) in commands.iter().enumerate() {
                             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
                             let moved = ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO);
@@ -408,5 +413,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn command_palette_stays_compact_and_does_not_fill_the_viewport() {
+        let (ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        app.show_palette = true;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let p = app.p();
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                show(&mut app, ctx, &p);
+            });
+        }
+        let rect = egui::AreaState::load(&ctx, egui::Id::new("command_palette"))
+            .expect("palette area rendered")
+            .rect();
+        assert!(rect.height() < 460.0, "palette should be a compact dropdown, got height {:.1}", rect.height());
+        assert!(rect.height() > 100.0, "palette should display commands, got height {:.1}", rect.height());
     }
 }

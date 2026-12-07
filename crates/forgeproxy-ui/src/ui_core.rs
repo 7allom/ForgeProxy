@@ -84,6 +84,10 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
                 tool_body(app, ui, &p);
             });
         });
+    // if an Inspector Auto-Decoder card asked to open in the Decoder tab, route it now
+    if let Some(text) = app.inspector.send_to_decoder.take() {
+        crate::actions::send_text_to_decoder(app, text);
+    }
     // transient notifications above the status bar, under any overlay rail
     theme::render_toasts(ctx, &p, &mut app.pending_toasts);
     // last, so it covers the card and its own scrim catches the clicks meant for neither
