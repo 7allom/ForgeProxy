@@ -84,6 +84,8 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
                 tool_body(app, ui, &p);
             });
         });
+    // transient notifications above the status bar, under any overlay rail
+    theme::render_toasts(ctx, &p, &mut app.pending_toasts);
     // last, so it covers the card and its own scrim catches the clicks meant for neither
     rail_overlay(app, ctx, &p);
 }
@@ -116,7 +118,7 @@ fn command_bar(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) 
     egui::TopBottomPanel::top("command_bar")
         .exact_height(theme::COMMAND_BAR_H)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 }))
-        .show_separator_line(false)
+        .show_separator_line(true)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -235,15 +237,23 @@ fn search_chip(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// The chip naming the open project, which opens the Project menu.
 fn project_chip(app: &mut App, ui: &mut Ui, p: &Palette, project: &str) {
     let saved = app.project_path.is_some();
+    let unsaved_temp = app.has_unsaved_data();
     let colour = if saved { p.success } else { p.warning };
+    let label = if unsaved_temp {
+        format!("{project} *")
+    } else {
+        project.to_string()
+    };
     let hint = if saved {
         "The open project. Click for the Project menu."
+    } else if unsaved_temp {
+        "Temporary project with unsaved session data. Click to save."
     } else {
         "Nothing is being saved to disk. Click for the Project menu."
     };
     let id = ui.make_persistent_id("project_menu");
     let open = ui.memory(|m| m.is_popup_open(id));
-    let resp = theme::bar_chip(ui, p, project, Some(colour), true, open).on_hover_text(hint);
+    let resp = theme::bar_chip(ui, p, &label, Some(colour), true, open).on_hover_text(hint);
     theme::bar_popup(ui, id, &resp, theme::PopupEdge::Left, |ui| crate::menus::project_items(app, ui));
 }
 
@@ -290,19 +300,46 @@ fn rail(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) {
 
 /// The rail's rows, drawn the same whether the rail is a column of its own or an overlay.
 fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
+    use std::sync::atomic::Ordering;
     ui.spacing_mut().item_spacing.y = 1.0;
     let keys = crate::hotkeys::bindings(&app.settings.hotkeys);
     let shortcut_for = |tab: Tab| -> String {
         keys.iter()
             .find(|(a, _)| a.action == crate::hotkeys::Action::GoTo(tab))
-            .map(|(_, b)| b.label())
+            .map(|(_, b)| b.display_label())
             .unwrap_or_default()
+    };
+    let held_count = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let proxy_armed = app.proxy.running.load(Ordering::SeqCst) && app.proxy.intercept.load(Ordering::SeqCst);
+    let scan_running = app.tasks.iter().any(|t| matches!(t.kind, crate::state::TaskKind::Scan { .. }) && t.running);
+    let (issue_count, issue_col) = findings_summary(app, p);
+    let badge_for = |tab: Tab| -> Option<theme::RailBadge> {
+        match tab {
+            Tab::Dashboard if scan_running => Some(theme::RailBadge::Dot(p.accent)),
+            Tab::Proxy if held_count > 0 => Some(theme::RailBadge::Count(held_count, p.warning)),
+            Tab::Proxy if proxy_armed => Some(theme::RailBadge::Dot(p.warning)),
+            Tab::Target if issue_count > 0 => Some(theme::RailBadge::Count(issue_count, issue_col)),
+            _ => None,
+        }
     };
     let mut go: Option<Tab> = None;
     // the Dashboard is pinned above the groups: it is where a session starts, and it belongs
     // to none of them
     let open = app.tab == Tab::Dashboard;
-    if theme::rail_item(ui, p, Tab::Dashboard.icon(), Tab::Dashboard.label(), &shortcut_for(Tab::Dashboard), open, collapsed).clicked() {
+    if theme::rail_item_badged(
+        ui,
+        p,
+        theme::RailRow {
+            icon: Tab::Dashboard.icon(),
+            label: Tab::Dashboard.label(),
+            shortcut: &shortcut_for(Tab::Dashboard),
+            selected: open,
+            collapsed,
+            badge: badge_for(Tab::Dashboard),
+        },
+    )
+    .clicked()
+    {
         go = Some(Tab::Dashboard);
     }
     for (caption, tabs) in Tab::GROUPS {
@@ -315,7 +352,20 @@ fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
         }
         for tab in tabs {
             let open = app.tab == *tab;
-            if theme::rail_item(ui, p, tab.icon(), tab.label(), &shortcut_for(*tab), open, collapsed).clicked() {
+            if theme::rail_item_badged(
+                ui,
+                p,
+                theme::RailRow {
+                    icon: tab.icon(),
+                    label: tab.label(),
+                    shortcut: &shortcut_for(*tab),
+                    selected: open,
+                    collapsed,
+                    badge: badge_for(*tab),
+                },
+            )
+            .clicked()
+            {
                 go = Some(*tab);
             }
         }
@@ -372,18 +422,63 @@ fn rail_overlay(app: &mut App, ctx: &egui::Context, p: &Palette) {
         });
 }
 
+/// Count all findings across scan tasks and external tools, picking the highest-severity colour.
+fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
+    let mut count = 0usize;
+    let mut max_sev = 0u8;
+    let all = app.tasks.iter().flat_map(|t| t.findings.iter()).chain(app.findings.iter());
+    for f in all {
+        if f.severity == crate::scan::Severity::FalsePositive {
+            continue;
+        }
+        count += 1;
+        let rank = match f.severity {
+            crate::scan::Severity::High => 3,
+            crate::scan::Severity::Medium => 2,
+            crate::scan::Severity::Low => 1,
+            crate::scan::Severity::Info | crate::scan::Severity::FalsePositive => 0,
+        };
+        if rank > max_sev {
+            max_sev = rank;
+        }
+    }
+    let col = match max_sev {
+        3 => p.high,
+        2 => p.medium,
+        1 => p.low,
+        _ => p.badge_info,
+    };
+    (count, col)
+}
+
 fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
     use std::sync::atomic::Ordering;
+    let event_count = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let (issue_count, issue_col) = findings_summary(app, p);
     egui::TopBottomPanel::bottom("status")
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 3)))
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 // each pill opens its drawer tab, or closes the drawer if that tab is showing
-                for (tab, name) in [(DrawerTab::EventLog, "Event log"), (DrawerTab::AllIssues, "All issues")] {
+                let pills = [
+                    (
+                        DrawerTab::EventLog,
+                        "Event log",
+                        event_count,
+                        if event_count > 0 { p.badge_info } else { p.disabled },
+                    ),
+                    (
+                        DrawerTab::AllIssues,
+                        "All issues",
+                        issue_count,
+                        if issue_count > 0 { issue_col } else { p.disabled },
+                    ),
+                ];
+                for (tab, name, count, dot_col) in pills {
                     let open = app.drawer == Some(tab);
-                    let colour = if open { p.accent } else { p.disabled };
+                    let colour = if open { p.accent } else { dot_col };
                     let hint = if open { format!("Hide {name}") } else { format!("Show {name}") };
-                    if theme::status_pill(ui, p, name, colour).on_hover_text(hint).clicked() {
+                    if theme::status_pill_count(ui, p, name, count, colour).on_hover_text(hint).clicked() {
                         app.drawer = if open { None } else { Some(tab) };
                     }
                 }
@@ -403,7 +498,10 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 theme::chrome_divider(ui, p);
 
                 let mem = memory_text();
-                let mem_w = ui.painter().layout_no_wrap(mem.clone(), FontId::monospace(theme::FONT_CAPTION), p.disabled).size().x + 12.0;
+                let mem_w = mem
+                    .as_ref()
+                    .map(|m| ui.painter().layout_no_wrap(m.clone(), FontId::monospace(theme::FONT_CAPTION), p.disabled).size().x + 12.0)
+                    .unwrap_or(0.0);
 
                 // the project this work belongs to, shortened from the left so the file shows
                 let project = match &app.project_path {
@@ -419,16 +517,23 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     let room = (ui.available_width() - mem_w - 18.0).max(0.0);
                     if room > 40.0 {
                         theme::chrome_divider(ui, p);
+                        let msg_col = if theme::infer_notice_kind(&app.project_msg) == theme::NoticeKind::Error {
+                            p.error
+                        } else {
+                            p.text
+                        };
                         ui.allocate_ui_with_layout(egui::vec2(room, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&app.project_msg).size(theme::FONT_CAPTION).color(p.text)).truncate())
+                            ui.add(egui::Label::new(RichText::new(&app.project_msg).size(theme::FONT_CAPTION).color(msg_col)).truncate())
                                 .on_hover_text(&app.project_msg);
                         });
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // monospace, so the figure does not jiggle as it changes
-                    ui.label(RichText::new(mem).size(theme::FONT_CAPTION).monospace().color(p.disabled));
-                });
+                if let Some(mem) = mem {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // monospace, so the figure does not jiggle as it changes
+                        ui.label(RichText::new(mem).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                    });
+                }
             });
         });
 }
@@ -519,19 +624,18 @@ fn event_log(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 /// "Memory: <this process> of <total RAM>", read from /proc on Linux and throttled so
-/// idle frames do not re-read procfs 60 times a second.
-fn memory_text() -> String {
+/// idle frames do not re-read procfs 60 times a second. Returns `None` on platforms without
+/// `/proc` so the status bar omits the readout instead of showing a permanent dash.
+fn memory_text() -> Option<String> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     static TOTAL_KB: OnceLock<Option<f64>> = OnceLock::new();
-    static CACHE: OnceLock<Mutex<(Instant, String)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<String>)>> = OnceLock::new();
 
-    let cache = CACHE.get_or_init(|| {
-        Mutex::new((Instant::now() - Duration::from_secs(10), String::new()))
-    });
+    let cache = CACHE.get_or_init(|| Mutex::new((None, None)));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.1.is_empty() && guard.0.elapsed() < Duration::from_secs(2) {
+    if guard.0.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
         return guard.1.clone();
     }
     let total_kb = *TOTAL_KB.get_or_init(|| {
@@ -547,10 +651,10 @@ fn memory_text() -> String {
             .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
     });
     let text = match (rss_kb, total_kb) {
-        (Some(r), Some(t)) => format!("Memory: {:.1}MB of {:.2}GB", r / 1024.0, t / 1024.0 / 1024.0),
-        _ => "Memory: -".into(),
+        (Some(r), Some(t)) => Some(format!("Memory: {:.1}MB of {:.2}GB", r / 1024.0, t / 1024.0 / 1024.0)),
+        _ => None,
     };
-    *guard = (Instant::now(), text.clone());
+    *guard = (Some(Instant::now()), text.clone());
     text
 }
 
@@ -766,12 +870,18 @@ pub fn save_project_as_native(app: &mut App) {
 /// Save to the current project file, or ask for one if the project is temporary.
 pub fn save_project(app: &mut App) {
     match app.project_path.clone() {
-        Some(path) => {
-            app.project_msg = match crate::project_app::save(app, &path) {
-                Ok(()) => format!("Saved to {path}"),
-                Err(e) => format!("Couldn't save: {e}"),
-            };
-        }
+        Some(path) => match crate::project_app::save(app, &path) {
+            Ok(()) => {
+                let msg = format!("Saved to {path}");
+                app.project_msg = msg.clone();
+                app.toast(theme::NoticeKind::Success, msg);
+            }
+            Err(e) => {
+                let msg = format!("Couldn't save: {e}");
+                app.project_msg = msg.clone();
+                app.toast(theme::NoticeKind::Error, msg);
+            }
+        },
         // a temporary project: the same native picker as "Save project as..."
         None => save_project_as_native(app),
     }
@@ -785,64 +895,60 @@ fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
         ProjectDialog::SaveAs => ("Save project as", "Save"),
         ProjectDialog::LoadConfig => ("Load configuration file", "Load"),
     };
-    let mut open = true;
     let mut submit = false;
     let mut cancel = false;
     let dlg_w = theme::modal_width(ctx, 520.0);
-    egui::Window::new(bold(title, theme::FONT_TITLE).color(p.strong))
-        .id(egui::Id::new("project_dialog_window"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .fixed_size(egui::vec2(dlg_w, 0.0))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            let field_w = (dlg_w - 80.0).max(160.0);
-            egui::Grid::new("project_dialog").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
-                if matches!(d, ProjectDialog::New | ProjectDialog::SaveAs) {
-                    theme::grid_label(ui, p, "Name:");
-                    let r = ui.add(egui::TextEdit::singleline(&mut app.project_name).desired_width(field_w));
-                    if r.changed() && d == ProjectDialog::New {
-                        app.project_file = crate::project::default_path(&app.project_name);
-                    }
-                    ui.end_row();
+    let modal = egui::Modal::new(egui::Id::new("project_dialog_window")).show(ctx, |ui| {
+        ui.set_width(dlg_w);
+        ui.label(bold(title, theme::FONT_TITLE).color(p.strong));
+        ui.add_space(10.0);
+        let field_w = (dlg_w - 80.0).max(160.0);
+        egui::Grid::new("project_dialog").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
+            if matches!(d, ProjectDialog::New | ProjectDialog::SaveAs) {
+                theme::grid_label(ui, p, "Name:");
+                let r = ui.add(egui::TextEdit::singleline(&mut app.project_name).desired_width(field_w));
+                if r.changed() && d == ProjectDialog::New {
+                    app.project_file = crate::project::default_path(&app.project_name);
                 }
-                theme::grid_label(ui, p, "File:");
-                ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut app.project_file).desired_width((field_w - 86.0).max(100.0)));
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        submit = true;
-                    }
-                    if theme::plain_button(ui, p, "Browse...", true).on_hover_text("Choose the file in your system's file dialog").clicked() {
-                        let chosen = match d {
-                            ProjectDialog::New | ProjectDialog::SaveAs => native_save(app),
-                            ProjectDialog::Open | ProjectDialog::LoadConfig => native_pick(app),
-                        };
-                        if let Some(path) = chosen {
-                            app.project_file = path;
-                            app.project_msg.clear();
-                        }
-                    }
-                });
                 ui.end_row();
-            });
-            if d == ProjectDialog::LoadConfig {
-                ui.label(RichText::new("Applies only scope and match-and-replace rules from the file.").size(theme::FONT_CAPTION).color(p.disabled));
             }
-            if !app.project_msg.is_empty() {
-                ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(&app.project_msg).color(p.error)).wrap());
-            }
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::primary_button(ui, p, action).clicked() { submit = true; }
-                if theme::plain_button(ui, p, "Cancel", true).clicked() { cancel = true; }
+            theme::grid_label(ui, p, "File:");
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut app.project_file).desired_width((field_w - 86.0).max(100.0)));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                if theme::plain_button(ui, p, "Browse...", true).on_hover_text("Choose the file in your system's file dialog").clicked() {
+                    let chosen = match d {
+                        ProjectDialog::New | ProjectDialog::SaveAs => native_save(app),
+                        ProjectDialog::Open | ProjectDialog::LoadConfig => native_pick(app),
+                    };
+                    if let Some(path) = chosen {
+                        app.project_file = path;
+                        app.project_msg.clear();
+                    }
+                }
             });
+            ui.end_row();
         });
+        if d == ProjectDialog::LoadConfig {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Applies only scope and match-and-replace rules from the file.").size(theme::FONT_CAPTION).color(p.disabled));
+        }
+        if !app.project_msg.is_empty() {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(&app.project_msg).color(p.error)).wrap());
+        }
+        ui.add_space(12.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::primary_button(ui, p, action).clicked() { submit = true; }
+            if theme::plain_button(ui, p, "Cancel", true).clicked() { cancel = true; }
+        });
+    });
     if submit {
         submit_project_dialog(app, d);
     }
-    if !open || cancel {
+    if modal.should_close() || cancel {
         app.project_dialog = None;
         app.project_msg.clear();
     }
@@ -888,9 +994,13 @@ fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
                 app.project_path = Some(path);
             }
             app.project_dialog = None;
-            app.project_msg = msg;
+            app.project_msg = msg.clone();
+            app.toast(theme::NoticeKind::Success, msg);
         }
-        Err(e) => app.project_msg = e,
+        Err(e) => {
+            app.project_msg = e.clone();
+            app.toast(theme::NoticeKind::Error, e);
+        }
     }
 }
 

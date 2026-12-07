@@ -365,6 +365,17 @@ pub fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, FontFamily::Name("bold".into())))
 }
 
+/// Bold font when `install_fonts` has registered the `"bold"` family, falling back to the
+/// proportional family in bare headless test contexts.
+pub(super) fn bold_font(ui: &Ui, size: f32) -> FontId {
+    let has_bold = ui.fonts(|f| f.families().iter().any(|fam| *fam == FontFamily::Name("bold".into())));
+    if has_bold {
+        FontId::new(size, FontFamily::Name("bold".into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+
 /// The primary action, as "Start attack", "Open browser", "Next": the accent as a fill, with
 /// [`Palette::accent_text`] over it.
 pub fn primary_button(ui: &mut Ui, p: &Palette, label: &str) -> egui::Response {
@@ -420,27 +431,34 @@ pub fn action_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool, min_s
 
 /// Secondary button ("Add", "Edit", "Cancel"): regular weight so primary actions stand apart.
 pub fn plain_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
-    let txt = RichText::new(label).size(FONT_UI).color(p.text);
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(txt)
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(egui::CornerRadius::same(p.corner))
-            .min_size(egui::vec2(0.0, CONTROL_H)),
-    )
+    secondary_button(ui, p, label, FONT_UI, enabled, egui::vec2(0.0, CONTROL_H))
 }
 
 /// Compact inline button for dense list rows and tight tool strips (18px tall, themed stroke/fill).
 pub fn compact_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
-    let txt = RichText::new(label).size(FONT_CAPTION).color(p.text);
+    secondary_button(ui, p, label, FONT_CAPTION, enabled, egui::vec2(0.0, 18.0))
+}
+
+fn secondary_button(ui: &mut Ui, p: &Palette, label: &str, font_size: f32, enabled: bool, min_size: egui::Vec2) -> egui::Response {
+    let id = ui.next_auto_id();
+    let (fill, border) = if !enabled {
+        (p.header, p.border_subtle)
+    } else {
+        match ui.ctx().read_response(id) {
+            Some(r) if r.is_pointer_button_down_on() => (p.selection_soft, p.border_focus),
+            Some(r) if r.hovered() => (p.hover, p.border_subtle),
+            Some(r) if r.has_focus() => (p.header, p.border_focus),
+            _ => (p.header, p.border_subtle),
+        }
+    };
+    let txt = RichText::new(label).size(font_size).color(p.text);
     ui.add_enabled(
         enabled,
         egui::Button::new(txt)
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(egui::CornerRadius::same(p.corner))
-            .min_size(egui::vec2(0.0, 18.0)),
+            .min_size(min_size),
     )
 }
 
@@ -498,15 +516,7 @@ pub fn menu_button_aligned(
 
 /// Fixed-width stacked button for the left-of-table button columns.
 pub fn side_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
-    let txt = RichText::new(label).size(FONT_UI).color(p.text);
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(txt)
-            .fill(p.header)
-            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-            .corner_radius(egui::CornerRadius::same(p.corner))
-            .min_size(egui::vec2(76.0, CONTROL_H)),
-    )
+    secondary_button(ui, p, label, FONT_UI, enabled, egui::vec2(76.0, CONTROL_H))
 }
 
 /// Text tabs with an accent underline under the selected one (main and sub tabs).
@@ -617,8 +627,20 @@ pub fn toggle_labeled(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response
     }
     let label_owned = label.to_string();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label_owned.clone()));
-    let bg = if *on { p.accent } else { p.hover };
+    let bg = match (*on, resp.hovered()) {
+        (true, true) => p.accent_hover,
+        (true, false) => p.accent,
+        (false, true) => p.hover,
+        (false, false) => p.header,
+    };
     ui.painter().rect_filled(rect, 7.5, bg);
+    if resp.has_focus() {
+        let ring_col = if *on { p.strong } else { p.border_focus };
+        ui.painter().rect_stroke(rect, 7.5, Stroke::new(1.5_f32, ring_col), egui::StrokeKind::Outside);
+    } else if !*on {
+        let stroke_col = if resp.hovered() { p.disabled } else { p.border_subtle };
+        ui.painter().rect_stroke(rect, 7.5, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
+    }
     let x = if *on { rect.right() - 7.5 } else { rect.left() + 7.5 };
     ui.painter().circle_filled(egui::pos2(x, rect.center().y), 5.0, text_on(bg));
     resp
@@ -825,7 +847,7 @@ pub fn table_header(ui: &mut Ui, p: &Palette, cols: &[(&str, f32)]) {
                 egui::pos2(x, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 *name,
-                FontId::proportional(FONT_UI),
+                bold_font(ui, FONT_CAPTION),
                 p.text,
             );
         }
@@ -964,6 +986,20 @@ pub fn cell_text(ui: &Ui, cell: egui::Rect, text: &str, color: Color32) {
     }
 }
 
+/// Draw one numeric/tabular cell right-aligned in monospace so digits line up vertically.
+pub fn cell_text_right(ui: &Ui, cell: egui::Rect, text: &str, color: Color32) {
+    let clip = cell.intersect(ui.clip_rect());
+    if clip.is_positive() {
+        ui.painter().with_clip_rect(clip).text(
+            egui::pos2((cell.right() - 4.0).max(cell.left()), cell.center().y),
+            egui::Align2::RIGHT_CENTER,
+            text,
+            FontId::monospace(FONT_CAPTION + 0.5),
+            color,
+        );
+    }
+}
+
 /// The table header with each column a button: click to sort by it, again to reverse.
 /// The column currently sorted on shows a triangle (up: ascending). Returns the column that
 /// was clicked, if any; the caller owns the sort state, so every sortable table shares this.
@@ -999,12 +1035,13 @@ pub fn sort_header_optional<C: Copy + PartialEq>(
                 ui.painter().rect_filled(cell, 0.0, p.hover);
             }
             if text_clip.is_positive() {
+                let col_fg = if active == Some(col_id) || r.hovered() { p.strong } else { p.text };
                 let label = ui.painter().with_clip_rect(text_clip).text(
                     egui::pos2(x + 6.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     *name,
-                    FontId::proportional(FONT_UI),
-                    p.text,
+                    bold_font(ui, FONT_CAPTION),
+                    col_fg,
                 );
                 if active == Some(col_id) {
                     let c = egui::pos2((label.right() + 8.0).min(cell.right() - 8.0), rect.center().y);
@@ -1024,7 +1061,7 @@ pub fn sort_header_optional<C: Copy + PartialEq>(
                 egui::pos2(x + 6.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 *name,
-                FontId::proportional(FONT_UI),
+                bold_font(ui, FONT_CAPTION),
                 p.text,
             );
         }
@@ -1443,17 +1480,28 @@ pub fn text_on(fill: Color32) -> Color32 {
 /// A status pill for the chrome: a filled dot in `colour` and a word beside it, on a raised
 /// rounded fill with a subtle 1px border so it remains distinct on any chrome surface.
 pub fn status_pill(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egui::Response {
-    status_pill_inner(ui, p, text, colour, true)
+    status_pill_inner(ui, p, text, None, colour, true)
+}
+
+/// Like [`status_pill`], showing a compact trailing count when `count > 0` while keeping the
+/// accessible button name stable as `text`.
+pub fn status_pill_count(ui: &mut Ui, p: &Palette, text: &str, count: usize, colour: Color32) -> egui::Response {
+    status_pill_inner(ui, p, text, (count > 0).then_some(count), colour, true)
 }
 
 /// Non-interactive status badge (no click sense or hover highlight), for passive state readouts.
 pub fn status_badge(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egui::Response {
-    status_pill_inner(ui, p, text, colour, false)
+    status_pill_inner(ui, p, text, None, colour, false)
 }
 
-fn status_pill_inner(ui: &mut Ui, p: &Palette, text: &str, colour: Color32, clickable: bool) -> egui::Response {
+fn status_pill_inner(ui: &mut Ui, p: &Palette, text: &str, count: Option<usize>, colour: Color32, clickable: bool) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(FONT_CAPTION), p.text);
-    let size = egui::vec2(galley.size().x + 24.0, (galley.size().y + 7.0).max(20.0));
+    let count_galley = count.map(|n| {
+        let s = if n > 999 { "999+".to_string() } else { n.to_string() };
+        ui.painter().layout_no_wrap(s, bold_font(ui, FONT_CAPTION - 0.5), p.disabled)
+    });
+    let extra_w = count_galley.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
+    let size = egui::vec2(galley.size().x + extra_w + 24.0, (galley.size().y + 7.0).max(20.0));
     let sense = if clickable { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     if clickable {
@@ -1468,7 +1516,12 @@ fn status_pill_inner(ui: &mut Ui, p: &Palette, text: &str, colour: Color32, clic
         egui::StrokeKind::Inside,
     );
     ui.painter().circle_filled(egui::pos2(rect.left() + 9.0, rect.center().y), 3.5, colour);
-    ui.painter().galley(egui::pos2(rect.left() + 17.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    let text_x = rect.left() + 17.0;
+    let text_w = galley.size().x;
+    ui.painter().galley(egui::pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    if let Some(cg) = count_galley {
+        ui.painter().galley(egui::pos2(text_x + text_w + 6.0, rect.center().y - cg.size().y / 2.0), cg, p.disabled);
+    }
     resp
 }
 
@@ -1496,6 +1549,233 @@ pub fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
     resp
 }
 
+
+/// Semantic level for transient toasts and inline status banners.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoticeKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Semantic accent colour for a [`NoticeKind`].
+pub fn notice_color(p: &Palette, kind: NoticeKind) -> Color32 {
+    match kind {
+        NoticeKind::Info => p.badge_info,
+        NoticeKind::Success => p.success,
+        NoticeKind::Warning => p.warning,
+        NoticeKind::Error => p.error,
+    }
+}
+
+/// Infer a [`NoticeKind`] from a status message when the producer hasn't tagged one yet.
+pub fn infer_notice_kind(msg: &str) -> NoticeKind {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("could not")
+        || lower.contains("couldn't")
+        || lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("cannot")
+    {
+        NoticeKind::Error
+    } else if lower.contains("in use") || lower.contains("warning") || lower.contains("fallback") {
+        NoticeKind::Warning
+    } else if lower.contains("saved") || lower.contains("copied") || lower.contains("exported") || lower.contains("loaded") {
+        NoticeKind::Success
+    } else {
+        NoticeKind::Info
+    }
+}
+
+/// Compact, dismissible inline status banner with a semantic dot and close (`x`) button.
+/// Returns `true` when the user dismisses the banner.
+pub fn status_banner(ui: &mut Ui, p: &Palette, kind: NoticeKind, text: &str) -> bool {
+    let accent = notice_color(p, kind);
+    let mut dismissed = false;
+    egui::Frame::new()
+        .fill(p.banner)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .inner_margin(egui::Margin { left: 8, right: 6, top: 4, bottom: 4 })
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_r.center(), 3.5, accent);
+                let close_w = 20.0;
+                let text_w = (ui.available_width() - close_w - 6.0).max(0.0);
+                ui.allocate_ui_with_layout(egui::vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    let fg = if kind == NoticeKind::Error { p.error } else { p.text };
+                    ui.add(egui::Label::new(RichText::new(text).size(FONT_CAPTION).color(fg)).wrap());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    let (xr, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss"));
+                    if resp.hovered() {
+                        ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
+                    }
+                    let c = xr.center();
+                    let s = Stroke::new(1.3_f32, if resp.hovered() { p.strong } else { p.disabled });
+                    ui.painter().line_segment([c + egui::vec2(-3.0, -3.0), c + egui::vec2(3.0, 3.0)], s);
+                    ui.painter().line_segment([c + egui::vec2(-3.0, 3.0), c + egui::vec2(3.0, -3.0)], s);
+                    if resp.on_hover_text("Dismiss").clicked() {
+                        dismissed = true;
+                    }
+                });
+            });
+        });
+    dismissed
+}
+
+const COPY_FEEDBACK_SECS: f32 = 1.5;
+
+/// Record that the copy control `id` was just triggered so it can briefly render `"Copied"`.
+pub fn mark_copied(ctx: &egui::Context, id: egui::Id) {
+    let key = id.with("copied_at");
+    ctx.data_mut(|d| d.insert_temp(key, Some(std::time::Instant::now())));
+    ctx.request_repaint_after(std::time::Duration::from_millis((COPY_FEEDBACK_SECS * 1000.0) as u64 + 50));
+}
+
+/// Whether `id` was copied within the last [`COPY_FEEDBACK_SECS`] seconds. Re-schedules a
+/// repaint for the remaining duration so the button always reverts even if another event
+/// consumes the initial timer, and evicts expired timestamps from temp storage.
+pub fn copy_feedback_active(ctx: &egui::Context, id: egui::Id) -> bool {
+    let key = id.with("copied_at");
+    let Some(t) = ctx.data(|d| d.get_temp::<Option<std::time::Instant>>(key)).flatten() else {
+        return false;
+    };
+    let elapsed = t.elapsed().as_secs_f32();
+    if elapsed < COPY_FEEDBACK_SECS {
+        let remaining = (COPY_FEEDBACK_SECS - elapsed).max(0.01);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(remaining) + std::time::Duration::from_millis(50));
+        true
+    } else {
+        ctx.data_mut(|d| d.remove_temp::<Option<std::time::Instant>>(key));
+        false
+    }
+}
+
+#[derive(Clone)]
+struct ToastEntry {
+    kind: NoticeKind,
+    text: String,
+    created: std::time::Instant,
+}
+
+impl ToastEntry {
+    fn ttl(&self) -> std::time::Duration {
+        match self.kind {
+            NoticeKind::Error => std::time::Duration::from_secs(5),
+            _ => std::time::Duration::from_millis(3200),
+        }
+    }
+}
+
+const MAX_TOASTS: usize = 3;
+
+fn toast_store_id() -> egui::Id {
+    egui::Id::new("forgeproxy_toast_queue")
+}
+
+/// Queue a transient toast notification directly from any UI context.
+pub fn push_toast(ctx: &egui::Context, kind: NoticeKind, text: impl Into<String>) {
+    let text = text.into();
+    if text.trim().is_empty() {
+        return;
+    }
+    ctx.data_mut(|d| {
+        let mut queue: Vec<ToastEntry> = d.get_temp(toast_store_id()).unwrap_or_default();
+        if let Some(last) = queue.last_mut() {
+            if last.text == text && last.kind == kind {
+                last.created = std::time::Instant::now();
+                d.insert_temp(toast_store_id(), queue);
+                return;
+            }
+        }
+        queue.push(ToastEntry { kind, text, created: std::time::Instant::now() });
+        while queue.len() > MAX_TOASTS {
+            queue.remove(0);
+        }
+        d.insert_temp(toast_store_id(), queue);
+    });
+    ctx.request_repaint();
+}
+
+/// Drain `pending` notifications and paint active toasts stacked above the bottom-right status bar.
+pub fn render_toasts(ctx: &egui::Context, p: &Palette, pending: &mut Vec<(NoticeKind, String)>) {
+    for (kind, text) in pending.drain(..) {
+        push_toast(ctx, kind, text);
+    }
+    let mut queue: Vec<ToastEntry> = ctx.data(|d| d.get_temp(toast_store_id())).unwrap_or_default();
+    queue.retain(|t| t.created.elapsed() < t.ttl());
+    if queue.is_empty() {
+        ctx.data_mut(|d| d.remove_temp::<Vec<ToastEntry>>(toast_store_id()));
+        return;
+    }
+    let mut dismiss_idx: Option<usize> = None;
+    let max_w = (ctx.screen_rect().width() - 28.0).clamp(160.0, 340.0);
+    let text_w = (max_w - 54.0).max(80.0);
+    egui::Area::new(egui::Id::new("toast_overlay"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -34.0))
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.set_max_width(max_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for (i, t) in queue.iter().enumerate() {
+                let accent = notice_color(p, t.kind);
+                let frame = egui::Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .shadow(ui.visuals().popup_shadow)
+                    .corner_radius(egui::CornerRadius::same(p.corner))
+                    .inner_margin(egui::Margin { left: 10, right: 8, top: 7, bottom: 7 });
+                let resp = frame.show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_r.center(), 3.5, accent);
+                        ui.allocate_ui_with_layout(egui::vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&t.text).size(FONT_CAPTION).color(p.strong)).wrap());
+                        });
+                        let (xr, xresp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                        xresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss notification"));
+                        if xresp.hovered() {
+                            ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
+                        }
+                        let c = xr.center();
+                        let s = Stroke::new(1.3_f32, if xresp.hovered() { p.strong } else { p.disabled });
+                        ui.painter().line_segment([c + egui::vec2(-3.0, -3.0), c + egui::vec2(3.0, 3.0)], s);
+                        ui.painter().line_segment([c + egui::vec2(-3.0, 3.0), c + egui::vec2(3.0, -3.0)], s);
+                        if xresp.clicked() {
+                            dismiss_idx = Some(i);
+                        }
+                    });
+                });
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(resp.response.rect.left(), resp.response.rect.top() + 2.0),
+                    egui::pos2(resp.response.rect.left() + 3.0, resp.response.rect.bottom() - 2.0),
+                );
+                ui.painter().rect_filled(bar, egui::CornerRadius::same(1), accent);
+            }
+        });
+    if let Some(i) = dismiss_idx {
+        if i < queue.len() {
+            queue.remove(i);
+        }
+        ctx.request_repaint();
+    }
+    if queue.is_empty() {
+        ctx.data_mut(|d| d.remove_temp::<Vec<ToastEntry>>(toast_store_id()));
+    } else {
+        let next_expiry = queue
+            .iter()
+            .map(|t| t.ttl().saturating_sub(t.created.elapsed()))
+            .min()
+            .unwrap_or_default();
+        ctx.data_mut(|d| d.insert_temp(toast_store_id(), queue));
+        ctx.request_repaint_after(next_expiry + std::time::Duration::from_millis(25));
+    }
+}
 
 mod icons;
 pub use icons::*;

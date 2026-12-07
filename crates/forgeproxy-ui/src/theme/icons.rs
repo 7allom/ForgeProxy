@@ -266,6 +266,25 @@ pub fn tool_card(p: &Palette) -> egui::Frame {
         .inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 8 })
 }
 
+/// Compact operational indicator drawn on a navigation rail item.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RailBadge {
+    /// A small semantic status dot (e.g., active scan or intercept armed).
+    Dot(Color32),
+    /// A compact numeric pill (e.g., held requests or discovered issues).
+    Count(usize, Color32),
+}
+
+/// Parameters for a single row in the navigation rail.
+pub struct RailRow<'a> {
+    pub icon: ToolIcon,
+    pub label: &'a str,
+    pub shortcut: &'a str,
+    pub selected: bool,
+    pub collapsed: bool,
+    pub badge: Option<RailBadge>,
+}
+
 /// One row of the navigation rail: the tool's icon, its name when there is room for one, and
 /// an accent bar down the left of whichever row is open.
 ///
@@ -280,6 +299,12 @@ pub fn rail_item(
     selected: bool,
     collapsed: bool,
 ) -> egui::Response {
+    rail_item_badged(ui, p, RailRow { icon, label, shortcut, selected, collapsed, badge: None })
+}
+
+/// Like [`rail_item`], with an optional live operational badge (dot or count pill).
+pub fn rail_item_badged(ui: &mut Ui, p: &Palette, row: RailRow<'_>) -> egui::Response {
+    let RailRow { icon, label, shortcut, selected, collapsed, badge } = row;
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, RAIL_ROW_H), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
@@ -305,14 +330,68 @@ pub fn rail_item(
     let mid = rect.center().y;
     let icon_x = if collapsed { rect.center().x } else { body.left() + 8.0 + TOOL_ICON / 2.0 };
     paint_tool_icon(ui.painter(), egui::pos2(icon_x, mid), icon, ink);
+    let badge_tip = match badge {
+        Some(RailBadge::Count(n, _)) if n > 0 => format!(" ({n})"),
+        _ => String::new(),
+    };
+    let tip = if shortcut.is_empty() {
+        format!("{label}{badge_tip}")
+    } else {
+        format!("{label}{badge_tip}   {shortcut}")
+    };
     if collapsed {
-        return resp.on_hover_text(format!("{label}   {shortcut}"));
+        if let Some(b) = badge {
+            let col = match b {
+                RailBadge::Dot(c) => Some(c),
+                RailBadge::Count(n, c) if n > 0 => Some(c),
+                RailBadge::Count(_, _) => None,
+            };
+            if let Some(col) = col {
+                let dot_pos = egui::pos2(body.right() - 6.5, mid);
+                ui.painter().circle_filled(dot_pos, 2.5, col);
+            }
+        }
+        return resp.on_hover_text(tip);
+    }
+    let mut right_limit = body.right() - 6.0;
+    if let Some(b) = badge {
+        match b {
+            RailBadge::Dot(col) => {
+                let dot_x = body.right() - 10.0;
+                ui.painter().circle_filled(egui::pos2(dot_x, mid), 3.5, col);
+                right_limit = dot_x - 8.0;
+            }
+            RailBadge::Count(n, col) if n > 0 => {
+                let text = if n > 99 { "99+".to_string() } else { n.to_string() };
+                let fg = super::text_on(col);
+                let g = ui.painter().layout_no_wrap(
+                    text,
+                    super::bold_font(ui, FONT_CAPTION - 1.0),
+                    fg,
+                );
+                let pw = (g.size().x + 8.0).max(16.0);
+                let ph = 15.0;
+                let pill = egui::Rect::from_min_size(egui::pos2(body.right() - 6.0 - pw, mid - ph / 2.0), egui::vec2(pw, ph));
+                ui.painter().rect_filled(pill, egui::CornerRadius::same(7), col);
+                let gpos = egui::Align2::CENTER_CENTER.anchor_size(pill.center(), g.size()).min;
+                ui.painter().galley(gpos, g, fg);
+                right_limit = pill.left() - 6.0;
+            }
+            RailBadge::Count(_, _) => {}
+        }
     }
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_UI), ink);
     let anchor = egui::pos2(body.left() + 8.0 + TOOL_ICON + 10.0, mid);
     let pos = egui::Align2::LEFT_CENTER.anchor_size(anchor, galley.size()).min;
-    ui.painter().galley(pos, galley, ink);
-    resp.on_hover_text(format!("{label}   {shortcut}"))
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(anchor.x, body.top()),
+        egui::pos2(right_limit.max(anchor.x), body.bottom()),
+    )
+    .intersect(ui.clip_rect());
+    if clip.is_positive() {
+        ui.painter().with_clip_rect(clip).galley(pos, galley, ink);
+    }
+    resp.on_hover_text(tip)
 }
 
 /// A group caption in the rail: small, dimmed and letter-spaced by the eye rather than the
@@ -321,7 +400,11 @@ pub fn rail_item(
 /// It keeps [`RAIL_CAPTION_TOP`] above its text and [`RAIL_CAPTION_BOTTOM`] below, so every
 /// group opens with the same gap whatever the font's line box happens to be.
 pub fn rail_caption(ui: &mut Ui, p: &Palette, text: &str) {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(FONT_CAPTION), p.disabled);
+    let galley = ui.painter().layout_no_wrap(
+        text.to_uppercase(),
+        super::bold_font(ui, FONT_CAPTION - 0.5),
+        p.disabled,
+    );
     let h = RAIL_CAPTION_TOP + galley.size().y + RAIL_CAPTION_BOTTOM;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
     // lined up with the rail rows' icons, so a caption reads as heading the column below it
@@ -443,7 +526,14 @@ pub fn bar_chip(ui: &mut Ui, p: &Palette, text: &str, colour: Option<Color32>, m
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, TOOLBAR_H), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     let fill = if resp.hovered() || open { p.hover } else { p.header };
+    let border = if open { p.border_focus } else { p.border_subtle };
     ui.painter().rect_filled(rect, egui::CornerRadius::same(CORNER), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(CORNER),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
     let mid = rect.center().y;
     let mut x = rect.left() + INSET;
     if let Some(c0) = colour {

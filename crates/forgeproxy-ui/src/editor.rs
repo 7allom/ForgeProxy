@@ -480,13 +480,19 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
         let room = ui.available_width();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if room >= 48.0 {
-                let copy = egui::Button::new(egui::RichText::new("Copy").size(crate::theme::FONT_CAPTION).color(p.text))
+                let copy_id = ui.id().with(("msg_copy", id));
+                let copied = crate::theme::copy_feedback_active(ui.ctx(), copy_id);
+                let label = if copied { "Copied" } else { "Copy" };
+                let fg = if copied { p.success } else { p.text };
+                let border = if copied { p.success } else { p.border_subtle };
+                let copy = egui::Button::new(egui::RichText::new(label).size(crate::theme::FONT_CAPTION).color(fg))
                     .fill(p.header)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                    .stroke(egui::Stroke::new(1.0_f32, border))
                     .corner_radius(egui::CornerRadius::same(p.corner))
                     .min_size(egui::vec2(0.0, crate::theme::TOOLBAR_H));
                 if ui.add(copy).on_hover_text("Copy the whole message").clicked() {
                     ui.ctx().copy_text(text.to_string());
+                    crate::theme::mark_copied(ui.ctx(), copy_id);
                 }
             }
             // hide byte/line figure on narrow split panes so it never collides with the mode switch
