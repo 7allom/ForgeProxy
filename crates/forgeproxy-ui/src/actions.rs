@@ -1768,6 +1768,18 @@ pub fn send_interactor_to_decoder(app: &mut App, hit: &crate::interactor::Intera
     send_text_to_decoder(app, text);
 }
 
+/// Install the bundled offline manual locally and open it in the default web browser.
+pub fn open_docs(app: &mut App) {
+    open_docs_with(app, forgeproxy_manual::open_url);
+}
+
+pub(crate) fn open_docs_with(app: &mut App, launch: impl FnOnce(&str) -> std::io::Result<()>) {
+    match forgeproxy_manual::open_with(None, launch) {
+        Ok(_) => app.toast(crate::theme::NoticeKind::Info, "Documentation opened in your browser"),
+        Err(msg) => app.toast(crate::theme::NoticeKind::Warning, msg),
+    }
+}
+
 
 #[cfg(test)]
 mod tests;

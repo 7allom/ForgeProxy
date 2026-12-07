@@ -29,6 +29,7 @@ pub enum Action {
     FindInMessage,
     SaveProject,
     OpenSettings,
+    OpenDocs,
     ToggleRail,
     ToggleDrawer,
     GoTo(Tab),
@@ -56,6 +57,10 @@ pub fn command_chord(rest: &str) -> String {
 }
 
 impl Binding {
+    pub const fn plain(key: Key) -> Self {
+        Binding { ctrl: false, alt: false, shift: false, key }
+    }
+
     pub const fn ctrl(key: Key) -> Self {
         Binding { ctrl: true, alt: false, shift: false, key }
     }
@@ -137,7 +142,30 @@ impl Binding {
     /// paste, undo, redo, select-all -- belong to the text box, whatever the app would rather
     /// do with them.
     pub fn refusal(&self) -> Option<&'static str> {
-        if !self.ctrl && !self.alt {
+        let is_function_key = matches!(
+            self.key,
+            Key::F1
+                | Key::F2
+                | Key::F3
+                | Key::F4
+                | Key::F5
+                | Key::F6
+                | Key::F7
+                | Key::F8
+                | Key::F9
+                | Key::F10
+                | Key::F11
+                | Key::F12
+                | Key::F13
+                | Key::F14
+                | Key::F15
+                | Key::F16
+                | Key::F17
+                | Key::F18
+                | Key::F19
+                | Key::F20
+        );
+        if !self.ctrl && !self.alt && !is_function_key {
             return Some("Needs Ctrl or Alt: a key on its own would be caught instead of typed.");
         }
         let editing = matches!(self.key, Key::C | Key::X | Key::V | Key::Z | Key::Y | Key::A);
@@ -194,6 +222,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     info(Action::FindInMessage, "find_in_message", "Find in message", Binding::ctrl_shift(Key::F)),
     info(Action::SaveProject, "save_project", "Save project", Binding::ctrl(Key::S)),
     info(Action::OpenSettings, "open_settings", "Open Settings", Binding::ctrl(Key::Comma)),
+    info(Action::OpenDocs, "open_docs", "Open documentation", Binding::plain(Key::F1)),
     info(Action::ToggleRail, "toggle_rail", "Toggle navigation rail", Binding::ctrl(Key::B)),
     info(Action::ToggleDrawer, "toggle_drawer", "Toggle bottom drawer", Binding::ctrl(Key::J)),
     info(Action::NextTab, "next_tab", "Go to next tab", Binding::ctrl(Key::Equals)),
@@ -330,6 +359,7 @@ pub fn perform(app: &mut App, action: Action) {
         Action::FindInMessage => app.find_in_message = true,
         Action::SaveProject => crate::ui_core::save_project(app),
         Action::OpenSettings => app.show_settings = !app.show_settings,
+        Action::OpenDocs => actions::open_docs(app),
         Action::ToggleRail => app.rail_collapsed = !app.rail_collapsed,
         Action::ToggleDrawer => {
             app.drawer = if app.drawer.is_some() {
@@ -580,5 +610,16 @@ mod tests {
         assert_eq!(command_chord("Shift+N"), format!("{COMMAND_KEY}+Shift+N"));
         // and a label written either way reads back as the same binding
         assert_eq!(Binding::parse(&command_chord("K")), Some(Binding::ctrl(Key::K)));
+    }
+
+    #[test]
+    fn f1_opens_docs_by_default() {
+        let docs = ACTIONS.iter().find(|a| a.action == Action::OpenDocs).expect("OpenDocs in ACTIONS");
+        assert_eq!(docs.id, "open_docs");
+        assert_eq!(docs.default, Binding::plain(Key::F1));
+        assert!(!docs.default.ctrl && !docs.default.alt && !docs.default.shift);
+        assert!(docs.default.refusal().is_none(), "F1 must be accepted without modifiers");
+        let f1_count = ACTIONS.iter().filter(|a| a.default.key == Key::F1).count();
+        assert_eq!(f1_count, 1, "no other default action should use F1");
     }
 }

@@ -93,13 +93,17 @@ pub fn view_items(app: &mut App, ui: &mut Ui) {
 }
 
 pub fn help_items(app: &mut App, ui: &mut Ui, p: &theme::Palette) {
+    let docs_sc = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::OpenDocs);
+    if theme::menu_item(ui, p, "Documentation", docs_sc.as_deref()).clicked() {
+        crate::actions::open_docs(app);
+        close(ui);
+    }
     let settings_sc = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::OpenSettings);
     if theme::menu_item(ui, p, "Keyboard shortcuts", settings_sc.as_deref()).clicked() {
         app.show_settings = true;
         app.settings_page = crate::state::SettingsPage::Hotkeys;
         close(ui);
     }
-    // the build this is, stated rather than linked: there is no page of its own to open
     ui.add_space(2.0);
     ui.label(egui::RichText::new(about_line()).size(theme::FONT_CAPTION).color(p.disabled));
 }

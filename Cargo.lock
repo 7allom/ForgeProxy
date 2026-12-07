@@ -1713,6 +1713,7 @@ dependencies = [
  "egui",
  "egui_kittest",
  "forgeproxy-core",
+ "forgeproxy-manual",
  "forgeproxy-net",
  "forgeproxy-project",
  "forgeproxy-proxy",
