@@ -1,0 +1,10 @@
+[package]
+name = "forgeproxy-manual"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+
+[build-dependencies]
+pulldown-cmark.workspace = true
+sha2.workspace = true

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/forgeproxy-core",
+    "crates/forgeproxy-manual",
     "crates/forgeproxy-net",
     "crates/forgeproxy-store",
     "crates/forgeproxy-script",
@@ -14,6 +15,7 @@ members = [
 default-members = [
     ".",
     "crates/forgeproxy-core",
+    "crates/forgeproxy-manual",
     "crates/forgeproxy-net",
     "crates/forgeproxy-store",
     "crates/forgeproxy-script",
@@ -79,6 +81,8 @@ dirs = "6"  # the platform's known folders (Documents may be redirected or local
 rusqlite = { version = "0.37", features = ["bundled"] }  # the project store: traffic on disk, bodies read when opened
 # pure-Rust embedded sandboxed scripting engine (traffic hooks, custom checks, filters, generators)
 rhai = { version = "1.21", default-features = false, features = ["std", "sync", "only_i64"] }
+# offline manual markdown renderer (build-dependency of forgeproxy-manual)
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [package]
 name = "forgeproxy"

@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+<head>
+    <meta charset="UTF-8">
+    <title>{{title}} - {{book_title}}</title>
+    <meta name="description" content="ForgeProxy offline user manual">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#ffffff">
+
+    <link rel="stylesheet" href="css/variables.css">
+    <link rel="stylesheet" href="css/general.css">
+    <link rel="stylesheet" href="css/chrome.css">
+    <link rel="stylesheet" href="css/print.css" media="print">
+
+    <link rel="stylesheet" id="mdbook-highlight-css" href="css/highlight.css">
+    <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="css/tomorrow-night.css">
+    <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="css/ayu-highlight.css">
+
+    <link rel="stylesheet" href="theme/forge.css">
+
+    <script>
+        const path_to_root = "";
+        const default_light_theme = "light";
+        const default_dark_theme = "navy";
+        window.path_to_searchindex_js = "searchindex.js";
+    </script>
+</head>
+<body>
+<div id="mdbook-help-container">
+    <div id="mdbook-help-popup">
+        <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+        <div>
+            <p>Press <kbd>&#8592;</kbd> or <kbd>&#8594;</kbd> to navigate between chapters</p>
+            <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the manual</p>
+            <p>Press <kbd>?</kbd> to show this help</p>
+            <p>Press <kbd>Esc</kbd> to hide this help</p>
+        </div>
+    </div>
+</div>
+<div id="mdbook-body-container">
+    <script>
+        try {
+            let theme = localStorage.getItem('mdbook-theme');
+            let sidebar = localStorage.getItem('mdbook-sidebar');
+            if (theme && theme.startsWith('"') && theme.endsWith('"')) {
+                localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+            }
+            if (sidebar && sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+            }
+        } catch (e) { }
+    </script>
+
+    <script>
+        const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+        let theme;
+        try { theme = localStorage.getItem('mdbook-theme'); } catch (e) { }
+        if (theme === null || theme === undefined) { theme = default_theme; }
+        const html = document.documentElement;
+        html.classList.remove('light');
+        html.classList.add(theme);
+        html.classList.add('js');
+    </script>
+
+    <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+    <script>
+        let sidebar = null;
+        const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+        if (document.body.clientWidth >= 1080) {
+            try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch (e) { }
+            sidebar = sidebar || 'visible';
+        } else {
+            sidebar = 'hidden';
+            sidebar_toggle.checked = false;
+        }
+        if (sidebar === 'visible') {
+            sidebar_toggle.checked = true;
+        } else {
+            html.classList.remove('sidebar-visible');
+        }
+    </script>
+
+    <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+        <div class="sidebar-scrollbox">
+            {{nav}}
+        </div>
+        <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+            <div class="sidebar-resize-indicator"></div>
+        </div>
+    </nav>
+
+    <div id="mdbook-page-wrapper" class="page-wrapper">
+        <div class="page">
+            <div id="mdbook-menu-bar-hover-placeholder"></div>
+            <div id="mdbook-menu-bar" class="menu-bar sticky">
+                <div class="left-buttons">
+                    <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                        <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 2.75A.75.75 0 0 1 1.75 2h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 2.75Zm0 5A.75.75 0 0 1 1.75 7h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 7.75ZM1.75 12h12.5a.75.75 0 0 1 0 1.5H1.75a.75.75 0 0 1 0-1.5Z"/></svg>
+                    </label>
+                    <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                        <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1a7 7 0 1 0 0 14h.5a1.5 1.5 0 0 0 1.1-2.52 1.25 1.25 0 0 1 .9-2.11H12a3 3 0 0 0 3-3C15 3.9 11.87 1 8 1ZM4.5 7.5a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm2-3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm3.5 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2Zm2 3a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"/></svg>
+                    </button>
+                    <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                        <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                        <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                        <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                        <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                        <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                        <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                    </ul>
+                    <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                        <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M10.68 11.74a6 6 0 0 1-7.922-8.982 6 6 0 0 1 8.982 7.922l3.04 3.04a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215l-3.04-3.04ZM11.5 7a4.5 4.5 0 1 0-9 0 4.5 4.5 0 0 0 9 0Z"/></svg>
+                    </button>
+                </div>
+
+                <h1 class="menu-title">{{book_title}}</h1>
+
+                <div class="right-buttons">
+                    <button id="forge-print-button" class="icon-button" type="button" title="Print this chapter" aria-label="Print this chapter" onclick="window.print()">
+                        <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2h1.5A1.5 1.5 0 0 1 15 5.5v4A1.5 1.5 0 0 1 13.5 11H12v3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-3H2.5A1.5 1.5 0 0 1 1 9.5v-4A1.5 1.5 0 0 1 2.5 4H4V2Zm1.5 0v2h5V2h-5Zm0 7.5V13.5h5V9.5h-5Z"/></svg>
+                    </button>
+                </div>
+            </div>
+
+            <div id="mdbook-search-wrapper" class="hidden">
+                <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                    <div class="search-wrapper">
+                        <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this manual ..." aria-controls="mdbook-searchresults-outer" aria-describedby="mdbook-searchresults-header">
+                        <div class="spinner-wrapper">
+                            <svg class="fa-svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="28" stroke-dashoffset="8"/></svg>
+                        </div>
+                    </div>
+                </form>
+                <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                    <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                    <ul id="mdbook-searchresults"></ul>
+                </div>
+            </div>
+
+            <script>
+                document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                    link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                });
+            </script>
+
+            <div id="mdbook-content" class="content">
+                <main>
+                    {{content}}
+                </main>
+
+                <nav class="nav-wrapper" aria-label="Page navigation">
+                    {{prev}}
+                    {{next}}
+                    <div style="clear: both"></div>
+                </nav>
+            </div>
+        </div>
+
+        <nav class="nav-wide-wrapper" aria-label="Page navigation">
+            {{prev_wide}}
+            {{next_wide}}
+        </nav>
+    </div>
+
+    <template id="fa-copy"><svg class="fa-svg" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25v-7.5Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25v-7.5Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25h-7.5Z"/></svg></template>
+
+    <script src="searcher/elasticlunr.min.js"></script>
+    <script src="searcher/mark.min.js"></script>
+    <script src="assets/search-boot.js"></script>
+    <script src="searcher/searcher.js"></script>
+
+    <script src="js/clipboard.min.js"></script>
+    <script src="js/highlight.js"></script>
+    <script src="js/book.js"></script>
+</div>
+</body>
+</html>
