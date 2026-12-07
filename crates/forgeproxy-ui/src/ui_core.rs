@@ -138,8 +138,8 @@ fn command_bar(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) 
                         app.rail_overlay = !app.rail_overlay;
                     }
                 }
-                let (mark, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                theme::paint_app_mark(ui.painter(), mark, p);
+                let (mark, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                theme::paint_app_logo(ui, mark, p);
                 // the wordmark is painted on the bar's centreline, like every chip after it,
                 // rather than left to a label's line box
                 let word = ui.painter().layout_no_wrap("ForgeProxy".into(), FontId::new(theme::FONT_UI, egui::FontFamily::Name("bold".into())), p.strong);

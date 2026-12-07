@@ -585,5 +585,12 @@ mod tests {
         assert_eq!(queued.len(), MAX_TOASTS);
         assert_eq!(queued.last().map(|t| t.text.as_str()), Some("Four"));
     }
+
+    #[test]
+    fn bundled_logo_icon_decodes_cleanly() {
+        let (rgba, w, h) = decode_logo_rgba().expect("assets/logo-icon.png should decode");
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
 }
 

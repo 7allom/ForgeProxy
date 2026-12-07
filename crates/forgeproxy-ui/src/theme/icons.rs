@@ -209,15 +209,37 @@ pub fn paint_tool_icon(painter: &egui::Painter, centre: egui::Pos2, icon: ToolIc
 
 /// The app's own mark: a diamond of the accent inside a square of the raised surface. The
 /// window icon is the same shape, so the mark in the bar and the one in the task bar agree.
-pub fn paint_app_mark(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
-    painter.rect_filled(rect, egui::CornerRadius::same(CORNER), p.header);
-    let c0 = rect.center();
-    let r = rect.width() * 0.26;
-    painter.add(egui::Shape::convex_polygon(
-        vec![c0 - egui::vec2(0.0, r), c0 + egui::vec2(r, 0.0), c0 + egui::vec2(0.0, r), c0 - egui::vec2(r, 0.0)],
-        p.accent,
-        Stroke::NONE,
-    ));
+/// Crisp 64x64 RGBA PNG derived from `assets/logo.png`, shared between the top bar and window icon.
+pub const LOGO_ICON_PNG: &[u8] = include_bytes!("../../../../assets/logo-icon.png");
+
+/// Decode the bundled app logo icon to `(rgba, width, height)`.
+pub fn decode_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(LOGO_ICON_PNG).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((rgba.into_raw(), w, h))
+}
+
+/// Paint the bundled ForgeProxy logo in the command bar, uploading its texture once per context.
+pub fn paint_app_logo(ui: &mut egui::Ui, rect: egui::Rect, p: &Palette) {
+    let tex_id = egui::Id::new("forgeproxy_app_logo_tex");
+    let handle: Option<egui::TextureHandle> = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::TextureHandle>(tex_id))
+        .or_else(|| {
+            let (rgba, w, h) = decode_logo_rgba()?;
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            let h = ui.ctx().load_texture("forgeproxy_app_logo", color_img, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(tex_id, h.clone()));
+            Some(h)
+        });
+    if let Some(tex) = handle {
+        egui::Image::new(&tex)
+            .corner_radius(egui::CornerRadius::same(CORNER))
+            .paint_at(ui, rect);
+    } else {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(CORNER), p.header);
+    }
 }
 
 /// A magnifier, for the command bar's search affordance.

@@ -10,10 +10,8 @@ use forgeproxy_ui::state::{App, Tab};
 /// theme's own colours — a cyan square on dark slate.
 fn window_icon() -> egui::IconData {
     // the shipped logo, embedded so a moved binary still finds it
-    if let Ok(img) = image::load_from_memory(include_bytes!("../assets/logo.png")) {
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        return egui::IconData { rgba: rgba.into_raw(), width: w, height: h };
+    if let Some((rgba, width, height)) = forgeproxy_ui::theme::decode_logo_rgba() {
+        return egui::IconData { rgba, width, height };
     }
     fallback_icon()
 }
