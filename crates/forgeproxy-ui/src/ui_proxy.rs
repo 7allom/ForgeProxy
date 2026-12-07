@@ -73,42 +73,75 @@ fn launch_warning(decrypting: bool, have_pin: bool) -> Option<&'static str> {
 
 /// Start the primary proxy listener during app startup. If the configured port is already
 /// bound by another process and the user did not explicitly pin `--port` on the command line,
-/// automatically try the next few ports so the workbench opens with a working listener.
+/// automatically try the next few ports so the workbench opens with a working listener without
+/// overwriting the user's saved port preference in `settings.json`.
 pub fn start_listener_at_startup(app: &mut App) -> bool {
-    if start_listener(app) {
-        return true;
-    }
-    if app.cli_proxy_port.is_some() {
-        return false;
-    }
     let host = app.proxy_host.trim().to_string();
-    let Ok(base_port) = app.proxy_port.trim().parse::<u16>() else {
-        return false;
+    let port_str = app.proxy_port.trim().to_string();
+    let addr = match port_str.parse::<u16>() {
+        Ok(port) => crate::upstream::authority(&host, port),
+        Err(_) => format!("{host}:{port_str}"),
     };
-    let orig_addr = crate::upstream::authority(&host, base_port);
-    let in_use = std::net::TcpListener::bind(&orig_addr)
-        .err()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
-    if !in_use {
-        return false;
-    }
-    let orig_msg = app.proxy_msg.clone();
-    for offset in 1..=16u16 {
-        let Some(candidate) = base_port.checked_add(offset) else {
-            break;
-        };
-        app.proxy_port = candidate.to_string();
-        if start_listener(app) {
-            let live_addr = crate::upstream::authority(&host, candidate);
-            let msg = format!("Port {base_port} is in use — listening on {live_addr}");
-            proxy::log_warning(&app.proxy.events, msg.clone());
-            app.proxy_msg = msg.clone();
-            app.toast(theme::NoticeKind::Warning, msg);
+    let opts = proxy::ListenerOptions { invisible: app.settings.proxy_invisible, ..Default::default() };
+    let first_err = match proxy::start_with(app.proxy.clone(), addr.clone(), opts.clone(), app.proxy.running.clone(), app.proxy.stop.clone()) {
+        Ok(()) => {
+            app.proxy_msg.clear();
+            if !proxy::is_loopback_interface(&app.proxy_host) {
+                proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&app.proxy_host));
+            }
             return true;
         }
+        Err(e) => e,
+    };
+
+    if app.cli_proxy_port.is_none() {
+        if let Ok(base_port) = port_str.parse::<u16>() {
+            match std::net::TcpListener::bind(&addr) {
+                Ok(probe) => {
+                    // The port became free between bind attempts; drop probe and retry once.
+                    drop(probe);
+                    if start_listener(app) {
+                        return true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    for offset in 1..=16u16 {
+                        let Some(candidate) = base_port.checked_add(offset) else {
+                            break;
+                        };
+                        let cand_addr = crate::upstream::authority(&host, candidate);
+                        if proxy::start_with(
+                            app.proxy.clone(),
+                            cand_addr.clone(),
+                            opts.clone(),
+                            app.proxy.running.clone(),
+                            app.proxy.stop.clone(),
+                        )
+                        .is_ok()
+                        {
+                            let cand_str = candidate.to_string();
+                            app.proxy_port = cand_str.clone();
+                            // Keep the fallback session-only so flush_user_settings() does not
+                            // overwrite the user's saved default port in settings.json.
+                            app.cli_proxy_port = Some(cand_str);
+                            if !proxy::is_loopback_interface(&app.proxy_host) {
+                                proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&app.proxy_host));
+                            }
+                            let msg = format!("Port {base_port} is in use — listening on {cand_addr}");
+                            proxy::log_warning(&app.proxy.events, msg.clone());
+                            app.proxy_msg = msg.clone();
+                            app.toast(theme::NoticeKind::Warning, msg);
+                            return true;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
     }
-    app.proxy_port = base_port.to_string();
-    app.proxy_msg = orig_msg;
+
+    proxy::log_error(&app.proxy.events, first_err.clone());
+    app.proxy_msg = first_err;
     false
 }
 
@@ -1759,8 +1792,17 @@ mod tests {
 
     #[test]
     fn startup_listener_falls_back_when_default_port_is_busy_unless_pinned() {
-        let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let busy_port = blocker.local_addr().expect("local addr").port();
+        // Avoid ephemeral ports near u16::MAX where checked_add(1..=16) cannot advance.
+        let mut guards = Vec::new();
+        let (blocker, busy_port) = loop {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            let p = l.local_addr().expect("local addr").port();
+            if p < 65500 {
+                break (l, p);
+            }
+            guards.push(l);
+        };
+        drop(guards);
 
         // Explicit --port is respected and fails without silently switching ports.
         let mut pinned = crate::test_utils::MockAppBuilder::new().build();
@@ -1770,13 +1812,15 @@ mod tests {
         assert!(!start_listener_at_startup(&mut pinned));
         assert_eq!(pinned.proxy_port, busy_port.to_string());
 
-        // Without an explicit --port, startup falls back to a nearby free port and notifies.
+        // Without an explicit --port, startup falls back to a nearby free port, notifies,
+        // and keeps the fallback session-only (cli_proxy_port set so settings.json stays intact).
         let mut app = crate::test_utils::MockAppBuilder::new().build();
         app.proxy_host = "127.0.0.1".into();
         app.proxy_port = busy_port.to_string();
         app.cli_proxy_port = None;
         assert!(start_listener_at_startup(&mut app));
         assert_ne!(app.proxy_port, busy_port.to_string());
+        assert_eq!(app.cli_proxy_port.as_deref(), Some(app.proxy_port.as_str()));
         assert!(app.proxy_msg.contains(&busy_port.to_string()));
         assert!(app.pending_toasts.iter().any(|(k, _)| *k == theme::NoticeKind::Warning));
         app.proxy.stop.store(true, Ordering::SeqCst);

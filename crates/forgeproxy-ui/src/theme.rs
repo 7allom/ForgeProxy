@@ -634,14 +634,11 @@ pub fn toggle_labeled(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response
         (false, false) => p.header,
     };
     ui.painter().rect_filled(rect, 7.5, bg);
-    let border = if resp.has_focus() {
-        Some(p.border_focus)
+    if resp.has_focus() {
+        let ring_col = if *on { p.strong } else { p.border_focus };
+        ui.painter().rect_stroke(rect, 7.5, Stroke::new(1.5_f32, ring_col), egui::StrokeKind::Outside);
     } else if !*on {
-        Some(if resp.hovered() { p.disabled } else { p.border_subtle })
-    } else {
-        None
-    };
-    if let Some(stroke_col) = border {
+        let stroke_col = if resp.hovered() { p.disabled } else { p.border_subtle };
         ui.painter().rect_stroke(rect, 7.5, Stroke::new(1.0_f32, stroke_col), egui::StrokeKind::Inside);
     }
     let x = if *on { rect.right() - 7.5 } else { rect.left() + 7.5 };
@@ -1582,6 +1579,8 @@ pub fn infer_notice_kind(msg: &str) -> NoticeKind {
         || lower.contains("cannot")
     {
         NoticeKind::Error
+    } else if lower.contains("in use") || lower.contains("warning") || lower.contains("fallback") {
+        NoticeKind::Warning
     } else if lower.contains("saved") || lower.contains("copied") || lower.contains("exported") || lower.contains("loaded") {
         NoticeKind::Success
     } else {
@@ -1600,16 +1599,16 @@ pub fn status_banner(ui: &mut Ui, p: &Palette, kind: NoticeKind, text: &str) -> 
         .corner_radius(egui::CornerRadius::same(p.corner))
         .inner_margin(egui::Margin { left: 8, right: 6, top: 4, bottom: 4 })
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot_r.center(), 3.5, accent);
                 let close_w = 20.0;
-                let text_w = (ui.available_width() - close_w - 6.0).max(40.0);
-                ui.allocate_ui_with_layout(egui::vec2(text_w, 16.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let text_w = (ui.available_width() - close_w - 6.0).max(0.0);
+                ui.allocate_ui_with_layout(egui::vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                     let fg = if kind == NoticeKind::Error { p.error } else { p.text };
                     ui.add(egui::Label::new(RichText::new(text).size(FONT_CAPTION).color(fg)).wrap());
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     let (xr, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss"));
                     if resp.hovered() {
@@ -1633,15 +1632,27 @@ const COPY_FEEDBACK_SECS: f32 = 1.5;
 /// Record that the copy control `id` was just triggered so it can briefly render `"Copied"`.
 pub fn mark_copied(ctx: &egui::Context, id: egui::Id) {
     let key = id.with("copied_at");
-    ctx.data_mut(|d| d.insert_temp(key, std::time::Instant::now()));
+    ctx.data_mut(|d| d.insert_temp(key, Some(std::time::Instant::now())));
     ctx.request_repaint_after(std::time::Duration::from_millis((COPY_FEEDBACK_SECS * 1000.0) as u64 + 50));
 }
 
-/// Whether `id` was copied within the last [`COPY_FEEDBACK_SECS`] seconds.
+/// Whether `id` was copied within the last [`COPY_FEEDBACK_SECS`] seconds. Re-schedules a
+/// repaint for the remaining duration so the button always reverts even if another event
+/// consumes the initial timer, and evicts expired timestamps from temp storage.
 pub fn copy_feedback_active(ctx: &egui::Context, id: egui::Id) -> bool {
     let key = id.with("copied_at");
-    ctx.data(|d| d.get_temp::<std::time::Instant>(key))
-        .is_some_and(|t| t.elapsed().as_secs_f32() < COPY_FEEDBACK_SECS)
+    let Some(t) = ctx.data(|d| d.get_temp::<Option<std::time::Instant>>(key)).flatten() else {
+        return false;
+    };
+    let elapsed = t.elapsed().as_secs_f32();
+    if elapsed < COPY_FEEDBACK_SECS {
+        let remaining = (COPY_FEEDBACK_SECS - elapsed).max(0.01);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(remaining) + std::time::Duration::from_millis(50));
+        true
+    } else {
+        ctx.data_mut(|d| d.remove_temp::<Option<std::time::Instant>>(key));
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -1702,12 +1713,14 @@ pub fn render_toasts(ctx: &egui::Context, p: &Palette, pending: &mut Vec<(Notice
         return;
     }
     let mut dismiss_idx: Option<usize> = None;
+    let max_w = (ctx.screen_rect().width() - 28.0).clamp(160.0, 340.0);
+    let text_w = (max_w - 54.0).max(80.0);
     egui::Area::new(egui::Id::new("toast_overlay"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -34.0))
         .interactable(true)
         .show(ctx, |ui| {
-            ui.set_max_width(340.0);
+            ui.set_max_width(max_w);
             ui.spacing_mut().item_spacing.y = 6.0;
             for (i, t) in queue.iter().enumerate() {
                 let accent = notice_color(p, t.kind);
@@ -1718,11 +1731,12 @@ pub fn render_toasts(ctx: &egui::Context, p: &Palette, pending: &mut Vec<(Notice
                     .corner_radius(egui::CornerRadius::same(p.corner))
                     .inner_margin(egui::Margin { left: 10, right: 8, top: 7, bottom: 7 });
                 let resp = frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot_r.center(), 3.5, accent);
-                        ui.add(egui::Label::new(RichText::new(&t.text).size(FONT_CAPTION).color(p.strong)).wrap());
-                        ui.add_space(4.0);
+                        ui.allocate_ui_with_layout(egui::vec2(text_w, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&t.text).size(FONT_CAPTION).color(p.strong)).wrap());
+                        });
                         let (xr, xresp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
                         xresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Dismiss notification"));
                         if xresp.hovered() {
@@ -1748,12 +1762,18 @@ pub fn render_toasts(ctx: &egui::Context, p: &Palette, pending: &mut Vec<(Notice
         if i < queue.len() {
             queue.remove(i);
         }
+        ctx.request_repaint();
     }
     if queue.is_empty() {
         ctx.data_mut(|d| d.remove_temp::<Vec<ToastEntry>>(toast_store_id()));
     } else {
+        let next_expiry = queue
+            .iter()
+            .map(|t| t.ttl().saturating_sub(t.created.elapsed()))
+            .min()
+            .unwrap_or_default();
         ctx.data_mut(|d| d.insert_temp(toast_store_id(), queue));
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        ctx.request_repaint_after(next_expiry + std::time::Duration::from_millis(25));
     }
 }
 

@@ -238,16 +238,13 @@ fn search_chip(app: &mut App, ui: &mut Ui, p: &Palette) {
 fn project_chip(app: &mut App, ui: &mut Ui, p: &Palette, project: &str) {
     let saved = app.project_path.is_some();
     let unsaved_temp = app.has_unsaved_data();
-    let pending_save = saved && app.settings_dirty_at.is_some();
-    let colour = if saved && !pending_save { p.success } else { p.warning };
+    let colour = if saved { p.success } else { p.warning };
     let label = if unsaved_temp {
         format!("{project} *")
     } else {
         project.to_string()
     };
-    let hint = if pending_save {
-        "Saving pending changes... Click for the Project menu."
-    } else if saved {
+    let hint = if saved {
         "The open project. Click for the Project menu."
     } else if unsaved_temp {
         "Temporary project with unsaved session data. Click to save."
@@ -312,7 +309,7 @@ fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
             .map(|(_, b)| b.display_label())
             .unwrap_or_default()
     };
-    let held_count = app.proxy.held.lock().map(|g| g.len()).unwrap_or(0);
+    let held_count = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).len();
     let proxy_armed = app.proxy.running.load(Ordering::SeqCst) && app.proxy.intercept.load(Ordering::SeqCst);
     let scan_running = app.tasks.iter().any(|t| matches!(t.kind, crate::state::TaskKind::Scan { .. }) && t.running);
     let (issue_count, issue_col) = findings_summary(app, p);
@@ -456,7 +453,7 @@ fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
 
 fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
     use std::sync::atomic::Ordering;
-    let event_count = app.proxy.events.lock().map(|e| e.len()).unwrap_or(0);
+    let event_count = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
     let (issue_count, issue_col) = findings_summary(app, p);
     egui::TopBottomPanel::bottom("status")
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 3)))
@@ -520,7 +517,7 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     let room = (ui.available_width() - mem_w - 18.0).max(0.0);
                     if room > 40.0 {
                         theme::chrome_divider(ui, p);
-                        let msg_col = if app.project_msg.starts_with("Couldn't") || app.project_msg.contains("failed") {
+                        let msg_col = if theme::infer_notice_kind(&app.project_msg) == theme::NoticeKind::Error {
                             p.error
                         } else {
                             p.text
@@ -634,13 +631,11 @@ fn memory_text() -> Option<String> {
     use std::time::{Duration, Instant};
 
     static TOTAL_KB: OnceLock<Option<f64>> = OnceLock::new();
-    static CACHE: OnceLock<Mutex<(Instant, Option<String>)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<String>)>> = OnceLock::new();
 
-    let cache = CACHE.get_or_init(|| {
-        Mutex::new((Instant::now() - Duration::from_secs(10), None))
-    });
+    let cache = CACHE.get_or_init(|| Mutex::new((None, None)));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.0.elapsed() < Duration::from_secs(2) {
+    if guard.0.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
         return guard.1.clone();
     }
     let total_kb = *TOTAL_KB.get_or_init(|| {
@@ -659,7 +654,7 @@ fn memory_text() -> Option<String> {
         (Some(r), Some(t)) => Some(format!("Memory: {:.1}MB of {:.2}GB", r / 1024.0, t / 1024.0 / 1024.0)),
         _ => None,
     };
-    *guard = (Instant::now(), text.clone());
+    *guard = (Some(Instant::now()), text.clone());
     text
 }
 
