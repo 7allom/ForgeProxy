@@ -1,22 +1,34 @@
 # Decoder
 
-The **Decoder** tab provides chained encoding, decoding, compression, hashing, HMAC, and JWT inspection tools.
+## Recipe: Decode a Chained Token from the CLI
 
-## Transform Chains
+Chain transforms left-to-right with commas (`forgeproxy decode <chain>`). Without `--input` or `--file`, `decode` reads raw bytes from stdin so it composes cleanly in shell pipelines:
 
-Build multi-step pipelines where the output of each step feeds directly into the next:
+```bash
+# Decode a URL-encoded, Base64-encoded JWT in one step
+forgeproxy decode url-decode,base64-decode,jwt-decode \
+  --input "ZXlKaGJHY2lPaUpJVXpJMU5pSXNJblI1Y0NJNklrcFhWQ0o5LmV5SnpkV0lpT2lJeE1qTTBJaXdpYm1GdFpTSTZJakV5TXpRaWZRLnNpZw%3D%3D"
 
-- **Codecs (encode & decode):** URL, HTML, Base64, Base64URL, Base32, ASCII Hex, Hex, Octal, Binary, Unicode, JavaScript, CSS, Quoted-Printable, Gzip, Deflate, Zlib, and Brotli.
-- **Cryptographic hashes:** MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512, SHA3-224, SHA3-256, SHA3-384, and SHA3-512.
-- **HMAC:** Compute keyed digests (`hmac-md5`, `hmac-sha1`, `hmac-sha256`, `hmac-sha3-256`, etc.) with a text or hexadecimal key.
-- **Smart decode:** Automatically detects common encodings (URL, Base64, hex, gzip) to peel layers quickly.
+# Compress and URL-encode a payload for a query parameter
+echo -n '{"id":1234}' | forgeproxy decode gzip-encode,base64-encode,url-encode
 
-You can run any transform chain from the command line with `forgeproxy decode` (see [CLI Reference](cli.md#cli-decode)).
+# Compute an HMAC-SHA256 signature with a hex key and return JSON
+forgeproxy decode hmac-sha256 --key-hex 736563726574 --input "payload-body" --json
+```
 
-## JWT Inspector
+## Available Transforms
 
-Switch to **Decoder > JWT Inspector** (or open it from the command palette) to inspect JSON Web Tokens:
+| Category | Names |
+| --- | --- |
+| **Codecs** (`<name>-encode` / `<name>-decode`) | `url`, `html`, `base64`, `base64url`, `base32`, `ascii-hex`, `hex`, `octal`, `binary`, `unicode`, `js`, `css`, `quoted-printable`, `gzip`, `deflate`, `zlib`, `brotli` |
+| **Hashes** | `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`, `sha3-224`, `sha3-256`, `sha3-384`, `sha3-512` |
+| **HMAC** (requires `--key` or `--key-hex`) | `hmac-md5`, `hmac-sha1`, `hmac-sha256`, `hmac-sha3-256`, etc. |
+| **JWT** | `jwt-decode` |
 
-- Color-codes the header, payload, and signature segments while preserving claim key order.
-- Displays human-readable timestamps for `iat`, `nbf`, and `exp` claims.
-- Verifies HMAC signatures against candidate keys and flags weak or unsigned algorithm configurations.
+## JWT Inspector (Desktop GUI)
+
+Open **Decoder > JWT Inspector** (or press `Ctrl+K` and run **Go to Decoder > JWT Inspector**) to paste or forward a JWT:
+
+- Color-codes the header, payload, and signature segments while preserving JSON claim key order.
+- Formats numeric `iat`, `nbf`, and `exp` claims as human-readable timestamps.
+- Verifies HMAC signatures against candidate keys and flags weak or `alg: none` tokens.

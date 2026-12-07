@@ -1,42 +1,107 @@
 # Automation
 
-The **Automation** tab brings together ForgeProxy's crawler, active and passive vulnerability scanner, session manager, external tool pipelines, and embedded Rhai scripts.
+## Recipe: Authenticated CI Scan with SARIF & Baseline Gating
 
-## Crawling & Discovery
+Run a crawl + audit in CI, write a SARIF 2.1.0 report, suppress previously accepted findings from `baseline.sarif`, and fail the build (`exit 2`) only if new Medium or High issues appear:
 
-- **HTTP crawler:** Follows same-site links, forms, and redirects up to the configured `--depth` (default `4`) and `--max-pages` (default `1500`) while honoring [Target > Scope](target.md#scope).
-- **Headless browser crawl (CDP):** Enable **Browser Crawl** (or `--browser-crawl`) to drive headless Chromium over the Chrome DevTools Protocol. ForgeProxy captures XHR/fetch traffic, syncs browser cookies back into the HTTP engine, and inspects runtime DOM sinks on JavaScript-rendered SPAs.
-- **Recorded browser login:** Pass `--browser-login <path>` with a JSON list of steps (`navigate`, `fill`, `click`, `wait`) to authenticate SPAs before crawling.
-- **API seeding:** Seed scans from OpenAPI/Swagger JSON (`--from-openapi`), Postman Collection v2 (`--from-postman`), HAR 1.2 (`--from-har`), or GraphQL introspection schemas (`--from-graphql`).
+```bash
+export FORGEPROXY_LOGIN_PASSWORD="ci-test-password"
 
-## Scan Profiles, Passive & Active Checks
+forgeproxy scan https://staging.example.test \
+  --crawl --depth 4 --max-pages 500 \
+  --profile Standard \
+  --login-user qa@example.test \
+  --login-url https://staging.example.test/login \
+  --exclude /logout \
+  --report results.sarif \
+  --baseline baseline.sarif \
+  --fail-on medium \
+  --min-confidence firm \
+  --project staging-scan.forge
+```
 
-Choose one of the built-in scan profiles (**Standard**, **Quick Passive**, **Thorough Audit**) or a custom profile stored in your `.forge` project, and tune probe intensity (`passive`, `light`, `standard`, `thorough`):
+- Exit code `0`: no new findings at or above `medium` / `firm`.
+- Exit code `2`: one or more new findings matched the gate.
+- Exit code `1`: invalid CLI arguments, login failure, or I/O error.
 
-| Category | What ForgeProxy Checks |
+## Recipe: Crawling a JavaScript SPA with Headless Chromium (CDP)
+
+For single-page applications whose links and API calls only exist after JavaScript runs, enable `--browser-crawl` and optionally provide a `--browser-login` JSON script (`BrowserLoginStep` array):
+
+```json
+[
+  { "action": "navigate", "url": "https://spa.example.test/login" },
+  { "action": "fill", "selector": "input[name='email']", "value": "qa@example.test" },
+  { "action": "fill", "selector": "input[name='password']", "value": "test-pass" },
+  { "action": "click", "selector": "button[type='submit']" },
+  { "action": "wait_for_selector", "selector": "[data-ready='true']", "timeout_ms": 5000 },
+  { "action": "wait_ms", "ms": 500 }
+]
+```
+
+Run it against the SPA:
+
+```bash
+forgeproxy scan https://spa.example.test \
+  --browser-crawl \
+  --browser-login login-steps.json \
+  --from-openapi openapi.json \
+  --report spa-report.html
+```
+
+Supported `BrowserLoginStep` actions are `navigate` (`url`), `fill` (`selector`, `value`), `click` (`selector`), `wait_for_selector` (`selector`, optional `timeout_ms` defaulting to `5000`), and `wait_ms` (`ms`).
+
+## Recipe: Multi-Identity Access-Control Testing
+
+Check whether authenticated endpoints enforce authorization when replayed as another user or anonymously:
+
+```bash
+forgeproxy scan https://app.example.test \
+  --crawl \
+  --header "Authorization: Bearer ADMIN_TOKEN" \
+  --compare-auth "Bearer REGULAR_USER_TOKEN" \
+  --compare-anonymous \
+  --report access-control.md
+```
+
+For full session lifecycle automation (cookie jar, login macros that refresh expired sessions mid-scan, and multiple named user identities), pass `--session-file session.json` using the `SessionManager` JSON format:
+
+```json
+{
+  "cookie_jar": {},
+  "macros": [],
+  "rules": [],
+  "identities": [],
+  "vars": {}
+}
+```
+
+## Scan Profiles & Check Categories
+
+| Profile / Intensity | What Runs |
 | --- | --- |
-| **Passive — Headers & Cookies** | Missing or misconfigured security headers (`CSP`, `HSTS`, `X-Frame-Options`, `CORS`), insecure cookie flags (`Secure`, `HttpOnly`, `SameSite`). |
-| **Passive — Content & Secrets** | Sensitive information exposure, leaked tokens/keys, stack traces, debug endpoints, and weak JWT configurations. |
-| **Passive — DOM** | Client-side DOM sources and sinks observed in HTML/JS or live CDP browser crawls. |
-| **Active — Injection & Routing** | Insertion-point probes for SQL/command/template/XSS/SSRF/open-redirect/path-traversal behaviors. |
-| **Active — APIs, Files & TLS** | GraphQL/REST misconfigurations, exposed backup/config files, HTTP method exposure, and TLS weaknesses. |
-| **Active — Out-of-Band (OAST)** | Blind server-side callback probes routed through an [Interactor](interactor.md) relay and polled after `--oast-settle-ms` (default `2000 ms`). |
+| **Quick Passive** (`--intensity passive`) | Header, cookie, content, secret, JWT, and DOM passive checks only — zero extra active probes. |
+| **Standard** (`--intensity standard`) | Passive checks + balanced active checks across injection, routing, APIs, files, TLS, and optional Interactor OAST callbacks (`--interactor <url>`). |
+| **Thorough Audit** (`--intensity thorough`) | Full active probe matrix across every discovered insertion point. |
 
-Every finding includes structured **CWE** identifiers, **CVSS 3.1** scoring, **OWASP Top 10** and **ASVS** mappings, confidence (`Tentative`, `Firm`, `Certain`), and full request/response evidence.
+## External Tools, Pipelines & Portable Bundles
 
-## Sessions & Multi-Identity Access Control
+Under **Settings > External Tools**, register shell-free programs using safe placeholder tokens:
 
-- **Cookie jar & login macros:** Configure a `SessionManager` (GUI or `--session-file`) with login macros and session-validity rules so expired sessions refresh automatically mid-scan or mid-Repeater run.
-- **Form login:** Supply `--login-user` and `--login-password` (or `FORGEPROXY_LOGIN_PASSWORD` / `--login-password-file`) plus an optional `--login-url`; ForgeProxy also checks whether session identifiers rotate after login.
-- **Access-control replay:** Replay authenticated endpoints using a secondary cookie (`--compare-cookie`), secondary authorization header (`--compare-auth`), or stripped credentials (`--compare-anonymous`) to detect horizontal, vertical, or missing authorization flaws.
+| Token | Replaced With |
+| --- | --- |
+| `{url}` | Full target URL |
+| `{host}` | Hostname (including port when present) |
+| `{req_file}` | Path to a temporary file holding the raw HTTP request |
+| `{res_file}` | Path to a temporary file holding the raw HTTP response |
+| `{var:KEY}` | Custom value supplied via `--var KEY=VALUE` (never re-expanded in later passes) |
 
-## Reporting & CI Baseline Gating
+Export a pipeline (with all referenced programs bundled) and run it headlessly on another machine without importing it first:
 
-- Export findings in **HTML**, **Markdown**, **SARIF 2.1.0**, **XML**, or **JSON**.
-- In CI pipelines, pass `--baseline <prior.sarif|json>` together with `--fail-on-findings` or `--fail-on <low|medium|high>` and `--min-confidence <tentative|firm|certain>` to suppress known findings and exit `2` only on newly introduced issues.
+```bash
+# Export from your workstation
+forgeproxy --export "Nightly Audit" --out nightly.json
 
-## External Tools & Pipelines
-
-- Register shell-free external programs under **Settings > External Tools** using safe argument templates (`{url}`, `{req_file}`, `{res_file}`, `{var:KEY}`).
-- Chain tools into reusable multi-step **Pipelines** with configurable step failure policies, export/import portable bundles (`--export`, `--export-all`, `--import`), and execute them headlessly via `--run-plan` or `--run-file`.
-- For in-process customization, see [Scripting (Rhai)](scripting.md).
+# Run directly in CI without registering
+forgeproxy --run-file nightly.json --target https://staging.example.test --var ENV=staging --report report.sarif --fail-on-findings
+```
