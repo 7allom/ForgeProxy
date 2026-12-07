@@ -625,4 +625,22 @@ mod tests {
             "forge.css must define --bg under .navy"
         );
     }
+
+    #[test]
+    fn theme_persists_across_file_urls_via_window_name() {
+        let index = page("index").expect("index.html must exist");
+        assert!(
+            index.contains("window.name") && index.contains("forgeManual"),
+            "pages must restore theme/sidebar state from window.name across file:// navigations"
+        );
+        let boot = files()
+            .iter()
+            .find(|f| f.path == "assets/search-boot.js")
+            .expect("assets/search-boot.js must exist");
+        let boot_js = std::str::from_utf8(boot.bytes).expect("search-boot.js must be UTF-8");
+        assert!(
+            boot_js.contains("mdbook-theme-list") && boot_js.contains("window.name"),
+            "search-boot.js must persist theme selections into window.name"
+        );
+    }
 }
