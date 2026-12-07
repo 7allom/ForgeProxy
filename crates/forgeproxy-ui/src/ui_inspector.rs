@@ -19,6 +19,8 @@ pub struct InspectorState {
     editing_header: Option<(String, String)>,
     /// New header draft `(name, value)` when adding a header in editable views.
     adding_header: Option<(String, String)>,
+    /// Last `{id}/{message}` context shown, so draft edits clear when switching messages/tabs.
+    active_context: String,
 }
 
 /// Drag range for the panel. The floor is what a name column plus a readable value column
@@ -35,6 +37,7 @@ impl Default for InspectorState {
             send_to_decoder: None,
             editing_header: None,
             adding_header: None,
+            active_context: String::new(),
         }
     }
 }
@@ -268,54 +271,95 @@ fn flatten_json_body(prefix: &str, v: &serde_json::Value, out: &mut Pairs, depth
     }
 }
 
-/// Update (or append) a header in a raw HTTP request string, preserving line endings.
+#[derive(Default)]
+struct JsonBodyComputer;
+
+impl egui::util::cache::ComputerMut<&str, Option<std::sync::Arc<Pairs>>> for JsonBodyComputer {
+    fn compute(&mut self, raw_response: &str) -> Option<std::sync::Arc<Pairs>> {
+        parse_json_response_body(raw_response).map(std::sync::Arc::new)
+    }
+}
+
+type JsonBodyCache = egui::util::cache::FrameCache<Option<std::sync::Arc<Pairs>>, JsonBodyComputer>;
+
+/// Split a raw HTTP message into `(head, Option<(separator, body)>)`, recognising mixed CRLF/LF.
+fn split_head_body_preserving<'a>(raw: &'a str) -> (&'a str, Option<(&'a str, &'a str)>) {
+    let mut best: Option<(usize, &'static str)> = None;
+    for sep in ["\r\n\r\n", "\n\n", "\r\n\n", "\n\r\n"] {
+        if let Some(pos) = raw.find(sep) {
+            if best.is_none_or(|(b, _)| pos < b) {
+                best = Some((pos, sep));
+            }
+        }
+    }
+    match best {
+        Some((pos, sep)) => (&raw[..pos], Some((sep, &raw[pos + sep.len()..]))),
+        None => (raw, None),
+    }
+}
+
+/// RFC 7230 header field-name token validation (prevents colon/CRLF/whitespace injection).
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Update (or append) a header in a raw HTTP request string, preserving line endings and
+/// rejecting invalid header names or CR/LF injection in values.
 pub fn upsert_request_header(raw: &mut String, name: &str, new_val: &str) {
-    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let sep = format!("{eol}{eol}");
-    let (head, body) = match raw.split_once(&sep) {
-        Some((h, b)) => (h.to_string(), Some(b.to_string())),
-        None => (raw.clone(), None),
-    };
-    let mut lines: Vec<String> = head.split(eol).map(String::from).collect();
+    let name = name.trim();
+    if !is_valid_header_name(name) {
+        return;
+    }
+    let clean_val: String = new_val.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    let clean_val = clean_val.trim();
+    let (head, rest) = split_head_body_preserving(raw);
+    let eol = if head.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = head.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
     let mut replaced = false;
     for line in lines.iter_mut().skip(1) {
         if let Some((k, _)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case(name.trim()) {
-                *line = format!("{}: {}", k.trim(), new_val.trim());
+            if k.trim().eq_ignore_ascii_case(name) {
+                *line = format!("{}: {clean_val}", k.trim());
                 replaced = true;
                 break;
             }
         }
     }
-    if !replaced && !lines.is_empty() && !name.trim().is_empty() {
-        lines.push(format!("{}: {}", name.trim(), new_val.trim()));
+    if !replaced && !lines.is_empty() {
+        while lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.push(format!("{name}: {clean_val}"));
     }
     let mut rebuilt = lines.join(eol);
-    if let Some(b) = body {
-        rebuilt.push_str(&sep);
-        rebuilt.push_str(&b);
+    if let Some((sep, body)) = rest {
+        rebuilt.push_str(sep);
+        rebuilt.push_str(body);
     }
     *raw = rebuilt;
 }
 
 /// Remove the first header matching `name` (case-insensitive) from a raw HTTP request.
 pub fn remove_request_header(raw: &mut String, name: &str) {
-    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let sep = format!("{eol}{eol}");
-    let (head, body) = match raw.split_once(&sep) {
-        Some((h, b)) => (h.to_string(), Some(b.to_string())),
-        None => (raw.clone(), None),
-    };
-    let mut lines: Vec<String> = head.split(eol).map(String::from).collect();
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let (head, rest) = split_head_body_preserving(raw);
+    let eol = if head.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = head.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
     if let Some(pos) = lines.iter().enumerate().skip(1).find_map(|(i, l)| {
         let (k, _) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name.trim()).then_some(i)
+        k.trim().eq_ignore_ascii_case(name).then_some(i)
     }) {
         lines.remove(pos);
         let mut rebuilt = lines.join(eol);
-        if let Some(b) = body {
-            rebuilt.push_str(&sep);
-            rebuilt.push_str(&b);
+        if let Some((sep, body)) = rest {
+            rebuilt.push_str(sep);
+            rebuilt.push_str(body);
         }
         *raw = rebuilt;
     }
@@ -339,6 +383,16 @@ pub fn inspector_panel_editable(
     request: &mut String,
     response: Option<&str>,
 ) {
+    let ctx_key = format!("{id}/{message}");
+    crate::editor::decoder_context(ui.ctx(), "message", ctx_key.clone());
+    if state.active_context != ctx_key {
+        state.active_context = ctx_key;
+        state.editing_header = None;
+        state.adding_header = None;
+    }
+    if !state.show_inspector {
+        return;
+    }
     let snapshot = request.clone();
     inspector_panel_inner(ui, p, state, id, message, &snapshot, Some(request), response);
 }
@@ -355,7 +409,13 @@ fn inspector_panel_inner(
     response: Option<&str>,
 ) {
     // tracked even while the panel is hidden, so it never shows a value from another message
-    crate::editor::decoder_context(ui.ctx(), "message", format!("{id}/{message}"));
+    let ctx_key = format!("{id}/{message}");
+    crate::editor::decoder_context(ui.ctx(), "message", ctx_key.clone());
+    if state.active_context != ctx_key {
+        state.active_context = ctx_key;
+        state.editing_header = None;
+        state.adding_header = None;
+    }
     if !state.show_inspector {
         return;
     }
@@ -416,7 +476,7 @@ fn inspector_panel_inner(
                     let (head, _) = crate::actions::split_head_body(r);
                     ui.ctx().memory_mut(|m| m.caches.cache::<ParsedCache>().get(head))
                 });
-                let res_json_body = res_capped.and_then(parse_json_response_body);
+                let res_json_body = res_capped.and_then(|r| ui.ctx().memory_mut(|m| m.caches.cache::<JsonBodyCache>().get(r)));
 
                 rows.section(ui, "Request attributes", "Attribute", &req.attributes, true);
                 if !req.query.is_empty() {
@@ -1128,6 +1188,18 @@ mod ui_tests {
         super::remove_request_header(&mut raw, "x-token");
         assert!(!raw.contains("X-Token"));
         assert!(raw.contains("X-Added: yes\r\n\r\nbody"));
+
+        // Mixed LF headers with CRLF body, trailing newline without body, and CRLF/invalid-name sanitization.
+        let mut mixed = "POST /up HTTP/1.1\nHost: a.test\n\n--b\r\nbody\r\n".to_string();
+        super::upsert_request_header(&mut mixed, "X-New", "val\r\nEvil: 1");
+        assert!(mixed.starts_with("POST /up HTTP/1.1\nHost: a.test\nX-New: valEvil: 1\n\n--b\r\n"));
+        let before_bad = mixed.clone();
+        super::upsert_request_header(&mut mixed, "Bad:Name", "x");
+        assert_eq!(mixed, before_bad, "invalid header names must be rejected");
+
+        let mut trailing_nl = "GET / HTTP/1.1\nHost: a.test\n".to_string();
+        super::upsert_request_header(&mut trailing_nl, "X-Test", "1");
+        assert_eq!(trailing_nl, "GET / HTTP/1.1\nHost: a.test\nX-Test: 1");
 
         let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"user\":{\"id\":7,\"name\":\"alice\"}}";
         let pairs = super::parse_json_response_body(resp).expect("parsed JSON response");

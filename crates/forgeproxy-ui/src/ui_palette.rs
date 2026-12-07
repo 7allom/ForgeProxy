@@ -224,7 +224,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         });
                         return;
                     }
-                    egui::ScrollArea::vertical().max_height(ROW_H * MAX_ROWS as f32).auto_shrink([false, true]).show(ui, |ui| {
+                    let max_list_h = (screen.bottom() - top - 64.0).clamp(ROW_H * 3.0, ROW_H * MAX_ROWS as f32);
+                    egui::ScrollArea::vertical().max_height(max_list_h).auto_shrink([false, true]).show(ui, |ui| {
                         for (i, c) in commands.iter().enumerate() {
                             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
                             let moved = ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO);

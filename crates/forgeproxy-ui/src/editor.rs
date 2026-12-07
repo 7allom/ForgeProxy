@@ -252,13 +252,18 @@ fn highlight_first_line(job: &mut LayoutJob, p: &Palette, bare: &str, positions:
         if let Some((ver, rest)) = bare.split_once(' ') {
             push_marked(job, p, ver, p.ed_first_line, positions, inside);
             push_marked(job, p, " ", p.ed_first_line, positions, inside);
-            let (code, tail) = rest.split_once(' ').map_or((rest, ""), |(c, t)| (c, t));
+            let (code, has_space, tail) = match rest.split_once(' ') {
+                Some((c, t)) => (c, true, t),
+                None => (rest, false, ""),
+            };
             if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
                 let col = crate::ui_core::status_color(p, code);
                 push_marked(job, p, code, col, positions, inside);
-                if !tail.is_empty() {
+                if has_space {
                     push_marked(job, p, " ", p.ed_first_line, positions, inside);
-                    push_marked(job, p, tail, p.ed_first_line, positions, inside);
+                    if !tail.is_empty() {
+                        push_marked(job, p, tail, p.ed_first_line, positions, inside);
+                    }
                 }
                 return;
             }
@@ -633,11 +638,16 @@ fn set_wrap_enabled(ctx: &egui::Context, pane: &str, on: bool) {
 fn looks_like_request(raw: &str) -> bool {
     let first = raw.lines().next().unwrap_or("");
     let Some((method, rest)) = first.split_once(' ') else { return false };
+    let rest = rest.trim();
     !method.is_empty()
         && method.len() <= 10
         && method.bytes().all(|b| b.is_ascii_uppercase())
         && !method.starts_with("HTTP")
-        && !rest.trim().is_empty()
+        && (rest.starts_with('/')
+            || rest.starts_with('*')
+            || rest.starts_with("http://")
+            || rest.starts_with("https://")
+            || rest.contains("HTTP/"))
 }
 
 fn infer_origin_from_raw(raw: &str) -> String {
@@ -647,14 +657,26 @@ fn infer_origin_from_raw(raw: &str) -> String {
         .take_while(|l| !l.trim().is_empty())
         .find_map(|l| {
             let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_string())
+            let v = v.trim();
+            (k.trim().eq_ignore_ascii_case("host") && !v.is_empty()).then(|| v.to_string())
         })
         .unwrap_or_else(|| "localhost".to_string());
-    let scheme = if host.starts_with("localhost") || host.starts_with("127.") || host.starts_with("[::1]") {
-        "http"
+    let lower = host.to_ascii_lowercase();
+    let (hostname, port) = if let Some(rest) = lower.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, p)) => (h, p.strip_prefix(':')),
+            None => (lower.as_str(), None),
+        }
     } else {
-        "https"
+        match lower.rsplit_once(':') {
+            Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
+            _ => (lower.as_str(), None),
+        }
     };
+    let is_local = hostname == "localhost"
+        || hostname == "::1"
+        || hostname.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+    let scheme = if is_local || port == Some("80") { "http" } else { "https" };
     format!("{scheme}://{host}")
 }
 
@@ -883,17 +905,20 @@ pub fn request_find(ctx: &egui::Context, widget: egui::Id) {
 }
 
 /// The "Find in message" shortcut: the pane being typed in, else the one under the pointer,
-/// else the primary visible message pane last drawn on screen.
+/// else the primary visible message pane drawn in the current/previous pass.
 pub fn request_find_in_active_pane(ctx: &egui::Context) {
     let (focused, hovered, last_drawn) = active_pane_ids();
+    let pass = ctx.cumulative_pass_nr();
+    let fresh = |key: egui::Id| -> Option<egui::Id> {
+        ctx.data(|d| d.get_temp::<(egui::Id, u64)>(key))
+            .filter(|(_, seen)| pass.saturating_sub(*seen) <= 2)
+            .map(|(id, _)| id)
+    };
     let target = ctx.memory(|m| m.focused()).and_then(|f| {
         let last: Option<egui::Id> = ctx.data(|d| d.get_temp(focused));
         last.filter(|id| *id == f)
     });
-    if let Some(widget) = target
-        .or_else(|| ctx.data(|d| d.get_temp(hovered)))
-        .or_else(|| ctx.data(|d| d.get_temp(last_drawn)))
-    {
+    if let Some(widget) = target.or_else(|| fresh(hovered)).or_else(|| fresh(last_drawn)) {
         request_find(ctx, widget);
     }
 }
@@ -925,10 +950,8 @@ pub fn find_matches_with(
             Ok(r) => r,
             Err(e) => return (out, Some(format!("Invalid regex: {e}"))),
         };
-        for m in re.find_iter(text).take(MAX_MATCHES) {
-            if m.start() < m.end() {
-                out.push(m.start()..m.end());
-            }
+        for m in re.find_iter(text).filter(|m| m.start() < m.end()).take(MAX_MATCHES) {
+            out.push(m.start()..m.end());
         }
         return (out, None);
     }
@@ -996,6 +1019,7 @@ fn find_bar(
     regex_err: Option<&str>,
     editable: bool,
 ) -> (FindState, Option<ReplaceAction>) {
+    st.current = st.current.min(total.saturating_sub(1));
     let mut replace_action = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
@@ -1029,7 +1053,7 @@ fn find_bar(
             st.reveal = true;
         }
         let (enter, shift, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
-        let typing = field.has_focus() || field.lost_focus();
+        let mut typing = field.has_focus() || field.lost_focus();
         let (count, is_err) = if let Some(err) = regex_err {
             (err.to_string(), true)
         } else {
@@ -1058,12 +1082,13 @@ fn find_bar(
             field.request_focus();
         }
         if editable {
-            ui.add(
+            let rep_field = ui.add(
                 egui::TextEdit::singleline(&mut st.replace)
                     .id_salt((pane, "replace_field"))
                     .hint_text("Replace with...")
                     .desired_width(130.0),
             );
+            typing |= rep_field.has_focus() || rep_field.lost_focus();
             if crate::theme::plain_button(ui, p, "Replace", total > 0)
                 .on_hover_text("Replace current match")
                 .clicked()
@@ -1112,15 +1137,19 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
         (find.open, find.focus_field, find.reveal) = (true, true, true);
     }
     let mut cached_matches: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut cached_sig: (usize, u64) = (0, 0);
     if find.open {
         let shown: &str = match &buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
+        let shown_sig = (shown.len(), egui::util::hash(shown));
         let (matches, regex_err) = find_matches_with(shown, &find.query, find.case_sensitive, find.use_regex);
         let (new_find, action) = find_bar(ui, p, id, find, matches.len(), regex_err.as_deref(), editable);
         find = new_find;
         if let (Some(act), Buffer::Edit(text_mut)) = (action, &mut buf) {
+            let mut next_after: Option<usize> = None;
             match act {
                 ReplaceAction::One => {
                     if let Some(m) = matches.get(find.current) {
+                        next_after = Some(m.start + find.replace.len());
                         text_mut.replace_range(m.clone(), &find.replace);
                         find.reveal = true;
                     }
@@ -1134,8 +1163,15 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
                 }
             }
             cached_matches = find_matches_with(text_mut, &find.query, find.case_sensitive, find.use_regex).0;
+            if let Some(after) = next_after {
+                find.current = cached_matches.iter().position(|r| r.start >= after).unwrap_or(0);
+            } else {
+                find.current = find.current.min(cached_matches.len().saturating_sub(1));
+            }
+            cached_sig = (text_mut.len(), egui::util::hash(text_mut.as_str()));
         } else {
             cached_matches = matches;
+            cached_sig = shown_sig;
         }
     }
     let cached_matches = std::sync::Arc::new(cached_matches);
@@ -1146,6 +1182,7 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
             find.case_sensitive,
             find.use_regex,
             cached_matches.clone(),
+            cached_sig,
         )
     });
     let soft_wrap = !matches!(style, Style::Hex) && wrap_enabled(ui.ctx(), id);
@@ -1158,8 +1195,8 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
             Style::Pretty(kind) => crate::viewer::pretty_job(&pal, s, kind, size),
             Style::Hex => crate::viewer::hex_job(&pal, s, size),
         };
-        if let Some((query, current, case_sensitive, use_regex, precomputed)) = &marking {
-            if precomputed.last().is_none_or(|r| r.end <= s.len()) && !precomputed.is_empty() {
+        if let Some((query, current, case_sensitive, use_regex, precomputed, sig)) = &marking {
+            if s.len() == sig.0 && egui::util::hash(s) == sig.1 {
                 mark_matches(&mut job, precomputed, Some(*current), pal.find_match, pal.find_current);
             } else {
                 let (m, _) = find_matches_with(s, query, *case_sensitive, *use_regex);
@@ -1257,16 +1294,14 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
                 // the current match: selected, and brought into view
                 if find.open && std::mem::take(&mut find.reveal) {
                     let text = shown.galley.text();
-                    let found_range = cached_matches
-                        .get(find.current)
-                        .filter(|m| m.end <= text.len() && text.is_char_boundary(m.start) && text.is_char_boundary(m.end))
-                        .cloned()
-                        .or_else(|| {
-                            find_matches_with(text, &find.query, find.case_sensitive, find.use_regex)
-                                .0
-                                .get(find.current)
-                                .cloned()
-                        });
+                    let found_range = if text.len() == cached_sig.0 && egui::util::hash(text) == cached_sig.1 {
+                        cached_matches.get(find.current).cloned()
+                    } else {
+                        find_matches_with(text, &find.query, find.case_sensitive, find.use_regex)
+                            .0
+                            .get(find.current)
+                            .cloned()
+                    };
                     if let Some(m) = found_range {
                         let (a, b) = (text[..m.start].chars().count(), text[..m.end].chars().count());
                         let mut state = shown.state.clone();
@@ -1288,16 +1323,17 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
     let out = out.unwrap();
     // remembered for find: which widget this pane is, and whether it is the one in use
     let (focused, hovered, last_drawn) = active_pane_ids();
+    let pass = ctx.cumulative_pass_nr();
     // read before the context's data is locked below: asking about focus locks it too
     let (has_focus, is_hovered) = (out.response.has_focus(), out.response.hovered());
     ctx.data_mut(|d| {
         d.insert_temp(find_widget_id(id), out.response.id);
-        d.insert_temp(last_drawn, out.response.id);
+        d.insert_temp(last_drawn, (out.response.id, pass));
         if has_focus {
             d.insert_temp(focused, out.response.id);
         }
         if is_hovered {
-            d.insert_temp(hovered, out.response.id);
+            d.insert_temp(hovered, (out.response.id, pass));
         }
         d.insert_temp(find_state_id(id), find);
     });
@@ -1565,6 +1601,10 @@ mod tests {
         let (bad, err) = find_matches_with(text, "[unclosed", false, true);
         assert!(bad.is_empty());
         assert!(err.is_some());
+        // Zero-length regex matches must not starve real matches.
+        let (zl, err) = find_matches_with("bbb_aaa", "a*", false, true);
+        assert!(err.is_none());
+        assert_eq!(zl, vec![4..7]);
     }
 
     #[test]
@@ -1584,6 +1624,17 @@ mod tests {
         let code_pos = rjob.text.find("404").unwrap();
         let code_col = rjob.sections.iter().find(|s| s.byte_range.contains(&code_pos)).unwrap().format.color;
         assert_eq!(code_col, p.warning);
+
+        // Trailing space after status code (empty reason phrase) must be preserved in LayoutJob.
+        let empty_reason = "HTTP/1.1 200 \nHost: a.test\n";
+        assert_eq!(highlight(&p, empty_reason, false).text, empty_reason);
+
+        // Copy-as-cURL origin and request heuristics.
+        assert!(!looks_like_request("ERROR timeout"));
+        assert!(looks_like_request("GET /ok HTTP/1.1\nHost: a.test"));
+        assert_eq!(infer_origin_from_raw("GET / HTTP/1.1\nHost: \n\n"), "http://localhost");
+        assert_eq!(infer_origin_from_raw("GET / HTTP/1.1\nHost: localhost.example.com\n\n"), "https://localhost.example.com");
+        assert_eq!(infer_origin_from_raw("GET / HTTP/1.1\nHost: example.com:80\n\n"), "http://example.com:80");
     }
 
     #[test]

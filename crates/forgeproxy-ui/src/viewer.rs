@@ -287,7 +287,7 @@ fn form_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
 }
 
 fn multipart_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
-    let boundary = s.lines().next().unwrap_or("");
+    let boundary = s.trim_start().lines().next().unwrap_or("");
     let mut in_part_headers = false;
     for line in s.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\n', '\r']);

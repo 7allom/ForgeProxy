@@ -144,7 +144,9 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.add_space(4.0);
     };
-    if app.repeater_tabs.get(i).is_some_and(|t| t.id == tab_id) && app.repeater_tabs[i].url != url_before {
+    if app.repeater_tabs.get(i).is_some_and(|t| t.id == tab_id)
+        && (app.repeater_tabs[i].url != url_before || app.repeater_tabs[i].request != request_before)
+    {
         sync_repeater_target(&mut app.repeater_tabs[i], &url_before, &request_before);
     }
     let url_after_bar = app.repeater_tabs[i].url.clone();
