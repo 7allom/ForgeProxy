@@ -75,12 +75,23 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             .response
             .on_hover_text("HTTP protocol version: Auto negotiates HTTP/2 over ALPN on HTTPS when enabled, or choose HTTP/1.1 / HTTP/2 explicitly");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let split_id = egui::Id::new("rep_vertical_split");
+            let mut vertical_split: bool = ui.ctx().data(|d| d.get_temp(split_id)).unwrap_or(false);
+            let split_lbl = if vertical_split { "Split: V" } else { "Split: H" };
+            if theme::compact_button(ui, p, split_lbl, true)
+                .on_hover_text("Toggle side-by-side (H) or top-bottom (V) Request/Response layout")
+                .clicked()
+            {
+                vertical_split = !vertical_split;
+                ui.ctx().data_mut(|d| d.insert_temp(split_id, vertical_split));
+            }
             crate::ui_inspector::toggle_button(ui, &mut app.inspector);
             if theme::plain_button(ui, p, "Sequencer", tab.can_send()).on_hover_text("Send to Sequencer").clicked() {
                 to_sequencer = Some((tab.url.clone(), tab.request.clone()));
             }
             if theme::plain_button(ui, p, "Copy cURL", tab.can_send()).on_hover_text("Copy request as curl").clicked() {
                 ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
+                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
             }
             if let Some(grp) = &active_group {
                 theme::menu_button_aligned(ui, p, ("rep_send_grp", tab_id), "Send group", theme::PopupEdge::Right, |ui| {
@@ -123,23 +134,30 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let width = ui.available_width().max(0.0);
     const GAP: i8 = 6;
     let header = |ui: &mut Ui, title: &str, status: &str, badges: &[String]| {
-        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.label(bold(title, theme::FONT_UI).color(p.strong));
             if status.is_empty() {
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 for b in badges.iter().rev() {
-                    ui.label(egui::RichText::new(b).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                    egui::Frame::new()
+                        .fill(p.deep)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .corner_radius(egui::CornerRadius::same(p.corner))
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(b).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                        });
                 }
-                let room = (ui.available_width() - 6.0).max(0.0);
-                if room > 24.0 {
-                    ui.allocate_ui_with_layout(egui::vec2(room, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let scol = crate::ui_core::status_color(p, status);
-                        ui.add(egui::Label::new(bold(status, theme::FONT_UI).color(scol)).truncate())
-                            .on_hover_text(status);
-                    });
-                }
+                let scol = crate::ui_core::status_color(p, status);
+                let short_status = if status.chars().count() > 28 {
+                    format!("{}…", status.chars().take(27).collect::<String>())
+                } else {
+                    status.to_string()
+                };
+                theme::status_badge(ui, p, &short_status, scol).on_hover_text(status);
             });
         });
         ui.add_space(4.0);
@@ -154,41 +172,76 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let tab_url = url_after_bar.clone();
     let tab_req = req_after_bar.clone();
     let tab_resp = app.repeater_tabs[i].response.clone();
+    let tab_waiting = app.repeater_tabs[i].waiting;
     let tab_title = app.repeater_tabs[i].title.clone();
-    let min_w = (width * 0.25).max(0.0);
-    let max_w = (width * 0.75).max(min_w);
-    egui::SidePanel::right("rep_response_pane").resizable(true).default_width((width / 2.0).clamp(min_w, max_w))
-        .width_range(min_w..=max_w)
-        .frame(egui::Frame::new().inner_margin(egui::Margin { left: GAP, ..Default::default() }))
-        .show_inside(ui, |ui| {
-            let (status, badges) = response_summary(&app.repeater_tabs[i]);
-            header(ui, "Response", &status, &badges);
-            let h = (ui.available_height() - 2.0).max(40.0);
-            let view_id = format!("rep_resp:{tab_id}");
-            editor::set_view_mode(ui.ctx(), &view_id, app.repeater_tabs[i].view_mode);
-            let text = tab_resp.as_deref().unwrap_or("");
-            let out = editor::message_view(ui, p, &view_id, text, h);
-            app.repeater_tabs[i].view_mode = editor::view_mode(ui.ctx(), &view_id);
-            let what = format!("Repeater tab {tab_title} response");
-            attach_view_context_menu(&out, text, app, Tab::Repeater, &tab_url, &tab_req, tab_resp.as_deref(), &what);
-        });
-    egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { right: GAP, ..Default::default() }))
-        .show_inside(ui, |ui| {
-            header(ui, "Request", "", &[]);
-            let h = (ui.available_height() - 2.0).max(40.0);
-            let out = editor::message_editor(ui, p, &format!("rep_req:{tab_id}"), &mut app.repeater_tabs[i].request, true, false, h);
-            if app.repeater_tabs.get(i).is_some_and(|t| t.id == tab_id) {
-                sync_repeater_target(&mut app.repeater_tabs[i], &url_after_bar, &req_after_bar);
+    let send_hint = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::SendRequest)
+        .unwrap_or_else(|| crate::hotkeys::command_chord("Space"));
+    let vertical_split: bool = ui.ctx().data(|d| d.get_temp(egui::Id::new("rep_vertical_split"))).unwrap_or(false);
+    let draw_response_pane = |app: &mut App, ui: &mut Ui| {
+        let (status, badges) = response_summary(&app.repeater_tabs[i]);
+        header(ui, "Response", &status, &badges);
+        if tab_resp.is_none() && !tab_waiting {
+            let _ = theme::empty_state(
+                ui,
+                p,
+                EmptyIcon::History,
+                "No response yet",
+                &format!("Press {send_hint} or click Send to execute this request."),
+                None,
+            );
+            return;
+        }
+        let h = (ui.available_height() - 2.0).max(40.0);
+        let view_id = format!("rep_resp:{tab_id}");
+        editor::set_view_mode(ui.ctx(), &view_id, app.repeater_tabs[i].view_mode);
+        let text = tab_resp.as_deref().unwrap_or("");
+        let out = editor::message_view(ui, p, &view_id, text, h);
+        app.repeater_tabs[i].view_mode = editor::view_mode(ui.ctx(), &view_id);
+        let what = format!("Repeater tab {tab_title} response");
+        attach_view_context_menu(&out, text, app, Tab::Repeater, &tab_url, &tab_req, tab_resp.as_deref(), &what);
+    };
+    let draw_request_pane = |app: &mut App, ui: &mut Ui| {
+        header(ui, "Request", "", &[]);
+        let h = (ui.available_height() - 2.0).max(40.0);
+        let out = editor::message_editor(ui, p, &format!("rep_req:{tab_id}"), &mut app.repeater_tabs[i].request, true, false, h);
+        if app.repeater_tabs.get(i).is_some_and(|t| t.id == tab_id) {
+            sync_repeater_target(&mut app.repeater_tabs[i], &url_after_bar, &req_after_bar);
+        }
+        let cur_url = app.repeater_tabs[i].url.clone();
+        let cur_req = app.repeater_tabs[i].request.clone();
+        let what = format!("Repeater tab {tab_title} request");
+        if let Some(c) = attach_editable_context_menu(&out, &cur_req, app, Tab::Repeater, &cur_url, tab_resp.as_deref(), &what) {
+            if let Some(t) = app.repeater_tabs.get_mut(i).filter(|t| t.id == tab_id) {
+                c.apply_to(&mut t.request);
             }
-            let cur_url = app.repeater_tabs[i].url.clone();
-            let cur_req = app.repeater_tabs[i].request.clone();
-            let what = format!("Repeater tab {tab_title} request");
-            if let Some(c) = attach_editable_context_menu(&out, &cur_req, app, Tab::Repeater, &cur_url, tab_resp.as_deref(), &what) {
-                if let Some(t) = app.repeater_tabs.get_mut(i).filter(|t| t.id == tab_id) {
-                    c.apply_to(&mut t.request);
-                }
-            }
-        });
+        }
+    };
+    if vertical_split {
+        let avail_h = ui.available_height().max(0.0);
+        let min_h = (avail_h * 0.25).max(0.0);
+        let max_h = (avail_h * 0.75).max(min_h);
+        egui::TopBottomPanel::bottom("rep_response_pane_v")
+            .resizable(true)
+            .default_height((avail_h / 2.0).clamp(min_h, max_h))
+            .height_range(min_h..=max_h)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { top: GAP, ..Default::default() }))
+            .show_inside(ui, |ui| draw_response_pane(app, ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(egui::Margin { bottom: GAP, ..Default::default() }))
+            .show_inside(ui, |ui| draw_request_pane(app, ui));
+    } else {
+        let min_w = (width * 0.25).max(0.0);
+        let max_w = (width * 0.75).max(min_w);
+        egui::SidePanel::right("rep_response_pane")
+            .resizable(true)
+            .default_width((width / 2.0).clamp(min_w, max_w))
+            .width_range(min_w..=max_w)
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: GAP, ..Default::default() }))
+            .show_inside(ui, |ui| draw_response_pane(app, ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(egui::Margin { right: GAP, ..Default::default() }))
+            .show_inside(ui, |ui| draw_request_pane(app, ui));
+    }
     if let Some((url, template)) = to_sequencer {
         actions::send_to_sequencer(app, &url, &template);
         return;
@@ -213,10 +266,10 @@ fn response_summary(tab: &crate::repeater::RepeaterTab) -> (String, Vec<String>)
     let mut badges = Vec::new();
     if !tab.waiting {
         if let Some(ms) = tab.response_time_ms {
-            badges.push(format!("· {ms} ms"));
+            badges.push(format!("{ms} ms"));
         }
         if let Some(b) = tab.response_bytes {
-            badges.push(format!("· {}", editor::human_size(b)));
+            badges.push(editor::human_size(b));
         }
     }
     (tab.status_text.clone(), badges)
@@ -311,14 +364,58 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                         (None, true) => "Empty tab".to_string(),
                         (None, false) => format!("{} {}", t.method, t.url),
                     };
-                    let r = ui.add(
-                        egui::Button::new(RichText::new(label).size(theme::FONT_UI).color(if is_act { p.selection_text } else { p.text }))
-                            .fill(if is_act { p.selection } else { p.header })
-                            .stroke(Stroke::new(if t.group.is_some() && !is_act { 1.5_f32 } else { 1.0_f32 }, border_col))
-                            .corner_radius(egui::CornerRadius::same(p.corner))
-                            .min_size(egui::vec2(34.0, theme::TOOLBAR_H)),
-                    )
-                    .on_hover_text(hover);
+                    let status_dot = if t.waiting {
+                        Some(p.accent)
+                    } else if !t.status_text.is_empty() {
+                        Some(crate::ui_core::status_color(p, &t.status_text))
+                    } else {
+                        None
+                    };
+                    let can_close = app.repeater_tabs.len() > 1;
+                    let pill_fill = if is_act { p.selection } else { p.header };
+                    let pill_frame = egui::Frame::new()
+                        .fill(pill_fill)
+                        .stroke(Stroke::new(if t.group.is_some() && !is_act { 1.5_f32 } else { 1.0_f32 }, border_col))
+                        .corner_radius(egui::CornerRadius::same(p.corner))
+                        .inner_margin(egui::Margin { left: 6, right: if can_close { 3 } else { 6 }, top: 2, bottom: 2 });
+                    let r = pill_frame
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if let Some(dc) = status_dot {
+                                    let (dr, _) = ui.allocate_exact_size(egui::vec2(7.0, 14.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(dr.center(), 3.0, dc);
+                                }
+                                let btn = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .size(theme::FONT_UI)
+                                                .color(if is_act { p.selection_text } else { p.text }),
+                                        )
+                                        .frame(false)
+                                        .min_size(egui::vec2(18.0, theme::TOOLBAR_H - 6.0)),
+                                    )
+                                    .on_hover_text(hover);
+                                if can_close {
+                                    let x_col = if is_act { p.selection_text } else { p.disabled };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("×").size(theme::FONT_UI).color(x_col))
+                                                .frame(false)
+                                                .min_size(egui::vec2(14.0, 14.0)),
+                                        )
+                                        .on_hover_text("Close tab")
+                                        .clicked()
+                                    {
+                                        action = Some(TabAction::Close(i));
+                                    }
+                                }
+                                btn
+                            })
+                            .inner
+                        })
+                        .inner;
                     if is_act && active_changed {
                         r.scroll_to_me(None);
                     }
