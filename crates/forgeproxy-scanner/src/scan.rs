@@ -1387,6 +1387,9 @@ pub fn run_scan(
             browser_binary: ctx.browser_binary.clone(),
             max_pages: max_browser_pages,
             login_steps: ctx.browser_login.clone(),
+            form_login: (!logged_in && ctx.browser_login.is_empty())
+                .then(|| ctx.login.clone())
+                .flatten(),
             initial_cookies,
             verify_runtime_dom: true,
             ..Default::default()
@@ -1414,9 +1417,13 @@ pub fn run_scan(
                             .cookie_jar
                             .ingest_set_cookie(start, &set_block);
                     }
-                    if !ctx.browser_login.is_empty() {
+                    if !ctx.browser_login.is_empty() || cdp_out.logged_in {
                         logged_in = true;
+                        login_failed_msg = None;
                     }
+                } else if cdp_out.logged_in {
+                    logged_in = true;
+                    login_failed_msg = None;
                 }
                 if crawl && limits.depth > 0 {
                     for u in cdp_out.discovered_urls {
