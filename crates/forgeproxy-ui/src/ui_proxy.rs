@@ -340,6 +340,50 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the toolbar may just have forwarded, dropped or released items (Intercept off), so
     // look at the queue again rather than trusting `held_count`
     if let Some(front) = sync_held(app) {
+        if held_count > 1 {
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::horizontal()
+                        .id_salt("held_queue_strip")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    bold(format!("Queue ({held_count}):"), theme::FONT_CAPTION)
+                                        .color(p.accent),
+                                );
+                                for (idx, (k, u)) in queue_preview.iter().enumerate() {
+                                    let short_u = if u.chars().count() > 28 {
+                                        format!("{}…", u.chars().take(27).collect::<String>())
+                                    } else {
+                                        u.clone()
+                                    };
+                                    let tag = format!("#{} {} {}", idx + 1, k.label(), short_u);
+                                    let col = if idx == 0 {
+                                        held_kind_color(p, *k)
+                                    } else {
+                                        p.disabled
+                                    };
+                                    theme::status_badge(ui, p, &tag, col).on_hover_text(u);
+                                }
+                                if held_count > queue_preview.len() {
+                                    ui.label(
+                                        RichText::new(format!("+{} more", held_count - queue_preview.len()))
+                                            .size(theme::FONT_CAPTION)
+                                            .color(p.disabled),
+                                    );
+                                }
+                            });
+                        });
+                });
+            ui.add_space(4.0);
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             theme::status_badge(ui, p, front.kind.label(), held_kind_color(p, front.kind));
@@ -386,13 +430,27 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
         return;
     }
     let on = app.proxy.intercept.load(Ordering::SeqCst);
-    let (title, text) = if on {
-        ("Intercept is on", "Requests, responses, and WebSocket messages matching the active rules stop here so you can edit, forward, or drop them.")
+    let (title, text, cta) = if on {
+        (
+            "Intercept is on",
+            "Requests, responses, and WebSocket messages matching the active rules stop here so you can edit, forward, or drop them.",
+            "Open browser",
+        )
     } else {
-        ("Intercept is off", "Turn Intercept on to hold requests, responses, or WebSocket messages between the browser and target servers before forwarding.")
+        (
+            "Intercept is off",
+            "Turn Intercept on to hold requests, responses, or WebSocket messages between the browser and target servers before forwarding.",
+            "Turn Intercept on",
+        )
     };
-    let (_, open) = theme::empty_state(ui, p, EmptyIcon::Intercept, title, text, Some("Open browser"));
-    if open { open_browser(app); }
+    let (_, clicked_cta) = theme::empty_state(ui, p, EmptyIcon::Intercept, title, text, Some(cta));
+    if clicked_cta {
+        if on {
+            open_browser(app);
+        } else {
+            toggle_intercept(app);
+        }
+    }
 }
 
 pub fn toggle_intercept(app: &mut App) {
@@ -465,6 +523,13 @@ pub fn drop_held(app: &mut App) {
 const WS_COLS: [(f32, f32); 8] = [(50.0, 0.0), (72.0, 0.0), (150.0, 0.0), (150.0, 0.0),
     (90.0, 0.0), (90.0, 0.0), (70.0, 0.0), (220.0, 1.0)];
 
+#[derive(Clone, Default)]
+struct WsFilterState {
+    query: String,
+    /// 0 = All, 1 = To server, 2 = To client
+    direction: u8,
+}
+
 fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     let messages = app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let any_open = !app.proxy.ws_live.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -484,11 +549,81 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
         return;
     }
 
+    let filter_id = egui::Id::new("ws_filter_state");
+    let mut ws_filter: WsFilterState = ui.ctx().data(|d| d.get_temp(filter_id)).unwrap_or_default();
+    let q_low = ws_filter.query.trim().to_ascii_lowercase();
+    let filtered_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>> = messages
+        .iter()
+        .filter(|m| {
+            let dir_ok = match ws_filter.direction {
+                1 => m.direction == crate::websocket::Direction::ClientToServer,
+                2 => m.direction == crate::websocket::Direction::ServerToClient,
+                _ => true,
+            };
+            if !dir_ok {
+                return false;
+            }
+            if q_low.is_empty() {
+                return true;
+            }
+            m.host.to_ascii_lowercase().contains(&q_low)
+                || m.path.to_ascii_lowercase().contains(&q_low)
+                || m.payload.to_ascii_lowercase().contains(&q_low)
+                || m.opcode.label().to_ascii_lowercase().contains(&q_low)
+        })
+        .cloned()
+        .collect();
+
+    egui::Frame::new()
+        .fill(p.panel)
+        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(
+                    egui::TextEdit::singleline(&mut ws_filter.query)
+                        .id_salt("ws_filter_query")
+                        .desired_width(200.0)
+                        .hint_text("Filter host, path, payload…"),
+                );
+                if !ws_filter.query.is_empty()
+                    && theme::compact_button(ui, p, "×", true).on_hover_text("Clear filter").clicked()
+                {
+                    ws_filter.query.clear();
+                }
+                theme::chrome_divider(ui, p);
+                if pill(ui, p, "All", ws_filter.direction == 0).clicked() {
+                    ws_filter.direction = 0;
+                }
+                if pill(ui, p, "To server", ws_filter.direction == 1).clicked() {
+                    ws_filter.direction = 1;
+                }
+                if pill(ui, p, "To client", ws_filter.direction == 2).clicked() {
+                    ws_filter.direction = 2;
+                }
+                let active_filter = !ws_filter.query.trim().is_empty() || ws_filter.direction != 0;
+                let col = if filtered_messages.len() < messages.len() { p.accent } else { p.disabled };
+                ui.label(
+                    RichText::new(format!("Showing {} of {}", filtered_messages.len(), messages.len()))
+                        .size(theme::FONT_CAPTION)
+                        .color(col),
+                );
+                if active_filter && theme::compact_button(ui, p, "Reset", true).clicked() {
+                    ws_filter = WsFilterState::default();
+                }
+            });
+        });
+    ui.ctx().data_mut(|d| d.insert_temp(filter_id, ws_filter.clone()));
+    ui.add_space(4.0);
+
     // registered first, so it keeps the bottom of the tab and the detail pane sits above it
     compose_bar(app, ui, p);
 
     // the message being read, and the handshake it belongs to
-    let selected = app.ws_sel.and_then(|id| messages.iter().find(|m| m.id == id)).cloned();
+    let selected = app.ws_sel.and_then(|id| filtered_messages.iter().find(|m| m.id == id)).cloned();
     let mut clicked = None;
     let mut close_ws = false;
     let mut send_to_ws_replay: Option<(String, String, String, bool)> = None;
@@ -547,21 +682,35 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Host", w[2]), ("Path", w[3]),
                 ("Direction", w[4]), ("Opcode", w[5]), ("Length", w[6]), ("Payload", w[7])]);
             let sel = app.ws_sel;
+            if filtered_messages.is_empty() && !messages.is_empty() {
+                let (_, reset) = theme::empty_state(
+                    ui,
+                    p,
+                    EmptyIcon::History,
+                    "No matching WebSocket messages",
+                    &format!("All {} message(s) are hidden by the active filter.", messages.len()),
+                    Some("Reset filters"),
+                );
+                if reset {
+                    ui.ctx().data_mut(|d| d.insert_temp(filter_id, WsFilterState::default()));
+                }
+                return;
+            }
             let mut scroll_to_idx: Option<usize> = None;
             if !app.has_modal_or_overlay() {
-                let cur_idx = sel.and_then(|id| messages.iter().position(|m| m.id == id));
-                if let Some(next_idx) = theme::table_arrow_nav(ui, messages.len(), cur_idx) {
-                    clicked = Some(messages[next_idx].id);
+                let cur_idx = sel.and_then(|id| filtered_messages.iter().position(|m| m.id == id));
+                if let Some(next_idx) = theme::table_arrow_nav(ui, filtered_messages.len(), cur_idx) {
+                    clicked = Some(filtered_messages[next_idx].id);
                     scroll_to_idx = Some(next_idx);
                 } else if sel.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
                     close_ws = true;
                 }
             }
-            egui::ScrollArea::vertical().id_salt("ws_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, messages.len(), |ui, range| {
+            egui::ScrollArea::vertical().id_salt("ws_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, filtered_messages.len(), |ui, range| {
                 if let Some(idx) = scroll_to_idx {
                     theme::scroll_row_into_view(ui, idx);
                 }
-                for (i, m) in messages.iter().enumerate().skip(range.start).take(range.len()) {
+                for (i, m) in filtered_messages.iter().enumerate().skip(range.start).take(range.len()) {
                     let direction = m.direction.label();
                     let opcode = m.opcode.label();
                     // one line of the payload: a message with newlines in it must not make
@@ -624,14 +773,21 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// to that thread rather than sent from the interface.
 fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     let links = app.proxy.ws_live.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // the connection the message goes on: the one the picked message belongs to when it is
-    // still open, else whichever is
-    let on = app
-        .ws_sel
-        .and_then(|id| {
-            let messages = app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let entry = messages.iter().find(|m| m.id == id)?.entry_id;
-            links.iter().find(|l| l.entry_id == entry).cloned()
+    let target_id = egui::Id::new("ws_compose_target_entry");
+    let mut picked_entry: Option<usize> = ui.ctx().data(|d| d.get_temp(target_id));
+    if picked_entry.is_some_and(|eid| !links.iter().any(|l| l.entry_id == eid)) {
+        picked_entry = None;
+    }
+    // the connection the message goes on: explicit picker choice when multiple sockets are open,
+    // else the one the picked message belongs to when it is still open, else whichever is
+    let on = picked_entry
+        .and_then(|eid| links.iter().find(|l| l.entry_id == eid).cloned())
+        .or_else(|| {
+            app.ws_sel.and_then(|id| {
+                let messages = app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let entry = messages.iter().find(|m| m.id == id)?.entry_id;
+                links.iter().find(|l| l.entry_id == entry).cloned()
+            })
         })
         .or_else(|| links.first().cloned());
 
@@ -648,29 +804,57 @@ fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
         .show_inside(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().interact_size.y = theme::TOOLBAR_H;
-                match &on {
-                    Some(l) => {
-                        let since = crate::history::time_of_day(l.opened);
-                        let full = if since.is_empty() {
-                            format!("{}{} open", l.host, l.path)
-                        } else {
-                            format!("{}{} open since {since}", l.host, l.path)
-                        };
-                        let short = if full.chars().count() > 34 {
-                            format!("{}…", full.chars().take(33).collect::<String>())
-                        } else {
-                            full.clone()
-                        };
-                        theme::status_badge(ui, p, &short, p.success).on_hover_text(full);
+                if links.len() > 1 {
+                    let active_eid = on.as_ref().map(|l| l.entry_id).unwrap_or(links[0].entry_id);
+                    let active_lbl = links
+                        .iter()
+                        .find(|l| l.entry_id == active_eid)
+                        .map(|l| format!("#{} {}{}", l.entry_id, l.host, l.path))
+                        .unwrap_or_else(|| "Select socket".into());
+                    let short_lbl = if active_lbl.chars().count() > 28 {
+                        format!("{}…", active_lbl.chars().take(27).collect::<String>())
+                    } else {
+                        active_lbl.clone()
+                    };
+                    let mut chosen = active_eid;
+                    egui::ComboBox::from_id_salt("ws_conn_picker")
+                        .width(190.0)
+                        .selected_text(short_lbl)
+                        .show_ui(ui, |ui| {
+                            for l in &links {
+                                let label = format!("#{} {}{}", l.entry_id, l.host, l.path);
+                                ui.selectable_value(&mut chosen, l.entry_id, label);
+                            }
+                        });
+                    if chosen != active_eid {
+                        ui.ctx().data_mut(|d| d.insert_temp(target_id, chosen));
                     }
-                    None => {
-                        theme::status_badge(ui, p, "No connection open", p.disabled);
+                } else {
+                    match &on {
+                        Some(l) => {
+                            let since = crate::history::time_of_day(l.opened);
+                            let full = if since.is_empty() {
+                                format!("{}{} open", l.host, l.path)
+                            } else {
+                                format!("{}{} open since {since}", l.host, l.path)
+                            };
+                            let short = if full.chars().count() > 34 {
+                                format!("{}…", full.chars().take(33).collect::<String>())
+                            } else {
+                                full.clone()
+                            };
+                            theme::status_badge(ui, p, &short, p.success).on_hover_text(full);
+                        }
+                        None => {
+                            theme::status_badge(ui, p, "No connection open", p.disabled);
+                        }
                     }
                 }
                 let mut mode_idx = u8::from(app.ws_compose_binary);
                 theme::segmented(ui, p, &["Text", "Binary"], &mut mode_idx);
                 app.ws_compose_binary = mode_idx == 1;
                 let mut send = false;
+                let mut refocus = false;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let typed = app.ws_compose.trim();
                     let usable = if app.ws_compose_binary { is_hex(typed) } else { !typed.is_empty() };
@@ -690,11 +874,23 @@ fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                     if !app.ws_compose_msg.is_empty() {
                         ui.label(RichText::new(&app.ws_compose_msg).size(theme::FONT_CAPTION).color(p.warning));
                     }
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut app.ws_compose)
+                            .id_salt("ws_compose_input")
                             .desired_width(ui.available_width().max(80.0))
-                            .hint_text(if app.ws_compose_binary { "Hex bytes (e.g. 48 65 6c 6c 6f)" } else { "Message to send..." }),
+                            .hint_text(if app.ws_compose_binary {
+                                "Hex bytes (e.g. 48 65 6c 6c 6f) — Enter to send"
+                            } else {
+                                "Message to send (Enter to send)…"
+                            }),
                     );
+                    if ready && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        send = true;
+                        refocus = true;
+                    }
+                    if refocus {
+                        resp.request_focus();
+                    }
                 });
                 if send {
                     if let Some(l) = &on {
@@ -795,7 +991,10 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
             theme::table_header(ui, p, &[("Enabled", w[0]), ("Item", w[1]), ("Match", w[2]), ("Replace", w[3]), ("Type", w[4]), ("Case", w[5]), ("Comment", w[6])]);
             egui::ScrollArea::vertical().id_salt(("mr_rows", id)).max_height(206.0).min_scrolled_height(206.0).auto_shrink([false, false]).show(ui, |ui| {
                 for i in 0..app.mr_rules.len() {
-                    let r = &app.mr_rules[i];
+                    let is_sel = sel == Some(i);
+                    let (row, cells) = theme::table_row_cells(ui, p, ("mr_row", id, i), w, theme::ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                    let r = &mut app.mr_rules[i];
+                    let fg = if is_sel { p.selection_text } else { p.text };
                     let replace_col = if r.action == RuleAction::TransformCommand {
                         if r.program.trim().is_empty() {
                             "[cmd] (unset)".to_string()
@@ -805,19 +1004,22 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                     } else {
                         r.replace_text.clone()
                     };
-                    let cells = [
-                        (if r.enabled { "Yes" } else { "" }.to_string(), w[0], None),
-                        (r.kind.label().to_string(), w[1], None),
-                        (r.match_text.clone(), w[2], None),
-                        (replace_col, w[3], None),
-                        (if r.regex { "Regex" } else { "Literal" }.to_string(), w[4], None),
-                        // "Aa" for a rule that matches the text exactly as typed
-                        (if r.case_sensitive { "Aa" } else { "" }.to_string(), w[5], None),
-                        (r.comment.clone(), w[6], None),
-                    ];
-                    let row = theme::table_row(ui, p, &cells, sel == Some(i), i % 2 == 1);
-                    if row.clicked() { app.mr_sel = Some(i); }
-                    if row.double_clicked() { editing = true; }
+                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().max_rect(cells[0]));
+                    let cb_resp = cb_ui
+                        .centered_and_justified(|ui| ui.checkbox(&mut r.enabled, ""))
+                        .inner;
+                    theme::cell_text(ui, cells[1], r.kind.label(), fg);
+                    theme::cell_text(ui, cells[2], &r.match_text, fg);
+                    theme::cell_text(ui, cells[3], &replace_col, fg);
+                    theme::cell_text(ui, cells[4], if r.regex { "Regex" } else { "Literal" }, fg);
+                    theme::cell_text(ui, cells[5], if r.case_sensitive { "Aa" } else { "" }, fg);
+                    theme::cell_text(ui, cells[6], &r.comment, fg);
+                    if !cb_resp.clicked() && row.clicked() {
+                        app.mr_sel = Some(i);
+                    }
+                    if row.double_clicked() {
+                        editing = true;
+                    }
                 }
             });
         });
@@ -979,6 +1181,18 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// the status-class pills and "Showing X of Y requests". `shown` and `total` are the rows
 /// left after filtering and the rows the view has.
 pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, total: usize, searching: bool) {
+    filter_ribbon_with_trailing(app, ui, p, shown, total, searching, |_| {});
+}
+
+pub fn filter_ribbon_with_trailing(
+    app: &mut App,
+    ui: &mut Ui,
+    p: &Palette,
+    shown: usize,
+    total: usize,
+    searching: bool,
+    trailing: impl FnOnce(&mut Ui),
+) {
     let f = &mut app.history_filter;
     egui::Frame::new()
         .fill(p.panel)
@@ -1047,6 +1261,7 @@ pub fn filter_ribbon(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize, tota
                 if !f.is_default_filter() && theme::plain_button(ui, p, "Reset", true).on_hover_text("Reset filters").clicked() {
                     f.reset_filter();
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
             });
         });
 }

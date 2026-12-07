@@ -122,10 +122,15 @@ fn sev_color(p: &Palette, s: crate::scan::Severity) -> egui::Color32 {
 /// Out-of-scope nodes are dimmed, or left out altogether when the filter bar says so. Clicking
 /// a node selects its branch for the right pane.
 #[allow(clippy::too_many_arguments)]
+fn node_request_count(node: &SiteMapNode) -> usize {
+    node.history_ids.len() + node.children.values().map(node_request_count).sum::<usize>()
+}
+
 fn draw_node(
     ui: &mut Ui,
     p: &Palette,
     node: &SiteMapNode,
+    depth: usize,
     filter: crate::target::SiteMapFilter<'_>,
     selected: &Option<String>,
     default_open: bool,
@@ -142,16 +147,49 @@ fn draw_node(
     let col = if is_sel {
         p.selection_text
     } else if filter.scope.is_in_scope(&node.full_url) {
-        p.text
+        if depth == 0 {
+            p.strong
+        } else {
+            p.text
+        }
     } else {
         p.disabled
     };
-    let label = RichText::new(&node.name).size(theme::FONT_UI).color(col).monospace();
+    let label = if depth == 0 {
+        bold(&node.name, theme::FONT_UI).color(col)
+    } else {
+        RichText::new(&node.name).size(theme::FONT_UI).color(col).monospace()
+    };
+    let kind_cue = if depth == 0 {
+        Some(("HOST", p.badge_info))
+    } else if !node.children.is_empty() {
+        Some(("/", p.disabled))
+    } else {
+        None
+    };
+    let req_count = node_request_count(node);
     let badge = crate::target::node_issue_summary(&node.full_url, all_findings);
     let draw_row = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            if let Some((cue, cue_col)) = kind_cue {
+                if depth == 0 {
+                    ui.label(RichText::new(cue).size(theme::FONT_CAPTION).monospace().color(if is_sel { p.selection_text } else { cue_col }));
+                }
+            }
             let resp = ui.selectable_label(is_sel, label.clone());
+            if depth > 0 && !node.children.is_empty() {
+                ui.label(RichText::new("/").size(theme::FONT_CAPTION).monospace().color(if is_sel { p.selection_text } else { p.disabled }));
+            }
+            if req_count > 0 {
+                ui.label(
+                    RichText::new(format!("({req_count})"))
+                        .size(theme::FONT_CAPTION)
+                        .monospace()
+                        .color(if is_sel { p.selection_text } else { p.disabled }),
+                )
+                .on_hover_text(format!("{req_count} recorded request(s) under this node"));
+            }
             if let Some((cnt, sev)) = badge {
                 ui.label(RichText::new(format!("[{cnt}]")).size(theme::FONT_CAPTION).monospace().color(sev_color(p, sev)))
                     .on_hover_text(format!("{cnt} issue(s) under this branch (highest: {})", sev.label()));
@@ -187,13 +225,13 @@ fn draw_node(
         });
         header.body(|ui| {
             for child in node.children.values() {
-                draw_node(ui, p, child, below, selected, false, pick, menu, tools, all_findings);
+                draw_node(ui, p, child, depth + 1, below, selected, false, pick, menu, tools, all_findings);
             }
         });
     }
 }
 
-/// The site map's filter bar: a search box with a clear button, and a "Scope only" toggle.
+/// The site map's top toolbar: expression filter, global traffic search, and API import.
 fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     egui::Frame::new()
         .fill(p.panel)
@@ -204,33 +242,9 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let search_w = ui.available_width().min(220.0).max(110.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.site_map_search)
-                        .id_salt("site_map_search")
-                        .hint_text("Filter site map...")
-                        .desired_width(search_w),
-                )
-                .on_hover_text("Matches host, path segment, or full address (case-insensitive)");
-                if !app.site_map_search.is_empty()
-                    && ui
-                        .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
-                        .on_hover_text("Clear filter")
-                        .clicked()
-                {
-                    app.site_map_search.clear();
-                }
-                theme::chrome_divider(ui, p);
-                if theme::pill(ui, p, "Scope only", app.site_map_scope_only)
-                    .on_hover_text("Hide items outside Target > Scope")
-                    .clicked()
-                {
-                    app.site_map_scope_only = !app.site_map_scope_only;
-                }
-                theme::chrome_divider(ui, p);
                 crate::ui_proxy::expression_field(ui, p, &mut app.site_map_expression, "site_map_expression");
                 theme::chrome_divider(ui, p);
-                let global_w = ui.available_width().min(200.0).max(110.0);
+                let global_w = ui.available_width().min(220.0).max(120.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.site_map_global_search)
                         .id_salt("site_map_global_search")
@@ -246,22 +260,23 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 {
                     app.site_map_global_search.clear();
                 }
-                theme::chrome_divider(ui, p);
-                if theme::plain_button(ui, p, "Import API…", true)
-                    .on_hover_text("Import OpenAPI/Swagger, Postman, HAR, or GraphQL schema JSON into the site map")
-                    .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("API / Traffic (JSON, HAR)", &["json", "har"])
-                        .add_filter("All files", &["*"])
-                        .pick_file()
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::plain_button(ui, p, "Import API…", true)
+                        .on_hover_text("Import OpenAPI/Swagger, Postman, HAR, or GraphQL schema JSON into the site map")
+                        .clicked()
                     {
-                        let base_hint = app.target_selected_node.clone();
-                        if let Err(e) = actions::import_api_into_history(app, &path, base_hint.as_deref()) {
-                            crate::proxy::log_error(&app.proxy.events, format!("API import failed: {e}"));
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("API / Traffic (JSON, HAR)", &["json", "har"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                        {
+                            let base_hint = app.target_selected_node.clone();
+                            if let Err(e) = actions::import_api_into_history(app, &path, base_hint.as_deref()) {
+                                crate::proxy::log_error(&app.proxy.events, format!("API import failed: {e}"));
+                            }
                         }
                     }
-                }
+                });
             });
         });
     ui.add_space(4.0);
@@ -302,8 +317,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     filter_bar(app, ui, p);
     // the panels below take `app` mutably, so the filter reads from copies taken here; the
     // rules are a handful of short strings, beside the history snapshot already cloned above
-    let (scope, query) = (app.target_scope.clone(), app.site_map_search.clone());
-    let filter = crate::target::SiteMapFilter { scope: &scope, scope_only: app.site_map_scope_only, query: &query };
+    let scope = app.target_scope.clone();
     // likewise the registered programs the node menus offer: the tree is drawn from `app`
     let menu_tools = crate::ui_tools::menu_external_tools(&app.settings);
     let all_findings_owned: Vec<crate::scan::Finding> = app
@@ -320,6 +334,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     let avail_w = ui.available_width().max(0.0);
     let tree_widest = (avail_w * 0.6).max(0.0);
     let tree_narrowest = 180.0_f32.min(tree_widest);
+    let mut tree_search = app.site_map_search.clone();
+    let mut tree_scope_only = app.site_map_scope_only;
     egui::SidePanel::left("site_map_tree")
         .resizable(true)
         .default_width(280.0)
@@ -327,19 +343,59 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         .frame(egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(8)))
         .show_separator_line(false)
         .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let clear_w = if tree_search.is_empty() { 0.0 } else { 20.0 };
+                ui.add(
+                    egui::TextEdit::singleline(&mut tree_search)
+                        .id_salt("site_map_search")
+                        .hint_text("Filter site map...")
+                        .desired_width((ui.available_width() - clear_w).max(60.0)),
+                )
+                .on_hover_text("Matches host, path segment, or full address (case-insensitive)");
+                if !tree_search.is_empty()
+                    && ui
+                        .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
+                        .on_hover_text("Clear filter")
+                        .clicked()
+                {
+                    tree_search.clear();
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if theme::pill(ui, p, "Scope only", tree_scope_only)
+                    .on_hover_text("Hide items outside Target > Scope")
+                    .clicked()
+                {
+                    tree_scope_only = !tree_scope_only;
+                }
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            let live_filter = crate::target::SiteMapFilter {
+                scope: &scope,
+                scope_only: tree_scope_only,
+                query: &tree_search,
+            };
             egui::ScrollArea::both().id_salt("site_map_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 if app.site_map.roots.is_empty() {
                     ui.label(RichText::new("No requests recorded yet.").size(theme::FONT_UI).color(p.disabled));
                 }
-                let shown = app.site_map.roots.values().filter(|r| filter.keeps(r)).count();
+                let shown = app.site_map.roots.values().filter(|r| live_filter.keeps(r)).count();
                 for root in app.site_map.roots.values() {
-                    draw_node(ui, p, root, filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools, &all_findings_refs);
+                    draw_node(ui, p, root, 0, live_filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools, &all_findings_refs);
                 }
                 if shown == 0 && !app.site_map.roots.is_empty() {
                     ui.label(RichText::new("Nothing here matches the filter.").size(theme::FONT_UI).color(p.disabled));
                 }
             });
         });
+    app.site_map_search = tree_search;
+    app.site_map_scope_only = tree_scope_only;
+    let query = app.site_map_search.clone();
+    let filter = crate::target::SiteMapFilter { scope: &scope, scope_only: app.site_map_scope_only, query: &query };
 
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
         let expression_keeps = site_map_keeps(app, ui.ctx());
