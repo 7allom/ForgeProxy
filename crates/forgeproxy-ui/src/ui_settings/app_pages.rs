@@ -65,7 +65,7 @@ pub(super) fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
     let field_w = (ui.available_width() - 250.0).clamp(140.0, 320.0);
     egui::Grid::new("browser_profile").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         theme::grid_label(ui, p, "Browser:");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut s.browser_binary)
                     .desired_width(field_w)
@@ -83,7 +83,7 @@ pub(super) fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.end_row();
 
         theme::grid_label(ui, p, "Profile folder:");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut s.browser_profile_dir)
                     .desired_width(field_w)
@@ -109,7 +109,7 @@ pub(super) fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.end_row();
 
         theme::grid_label(ui, p, "Open at:");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut s.browser_start_url)
                     .desired_width(field_w)
@@ -222,6 +222,9 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     let note_id = egui::Id::new("hotkey_note");
     let mut note: String = ui.data(|d| d.get_temp(note_id)).unwrap_or_default();
 
+    if ui.ctx().wants_keyboard_input() {
+        capturing = None;
+    }
     let pressed = capturing.as_ref().and_then(|_| {
         ui.input(|i| {
             i.events.iter().find_map(|e| match e {
@@ -275,6 +278,7 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             };
             theme::cell_text(ui, cells[1], &shown, colour);
             let changed = app.settings.hotkeys.contains_key(meta.id);
+            let mut reset_clicked = false;
             if changed {
                 let r = ui.put(
                     cells[2].shrink2(egui::vec2(2.0, 2.0)),
@@ -286,12 +290,13 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 );
                 if r.on_hover_text(format!("Back to {}", meta.default.display_label())).clicked() {
                     reset = Some(meta.id.to_string());
+                    reset_clicked = true;
                 }
             }
             row.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::Button, true, listening, format!("{} ({shown})", meta.label))
             });
-            if row.clicked() {
+            if !reset_clicked && row.clicked() {
                 capturing = Some(meta.id.to_string());
                 note.clear();
             }
@@ -325,6 +330,9 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     if let Some(id) = reset {
         app.settings.hotkeys.remove(&id);
+        if capturing.as_deref() == Some(id.as_str()) {
+            capturing = None;
+        }
     }
     app.hotkey_capturing = capturing;
     ui.data_mut(|d| d.insert_temp(note_id, note));
@@ -361,14 +369,17 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
             if let Some(cache) = &app.tls_cache {
                 ui.label(RichText::new(format!("Host certificates issued this session: {}", cache.len())).size(theme::FONT_CAPTION).color(p.disabled));
             }
-            ui.label(
-                RichText::new(format!(
-                    "Phone / device download page: http://forgeproxy/ (via proxy) or http://{}:{}/",
-                    app.proxy_host.trim(),
-                    app.proxy_port.trim()
-                ))
-                .size(theme::FONT_CAPTION)
-                .color(p.disabled),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Phone / device download page: http://forgeproxy/ (via proxy) or http://{}:{}/",
+                        app.proxy_host.trim(),
+                        app.proxy_port.trim()
+                    ))
+                    .size(theme::FONT_CAPTION)
+                    .color(p.disabled),
+                )
+                .wrap(),
             );
         }
         (None, Some(e)) => { ui.label(RichText::new(format!("Unavailable: {e}")).size(theme::FONT_CAPTION).color(p.error)); }

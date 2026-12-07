@@ -71,7 +71,11 @@ pub(super) fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Wri
         Err(e) => return refuse(err, &e),
     };
 
-    let send_opts = settings.send_options();
+    let effective_settings = project
+        .as_ref()
+        .map(|(_, f)| settings.with_overrides(&f.overrides))
+        .unwrap_or_else(|| settings.clone());
+    let send_opts = effective_settings.send_options();
     let (session_active, sent_gen) = project.as_ref().map_or((false, 0u64), |(_, f)| {
         if f.session.has_active_rule(crate::session::SessionTool::Repeater, &url) {
             (true, f.session.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv))

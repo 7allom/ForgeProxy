@@ -128,9 +128,21 @@ pub fn open(app: &mut App, path: &str) -> Result<(), String> {
 pub fn apply_settings(app: &mut App, f: &ProjectFile) {
     app.target_scope = f.scope();
     app.intercept_only_in_scope = f.intercept_only_in_scope;
+    app.intercept_default = f.intercept_at_startup;
     app.tls_passthrough = f.tls_passthrough.clone();
     app.skip_extensions = f.skip_extensions.clone();
     app.overrides = f.overrides.clone();
+    if !f.scan_profiles.is_empty() {
+        app.scan_profiles = f.scan_profiles.clone();
+        app.active_scan_profile = app
+            .active_scan_profile
+            .min(app.scan_profiles.len().saturating_sub(1));
+    }
+    app.scan_login_user = f.scan_login_user.clone();
+    app.scan_login_password = f.scan_login_password.clone();
+    if let Ok(mut ses) = app.session.lock() {
+        *ses = f.session.clone();
+    }
     if !f.match_replace.is_empty() {
         app.mr_rules = f.match_replace.clone();
         for name in
@@ -206,6 +218,7 @@ pub fn reset(app: &mut App) {
     app.target_scope = TargetScope::default();
     app.overrides = Overrides::default();
     app.mr_rules = crate::rewrite::defaults();
+    app.intercept_default = crate::rules::INTERCEPT_AT_STARTUP;
     app.intercept_only_in_scope = false;
     app.tls_passthrough.clear();
     app.skip_extensions = crate::rules::default_skip_extensions();

@@ -47,16 +47,12 @@ const PAGES: &[PageInfo] = &[
         card("Browser", "Which browser the Open browser button launches, and how.", Home::User),
     ]},
     PageInfo { page: SettingsPage::Scanner, group: Some("Tools"), name: "Scanner", cards: &[
-        card("Audit intensity", "How hard a new scan probes: passive only, or increasingly thorough active checks.", Home::User),
-        card("Crawl limits", "How far a crawl follows same-site links, and the most pages one scan visits.", Home::User),
-        card("Request pacing", "The least time between two of a scan's requests, for a target that can't take a steady stream.", Home::User),
-        card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
-        card("Scan profiles & checks", "Named scan configurations saved with the project, including per-check enable/disable toggles.", Home::Project),
+        card("Scan profiles & checks", "Named scan configurations saved with the project: audit intensity, crawl limits, request delay, and per-check enable/disable toggles.", Home::Project),
         card("Login credentials", "Credentials the crawler submits to the first login form it finds, so it can audit pages behind a login. Kept with this project.", Home::Project),
+        card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
     ]},
     PageInfo { page: SettingsPage::Intruder, group: Some("Tools"), name: "Intruder", cards: &[
-        card("Attack execution", "How many requests an attack sends at once, and the pause between them.", Home::User),
-        card("Automatic payload placement", "How each filled-in request is addressed.", Home::User),
+        card("Attack execution", "Concurrency, request pacing, and Host header handling for Intruder attacks.", Home::User),
         card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
     ]},
     PageInfo { page: SettingsPage::Repeater, group: Some("Tools"), name: "Repeater", cards: &[
@@ -246,7 +242,10 @@ fn card_overridden(app: &App, title: &str) -> bool {
 /// User (drop the override so it inherits the global value again).
 fn set_override(app: &mut App, title: &str, project: bool) {
     match title {
-        "Theme" => app.overrides.theme = project.then_some(app.settings.theme),
+        "Theme" => {
+            app.overrides.theme = project.then(|| app.eff().theme);
+            app.cli_theme = None;
+        }
         "Connection timeouts" => app.overrides.proxy_read_timeout_secs = project.then_some(app.settings.proxy_read_timeout_secs),
         "Connections" => app.overrides.http_timeout_secs = project.then_some(app.settings.http_timeout_secs),
         "Upstream proxy" => app.overrides.upstream_proxy = project.then(|| app.settings.upstream_proxy.clone()),
@@ -258,8 +257,19 @@ fn set_override(app: &mut App, title: &str, project: bool) {
 }
 
 fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
-    let info = info(app.settings_page);
     let q = search.trim().to_ascii_lowercase();
+    if !q.is_empty() && !page_visible(info(app.settings_page), &q) {
+        if let Some(first_match) = PAGES.iter().find(|pg| page_visible(pg, &q)) {
+            app.settings_page = first_match.page;
+        } else {
+            ui.add_space(24.0);
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("No settings match your search.").size(theme::FONT_UI).color(p.disabled));
+            });
+            return;
+        }
+    }
+    let info = info(app.settings_page);
     let card_matches = |c: &Card| -> bool {
         !q.is_empty()
             && (c.title.to_ascii_lowercase().contains(&q) || c.description.to_ascii_lowercase().contains(&q))
@@ -487,21 +497,6 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 ui.radio_value(&mut app.intercept_default, false, "Disable interception");
             });
         }
-        (SettingsPage::Scanner, "Audit intensity") => {
-            use crate::checks::Intensity;
-            ui.horizontal_wrapped(|ui| {
-                for level in [Intensity::PassiveOnly, Intensity::Light, Intensity::Standard, Intensity::Thorough] {
-                    ui.radio_value(&mut app.settings.scan_intensity, level, level.label());
-                }
-            });
-            let note = match app.settings.scan_intensity {
-                Intensity::PassiveOnly => "Passive checks only: headers, cookies, and body inspected with no active requests.",
-                Intensity::Light => "Passive checks plus a light active pass over each page's parameters.",
-                Intensity::Standard => "Balanced active fuzzing with confirmation and out-of-band checks when a relay is configured.",
-                Intensity::Thorough => "Everything in Standard plus slower timing-based probes and a prototype-pollution probe that can change the running target.",
-            };
-            ui.label(RichText::new(note).size(theme::FONT_CAPTION).color(p.disabled));
-        }
         (SettingsPage::Scanner, "Scan profiles & checks") => {
             if app.scan_profiles.is_empty() {
                 app.scan_profiles = crate::scan::ScanProfile::builtins();
@@ -628,27 +623,6 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.add_space(2.0);
             ui.label(RichText::new("Leave blank to crawl without logging in.").size(theme::FONT_CAPTION).color(p.disabled));
         }
-        (SettingsPage::Scanner, "Crawl limits") => {
-            egui::Grid::new("settings_crawl_limits").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                theme::grid_label(ui, p, "Link depth:");
-                ui.add(egui::Slider::new(&mut app.settings.scan_depth, 0..=crate::state::UserSettings::SCAN_DEPTH_MAX));
-                ui.end_row();
-                theme::grid_label(ui, p, "Maximum pages:");
-                ui.add(egui::DragValue::new(&mut app.settings.scan_max_pages).range(1..=crate::state::UserSettings::SCAN_MAX_PAGES_MAX).speed(5.0));
-                ui.end_row();
-            });
-            ui.add_space(2.0);
-            ui.label(RichText::new("Depth 0 audits only the start page.").size(theme::FONT_CAPTION).color(p.disabled));
-        }
-        (SettingsPage::Scanner, "Request pacing") => {
-            egui::Grid::new("settings_scan_pacing").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                theme::grid_label(ui, p, "Delay between requests:");
-                ui.add(egui::DragValue::new(&mut app.settings.scan_delay_ms).range(0..=60000).suffix(" ms"));
-                ui.end_row();
-            });
-            ui.add_space(2.0);
-            ui.label(RichText::new("A scan sends one request at a time; 0 sends the next as soon as the last is answered.").size(theme::FONT_CAPTION).color(p.disabled));
-        }
         (SettingsPage::Scanner | SettingsPage::Intruder, "Retries and backing off") => {
             egui::Grid::new(("settings_pool", title)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 theme::grid_label(ui, p, "Retries on network failure:");
@@ -672,8 +646,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 ui.add(egui::DragValue::new(&mut app.int_delay_ms).range(0..=60000).suffix(" ms"));
                 ui.end_row();
             });
-        }
-        (SettingsPage::Intruder, "Automatic payload placement") => {
+            ui.add_space(4.0);
             ui.checkbox(&mut app.int_update_host, "Update Host header to match target")
                 .on_hover_text("Off: send the Host header written in the request template");
         }
@@ -764,11 +737,12 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::Proxy, "Browser") => browser_profile(app, ui, p),
         (SettingsPage::ExternalTools, _) => external_tools(app, ui, p),
         (SettingsPage::Interactor, "Default relay server") => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 theme::grid_label(ui, p, "Relay:");
+                let w = (ui.available_width() - 90.0).clamp(120.0, 240.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.settings.interactor_default_server)
-                        .desired_width(240.0)
+                        .desired_width(w)
                         .hint_text("relay.example.com"),
                 );
                 if theme::plain_button(ui, p, "Clear", !app.settings.interactor_default_server.is_empty()).clicked() {

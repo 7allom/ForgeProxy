@@ -284,4 +284,158 @@ mod tests {
         assert_eq!(app.tab, Tab::Automation);
         assert!(!app.show_settings, "and the Settings window is out of the way");
     }
+
+    #[test]
+    fn decrypt_https_and_interactor_default_server_sync_with_user_settings() {
+        let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        assert!(app.settings.decrypt_https, "decrypt_https defaults to true");
+        app.proxy.decrypt_https.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.collect_user_settings();
+        assert!(!app.settings.decrypt_https, "collect_user_settings persists decrypt_https=false");
+
+        app.settings.interactor_default_server = "relay.internal.example".into();
+        app.proxy.decrypt_https.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.apply_user_settings();
+        assert!(!app.proxy.decrypt_https.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(app.interactor_server, "relay.internal.example");
+
+        // Older settings.json without decrypt_https still defaults to true.
+        let legacy: crate::state::UserSettings = serde_json::from_str("{}").expect("legacy settings parse");
+        assert!(legacy.decrypt_https);
+    }
+
+    #[test]
+    fn project_settings_apply_and_reset_all_project_scoped_cards() {
+        let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        let mut f = crate::project::ProjectFile::default();
+        f.intercept_at_startup = true;
+        f.scan_login_user = "alice".into();
+        f.scan_login_password = "secret".into();
+        let mut prof = crate::scan::ScanProfile::default();
+        prof.name = "Custom".into();
+        prof.depth = 5;
+        f.scan_profiles = vec![prof];
+
+        crate::project_app::apply_settings(&mut app, &f);
+        assert!(app.intercept_default);
+        assert_eq!(app.scan_login_user, "alice");
+        assert_eq!(app.scan_login_password, "secret");
+        assert_eq!(app.scan_profiles.len(), 1);
+        assert_eq!(app.scan_profiles[0].name, "Custom");
+
+        crate::project_app::reset(&mut app);
+        assert_eq!(app.intercept_default, crate::rules::INTERCEPT_AT_STARTUP);
+    }
+
+    #[test]
+    fn user_settings_with_overrides_applies_and_clamps() {
+        let base = crate::state::UserSettings::default();
+        let ov = crate::state::Overrides {
+            http_timeout_secs: Some(9999),
+            verify_upstream_tls: Some(false),
+            ..Default::default()
+        };
+        let eff = base.with_overrides(&ov);
+        assert_eq!(eff.http_timeout_secs, *crate::state::UserSettings::HTTP_TIMEOUT_RANGE.end());
+        assert!(!eff.protocol.verify_upstream_tls);
+    }
+
+    #[test]
+    fn shadowed_scanner_cards_are_removed_in_favour_of_scan_profiles() {
+        let titles: Vec<&str> = info(SettingsPage::Scanner).cards.iter().map(|c| c.title).collect();
+        assert!(titles.contains(&"Scan profiles & checks"));
+        for removed in ["Audit intensity", "Crawl limits", "Request pacing"] {
+            assert!(!titles.contains(&removed), "{removed} was shadowed by scan profiles and should stay removed");
+        }
+    }
+
+    #[test]
+    fn additional_listener_starts_stops_and_restarts_cleanly() {
+        let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+
+        app.settings.extra_listeners.push(crate::proxy::ListenerConfig {
+            id: 1,
+            host: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        });
+        assert!(crate::ui_proxy::start_extra_listener(&mut app, 0));
+        assert!(
+            app.extra_listeners
+                .iter()
+                .find(|r| r.id == 1)
+                .is_some_and(|r| r.running.load(std::sync::atomic::Ordering::SeqCst)),
+            "extra listener should report Running after start"
+        );
+
+        crate::ui_proxy::stop_extra_listener(&mut app, 0);
+        assert!(
+            !app.extra_listeners
+                .iter()
+                .find(|r| r.id == 1)
+                .is_some_and(|r| r.running.load(std::sync::atomic::Ordering::SeqCst)),
+            "extra listener should report Stopped immediately after stop"
+        );
+    }
+
+    #[test]
+    fn additional_listener_selection_persists_across_frames_and_removes() {
+        use crate::state::Tab;
+        use crate::test_utils::MockAppBuilder;
+        use eframe::egui;
+
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Dashboard).build_with_ctx();
+        ctx.enable_accesskit();
+        app.show_settings = true;
+        app.settings_page = SettingsPage::Proxy;
+
+        let run_frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| crate::ui_core::frame(app, ctx)).platform_output.accesskit_update
+        };
+        let find_button = |update: &Option<egui::accesskit::TreeUpdate>, want: &str| -> egui::Pos2 {
+            let nodes = &update.as_ref().expect("accesskit output").nodes;
+            let b = nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(want))
+                .filter_map(|(_, n)| n.bounds())
+                .min_by(|a, b| a.y0.total_cmp(&b.y0))
+                .unwrap_or_else(|| panic!("no button labelled {want:?}"));
+            egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        };
+        let click = |ctx: &egui::Context, app: &mut App, at: egui::Pos2| {
+            let btn = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            run_frame(ctx, app, vec![egui::Event::PointerMoved(at), btn(true)]);
+            run_frame(ctx, app, vec![btn(false)]);
+            run_frame(ctx, app, vec![])
+        };
+
+        run_frame(&ctx, &mut app, vec![]);
+        let upd = run_frame(&ctx, &mut app, vec![]);
+        let add_pos = find_button(&upd, "Add");
+        let _ = click(&ctx, &mut app, add_pos);
+        assert_eq!(app.settings.extra_listeners.len(), 1, "Add creates one additional listener");
+
+        // Run an extra idle frame to verify selection persists across frames (regression test for
+        // the Option<usize> vs usize IdTypeMap mismatch that reset selection to None every frame).
+        let upd = run_frame(&ctx, &mut app, vec![]);
+        let remove_pos = find_button(&upd, "Remove");
+        click(&ctx, &mut app, remove_pos);
+        assert!(
+            app.settings.extra_listeners.is_empty(),
+            "clicking Remove deletes the selected additional listener"
+        );
+    }
 }

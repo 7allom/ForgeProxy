@@ -179,8 +179,13 @@ pub fn extra_listener_runtime(app: &mut App, id: u64) -> usize {
 pub fn start_extra_listener(app: &mut App, idx: usize) -> bool {
     let Some(cfg) = app.settings.extra_listeners.get(idx).cloned() else { return false };
     let rt_idx = extra_listener_runtime(app, cfg.id);
-    let running = app.extra_listeners[rt_idx].running.clone();
-    let stop = app.extra_listeners[rt_idx].stop.clone();
+    // Stop any previous thread and allocate fresh flags so an exiting accept loop
+    // from an earlier run can never overwrite the new listener's `running` flag.
+    app.extra_listeners[rt_idx].stop.store(true, Ordering::SeqCst);
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.extra_listeners[rt_idx].running = running.clone();
+    app.extra_listeners[rt_idx].stop = stop.clone();
     let addr = crate::upstream::authority(cfg.host.trim(), cfg.port);
     let opts = proxy::ListenerOptions::from(&cfg);
     match proxy::start_with(app.proxy.clone(), addr, opts, running, stop) {
@@ -204,6 +209,7 @@ pub fn stop_extra_listener(app: &mut App, idx: usize) {
     let Some(id) = app.settings.extra_listeners.get(idx).map(|c| c.id) else { return };
     if let Some(rt) = app.extra_listeners.iter().find(|l| l.id == id) {
         rt.stop.store(true, Ordering::SeqCst);
+        rt.running.store(false, Ordering::SeqCst);
     }
 }
 
@@ -996,7 +1002,7 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
             egui::ScrollArea::vertical().id_salt(("mr_rows", id)).max_height(206.0).min_scrolled_height(206.0).auto_shrink([false, false]).show(ui, |ui| {
                 for i in 0..app.mr_rules.len() {
                     let is_sel = sel == Some(i);
-                    let (row, cells) = theme::table_row_cells(ui, p, ("mr_row", id, i), w, theme::ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                    let (row, cells) = theme::table_row_cells(ui, p, ("mr_row", id, i), w, theme::WIDGET_ROW_HEIGHT, is_sel, i % 2 == 1, None);
                     let r = &mut app.mr_rules[i];
                     let fg = if is_sel { p.selection_text } else { p.text };
                     let replace_col = if r.action == RuleAction::TransformCommand {
@@ -1008,7 +1014,8 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                     } else {
                         r.replace_text.clone()
                     };
-                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().max_rect(cells[0]));
+                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt(("mr_cb", id, i)).max_rect(cells[0]));
+                    cb_ui.spacing_mut().interact_size.y = 18.0;
                     let cb_resp = cb_ui
                         .centered_and_justified(|ui| ui.checkbox(&mut r.enabled, ""))
                         .inner;
@@ -1150,15 +1157,30 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(12.0);
         theme::section_title(ui, p, "Additional listeners", "Configured in Settings > Proxy.");
         ui.add_space(4.0);
+        let mut extra_toggle: Option<(usize, bool)> = None;
         for (idx, l) in app.settings.extra_listeners.iter().enumerate() {
-            let live = app.extra_listeners.get(idx).is_some_and(|rt| rt.running.load(Ordering::SeqCst));
+            let live = app
+                .extra_listeners
+                .iter()
+                .find(|rt| rt.id == l.id)
+                .is_some_and(|rt| rt.running.load(Ordering::SeqCst));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{}:{}", l.host, l.port)).monospace().color(p.text));
                 theme::status_badge(ui, p, if live { "Running" } else { "Stopped" }, if live { p.success } else { p.disabled });
                 if l.invisible {
                     theme::status_badge(ui, p, "Invisible", p.badge_info);
                 }
+                if theme::compact_button(ui, p, if live { "Stop" } else { "Start" }, true).clicked() {
+                    extra_toggle = Some((idx, !live));
+                }
             });
+        }
+        if let Some((idx, start_it)) = extra_toggle {
+            if start_it {
+                start_extra_listener(app, idx);
+            } else {
+                stop_extra_listener(app, idx);
+            }
         }
     }
     ui.add_space(14.0);
