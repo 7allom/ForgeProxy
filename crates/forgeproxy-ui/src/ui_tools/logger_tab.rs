@@ -327,15 +327,15 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                     let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
                     let (row, cells) = theme::table_row_cells(ui, p, ("tr_row", view as u8, e.id), w, theme::ROW_HEIGHT, selected, i % 2 == 1, tint);
                     let fg = if selected { p.selection_text } else { p.text };
-                    theme::cell_text(ui, cells[0], &e.id.to_string(), fg);
-                    theme::cell_text(ui, cells[1], &crate::history::time_of_day(e.time), if selected { p.selection_text } else { p.disabled });
+                    theme::cell_text_right(ui, cells[0], &e.id.to_string(), fg);
+                    theme::cell_text_right(ui, cells[1], &crate::history::time_of_day(e.time), if selected { p.selection_text } else { p.disabled });
                     theme::cell_text(ui, cells[2], &e.tool, fg);
                     theme::cell_text(ui, cells[3], &e.method, method_color(p, &e.method));
                     theme::cell_text(ui, cells[4], &e.host, fg);
                     theme::cell_text(ui, cells[5], &e.path, fg);
                     theme::cell_text(ui, cells[6], &e.graphql, p.badge_info);
                     theme::cell_text(ui, cells[7], &e.status, crate::ui_core::status_color(p, &e.status));
-                    theme::cell_text(ui, cells[8], &e.length.to_string(), fg);
+                    theme::cell_text_right(ui, cells[8], &e.length.to_string(), fg);
                     theme::cell_text(ui, cells[9], &e.mime, fg);
                     let proto_short = e.protocol_short();
                     let proto_col = if selected {

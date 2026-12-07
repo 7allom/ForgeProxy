@@ -537,27 +537,36 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
         let room = ui.available_width();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if room >= 54.0 {
+                let copy_id = ui.id().with(("msg_copy", id));
+                let copied = crate::theme::copy_feedback_active(ui.ctx(), copy_id);
+                let label = if copied { "Copied" } else { "Copy" };
                 let (_, body) = crate::actions::split_head_body(text);
                 let is_request = looks_like_request(text);
                 crate::theme::menu_button_aligned(
                     ui,
                     p,
                     (id, "msg_copy_menu"),
-                    "Copy",
+                    label,
                     crate::theme::PopupEdge::Right,
                     |ui| {
                         if ui.button("Copy message").clicked() {
                             ui.ctx().copy_text(text.to_string());
+                            crate::theme::mark_copied(ui.ctx(), copy_id);
+                            crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied message");
                             crate::theme::close_bar_popup(ui);
                         }
                         if !body.is_empty() && ui.button("Copy body").clicked() {
                             ui.ctx().copy_text(body.to_string());
+                            crate::theme::mark_copied(ui.ctx(), copy_id);
+                            crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied body");
                             crate::theme::close_bar_popup(ui);
                         }
                         if is_request && ui.button("Copy as cURL").clicked() {
                             let origin = infer_origin_from_raw(text);
                             let curl = crate::export::to_curl(text, &origin);
                             ui.ctx().copy_text(curl);
+                            crate::theme::mark_copied(ui.ctx(), copy_id);
+                            crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied as cURL");
                             crate::theme::close_bar_popup(ui);
                         }
                     },

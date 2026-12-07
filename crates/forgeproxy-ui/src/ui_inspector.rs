@@ -734,6 +734,7 @@ impl Rows<'_> {
         let (hit, copy, copy_rect) = row.inner;
         if copy.clicked() {
             ui.ctx().copy_text(v.to_string());
+            crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied value");
         }
         if hit.clicked() {
             crate::editor::offer_to_decoder(ui.ctx(), &source, v);
@@ -755,11 +756,13 @@ impl Rows<'_> {
         hit.context_menu(|ui| {
             if ui.button("Copy value").clicked() {
                 ui.ctx().copy_text(v.to_string());
+                crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied value");
                 ui.close_menu();
             }
             if ui.button("Copy name and value").clicked() {
                 let sep = if kind.contains("eader") { ": " } else { "=" };
                 ui.ctx().copy_text(format!("{k}{sep}{v}"));
+                crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied name and value");
                 ui.close_menu();
             }
             if ui.button("Decode").clicked() {
@@ -839,6 +842,7 @@ fn auto_decoder(
                                 crate::theme::paint_copy_icon(ui.painter(), cr.center(), if cs.hovered() { p.strong } else { p.disabled });
                                 if cs.on_hover_text("Copy").clicked() {
                                     ui.ctx().copy_text(card.text.clone());
+                                    crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, format!("Copied {}", card.title));
                                 }
                                 if crate::theme::compact_button(ui, p, "Decoder", true)
                                     .on_hover_text("Open this value in the Decoder tab")

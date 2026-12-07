@@ -331,6 +331,12 @@ pub fn perform(app: &mut App, action: Action) {
 /// Hand whatever the current tab counts as "the message" to another tool: the Repeater tab's
 /// own request, the request Intercept is holding, or the selected row of a traffic table.
 fn send_somewhere(app: &mut App, to: SendTo) {
+    let dest = match to {
+        SendTo::Repeater => "Repeater",
+        SendTo::Intruder => "Intruder",
+        SendTo::Organizer => "Organizer",
+        _ => return,
+    };
     if app.tab == Tab::Repeater {
         let tab = app.rep().clone();
         if tab.request.trim().is_empty() {
@@ -342,6 +348,7 @@ fn send_somewhere(app: &mut App, to: SendTo) {
             SendTo::Organizer => actions::send_to_organizer(app, &tab.url, &tab.request, tab.response.as_deref().unwrap_or("")),
             _ => {}
         }
+        app.toast(crate::theme::NoticeKind::Info, format!("Sent to {dest}"));
         return;
     }
     if app.tab == Tab::Proxy && app.proxy_sub == 0 {
@@ -359,6 +366,7 @@ fn send_somewhere(app: &mut App, to: SendTo) {
                 SendTo::Organizer => actions::send_to_organizer(app, &url, &req, ""),
                 _ => {}
             }
+            app.toast(crate::theme::NoticeKind::Info, format!("Sent to {dest}"));
             return;
         }
     }
@@ -372,11 +380,13 @@ fn send_somewhere(app: &mut App, to: SendTo) {
                 SendTo::Organizer => actions::send_to_organizer(app, &url, &req, &it.response),
                 _ => {}
             }
+            app.toast(crate::theme::NoticeKind::Info, format!("Sent to {dest}"));
         }
         return;
     }
     if let Some(e) = selected(app) {
         actions::send_to(app, &e, to);
+        app.toast(crate::theme::NoticeKind::Info, format!("Sent to {dest}"));
     }
 }
 
