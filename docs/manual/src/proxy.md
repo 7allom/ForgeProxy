@@ -32,7 +32,7 @@ When you need to inject a header or rewrite a value on every request without pau
 
 ## Filtering & Searching HTTP History {#http-history}
 
-**Proxy > HTTP history** stores all captured traffic in your `.forge` SQLite database and loads full bodies from disk only when you click a row:
+**Proxy > HTTP history** keeps captured traffic in your `.forge` project file and loads full bodies from disk only when you click a row:
 
 - Filter by host, path, status class (`2xx`/`3xx`/`4xx`/`5xx`), MIME type, **Only in scope**, or free-text search.
 - For programmatic filtering (for example, showing only `/api/` JSON responses larger than 1 KB), enable a **Traffic filter** script under **Automation > Scripts** (see [Scripting (Rhai)](scripting.md#traffic-filters)).
@@ -48,7 +48,7 @@ When you need to inject a header or rewrite a value on every request without pau
 To capture traffic on a remote host or inside a CI container without a GUI:
 
 ```bash
-# Capture for 5 minutes on port 8081 into a .forge SQLite project
+# Capture for 5 minutes on port 8081 into a .forge project
 forgeproxy proxy --project capture.forge --bind 127.0.0.1 --port 8081 --duration 300
 ```
 
