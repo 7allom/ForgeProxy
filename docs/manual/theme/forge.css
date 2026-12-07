@@ -1,1 +1,124 @@
-/* ForgeProxy manual theme overrides (populated in the theme styling pass). */
+/* ForgeProxy workstation theme overrides for the offline manual.
+ *
+ * Colour tokens mirror LIGHT_WORKSTATION and DARK_WORKSTATION in
+ * crates/forgeproxy-ui/src/theme.rs. Other mdBook themes (.ayu, .coal, .rust)
+ * are left untouched.
+ */
+
+:root {
+    --mono-font: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
+}
+
+body {
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+
+.chapter li.sub-chapter {
+    padding-left: 1.25em;
+}
+
+.icon-button svg.fa-svg {
+    vertical-align: middle;
+}
+
+/* Light Workstation (LIGHT_WORKSTATION in crates/forgeproxy-ui/src/theme.rs) */
+.light, html:not(.js) {
+    --bg: #FFFFFF;                        /* Palette::bg_input / row_bg */
+    --fg: #1F2937;                        /* Palette::text */
+
+    --sidebar-bg: #F2F5F9;                /* Palette::panel */
+    --sidebar-fg: #1F2937;                /* Palette::text (contrast ~13.3:1 on #F2F5F9) */
+    --sidebar-non-existant: #5B6778;      /* Palette::disabled */
+    --sidebar-active: #0369A1;            /* Palette::accent / link (contrast ~5.4:1 on #F2F5F9) */
+    --sidebar-spacer: #D4DCE6;            /* Palette::border_subtle */
+
+    --scrollbar: #5B6778;                 /* Palette::disabled */
+
+    --icons: #5B6778;                     /* Palette::disabled */
+    --icons-hover: #0F172A;               /* Palette::strong */
+
+    --links: #0369A1;                     /* Palette::link (contrast ~5.9:1 on #FFFFFF) */
+
+    --inline-code-color: #075985;         /* Palette::accent_active */
+
+    --theme-popup-bg: #F8FAFC;            /* Palette::header */
+    --theme-popup-border: #D4DCE6;        /* Palette::border_subtle */
+    --theme-hover: #E0EEFC;               /* Palette::selection_soft */
+
+    --quote-bg: #E8F2FC;                  /* Palette::banner */
+    --quote-border: #0369A1;              /* Palette::accent */
+
+    --warning-border: #9A5B00;            /* Palette::warning */
+
+    --table-border-color: #D4DCE6;        /* Palette::border_subtle */
+    --table-header-bg: #EBF0F6;           /* Palette::deep */
+    --table-alternate-bg: #F5F8FC;        /* Palette::row_stripe */
+
+    --searchbar-border-color: #D4DCE6;    /* Palette::border_subtle */
+    --searchbar-bg: #FFFFFF;              /* Palette::bg_input */
+    --searchbar-fg: #0F172A;              /* Palette::strong */
+    --searchbar-shadow-color: #D6E8FA;    /* Palette::selection */
+    --searchresults-header-fg: #5B6778;   /* Palette::disabled */
+    --searchresults-border-color: #D4DCE6;/* Palette::border_subtle */
+    --searchresults-li-bg: #F2F5F9;       /* Palette::panel */
+    --search-mark-bg: #FEF08A;            /* Palette::find_match */
+
+    --footnote-highlight: #0284C7;        /* Palette::border_focus */
+    --sidebar-header-border-color: #0369A1; /* Palette::accent */
+
+    --blockquote-note-color: #0369A1;     /* Palette::badge_info */
+    --blockquote-tip-color: #15803D;      /* Palette::success */
+    --blockquote-warning-color: #9A5B00;  /* Palette::warning */
+    --blockquote-caution-color: #BE123C;  /* Palette::error */
+}
+
+/* Dark Workstation (DARK_WORKSTATION in crates/forgeproxy-ui/src/theme.rs) */
+.navy {
+    --bg: #181C24;                        /* Palette::deep */
+    --fg: #C8CED8;                        /* Palette::text */
+
+    --sidebar-bg: #202632;                /* Palette::panel */
+    --sidebar-fg: #C8CED8;                /* Palette::text (contrast ~9.8:1 on #202632) */
+    --sidebar-non-existant: #7C838F;      /* Palette::disabled */
+    --sidebar-active: #38BDF8;            /* Palette::accent / link (contrast ~7.7:1 on #202632) */
+    --sidebar-spacer: #333B49;            /* Palette::border_subtle */
+
+    --scrollbar: #7C838F;                 /* Palette::disabled */
+
+    --icons: #7C838F;                     /* Palette::disabled */
+    --icons-hover: #FFFFFF;               /* Palette::strong */
+
+    --links: #38BDF8;                     /* Palette::link (contrast ~8.7:1 on #181C24) */
+
+    --inline-code-color: #9CDCFE;         /* Palette::syn_key */
+
+    --theme-popup-bg: #2A313F;            /* Palette::header */
+    --theme-popup-border: #333B49;        /* Palette::border_subtle */
+    --theme-hover: #333C4C;               /* Palette::hover */
+
+    --quote-bg: #1C2838;                  /* Palette::banner */
+    --quote-border: #38BDF8;              /* Palette::accent */
+
+    --warning-border: #E0C24C;            /* Palette::warning */
+
+    --table-border-color: #333B49;        /* Palette::border_subtle */
+    --table-header-bg: #2A313F;           /* Palette::header */
+    --table-alternate-bg: #262D3A;        /* Palette::row_stripe */
+
+    --searchbar-border-color: #333B49;    /* Palette::border_subtle */
+    --searchbar-bg: #121620;              /* Palette::bg_input */
+    --searchbar-fg: #FFFFFF;              /* Palette::strong */
+    --searchbar-shadow-color: #1E4258;    /* Palette::selection */
+    --searchresults-header-fg: #7C838F;   /* Palette::disabled */
+    --searchresults-border-color: #333B49;/* Palette::border_subtle */
+    --searchresults-li-bg: #202632;       /* Palette::panel */
+    --search-mark-bg: #6B5410;            /* Palette::find_current */
+
+    --footnote-highlight: #38BDF8;        /* Palette::border_focus */
+    --sidebar-header-border-color: #38BDF8; /* Palette::accent */
+
+    --blockquote-note-color: #38BDF8;     /* Palette::badge_info */
+    --blockquote-tip-color: #4CBE80;      /* Palette::success */
+    --blockquote-warning-color: #E0C24C;  /* Palette::warning */
+    --blockquote-caution-color: #E4596E;  /* Palette::error */
+}
