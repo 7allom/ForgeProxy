@@ -118,6 +118,7 @@ pub fn default_commands() -> Vec<PaletteCommand> {
             },
             |a| a.comparer_items.len() >= 2),
         cmd("Open settings window", "Open", Some("Ctrl+Comma"), Some(Action::OpenSettings), "gear", |a| a.show_settings = true, always),
+        cmd("Open documentation", "Open", Some("F1"), Some(Action::OpenDocs), "globe", crate::actions::open_docs, always),
         cmd("Open Event log panel", "Open", None, None, "log", |a| a.drawer = Some(crate::state::DrawerTab::EventLog), always),
         cmd("Open All issues panel", "Open", None, None, "warn", |a| a.drawer = Some(crate::state::DrawerTab::AllIssues), always),
         cmd("Toggle Inspector panel", "View", Some("Ctrl+Shift+N"), Some(Action::ToggleInspector), "bars",
@@ -582,5 +583,15 @@ mod tests {
         // MRU promotes recently used commands among matches
         let ranked = matching_with_mru(default_commands(), "toggle", None, &["Toggle bottom drawer"]);
         assert_eq!(ranked.first().map(|c| c.title), Some("Toggle bottom drawer"));
+    }
+
+    #[test]
+    fn palette_lists_open_documentation() {
+        let cmds = default_commands();
+        let entry = cmds.iter().find(|c| c.title == "Open documentation").expect("Open documentation in palette");
+        assert_eq!(entry.hotkey, Some(crate::hotkeys::Action::OpenDocs));
+        assert_eq!(entry.shortcut, Some("F1"));
+        let app = crate::test_utils::MockAppBuilder::new().build();
+        assert!((entry.is_available)(&app), "Open documentation should always be available");
     }
 }

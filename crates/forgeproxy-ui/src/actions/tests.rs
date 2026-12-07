@@ -1009,4 +1009,37 @@ mod tests {
         rerun_automation(&mut app, 9999);
         assert_eq!(app.runs.snapshot().len(), 2);
     }
+
+    #[test]
+    fn open_docs_success_toasts_info() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        open_docs_with(&mut app, |_url| Ok(()));
+        let (kind, msg) = app.pending_toasts.last().expect("expected info toast");
+        assert_eq!(*kind, crate::theme::NoticeKind::Info);
+        assert_eq!(msg, "Documentation opened in your browser");
+    }
+
+    #[test]
+    fn open_docs_failure_toasts_the_path() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        open_docs_with(&mut app, |_url| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no browser"))
+        });
+        let (kind, msg) = app.pending_toasts.last().expect("expected warning toast");
+        assert_eq!(*kind, crate::theme::NoticeKind::Warning);
+        assert!(msg.contains("no browser"), "missing error reason: {msg}");
+        assert!(msg.contains("index.html"), "missing manual path: {msg}");
+    }
+
+    #[test]
+    fn every_tool_tab_has_a_manual_page() {
+        for tab in crate::state::Tab::ALL {
+            let slug = tab.label().to_lowercase();
+            assert!(
+                forgeproxy_manual::page(&slug).is_some(),
+                "manual is missing page for tab {} (expected {slug}.html)",
+                tab.label()
+            );
+        }
+    }
 }

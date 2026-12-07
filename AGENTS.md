@@ -46,7 +46,7 @@ ForgeProxy is a single-binary, native cross-platform Rust 2021 desktop (`eframe`
 
 - `src/` and target workspace crates under `crates/` MUST preserve this strict acyclic layered DAG in both production and `#[cfg(test)]` dependencies:
   - **L0 `forgeproxy-core`**: pure primitives, scope, rules, events, highlights, tokenizer, view mode, findings/CWE definitions, browser discovery.
-  - **L1 `forgeproxy-net`**: CA/TLS, auth, upstream routing, HTTP/1.1, H2, WebSocket, pool, codecs, insertion points, API import, interactor.
+  - **L1 `forgeproxy-net` / `forgeproxy-manual`**: CA/TLS, auth, upstream routing, HTTP/1.1, H2, WebSocket, pool, codecs, insertion points, API import, interactor; and `forgeproxy-manual`, the embedded offline user manual (rendered at build time).
   - **L2 `forgeproxy-store` / `forgeproxy-script`**: SQLite store/history/filter/target/export (`rusqlite`) and embedded Rhai scripting/rewrites (`rhai`).
   - **L3 `forgeproxy-proxy` / `forgeproxy-scanner`**: MITM proxy engine and crawler/CDP/checks/session/scan engine.
   - **L4 `forgeproxy-tools`**: comparer, intruder, sequencer, organizer, repeater, discovery, external tooling.
