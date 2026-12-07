@@ -1,4 +1,4 @@
-/* ForgeProxy workstation theme overrides for the offline manual.
+/* ForgeProxy workstation theme & Rust-Book-inspired layout polish.
  *
  * Colour tokens mirror LIGHT_WORKSTATION and DARK_WORKSTATION in
  * crates/forgeproxy-ui/src/theme.rs. Other mdBook themes (.ayu, .coal, .rust)
@@ -6,23 +6,217 @@
  */
 
 :root {
+    --content-max-width: 780px;
+    --sidebar-target-width: 300px;
     --mono-font: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
+    --code-font-size: 0.875em;
 }
 
-body {
+html, body {
     font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    -webkit-font-smoothing: antialiased;
+}
+
+/* Menu bar & icons */
+#mdbook-menu-bar {
+    background-color: var(--bg);
+    border-block-end: 1px solid var(--table-border-color);
+}
+
+.menu-title {
+    font-size: 2rem;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+}
+
+.icon-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--menu-bar-height);
+}
+
+.icon-button .fa-svg {
+    display: inline-flex;
+    align-items: center;
+    font-size: 1.7rem;
+    line-height: 1;
+}
+
+.nav-chapters {
+    align-items: center;
+}
+
+.nav-chapters .fa-svg {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.mobile-nav-chapters {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px 0;
+}
+
+/* Sidebar (Rust Book style: numbered chapters, part dividers, On This Page outline) */
+.sidebar {
+    font-size: 1.45rem;
+}
+
+.sidebar .sidebar-scrollbox {
+    padding: 14px 14px 28px 14px;
+}
+
+.chapter li.part-title {
+    font-size: 1.15rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    opacity: 0.72;
+    margin: 14px 0 6px 0;
+}
+
+.chapter li.spacer {
+    height: 1px;
+    margin: 12px 0;
+}
+
+.chapter li.chapter-item {
+    line-height: 1.55em;
+    margin-block-start: 0.45em;
 }
 
 .chapter li.sub-chapter {
-    padding-left: 1.25em;
+    padding-inline-start: 1.4em;
 }
 
-.icon-button svg.fa-svg {
-    vertical-align: middle;
+.chapter li a strong {
+    font-weight: 600;
+    margin-inline-end: 2px;
+}
+
+.chapter li a.active {
+    font-weight: 600;
+}
+
+.on-this-page {
+    margin: 6px 0 8px 10px;
+    border-inline-start: 2px solid var(--sidebar-header-border-color);
+    padding-inline-start: 10px;
+    font-size: 0.92em;
+}
+
+.on-this-page li.header-item {
+    margin-block-end: 0.3em;
+    line-height: 1.4em;
+}
+
+/* Prose, headings, code blocks, tables, and callouts */
+.content main {
+    padding-top: 8px;
+}
+
+.content h1 {
+    font-size: 3.0rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-block-start: 0.4em;
+    margin-block-end: 0.7em;
+    padding-bottom: 0.3em;
+    border-bottom: 1px solid var(--table-border-color);
+}
+
+.content h2 {
+    font-size: 2.2rem;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    margin-block-start: 2.0em;
+    margin-block-end: 0.6em;
+}
+
+.content h3 {
+    font-size: 1.8rem;
+    font-weight: 600;
+    margin-block-start: 1.6em;
+    margin-block-end: 0.4em;
+}
+
+.content p, .content li {
+    line-height: 1.65;
+}
+
+.content pre {
+    margin: 1.2em 0;
+    border: 1px solid var(--table-border-color);
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+.content pre > code {
+    display: block;
+    padding: 1.1rem 1.4rem;
+    overflow-x: auto;
+    line-height: 1.55;
+}
+
+.content :not(pre) > code {
+    padding: 0.12em 0.38em;
+    border-radius: 4px;
+    background-color: var(--table-alternate-bg);
+    border: 1px solid var(--table-border-color);
+    color: var(--inline-code-color);
+}
+
+.content blockquote {
+    margin: 1.4em 0;
+    padding: 0.8em 1.2em;
+    border-block-start: none;
+    border-block-end: none;
+    border-inline-start: 4px solid var(--quote-border);
+    border-radius: 0 6px 6px 0;
+}
+
+.content blockquote p:first-child {
+    margin-top: 0;
+}
+
+.content blockquote p:last-child {
+    margin-bottom: 0;
+}
+
+.table-wrapper {
+    margin: 1.4em 0;
+    overflow-x: auto;
+    border: 1px solid var(--table-border-color);
+    border-radius: 6px;
+}
+
+.table-wrapper table {
+    width: 100%;
+    margin: 0;
+    border-collapse: collapse;
+    font-size: 1.45rem;
+}
+
+.table-wrapper th,
+.table-wrapper td {
+    padding: 8px 12px;
+    border: 1px solid var(--table-border-color);
+    text-align: left;
+    vertical-align: top;
+}
+
+.table-wrapper th {
+    font-weight: 600;
+    background-color: var(--table-header-bg);
 }
 
 /* Light Workstation (LIGHT_WORKSTATION in crates/forgeproxy-ui/src/theme.rs) */
 .light, html:not(.js) {
+    --color-scheme: light;
+    --overlay-bg: rgba(15, 23, 42, 0.35);
+
     --bg: #FFFFFF;                        /* Palette::bg_input / row_bg */
     --fg: #1F2937;                        /* Palette::text */
 
@@ -74,6 +268,9 @@ body {
 
 /* Dark Workstation (DARK_WORKSTATION in crates/forgeproxy-ui/src/theme.rs) */
 .navy {
+    --color-scheme: dark;
+    --overlay-bg: rgba(0, 0, 0, 0.5);
+
     --bg: #181C24;                        /* Palette::deep */
     --fg: #C8CED8;                        /* Palette::text */
 
