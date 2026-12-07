@@ -371,7 +371,7 @@ where
                         }
                     });
                     let mut r = pool.send(&stop, || match &agent {
-                        Some(a) => http::send_with_limit(a, "GET", &url, &headers, "", true, send_opts.max_body),
+                        Some(a) => http::send_with(a, "GET", &url, &headers, "", true, &send_opts),
                         None => http::send("GET", &url, &headers, "", false, true, &send_opts),
                     });
                     if sess_active && !stop.load(Ordering::SeqCst) {
@@ -384,7 +384,7 @@ where
                             if retry {
                                 s.lock().unwrap_or_else(|e| e.into_inner()).prepare_request(SessionTool::Scanner, &url, &mut headers);
                                 r = pool.send(&stop, || match &agent {
-                                    Some(a) => http::send_with_limit(a, "GET", &url, &headers, "", true, send_opts.max_body),
+                                    Some(a) => http::send_with(a, "GET", &url, &headers, "", true, &send_opts),
                                     None => http::send("GET", &url, &headers, "", false, true, &send_opts),
                                 });
                             }

@@ -84,7 +84,7 @@ const PAGES: &[PageInfo] = &[
         card("Theme", "Dark Workstation or Light Workstation.", Home::Override),
     ]},
     PageInfo { page: SettingsPage::Authentication, group: None, name: "Authentication", cards: &[
-        card("Platform authentication", "Per-host HTTP authentication (Basic, Bearer, Digest, or NTLM) applied automatically by the Proxy and tools.", Home::Override),
+        card("Platform authentication", "Per-host HTTP authentication (Basic, Bearer, Digest, NTLM, or API Key) applied automatically by the Proxy and tools.", Home::Override),
         card("Scanner form login", "Credentials the Scanner crawler submits to the first login form it finds, so it can audit pages behind a login. Kept with this project.", Home::Project),
         card("Login macros", "Recorded multi-step login sequences with response extractors (regex, header, JSON pointer) feeding {{var}} placeholders.", Home::Project),
         card("Session handling", "Project cookie jar and automatic session rules that detect logged-out responses, re-run a login macro, and retry for Scanner, Repeater, and Intruder.", Home::Project),

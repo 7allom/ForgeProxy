@@ -669,7 +669,7 @@ pub fn start_attack(app: &mut App) {
             }
             let agent = http::agent(false, &opts);
             let r = pool.send(&stop, || match &agent {
-                Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                Ok(a) => http::send_with(a, &method, &full, &headers, &body, true, &opts),
                 Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
             });
             if r.error.is_none() && !stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -715,7 +715,7 @@ pub fn start_attack(app: &mut App) {
                         }
                     };
                     let mut r = pool.send(&stop, || match &agent {
-                        Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                        Ok(a) => http::send_with(a, &method, &full, &headers, &body, true, &opts),
                         Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
                     });
                     if session_active && !stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -736,7 +736,7 @@ pub fn start_attack(app: &mut App) {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
                             r = pool.send(&stop, || match &agent {
-                                Ok(a) => http::send_with_limit(a, &method, &full, &headers, &body, true, opts.max_body),
+                                Ok(a) => http::send_with(a, &method, &full, &headers, &body, true, &opts),
                                 Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
                             });
                         }
@@ -815,6 +815,41 @@ pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
             Err(e) => e,
         };
         let _ = tx.send(Job::SessionMacroDone(msg));
+    });
+}
+
+/// Send a single background HTTP GET against `url` using `rule` so users can verify a
+/// Platform authentication rule in Settings without stalling the UI thread.
+pub fn test_platform_auth(app: &mut App, mut rule: crate::auth::PlatformAuthRule, url: String) {
+    if app.pa_test_running {
+        return;
+    }
+    let url = url.trim().to_string();
+    let low = url.to_ascii_lowercase();
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        app.pa_test_msg = "Enter a full http:// or https:// URL to test.".into();
+        return;
+    }
+    let (authority, path) = crate::http::split_url(&url);
+    let host = crate::http::split_host_port(&authority).0;
+    rule.enabled = true;
+    if crate::auth::matching_auth_for(std::slice::from_ref(&rule), &host, &path).is_none() {
+        app.pa_test_msg = format!("Rule does not match host '{host}' and path '{path}'.");
+        return;
+    }
+    app.pa_test_running = true;
+    app.pa_test_msg = format!("Testing {} auth against {url}...", rule.scheme.label());
+    let mut opts = app.send_options();
+    opts.net.platform_auth = vec![rule.clone()];
+    let tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let r = http::send("GET", &url, &[], "", false, true, &opts);
+        let msg = if let Some(err) = r.error {
+            format!("Test failed: {err}")
+        } else {
+            format!("{} ({} ms, {} bytes)", r.status, r.elapsed.as_millis(), r.length)
+        };
+        let _ = tx.send(Job::PlatformAuthTestDone(msg));
     });
 }
 
@@ -1502,7 +1537,7 @@ pub fn start_sequencer(app: &mut App) {
             while !stop.load(std::sync::atomic::Ordering::SeqCst) && count.load(std::sync::atomic::Ordering::SeqCst) < target {
                 let sent_at = std::time::Instant::now();
                 let r = match &agent {
-                    Ok(a) => http::send_with_limit(a, &method, &url, &headers, &body, true, opts.max_body),
+                    Ok(a) => http::send_with(a, &method, &url, &headers, &body, true, &opts),
                     Err(_) => http::send(&method, &url, &headers, &body, false, true, &opts),
                 };
                 // recorded before the token is looked for, so a response the token is not in

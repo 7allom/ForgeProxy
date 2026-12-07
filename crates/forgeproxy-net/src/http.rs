@@ -575,7 +575,7 @@ pub fn send(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
-    let (authority, path) = split_url(url.trim());
+    let (authority, _) = split_url(url.trim());
     let (host, _) = split_authority(&authority);
     let agent = match agent_for_host(follow_redirects, opts, &host) {
         Ok(a) => a,
@@ -591,48 +591,87 @@ pub fn send(
             error: Some(e),
         },
     };
-    let auth_rule = crate::auth::matching_auth(&opts.net.platform_auth, &host);
-    let has_auth = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-    let mut hdrs;
-    let use_headers = if !has_auth {
-        if let Some(val) = auth_rule.and_then(crate::auth::preemptive_header) {
-            hdrs = headers.to_vec();
-            hdrs.push(("Authorization".into(), val));
-            hdrs.as_slice()
-        } else {
-            headers
-        }
-    } else {
-        headers
-    };
-    let res = send_with_limit(&agent, method, url, use_headers, body, unpack, opts.max_body);
-    if status_code(&res.status) == Some(401) {
-        if let Some(rule) = auth_rule.filter(|r| r.scheme == crate::auth::AuthScheme::Digest) {
-            let www_auth = res.headers.lines().find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                (k.trim().eq_ignore_ascii_case("www-authenticate") && v.to_ascii_lowercase().contains("digest "))
-                    .then(|| v.trim())
-            });
-            if let Some(ch) = www_auth {
-                let cnonce = crate::auth::random_cnonce();
-                if let Some(val) = crate::auth::digest_authorization(ch, method, &path, &rule.username, &rule.password, &cnonce, 1) {
-                    let mut retry_hdrs: Vec<(String, String)> = headers
-                        .iter()
-                        .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
-                        .cloned()
-                        .collect();
-                    retry_hdrs.push(("Authorization".into(), val));
-                    return send_with_limit(&agent, method, url, &retry_hdrs, body, unpack, opts.max_body);
-                }
-            }
-        }
+    send_with(&agent, method, url, headers, body, unpack, opts)
+}
+
+/// Apply a preemptive platform-auth header (`Basic`, `Bearer`, `ApiKey`) when matching.
+fn apply_preemptive_headers<'a>(
+    headers: &'a [(String, String)],
+    rule: Option<&crate::auth::PlatformAuthRule>,
+    owned: &'a mut Vec<(String, String)>,
+) -> &'a [(String, String)] {
+    let Some(rule) = rule else { return headers };
+    let Some((hdr_name, hdr_val)) = crate::auth::preemptive_header_entry(rule) else { return headers };
+    let has_hdr = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(&hdr_name));
+    if has_hdr && !rule.overwrite_existing {
+        return headers;
     }
-    res
+    owned.clear();
+    if has_hdr {
+        owned.extend(headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case(&hdr_name)).cloned());
+    } else {
+        owned.extend_from_slice(headers);
+    }
+    owned.push((hdr_name, hdr_val));
+    owned.as_slice()
+}
+
+fn find_digest_challenge(headers: &str) -> Option<&str> {
+    headers.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k.trim().eq_ignore_ascii_case("www-authenticate") && v.to_ascii_lowercase().contains("digest "))
+            .then(|| v.trim())
+    })
+}
+
+fn has_ntlm_challenge(headers: &str) -> bool {
+    headers.lines().any(|l| {
+        l.split_once(':')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("www-authenticate") && v.trim().to_ascii_lowercase().starts_with("ntlm"))
+    })
+}
+
+/// Run an NTLMv2 Type 1 -> Type 2 -> Type 3 handshake against `url` on a fresh persistent stream.
+fn run_ntlm_for_url(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+    rule: &crate::auth::PlatformAuthRule,
+    unpack: bool,
+    opts: &SendOptions,
+) -> Option<SendResult> {
+    let low = url.trim().to_ascii_lowercase();
+    let https = if low.starts_with("https://") {
+        true
+    } else if low.starts_with("http://") {
+        false
+    } else {
+        return None;
+    };
+    let (authority, path) = split_url(url.trim());
+    let (host, port) = split_host_port_for_scheme(&authority, https)?;
+    let route = opts.net.upstream.route_for(&host).ok()?;
+    let wire = request_bytes(method, &path, &authority, headers, body).ok()?;
+    let tcp = crate::upstream::connect(route.as_ref(), &host, port, opts.timeout).ok()?;
+    let _ = tcp.set_read_timeout(Some(opts.timeout));
+    let _ = tcp.set_write_timeout(Some(opts.timeout));
+    if https {
+        let config = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &host).ok()?;
+        let name = rustls::pki_types::ServerName::try_from(host).ok()?;
+        let conn = rustls::ClientConnection::new(config, name).ok()?;
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        exchange_ntlm(&mut tls, &wire, rule, unpack, opts)
+    } else {
+        let mut plain = tcp;
+        exchange_ntlm(&mut plain, &wire, rule, unpack, opts)
+    }
 }
 
 /// Perform a request on an already-built [`agent`], so a caller making many requests (a scan
 /// crawl) reuses one client and its connection pool rather than building a fresh client -- and
-/// paying a fresh TLS handshake -- for every request. Whether redirects are followed is fixed
+/// paying a fresh TLS handshake -- for every request. Applies matching per-host platform
+/// authentication (Basic, Bearer, API Key, Digest, NTLM). Whether redirects are followed is fixed
 /// when the agent is built; `unpack` decompresses gzip/deflate response bodies as [`send`] does.
 pub fn send_with(
     agent: &ureq::Agent,
@@ -643,7 +682,52 @@ pub fn send_with(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
-    send_with_limit(agent, method, url, headers, body, unpack, opts.max_body)
+    if opts.net.platform_auth.is_empty() {
+        return send_with_limit(agent, method, url, headers, body, unpack, opts.max_body);
+    }
+    let (authority, path) = split_url(url.trim());
+    let (host, _) = split_authority(&authority);
+    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &host, &path);
+    let mut owned_hdrs = Vec::new();
+    let use_headers = apply_preemptive_headers(headers, auth_rule, &mut owned_hdrs);
+    let res = send_with_limit(agent, method, url, use_headers, body, unpack, opts.max_body);
+    if status_code(&res.status) != Some(401) {
+        return res;
+    }
+    let Some(rule) = auth_rule else { return res };
+    match rule.scheme {
+        crate::auth::AuthScheme::Digest => {
+            let mut cur = res;
+            for attempt in 1..=2u32 {
+                let Some(ch) = find_digest_challenge(&cur.headers) else { return cur };
+                if attempt == 2 && !crate::auth::digest_is_stale(ch) {
+                    return cur;
+                }
+                let cnonce = crate::auth::random_cnonce();
+                let Some(val) = crate::auth::digest_authorization(ch, method, &path, &rule.username, &rule.password, &cnonce, attempt) else {
+                    return cur;
+                };
+                let mut retry_hdrs: Vec<(String, String)> = headers
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
+                    .cloned()
+                    .collect();
+                retry_hdrs.push(("Authorization".into(), val));
+                cur = send_with_limit(agent, method, url, &retry_hdrs, body, unpack, opts.max_body);
+                if status_code(&cur.status) != Some(401) {
+                    return cur;
+                }
+            }
+            cur
+        }
+        crate::auth::AuthScheme::Ntlm => {
+            if !has_ntlm_challenge(&res.headers) {
+                return res;
+            }
+            run_ntlm_for_url(method, url, headers, body, rule, unpack, opts).unwrap_or(res)
+        }
+        _ => res,
+    }
 }
 
 pub fn send_with_limit(
@@ -882,20 +966,9 @@ fn send_raw_once(
         Ok(r) => r,
         Err(e) => return SendResult::transport_error(&e.to_string()),
     };
-    let auth_rule = crate::auth::matching_auth(&opts.net.platform_auth, &host);
-    let has_auth = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
-    let mut hdrs_owned;
-    let use_headers = if !has_auth {
-        if let Some(val) = auth_rule.and_then(crate::auth::preemptive_header) {
-            hdrs_owned = headers.to_vec();
-            hdrs_owned.push(("Authorization".into(), val));
-            hdrs_owned.as_slice()
-        } else {
-            headers
-        }
-    } else {
-        headers
-    };
+    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &host, &path);
+    let mut hdrs_owned = Vec::new();
+    let use_headers = apply_preemptive_headers(headers, auth_rule, &mut hdrs_owned);
     let wire = match request_bytes(method, &path, &authority, use_headers, body) {
         Ok(w) => w,
         Err(e) => return SendResult::transport_error(&e),
@@ -936,20 +1009,25 @@ fn send_raw_once(
     let Some(rule) = auth_rule else { return first_res };
     match rule.scheme {
         crate::auth::AuthScheme::Digest => {
-            let www_auth = first_res.headers.lines().find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                (k.trim().eq_ignore_ascii_case("www-authenticate") && v.to_ascii_lowercase().contains("digest "))
-                    .then(|| v.trim())
-            });
-            if let Some(ch) = www_auth {
+            let mut cur = first_res;
+            for attempt in 1..=2u32 {
+                let Some(ch) = find_digest_challenge(&cur.headers) else { return cur };
+                if attempt == 2 && !crate::auth::digest_is_stale(ch) {
+                    return cur;
+                }
                 let cnonce = crate::auth::random_cnonce();
-                if let Some(val) = crate::auth::digest_authorization(ch, method, &path, &rule.username, &rule.password, &cnonce, 1) {
-                    if let Some(retry_wire) = crate::auth::set_wire_header(&wire, "Authorization", &val, false) {
-                        return run_wire(&retry_wire);
-                    }
+                let Some(val) = crate::auth::digest_authorization(ch, method, &path, &rule.username, &rule.password, &cnonce, attempt) else {
+                    return cur;
+                };
+                let Some(retry_wire) = crate::auth::set_wire_header(&wire, "Authorization", &val, false) else {
+                    return cur;
+                };
+                cur = run_wire(&retry_wire);
+                if status_code(&cur.status) != Some(401) {
+                    return cur;
                 }
             }
-            first_res
+            cur
         }
         crate::auth::AuthScheme::Ntlm => {
             let wants_ntlm = first_res.headers.lines().any(|l| {
@@ -1012,7 +1090,7 @@ fn exchange_ntlm(
             .then(|| v.trim())
     })?;
     let (cc, ft) = crate::auth::ntlm_now();
-    let t3_hdr = crate::auth::ntlm_type3(ch, &rule.username, &rule.password, &rule.domain, "FORGEPROXY", cc, ft)?;
+    let t3_hdr = crate::auth::ntlm_type3(ch, &rule.username, &rule.password, &rule.domain, crate::auth::ntlm_workstation(rule), cc, ft)?;
     let t3 = crate::auth::set_wire_header(wire, "Authorization", &t3_hdr, false)?;
     Some(exchange(s, &t3, unpack, opts))
 }

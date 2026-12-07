@@ -1310,7 +1310,7 @@ pub fn run_scan(
         let send_crawl = |follow_redirects: bool, hdrs: &[(String, String)]| {
             let client = if follow_redirects { &agent } else { &agent_nf };
             pool.send(stop, || match client {
-                Some(a) => crate::http::send_with_limit(a, &method, &page, hdrs, &body, true, opts.max_body),
+                Some(a) => crate::http::send_with(a, &method, &page, hdrs, &body, true, opts),
                 None => crate::http::send(&method, &page, hdrs, &body, follow_redirects, true, opts),
             })
         };
@@ -1524,7 +1524,7 @@ pub fn run_scan(
             });
             let client = if follow { &agent } else { &agent_nf };
             let mut r = pool.send(stop, || match client {
-                Some(a) => crate::http::send_with_limit(a, &p.method, &p.url, &hdrs, &p.body, true, opts.max_body),
+                Some(a) => crate::http::send_with(a, &p.method, &p.url, &hdrs, &p.body, true, opts),
                 None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
             });
             if session_active && !stop.load(Ordering::Relaxed) {
@@ -1547,7 +1547,7 @@ pub fn run_scan(
                             .unwrap_or_else(|e| e.into_inner())
                             .prepare_request(crate::session::SessionTool::Scanner, &p.url, &mut hdrs);
                         r = pool.send(stop, || match client {
-                            Some(a) => crate::http::send_with_limit(a, &p.method, &p.url, &hdrs, &p.body, true, opts.max_body),
+                            Some(a) => crate::http::send_with(a, &p.method, &p.url, &hdrs, &p.body, true, opts),
                             None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
                         });
                     }

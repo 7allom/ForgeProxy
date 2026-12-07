@@ -419,109 +419,169 @@ pub(super) fn user_identities(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
 }
 
-/// Settings > Authentication > Platform authentication: per-host Basic/Bearer/Digest/NTLM.
+/// Settings > Authentication > Platform authentication: per-host Basic/Bearer/Digest/NTLM/API Key.
 pub(super) fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
     use crate::auth::{AuthScheme, PlatformAuthRule};
-    let rules = match &mut app.overrides.platform_auth {
-        Some(v) => v,
-        None => &mut app.settings.platform_auth,
-    };
+    let mut test_rule: Option<PlatformAuthRule> = None;
     let sel_id = egui::Id::new("platform_auth_sel");
     let mut sel: Option<usize> = ui.data(|d| d.get_temp(sel_id));
-    sel = sel.filter(|&i| i < rules.len());
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            if theme::side_button(ui, p, "Add", true).clicked() {
-                rules.push(PlatformAuthRule::default());
-                sel = Some(rules.len() - 1);
-            }
-            if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
-                if let Some(i) = sel {
-                    rules.remove(i);
-                    sel = None;
+    {
+        let rules = match &mut app.overrides.platform_auth {
+            Some(v) => v,
+            None => &mut app.settings.platform_auth,
+        };
+        sel = sel.filter(|&i| i < rules.len());
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                if theme::side_button(ui, p, "Add", true).clicked() {
+                    rules.push(PlatformAuthRule::default());
+                    sel = Some(rules.len() - 1);
                 }
-            }
-            if theme::side_button(ui, p, "Up", sel.is_some_and(|i| i > 0)).clicked() {
-                if let Some(i) = sel {
-                    rules.swap(i, i - 1);
-                    sel = Some(i - 1);
+                if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
+                    if let Some(i) = sel {
+                        rules.remove(i);
+                        sel = None;
+                    }
                 }
-            }
-            if theme::side_button(ui, p, "Down", sel.is_some_and(|i| i + 1 < rules.len())).clicked() {
-                if let Some(i) = sel {
-                    rules.swap(i, i + 1);
-                    sel = Some(i + 1);
+                if theme::side_button(ui, p, "Up", sel.is_some_and(|i| i > 0)).clicked() {
+                    if let Some(i) = sel {
+                        rules.swap(i, i - 1);
+                        sel = Some(i - 1);
+                    }
                 }
-            }
-        });
-        const COLS: [(f32, f32); 4] = [(56.0, 0.0), (160.0, 0.5), (90.0, 0.0), (140.0, 0.5)];
-        theme::fitted_table(ui, p, "platform_auth_table", 140.0, &COLS, |ui, w| {
-            theme::table_header(ui, p, &[("On", w[0]), ("Host", w[1]), ("Scheme", w[2]), ("Identity", w[3])]);
-            egui::ScrollArea::vertical().id_salt("platform_auth_rows").max_height(116.0).min_scrolled_height(116.0).auto_shrink([false, false]).show(ui, |ui| {
-                if rules.is_empty() {
-                    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
-                        ui.label(RichText::new("No platform authentication rules configured.").size(theme::FONT_CAPTION).color(p.disabled));
-                    });
-                }
-                for (i, r) in rules.iter_mut().enumerate() {
-                    let is_sel = sel == Some(i);
-                    let fg = if is_sel { p.selection_text } else { p.text };
-                    let ident = match r.scheme {
-                        AuthScheme::Bearer => if r.token.trim().is_empty() { "(unset)".into() } else { "Bearer token".into() },
-                        AuthScheme::Ntlm if !r.domain.trim().is_empty() => format!("{}\\{}", r.domain.trim(), r.username),
-                        _ => r.username.clone(),
-                    };
-                    let (row, cells) = theme::table_row_cells(ui, p, ("pa_row", i), w, theme::WIDGET_ROW_HEIGHT, is_sel, i % 2 == 1, None);
-                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt(("pa_cb", i)).max_rect(cells[0]));
-                    cb_ui.spacing_mut().interact_size.y = 18.0;
-                    let cb_resp = cb_ui.centered_and_justified(|ui| ui.checkbox(&mut r.enabled, "")).inner;
-                    theme::cell_text(ui, cells[1], &r.host, fg);
-                    theme::cell_text(ui, cells[2], r.scheme.label(), fg);
-                    theme::cell_text(ui, cells[3], &ident, fg);
-                    if !cb_resp.clicked() && row.clicked() {
-                        sel = Some(i);
+                if theme::side_button(ui, p, "Down", sel.is_some_and(|i| i + 1 < rules.len())).clicked() {
+                    if let Some(i) = sel {
+                        rules.swap(i, i + 1);
+                        sel = Some(i + 1);
                     }
                 }
             });
-        });
-    });
-    if let Some(i) = sel.filter(|&i| i < rules.len()) {
-        let r = &mut rules[i];
-        ui.add_space(6.0);
-        egui::Grid::new(("platform_auth_edit", i)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            theme::grid_label(ui, p, "Enabled:");
-            ui.checkbox(&mut r.enabled, "");
-            ui.end_row();
-            theme::grid_label(ui, p, "Destination host:");
-            ui.add(egui::TextEdit::singleline(&mut r.host).desired_width(220.0).hint_text("api.internal, *.corp.local, or *"));
-            ui.end_row();
-            theme::grid_label(ui, p, "Scheme:");
-            egui::ComboBox::from_id_salt(("platform_auth_scheme", i))
-                .selected_text(r.scheme.label())
-                .show_ui(ui, |ui| {
-                    for s in AuthScheme::ALL {
-                        ui.selectable_value(&mut r.scheme, s, s.label());
+            const COLS: [(f32, f32); 4] = [(56.0, 0.0), (160.0, 0.5), (90.0, 0.0), (140.0, 0.5)];
+            theme::fitted_table(ui, p, "platform_auth_table", 140.0, &COLS, |ui, w| {
+                theme::table_header(ui, p, &[("On", w[0]), ("Host", w[1]), ("Scheme", w[2]), ("Identity", w[3])]);
+                egui::ScrollArea::vertical().id_salt("platform_auth_rows").max_height(116.0).min_scrolled_height(116.0).auto_shrink([false, false]).show(ui, |ui| {
+                    if rules.is_empty() {
+                        egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                            ui.label(RichText::new("No platform authentication rules configured.").size(theme::FONT_CAPTION).color(p.disabled));
+                        });
+                    }
+                    for (i, r) in rules.iter_mut().enumerate() {
+                        let is_sel = sel == Some(i);
+                        let fg = if is_sel { p.selection_text } else { p.text };
+                        let host_display = if r.path_prefix.trim().is_empty() {
+                            r.host.clone()
+                        } else {
+                            format!("{}{}", r.host, r.path_prefix.trim())
+                        };
+                        let ident = match r.scheme {
+                            AuthScheme::Bearer => if r.token.trim().is_empty() { "(unset)".into() } else { "Bearer token".into() },
+                            AuthScheme::ApiKey => {
+                                if r.token.trim().is_empty() {
+                                    "(unset)".into()
+                                } else {
+                                    crate::auth::api_key_header_name(r).to_string()
+                                }
+                            }
+                            AuthScheme::Ntlm if !r.domain.trim().is_empty() => format!("{}\\{}", r.domain.trim(), r.username),
+                            _ => r.username.clone(),
+                        };
+                        let (row, cells) = theme::table_row_cells(ui, p, ("pa_row", i), w, theme::WIDGET_ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                        let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt(("pa_cb", i)).max_rect(cells[0]));
+                        cb_ui.spacing_mut().interact_size.y = 18.0;
+                        let cb_resp = cb_ui.centered_and_justified(|ui| ui.checkbox(&mut r.enabled, "")).inner;
+                        theme::cell_text(ui, cells[1], &host_display, fg);
+                        theme::cell_text(ui, cells[2], r.scheme.label(), fg);
+                        theme::cell_text(ui, cells[3], &ident, fg);
+                        if !cb_resp.clicked() && row.clicked() {
+                            sel = Some(i);
+                        }
                     }
                 });
-            ui.end_row();
-            if r.scheme == AuthScheme::Bearer {
-                theme::grid_label(ui, p, "Token:");
-                ui.add(egui::TextEdit::singleline(&mut r.token).password(true).desired_width(240.0).hint_text("eyJ..."));
+            });
+        });
+        if let Some(i) = sel.filter(|&i| i < rules.len()) {
+            let r = &mut rules[i];
+            ui.add_space(6.0);
+            egui::Grid::new(("platform_auth_edit", i)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                theme::grid_label(ui, p, "Enabled:");
+                ui.checkbox(&mut r.enabled, "");
                 ui.end_row();
-            } else {
-                if r.scheme == AuthScheme::Ntlm {
-                    theme::grid_label(ui, p, "Domain:");
-                    ui.add(egui::TextEdit::singleline(&mut r.domain).desired_width(180.0).hint_text("optional (e.g. CORP)"));
+                theme::grid_label(ui, p, "Destination host:");
+                ui.add(egui::TextEdit::singleline(&mut r.host).desired_width(220.0).hint_text("api.internal, *.corp.local, or *"));
+                ui.end_row();
+                theme::grid_label(ui, p, "Path prefix:");
+                ui.add(egui::TextEdit::singleline(&mut r.path_prefix).desired_width(220.0).hint_text("optional (e.g. /api/)"));
+                ui.end_row();
+                theme::grid_label(ui, p, "Scheme:");
+                egui::ComboBox::from_id_salt(("platform_auth_scheme", i))
+                    .selected_text(r.scheme.label())
+                    .show_ui(ui, |ui| {
+                        for s in AuthScheme::ALL {
+                            ui.selectable_value(&mut r.scheme, s, s.label());
+                        }
+                    });
+                ui.end_row();
+                match r.scheme {
+                    AuthScheme::Bearer => {
+                        theme::grid_label(ui, p, "Token:");
+                        ui.add(egui::TextEdit::singleline(&mut r.token).password(true).desired_width(240.0).hint_text("eyJ..."));
+                        ui.end_row();
+                    }
+                    AuthScheme::ApiKey => {
+                        theme::grid_label(ui, p, "Header name:");
+                        ui.add(egui::TextEdit::singleline(&mut r.header_name).desired_width(220.0).hint_text("X-API-Key"));
+                        ui.end_row();
+                        theme::grid_label(ui, p, "API key:");
+                        ui.add(egui::TextEdit::singleline(&mut r.token).password(true).desired_width(240.0).hint_text("secret key value"));
+                        ui.end_row();
+                    }
+                    AuthScheme::Basic | AuthScheme::Digest | AuthScheme::Ntlm => {
+                        if r.scheme == AuthScheme::Ntlm {
+                            theme::grid_label(ui, p, "Domain:");
+                            ui.add(egui::TextEdit::singleline(&mut r.domain).desired_width(180.0).hint_text("optional (e.g. CORP)"));
+                            ui.end_row();
+                            theme::grid_label(ui, p, "Workstation:");
+                            ui.add(egui::TextEdit::singleline(&mut r.workstation).desired_width(180.0).hint_text("optional (default FORGEPROXY)"));
+                            ui.end_row();
+                        }
+                        theme::grid_label(ui, p, "Username:");
+                        ui.add(egui::TextEdit::singleline(&mut r.username).desired_width(180.0));
+                        ui.end_row();
+                        theme::grid_label(ui, p, "Password:");
+                        ui.add(egui::TextEdit::singleline(&mut r.password).password(true).desired_width(180.0));
+                        ui.end_row();
+                    }
+                }
+                if matches!(r.scheme, AuthScheme::Basic | AuthScheme::Bearer | AuthScheme::ApiKey) {
+                    theme::grid_label(ui, p, "Overwrite header:");
+                    ui.checkbox(&mut r.overwrite_existing, "Replace existing header if already present");
                     ui.end_row();
                 }
-                theme::grid_label(ui, p, "Username:");
-                ui.add(egui::TextEdit::singleline(&mut r.username).desired_width(180.0));
-                ui.end_row();
-                theme::grid_label(ui, p, "Password:");
-                ui.add(egui::TextEdit::singleline(&mut r.password).password(true).desired_width(180.0));
-                ui.end_row();
+            });
+            if r.enabled {
+                if let Some(warn) = crate::auth::validate_platform_auth(r) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(warn).size(theme::FONT_CAPTION).color(p.medium));
+                }
+            }
+            test_rule = Some(r.clone());
+        }
+    }
+    if let Some(rule) = test_rule {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Test URL:").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.add(egui::TextEdit::singleline(&mut app.pa_test_url).desired_width(240.0).hint_text("https://api.internal/v1/me"));
+            let can_test = !app.pa_test_running && !app.pa_test_url.trim().is_empty();
+            if theme::plain_button(ui, p, if app.pa_test_running { "Testing..." } else { "Test rule" }, can_test).clicked() {
+                let url = app.pa_test_url.clone();
+                crate::actions::test_platform_auth(app, rule, url);
             }
         });
+        if !app.pa_test_msg.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new(&app.pa_test_msg).size(theme::FONT_CAPTION).color(p.disabled));
+        }
     }
     ui.data_mut(|d| match sel {
         Some(i) => d.insert_temp(sel_id, i),

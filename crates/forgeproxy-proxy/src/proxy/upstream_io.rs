@@ -115,11 +115,12 @@ fn read_response(mut r: impl Read + Send + 'static, at: &Target, idle: Duration,
 pub(super) fn send_upstream_authed(sh: &Shared, at: &Target, wire: &[u8], method: &str, path: &str, head_request: bool) -> Result<Upstream, String> {
     let auth_rule = {
         let rules = sh.platform_auth.lock().unwrap_or_else(|e| e.into_inner());
-        crate::auth::matching_auth(&rules, &at.host).cloned()
+        crate::auth::matching_auth_for(&rules, &at.host, path).cloned()
     };
     let wire_owned;
-    let first_wire: &[u8] = if let Some(hdr) = auth_rule.as_ref().and_then(crate::auth::preemptive_header) {
-        if let Some(updated) = crate::auth::set_wire_header(wire, "Authorization", &hdr, true) {
+    let first_wire: &[u8] = if let Some((hdr_name, hdr_val)) = auth_rule.as_ref().and_then(crate::auth::preemptive_header_entry) {
+        let only_if_absent = auth_rule.as_ref().is_none_or(|r| !r.overwrite_existing);
+        if let Some(updated) = crate::auth::set_wire_header(wire, &hdr_name, &hdr_val, only_if_absent) {
             wire_owned = updated;
             &wire_owned
         } else {
@@ -144,15 +145,34 @@ pub(super) fn send_upstream_authed(sh: &Shared, at: &Target, wire: &[u8], method
         .collect();
     match rule.scheme {
         crate::auth::AuthScheme::Digest => {
-            if let Some(ch) = challenges.iter().find(|c| c.to_ascii_lowercase().contains("digest ")) {
-                let cnonce = crate::auth::random_cnonce();
-                if let Some(hdr) = crate::auth::digest_authorization(ch, method, path, &rule.username, &rule.password, &cnonce, 1) {
-                    if let Some(retry_wire) = crate::auth::set_wire_header(wire, "Authorization", &hdr, false) {
-                        return send_upstream(sh, at, &retry_wire, head_request);
-                    }
+            let mut cur = res;
+            for attempt in 1..=2u32 {
+                let Upstream::Complete(ref raw_cur) = cur else { return Ok(cur) };
+                let parsed_cur = crate::codec::HttpResponse::parse(raw_cur);
+                let code = parsed_cur.status_line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+                if code != 401 {
+                    return Ok(cur);
                 }
+                let ch = parsed_cur
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("www-authenticate"))
+                    .map(|(_, v)| v.as_str())
+                    .find(|c| c.to_ascii_lowercase().contains("digest "));
+                let Some(ch) = ch else { return Ok(cur) };
+                if attempt == 2 && !crate::auth::digest_is_stale(ch) {
+                    return Ok(cur);
+                }
+                let cnonce = crate::auth::random_cnonce();
+                let Some(hdr) = crate::auth::digest_authorization(ch, method, path, &rule.username, &rule.password, &cnonce, attempt) else {
+                    return Ok(cur);
+                };
+                let Some(retry_wire) = crate::auth::set_wire_header(wire, "Authorization", &hdr, false) else {
+                    return Ok(cur);
+                };
+                cur = send_upstream(sh, at, &retry_wire, head_request)?;
             }
-            Ok(res)
+            Ok(cur)
         }
         crate::auth::AuthScheme::Ntlm => {
             if challenges.iter().any(|c| c.to_ascii_lowercase().starts_with("ntlm")) {
@@ -206,7 +226,7 @@ fn ntlm_on_stream<S: Read + Write + Send + 'static>(
     }
     let ch = header(&head_s, "www-authenticate").ok_or_else(|| "Missing NTLM Type 2 challenge".to_string())?;
     let (cc, ft) = crate::auth::ntlm_now();
-    let t3_hdr = crate::auth::ntlm_type3(ch, &rule.username, &rule.password, &rule.domain, "FORGEPROXY", cc, ft)
+    let t3_hdr = crate::auth::ntlm_type3(ch, &rule.username, &rule.password, &rule.domain, crate::auth::ntlm_workstation(rule), cc, ft)
         .ok_or_else(|| "Invalid NTLM Type 2 challenge".to_string())?;
     let t3_wire = crate::auth::set_wire_header(wire, "Authorization", &t3_hdr, false).unwrap_or_else(|| wire.to_vec());
     let mut stream = br.into_inner();

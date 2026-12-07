@@ -122,6 +122,7 @@ pub enum Job {
     InteractorSession(Result<crate::interactor::OastSession, String>),
     /// Result message from running a login macro asynchronously in Settings > Network.
     SessionMacroDone(String),
+    PlatformAuthTestDone(String),
     /// Event from a standalone WebSocket Replay client connection (C12).
     WsReplay { conn_id: u64, event: crate::websocket::WsReplayEvent },
     /// Progress and completion of a WebSocket Iterator run (C12).
@@ -582,6 +583,9 @@ pub struct App {
     pub sess_new_macro_name: String,
     pub sess_msg: String,
     pub sess_macro_running: bool,
+    pub pa_test_url: String,
+    pub pa_test_msg: String,
+    pub pa_test_running: bool,
 
     // interactor
     pub interactor_server: String,
@@ -967,6 +971,9 @@ impl App {
             sess_new_macro_name: String::new(),
             sess_msg: String::new(),
             sess_macro_running: false,
+            pa_test_url: String::new(),
+            pa_test_msg: String::new(),
+            pa_test_running: false,
             interactor_server: crate::interactor::DEFAULT_SERVER.into(),
             interactor_token: String::new(),
             show_interactor_self_host: false,
@@ -1592,6 +1599,10 @@ impl eframe::App for App {
                 Job::SessionMacroDone(msg) => {
                     self.sess_msg = msg;
                     self.sess_macro_running = false;
+                }
+                Job::PlatformAuthTestDone(msg) => {
+                    self.pa_test_msg = msg;
+                    self.pa_test_running = false;
                 }
                 Job::WsReplay { conn_id, event } => {
                     if conn_id == self.ws_rep_conn_id {
