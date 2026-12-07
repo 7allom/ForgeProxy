@@ -33,8 +33,9 @@ pub(super) fn scanner_form_login(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        let has_login_url = !app.scan_login_url.trim().is_empty();
-        if !has_login_url {
+        let login_url_low = app.scan_login_url.trim().to_ascii_lowercase();
+        let has_full_login_url = login_url_low.starts_with("http://") || login_url_low.starts_with("https://");
+        if !has_full_login_url {
             ui.label(RichText::new("Test URL:").size(theme::FONT_CAPTION).color(p.disabled));
             ui.add(
                 egui::TextEdit::singleline(&mut app.scan_login_test_url)
@@ -43,7 +44,7 @@ pub(super) fn scanner_form_login(app: &mut App, ui: &mut Ui, p: &Palette) {
             );
         }
         let creds_ready = !app.scan_login_user.trim().is_empty() && !app.scan_login_password.trim().is_empty();
-        let url_ready = has_login_url || !app.scan_login_test_url.trim().is_empty();
+        let url_ready = has_full_login_url || !app.scan_login_test_url.trim().is_empty();
         let can_test = !app.scan_login_test_running && creds_ready && url_ready;
         if theme::plain_button(ui, p, if app.scan_login_test_running { "Testing..." } else { "Test login" }, can_test).clicked() {
             let url = app.scan_login_test_url.clone();

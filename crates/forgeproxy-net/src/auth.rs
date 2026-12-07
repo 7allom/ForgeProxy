@@ -142,11 +142,16 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     if pref.is_empty() || pref == "/" {
         return true;
     }
-    let clean = path.split(['?', '#']).next().unwrap_or(path);
-    if pref.ends_with('/') {
-        clean.starts_with(pref)
+    let normalized = if pref.starts_with('/') {
+        std::borrow::Cow::Borrowed(pref)
     } else {
-        clean == pref || clean.starts_with(&format!("{pref}/"))
+        std::borrow::Cow::Owned(format!("/{pref}"))
+    };
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    if normalized.ends_with('/') {
+        clean.starts_with(normalized.as_ref())
+    } else {
+        clean == normalized.as_ref() || clean.starts_with(&format!("{normalized}/"))
     }
 }
 
@@ -817,6 +822,8 @@ mod tests {
         assert!(matching_auth_for(std::slice::from_ref(&api), "api.test", "/v1/items").is_some());
         assert!(matching_auth_for(std::slice::from_ref(&api), "api.test", "/v1?a=1").is_some());
         assert!(matching_auth_for(std::slice::from_ref(&api), "api.test", "/v10/items").is_none());
+        assert!(path_matches_prefix("/api/v1/users", "api/v1"));
+        assert!(!path_matches_prefix("/apiv2/users", "api"));
         assert!(validate_platform_auth(&api).is_none());
 
         let incomplete = PlatformAuthRule { scheme: AuthScheme::Bearer, host: "a.test".into(), ..Default::default() };

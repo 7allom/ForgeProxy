@@ -949,7 +949,7 @@ fn attempt_login(
     let action = form.action.clone();
     let pre_all = all_set_cookies(&pre.headers);
     let pre_ids = session_ids(&pre.headers);
-    let mut req = crate::crawler::login_request(&form, &login.username, &login.password);
+    let req = crate::crawler::login_request(&form, &login.username, &login.password);
 
     // Follow up to 5 redirect hops manually with follow_redirects = false so Set-Cookie headers
     // on intermediate 302/303 hops are never lost.
@@ -1088,25 +1088,38 @@ fn attempt_login(
             reason: format!("no session cookie returned ({})", final_resp.status),
         };
     }
-    if in_ind.is_empty() && !cookie_changed && (!redirected || same_form_returned) {
+    if in_ind.is_empty() && same_form_returned {
+        return LoginOutcome::Failed {
+            action,
+            reason: "login form re-appeared after submission (credentials likely rejected)".into(),
+        };
+    }
+    if in_ind.is_empty() && !cookie_changed && !redirected {
         return LoginOutcome::Failed {
             action,
             reason: format!("no new session cookie was issued ({})", final_resp.status),
         };
     }
-    if in_ind.is_empty() && same_form_returned && !cookie_changed {
-        return LoginOutcome::Failed {
-            action,
-            reason: "login form re-appeared after submission with no new session cookie".into(),
-        };
-    }
     let joined = active_cookies.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
-    let _ = &mut req;
     LoginOutcome::Succeeded {
         cookies: vec![("Cookie".to_string(), joined)],
         action,
         final_status: final_resp.status,
         cookie_count: active_cookies.len(),
+    }
+}
+
+/// Resolve an optional `login_url` (which may be a relative path like `/login`) against `base`.
+pub(crate) fn resolve_login_url(base: &str, login_url: &str) -> String {
+    let trimmed = login_url.trim();
+    if trimmed.is_empty() {
+        return base.trim().to_string();
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        crate::crawler::resolve_url(base.trim(), trimmed).unwrap_or_else(|| trimmed.to_string())
     }
 }
 
@@ -1116,11 +1129,7 @@ pub fn test_login(target_url: &str, login: &Login, opts: &crate::http::SendOptio
     if !login.is_set() {
         return Err("Enter both a username and a password first.".into());
     }
-    let page = if !login.login_url.trim().is_empty() {
-        login.login_url.trim()
-    } else {
-        target_url.trim()
-    };
+    let page = resolve_login_url(target_url, &login.login_url);
     let low = page.to_ascii_lowercase();
     if !low.starts_with("http://") && !low.starts_with("https://") {
         return Err("Enter a full http:// or https:// URL to test.".into());
@@ -1128,7 +1137,7 @@ pub fn test_login(target_url: &str, login: &Login, opts: &crate::http::SendOptio
     let stop = std::sync::atomic::AtomicBool::new(false);
     let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings::default());
     let net = ScanNet { opts, pool: &pool, stop: &stop };
-    let pre = crate::http::send("GET", page, &[], "", true, true, opts);
+    let pre = crate::http::send("GET", &page, &[], "", true, true, opts);
     if let Some(err) = pre.error {
         return Err(format!("Could not fetch {page}: {err}"));
     }
@@ -1136,7 +1145,7 @@ pub fn test_login(target_url: &str, login: &Login, opts: &crate::http::SendOptio
     let mut next_id = 0usize;
     let mut findings = Vec::new();
     let mut sink = |_: &str, _: &str, _: &str, _: std::time::Duration, _: &crate::http::SendResult| {};
-    match attempt_login(page, &pre, login, &net, false, &|_| true, &mut history, &mut next_id, &mut sink, &mut findings) {
+    match attempt_login(&page, &pre, login, &net, false, &|_| true, &mut history, &mut next_id, &mut sink, &mut findings) {
         LoginOutcome::NoForm => Err(format!("No login form found at {page} ({}).", pre.status)),
         LoginOutcome::Failed { action, reason } => Err(format!("Submitted to {action}, but login failed: {reason}.")),
         LoginOutcome::Succeeded { action, final_status, cookie_count, .. } => {
@@ -1335,22 +1344,18 @@ pub fn run_scan(
     let has_explicit_scope = ctx.scope.is_some();
     if wants_login && !stop.load(Ordering::Relaxed) {
         let login = ctx.login.as_ref().expect("checked by wants_login");
-        let target_login_url = if !login.login_url.trim().is_empty() {
-            login.login_url.trim()
-        } else {
-            start
-        };
+        let target_login_url = resolve_login_url(start, &login.login_url);
         let sent_at = std::time::Instant::now();
-        let pre = pool.send(stop, || scan_send(&agent, "GET", target_login_url, &carried(&cookie_header), "", opts));
+        let pre = pool.send(stop, || scan_send(&agent, "GET", &target_login_url, &carried(&cookie_header), "", opts));
         let elapsed = sent_at.elapsed();
-        let raw = get_raw(target_login_url, &carried(&cookie_header));
-        record_exchange(&mut history, &mut next_id, "GET", target_login_url, &raw, elapsed, &pre);
-        sink("GET", target_login_url, &raw, elapsed, &pre);
-        match attempt_login(target_login_url, &pre, login, &net, has_explicit_scope, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
+        let raw = get_raw(&target_login_url, &carried(&cookie_header));
+        record_exchange(&mut history, &mut next_id, "GET", &target_login_url, &raw, elapsed, &pre);
+        sink("GET", &target_login_url, &raw, elapsed, &pre);
+        match attempt_login(&target_login_url, &pre, login, &net, has_explicit_scope, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
             LoginOutcome::Succeeded { cookies, .. } => {
                 cookie_header = cookies;
                 logged_in = true;
-                login_page_url = Some(target_login_url.to_string());
+                login_page_url = Some(target_login_url);
             }
             LoginOutcome::Failed { action, reason } => {
                 login_failed_msg = Some(format!(

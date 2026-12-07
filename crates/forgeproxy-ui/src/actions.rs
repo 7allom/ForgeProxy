@@ -870,7 +870,8 @@ pub fn test_scanner_login(app: &mut App, url: String) {
         app.scan_login_test_msg = "Enter both a username and a password first.".into();
         return;
     }
-    let target = if !login.login_url.trim().is_empty() {
+    let login_url_low = login.login_url.trim().to_ascii_lowercase();
+    let target = if login_url_low.starts_with("http://") || login_url_low.starts_with("https://") {
         login.login_url.trim().to_string()
     } else {
         url.trim().to_string()

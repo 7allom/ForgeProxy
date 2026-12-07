@@ -739,6 +739,46 @@ mod tests {
             outcome.history.iter().any(|e| e.row.path == "/app" && e.response.text().contains("Welcome dashboard")),
             "start URL /app should be fetched with the multi-hop session cookie"
         );
+
+        // Relative login_url (/auth/signin) resolves against start URL
+        let rel_login = Login {
+            username: "agent".into(),
+            password: "secret".into(),
+            login_url: "/auth/signin".into(),
+            ..Default::default()
+        };
+        let rel_tested = test_login(&format!("{base}/app"), &rel_login, &opts).expect("relative login_url should resolve against base");
+        assert!(rel_tested.contains("1 cookie(s) captured"), "{rel_tested}");
+    }
+
+    /// A failed login that redirects back to the login form with a rotated flash/session cookie
+    /// (common in Rails/Sinatra/Django) must still be reported as failed, not logged in.
+    #[test]
+    fn failed_login_redirecting_back_to_form_with_rotated_flash_cookie_is_rejected() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for mut stream in listener.incoming().flatten() {
+                let (req, _body) = crate::test_utils::read_http_request(&stream);
+                let form = r#"<html><body><form action="/authenticate" method="post"><input name="username"><input type="password" name="password"></form></body></html>"#;
+                let resp = if req.starts_with("POST /authenticate") {
+                    "HTTP/1.1 302 Found\r\nSet-Cookie: rack.session=flash_err_2; Path=/\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: rack.session=initial_1; Path=/\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{form}",
+                        form.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let login = Login { username: "tom".into(), password: "wrong".into(), ..Default::default() };
+        let opts = crate::http::SendOptions::default();
+        let err = test_login(&format!("{base}/login"), &login, &opts)
+            .expect_err("redirect back to the same login form must fail even with a rotated flash cookie");
+        assert!(err.contains("login form re-appeared"), "{err}");
     }
 
     /// Database error messages are recognised across the engines a tester actually meets, not

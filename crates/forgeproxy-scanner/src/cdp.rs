@@ -873,7 +873,7 @@ pub fn crawl_with_client(
         }
     } else if let Some(login) = config.form_login.as_ref().filter(|l| l.is_set()) {
         if !login.login_url.trim().is_empty() && !stop.load(Ordering::Relaxed) {
-            let login_url = login.login_url.trim();
+            let login_url = crate::scan::resolve_login_url(start_url, &login.login_url);
             let _ = client.drain_events();
             if let Err(err) = client.call("Page.navigate", json!({ "url": login_url })) {
                 outcome.notes.push(format!("Browser login navigation failed for {login_url}: {err}"));
