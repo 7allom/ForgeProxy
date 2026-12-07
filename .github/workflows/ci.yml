@@ -41,6 +41,16 @@ jobs:
             exit 0
           fi
 
+          # Refresh the base branch cache whenever build/cache inputs change on main.
+          CACHE_INPUTS_CHANGED=$(gh api "repos/$REPO/commits/$SHA" \
+            --jq '[.files[].filename | select(. == "Cargo.lock" or . == "Cargo.toml" or endswith("/Cargo.toml") or . == ".github/workflows/ci.yml")] | length' 2>/dev/null || echo "0")
+
+          if [ "${CACHE_INPUTS_CHANGED:-0}" -ge 1 ]; then
+            echo "Build/cache inputs changed on push — running CI to refresh the base cache."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           # Skip redundant push runs on main/master only when the commit came from a merged PR
           # whose exact Git tree already passed this CI workflow on pull_request.
           PR_HEAD_SHA=$(gh api "repos/$REPO/commits/$SHA/pulls" \
@@ -77,6 +87,10 @@ jobs:
     needs: gate
     if: needs.gate.outputs.should_run == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: -D warnings
+      CARGO_TERM_COLOR: always
     strategy:
       fail-fast: false
       matrix:
@@ -89,19 +103,16 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo dependencies
+      - name: Cache Cargo dependencies and workspace crates
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
 
       - name: Install Linux GUI build dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+          sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 
-      - name: Check (warnings are errors)
-        run: cargo check --all-targets --locked
-        env:
-          RUSTFLAGS: -D warnings
-
-      - name: Run tests
-        run: cargo test --locked
+      - name: Build & test (warnings are errors)
+        run: cargo test --workspace --all-targets --locked
