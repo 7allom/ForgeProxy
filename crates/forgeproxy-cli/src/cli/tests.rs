@@ -1675,4 +1675,36 @@ mod subcommand_tests {
             );
         }
     }
+
+    #[test]
+    fn every_cli_flag_is_documented() {
+        let html = forgeproxy_manual::page("cli").expect("manual should contain cli.html");
+        let mut texts = vec![USAGE.to_string()];
+        for name in SUBCOMMANDS {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let args = vec![name.to_string(), "--help".to_string()];
+            let code = run_subcommand(&args, &mut out, &mut err).expect("subcommand routed");
+            assert_eq!(code, EXIT_OK, "{name} --help failed");
+            texts.push(String::from_utf8_lossy(&out).into_owned());
+        }
+        let mut flags = std::collections::BTreeSet::new();
+        for text in &texts {
+            for word in text.split_whitespace() {
+                let cleaned = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                if let Some(rest) = cleaned.strip_prefix("--") {
+                    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+                        flags.insert(cleaned.to_string());
+                    }
+                }
+            }
+        }
+        assert!(!flags.is_empty(), "expected to extract CLI flags from usage text");
+        for flag in &flags {
+            assert!(
+                html.contains(flag.as_str()),
+                "cli.html is missing CLI flag {flag}"
+            );
+        }
+    }
 }

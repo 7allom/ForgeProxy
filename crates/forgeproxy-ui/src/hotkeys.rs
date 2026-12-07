@@ -622,4 +622,22 @@ mod tests {
         let f1_count = ACTIONS.iter().filter(|a| a.default.key == Key::F1).count();
         assert_eq!(f1_count, 1, "no other default action should use F1");
     }
+
+    #[test]
+    fn every_default_shortcut_is_documented() {
+        let html = forgeproxy_manual::page("shortcuts").expect("manual should contain shortcuts.html");
+        for info in ACTIONS {
+            let label = info.default.label();
+            assert!(
+                html.contains(&label),
+                "shortcuts.html is missing default binding {label} (for {})",
+                info.label
+            );
+            assert!(
+                html.contains(info.label),
+                "shortcuts.html is missing action label {:?}",
+                info.label
+            );
+        }
+    }
 }
