@@ -1344,11 +1344,114 @@ pub fn raw_request(e: &HttpEntry) -> String {
     format!("{} {} HTTP/1.1\nHost: {}\nUser-Agent: {}\nAccept: */*\nConnection: close\n\n", e.method, path, e.host, http::USER_AGENT)
 }
 
+/// Compact response fingerprint kept per origin for Site Map soft-404 / fallback deduplication.
+#[derive(Clone, Debug)]
+pub struct ResponseSample {
+    pub status: u16,
+    pub length: usize,
+    pub mime: String,
+    pub body_sample: String,
+}
+
+const SITE_MAP_MAX_BASELINES_PER_ORIGIN: usize = 16;
+const SITE_MAP_SAMPLE_BYTES: usize = 4096;
+
+/// Extract up to `SITE_MAP_SAMPLE_BYTES` of the HTTP response body (after headers) at a UTF-8 boundary.
+fn response_body_sample(raw_response: &str) -> String {
+    let body = raw_response
+        .split_once("\r\n\r\n")
+        .or_else(|| raw_response.split_once("\n\n"))
+        .map_or(raw_response, |(_, b)| b);
+    if body.len() <= SITE_MAP_SAMPLE_BYTES {
+        return body.to_string();
+    }
+    let mut end = SITE_MAP_SAMPLE_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body[..end].to_string()
+}
+
+fn normalized_mime(mime: &str) -> String {
+    mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn record_site_map_baseline(app: &mut App, origin: &str, id: usize, status: u16, length: usize, mime: &str) {
+    let min_len = if status == 404 { 32 } else { 128 };
+    if length < min_len {
+        return;
+    }
+    let norm_mime = normalized_mime(mime);
+    let list = app.site_map_baselines.entry(origin.to_string()).or_default();
+    if list.len() >= SITE_MAP_MAX_BASELINES_PER_ORIGIN {
+        return;
+    }
+    let tol_match = list.iter().any(|s| {
+        s.status == status
+            && s.mime == norm_mime
+            && s.length.abs_diff(length) <= (s.length / 20).max(64)
+    });
+    if tol_match {
+        return;
+    }
+    let Some(entry) = app.history.load(id) else {
+        return;
+    };
+    let body_sample = response_body_sample(&entry.response.text());
+    if body_sample.len() < min_len {
+        return;
+    }
+    list.push(ResponseSample { status, length, mime: norm_mime, body_sample });
+}
+
+/// Returns `true` when a previously unseen path returns a response nearly identical (status,
+/// MIME, length, and >=94% body similarity) to an earlier baseline response on the same origin.
+fn is_duplicate_fallback_response(app: &App, origin: &str, id: usize, status: u16, length: usize, mime: &str) -> bool {
+    let min_len = if status == 404 { 32 } else { 128 };
+    if length < min_len {
+        return false;
+    }
+    let Some(samples) = app.site_map_baselines.get(origin) else {
+        return false;
+    };
+    let norm_mime = normalized_mime(mime);
+    let candidates: Vec<&ResponseSample> = samples
+        .iter()
+        .filter(|s| {
+            s.status == status
+                && s.mime == norm_mime
+                && s.length.abs_diff(length) <= (s.length / 20).max(64)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let Some(entry) = app.history.load(id) else {
+        return false;
+    };
+    let cand_body = response_body_sample(&entry.response.text());
+    if cand_body.len() < min_len {
+        return false;
+    }
+    candidates
+        .iter()
+        .any(|s| crate::checks::active::body_similarity(&s.body_sample, &cand_body) >= 0.94)
+}
+
 /// File any history entries recorded since the last call into `app.site_map`. Runs on the UI
 /// thread (background threads record straight into the shared history, which has no `App`), so
 /// it works incrementally from a cursor; a shrunken history (a project load or clear) rebuilds
 /// the map from scratch.
 pub fn sync_site_map(app: &mut App) {
+    struct SyncRow {
+        url: String,
+        id: usize,
+        method: String,
+        status: String,
+        status_code: Option<u16>,
+        length: usize,
+        mime: String,
+    }
     let (rebuild, snapshot) = {
         let hist = app.history.rows();
         let last_id = hist.last().map(|e| e.id).unwrap_or(0);
@@ -1356,17 +1459,21 @@ pub fn sync_site_map(app: &mut App) {
         // (where `hist.len()` stays constant) still indexes newly arriving entries, while a
         // project reset/load (cursor == 0 or last_id < cursor) triggers a clean rebuild.
         let rebuild = app.site_map_cursor == 0 || last_id < app.site_map_cursor;
-        let snap: Vec<(String, usize, String, String)> = if rebuild {
-            hist.iter()
-                .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
-                .collect()
+        let to_row = |e: &std::sync::Arc<http::EntryRow>| SyncRow {
+            url: entry_url(e),
+            id: e.id,
+            method: e.method.clone(),
+            status: e.status.clone(),
+            status_code: e.status_code(),
+            length: e.length,
+            mime: e.mime.clone(),
+        };
+        let snap: Vec<SyncRow> = if rebuild {
+            hist.iter().map(to_row).collect()
         } else if last_id > app.site_map_cursor {
             // ids are strictly monotonic, so binary search directly to the first unseen entry
             let start = hist.partition_point(|e| e.id <= app.site_map_cursor);
-            hist[start..]
-                .iter()
-                .map(|e| (entry_url(e), e.id, e.method.clone(), e.status.clone()))
-                .collect()
+            hist[start..].iter().map(to_row).collect()
         } else {
             Vec::new()
         };
@@ -1375,9 +1482,24 @@ pub fn sync_site_map(app: &mut App) {
     };
     if rebuild {
         app.site_map = crate::target::SiteMap::default();
+        app.site_map_baselines.clear();
     }
-    for (url, id, method, status) in snapshot {
-        app.site_map.insert_url(&url, id, &method, Some(&status));
+    for row in snapshot {
+        let origin = crate::target::origin_for(&row.url);
+        let node_url = crate::target::node_url_for(&row.url);
+        let is_root = node_url == origin;
+        let already_known = app.site_map.contains_url(&row.url);
+        if !is_root && !already_known {
+            if let Some(code) = row.status_code {
+                if is_duplicate_fallback_response(app, &origin, row.id, code, row.length, &row.mime) {
+                    continue;
+                }
+            }
+        }
+        app.site_map.insert_url(&row.url, row.id, &row.method, Some(&row.status));
+        if let Some(code) = row.status_code {
+            record_site_map_baseline(app, &origin, row.id, code, row.length, &row.mime);
+        }
     }
 }
 

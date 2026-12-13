@@ -267,6 +267,9 @@ pub struct App {
     pub site_map: crate::target::SiteMap,
     /// How many history entries have already been filed into `site_map`.
     pub site_map_cursor: usize,
+    /// Per-origin baseline response samples already filed in `site_map`, used to filter
+    /// duplicate / soft-404 fallback paths without dropping distinct discovered endpoints.
+    pub site_map_baselines: std::collections::HashMap<String, Vec<crate::actions::ResponseSample>>,
     /// Site map filter bar: show only what the target scope covers.
     pub site_map_scope_only: bool,
     /// Site map filter bar: plain-text search over node names and URLs.
@@ -787,6 +790,7 @@ impl App {
             target_scope: crate::scope::TargetScope::default(),
             site_map: crate::target::SiteMap::default(),
             site_map_cursor: 0,
+            site_map_baselines: std::collections::HashMap::new(),
             site_map_scope_only: false,
             site_map_search: String::new(),
             site_map_expression: String::new(),
