@@ -365,6 +365,17 @@ fn apply_command(rule: &Rule, slice: &str, warnings: &mut Vec<String>) -> String
     }
 }
 
+fn header_line_matches(existing: &str, candidate: &str) -> bool {
+    let existing = existing.trim();
+    let candidate = candidate.trim();
+    match (existing.split_once(':'), candidate.split_once(':')) {
+        (Some((ek, ev)), Some((ck, cv))) => {
+            ek.trim().eq_ignore_ascii_case(ck.trim()) && ev.trim() == cv.trim()
+        }
+        _ => existing == candidate,
+    }
+}
+
 fn apply_headers(rule: &Rule, headers: &str, warnings: &mut Vec<String>) -> String {
     if rule.action == RuleAction::TransformCommand {
         let out = apply_command(rule, headers, warnings);
@@ -378,6 +389,9 @@ fn apply_headers(rule: &Rule, headers: &str, warnings: &mut Vec<String>) -> Stri
     }
     if rule.match_text.is_empty() {
         if rule.replace_text.is_empty() {
+            return headers.to_string();
+        }
+        if headers.lines().any(|line| header_line_matches(line, &rule.replace_text)) {
             return headers.to_string();
         }
         let mut h = headers.trim_end_matches(['\r', '\n']).to_string();
@@ -737,6 +751,33 @@ mod tests {
                 headers_in: "Accept: */*",
                 body_in: "",
                 expected_headers: "Accept: */*\nX-Test: 1",
+                expected_body: "",
+            },
+            RewriteCase {
+                name: "blank match on RequestHeader does not duplicate an identical existing header",
+                rules: vec![r(RuleType::RequestHeader, false, "", "X-Forge-Test: 1")],
+                is_request: true,
+                headers_in: "Accept: */*\nX-Forge-Test: 1",
+                body_in: "",
+                expected_headers: "Accept: */*\nX-Forge-Test: 1",
+                expected_body: "",
+            },
+            RewriteCase {
+                name: "blank match deduplication compares header names case-insensitively",
+                rules: vec![r(RuleType::RequestHeader, false, "", "X-Forge-Test: 1")],
+                is_request: true,
+                headers_in: "Accept: */*\nx-forge-test: 1",
+                body_in: "",
+                expected_headers: "Accept: */*\nx-forge-test: 1",
+                expected_body: "",
+            },
+            RewriteCase {
+                name: "blank match still appends when same header name carries a different value",
+                rules: vec![r(RuleType::ResponseHeader, false, "", "Set-Cookie: b=2")],
+                is_request: false,
+                headers_in: "Set-Cookie: a=1",
+                body_in: "",
+                expected_headers: "Set-Cookie: a=1\nSet-Cookie: b=2",
                 expected_body: "",
             },
             RewriteCase {
