@@ -13,7 +13,7 @@
 //! tool, and what the rail or the status bar already offers (collapsing the rail, the Event
 //! log) is not offered twice.
 
-use crate::state::{App, Tab};
+use crate::state::App;
 use crate::theme::{self, ThemeMode};
 use eframe::egui;
 use egui::Ui;
@@ -64,12 +64,6 @@ pub fn project_items(app: &mut App, ui: &mut Ui) {
     if theme::menu_item(ui, p, "Load configuration file...", None).clicked() {
         close(ui);
         load_config_native(app);
-    }
-    ui.separator();
-    if theme::menu_item(ui, p, "Scope", None).clicked() {
-        app.tab = Tab::Target;
-        app.target_sub = 1;
-        close(ui);
     }
 }
 
