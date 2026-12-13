@@ -468,6 +468,15 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: 
     clicked_sev
 }
 
+fn issue_row_cells(p: &Palette, f: &Finding, w: &[f32]) -> [(String, f32, Option<Color32>); 4] {
+    [
+        (f.name.clone(), w[0], None),
+        (f.point.clone(), w[1], None),
+        (format!("{}{}", f.host, f.path), w[2], None),
+        (f.severity.label().into(), w[3], Some(sev_color(p, f.severity))),
+    ]
+}
+
 /// Where an issue in the listing came from: a scan task, or the Automation tab's imports.
 /// Kept with the issue so the false-positive switch writes back to the right place.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -618,21 +627,21 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
         }
     }
     let table_h = ui.available_height().max(120.0);
-    const ISSUE_COLS: [(f32, f32); 3] = [(150.0, 0.55), (105.0, 0.45), (104.0, 0.0)];
+    const ISSUE_COLS: [(f32, f32); 4] = [(135.0, 0.40), (100.0, 0.28), (100.0, 0.32), (96.0, 0.0)];
     theme::columns(ui, 2, |cols| {
         theme::fitted_table(&mut cols[0], p, ("issues_tbl", task), table_h, &ISSUE_COLS, |ui, w| {
-            theme::table_header(ui, p, &[("Issue", w[0]), ("Host", w[1]), ("Severity", w[2])]);
+            theme::table_header(ui, p, &[("Issue", w[0]), ("Point", w[1]), ("Host", w[2]), ("Severity", w[3])]);
             egui::ScrollArea::vertical().id_salt(("issues", task)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, filtered.len(), |ui, range| {
                 if let Some(idx) = scroll_to_idx {
                     theme::scroll_row_into_view(ui, idx);
                 }
                 for k in range {
                     let (_, _, f) = &filtered[k];
-                    let r = theme::table_row(ui, p, &[
-                        (f.name.clone(), w[0], None),
-                        (format!("{}{}", f.host, f.path), w[1], None),
-                        (f.severity.label().into(), w[2], Some(sev_color(p, f.severity))),
-                    ], k == sel, k % 2 == 1);
+                    let cells = issue_row_cells(p, f, w);
+                    let r = theme::table_row(ui, p, &cells, k == sel, k % 2 == 1);
+                    if !f.point.is_empty() {
+                        r.clone().on_hover_text(format!("{} — {} ({}{})", f.name, f.point, f.host, f.path));
+                    }
                     if r.clicked() { app.finding_sel = k; }
                 }
             });
@@ -647,6 +656,9 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                     ui.label(RichText::new(format!("Confidence: {}", f.confidence.label())).color(p.text));
                 });
                 ui.label(RichText::new(format!("{}{}", f.host, f.path)).monospace().color(p.disabled));
+                if !f.point.is_empty() {
+                    ui.label(RichText::new(format!("Insertion point: {}", f.point)).size(theme::FONT_CAPTION).color(p.text));
+                }
                 match crate::issue_defs::cwe_url(f.cwe) {
                     Some(url) => { ui.hyperlink_to(RichText::new(crate::cwe_catalog::title(f.cwe)).size(theme::FONT_CAPTION), url); }
                     None => { ui.label(RichText::new(crate::scan::cwe_label(f.cwe)).size(theme::FONT_CAPTION).color(p.disabled)); }
@@ -1420,5 +1432,68 @@ mod tests {
             crawl_labels.iter().any(|l| l.contains("Link depth") && l.contains("locations")),
             "crawl-and-audit summary should still display crawler limits: {crawl_labels:?}"
         );
+    }
+
+    #[test]
+    fn issues_view_distinguishes_findings_by_insertion_point() {
+        let (ctx, mut app) = dash_app();
+        let make = |point: &str| Finding {
+            cwe: 20,
+            name: "Input returned in response (reflected)".into(),
+            severity: Severity::Info,
+            confidence: crate::scan::Confidence::Certain,
+            host: "127.0.0.1:3001".into(),
+            path: "/rest/user/login".into(),
+            point: point.into(),
+            detail: format!("A value sent in the {point} came back unchanged."),
+            ..Default::default()
+        };
+        app.tasks.push(Task {
+            id: crate::state::next_task_id(),
+            stop: None,
+            pause: None,
+            kind: TaskKind::Scan { crawl: false },
+            url: "POST http://127.0.0.1:3001/rest/user/login".into(),
+            capturing: false,
+            running: false,
+            requests: 4,
+            findings: vec![make("JSON value email"), make("JSON value password")],
+            log: Vec::new(),
+        });
+        app.task_sel = 1;
+        app.task_sub = 1;
+
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let labels = |u: &Option<egui::accesskit::TreeUpdate>| -> Vec<String> {
+            u.as_ref()
+                .expect("accesskit output")
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_string))
+                .collect()
+        };
+        let l0 = labels(&update);
+        assert!(
+            l0.iter().any(|l| l == "Insertion point: JSON value email"),
+            "selected finding detail should display its insertion point: {l0:?}"
+        );
+
+        app.finding_sel = 1;
+        frame(&ctx, &mut app, vec![]);
+        let update1 = frame(&ctx, &mut app, vec![]);
+        let l1 = labels(&update1);
+        assert!(
+            l1.iter().any(|l| l == "Insertion point: JSON value password"),
+            "second finding detail should display its distinct insertion point: {l1:?}"
+        );
+
+        let p = &theme::DARK_WORKSTATION;
+        let w = [135.0, 100.0, 100.0, 96.0];
+        let row0 = issue_row_cells(p, &app.tasks[1].findings[0], &w);
+        let row1 = issue_row_cells(p, &app.tasks[1].findings[1], &w);
+        assert_eq!(row0[1].0, "JSON value email");
+        assert_eq!(row1[1].0, "JSON value password");
+        assert_ne!(row0[1].0, row1[1].0, "table rows must distinguish duplicate findings by insertion point");
     }
 }
