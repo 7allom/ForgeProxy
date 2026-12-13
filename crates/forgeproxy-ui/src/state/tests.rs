@@ -764,4 +764,104 @@ mod repeater_tests {
         assert_eq!(app.repeater_tabs[0].history.len(), 2, "cancelled response was dropped");
         assert_eq!(app.repeater_tabs[0].status_text, "Cancelled");
     }
+
+    #[test]
+    fn repeater_send_syncs_content_length_in_editor_logger_and_wire() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+            captured
+        });
+
+        let mut app = app();
+        let url = format!("http://{addr}/rest/user/login");
+        let body = r#"{"email":"a@b.c","password":"short"}"#; // 36 bytes (stale header says 43)
+        app.repeater_tabs[0].url = url.clone();
+        app.repeater_tabs[0].request = format!(
+            "POST /rest/user/login HTTP/1.1\nHost: {addr}\nContent-Type: application/json\nContent-Length: 43\n\n{body}"
+        );
+        crate::actions::send_repeater_tab(&mut app, 0);
+
+        // 1. Repeater editor itself is synced to the actual body length
+        assert!(
+            app.repeater_tabs[0].request.contains(&format!("Content-Length: {}", body.len())),
+            "editor should update stale Content-Length, got:\n{}",
+            app.repeater_tabs[0].request
+        );
+        assert!(!app.repeater_tabs[0].request.contains("Content-Length: 43"));
+
+        // Wait for the send job to complete
+        let job = app.rx.recv_timeout(std::time::Duration::from_secs(5)).expect("repeater job");
+        let sent_request = match job {
+            crate::state::Job::Repeater { sent_request, .. } => sent_request,
+            _ => panic!("expected Job::Repeater"),
+        };
+        assert!(
+            sent_request.contains(&format!("Content-Length: {}", body.len())),
+            "sent_request should carry synced Content-Length, got:\n{sent_request}"
+        );
+        let logged_req = {
+            let logged = app.history.entries().into_iter().last().expect("logged entry");
+            String::from_utf8_lossy(logged.request.bytes()).into_owned()
+        };
+        assert!(
+            logged_req.contains(&format!("Content-Length: {}", body.len())),
+            "Logger entry should carry synced Content-Length, got:\n{logged_req}"
+        );
+
+        // 2. When a Match & Replace rule alters the body length, Logger also reflects the new Content-Length
+        app.repeater_tabs[0].waiting = false;
+        app.mr_rules.push(crate::rewrite::Rule {
+            enabled: true,
+            kind: crate::rewrite::RuleType::RequestBody,
+            match_text: "short".into(),
+            replace_text: "much_longer_password".into(),
+            ..crate::rewrite::Rule::new(crate::rewrite::RuleType::RequestBody)
+        });
+        crate::actions::send_repeater_tab(&mut app, 0);
+        let job2 = app.rx.recv_timeout(std::time::Duration::from_secs(5)).expect("second repeater job");
+        let sent_request2 = match job2 {
+            crate::state::Job::Repeater { sent_request, .. } => sent_request,
+            _ => panic!("expected Job::Repeater"),
+        };
+        let rewritten_body = body.replace("short", "much_longer_password");
+        assert!(
+            sent_request2.contains(&format!("Content-Length: {}", rewritten_body.len())),
+            "rewritten sent_request should carry updated Content-Length ({}), got:\n{sent_request2}",
+            rewritten_body.len()
+        );
+
+        let captured = server.join().unwrap();
+        assert!(captured[0].contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(captured[1].contains(&format!("Content-Length: {}\r\n", rewritten_body.len())));
+    }
 }
