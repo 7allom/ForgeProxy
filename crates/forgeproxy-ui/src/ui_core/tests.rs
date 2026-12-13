@@ -2398,4 +2398,34 @@ mod kittest_ui_tests {
         let sm_expr_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
         assert_eq!(sm_expr_inputs, 1, "Site Map in Expr mode should expose a single input, found {sm_expr_inputs}");
     }
+
+    #[test]
+    fn history_ribbon_count_does_not_overlap_export_dropdown() {
+        let entry = crate::test_utils::HttpFixture::get("127.0.0.1:3000", "/api/items")
+            .with_response("200 OK", r#"{"ok":true}"#)
+            .into_history_entry(1, "Proxy");
+
+        for w in [1560.0, 1500.0, 1440.0, 1400.0, 1360.0, 1280.0, 1100.0, 960.0] {
+            let size = egui::vec2(w, 800.0);
+            let mut harness = build_harness(Tab::Proxy, ThemeMode::DarkWorkstation, size);
+            harness.state_mut().proxy_sub = 1; // HTTP history (has Export dropdown)
+            harness.state_mut().history.push(entry.clone());
+            harness.run_steps(2);
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let count_rect = rect_from_node(&harness.get_by_label("Showing 1 of 1 requests"))
+                .unwrap_or_else(|| panic!("{size:?}: count label missing"));
+            let export_rect = rect_from_node(&harness.get_by_role(egui::accesskit::Role::ComboBox))
+                .unwrap_or_else(|| panic!("{size:?}: Export dropdown missing"));
+            assert!(viewport.contains_rect(count_rect), "{size:?}: count label {count_rect:?} clipped outside viewport");
+            assert!(viewport.contains_rect(export_rect), "{size:?}: Export dropdown {export_rect:?} clipped outside viewport");
+            assert!(
+                count_rect.height() <= 24.0,
+                "{size:?}: count label {count_rect:?} wrapped/crushed vertically instead of staying single-line"
+            );
+            assert!(
+                !count_rect.intersects(export_rect),
+                "{size:?}: count label {count_rect:?} overlaps Export dropdown {export_rect:?}"
+            );
+        }
+    }
 }

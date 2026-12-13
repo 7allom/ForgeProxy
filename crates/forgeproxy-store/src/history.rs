@@ -102,16 +102,20 @@ fn is_static_mime(mime: &str) -> bool {
         )
 }
 
-/// Well-known browser background telemetry, update, autofill, and static CDN hosts
-/// generated automatically when launching an isolated Chromium or Firefox profile.
-pub fn is_browser_noise_host(host: &str) -> bool {
+fn normalized_bare_host(host: &str) -> String {
     let h = host.trim().trim_start_matches('[');
     let bare = if let Some((addr, _)) = h.split_once(']') {
         addr
     } else {
         h.split(':').next().unwrap_or(h)
     };
-    let bare = bare.trim_end_matches('.').to_ascii_lowercase();
+    bare.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Well-known browser background telemetry, update, autofill, and static CDN hosts
+/// generated automatically when launching an isolated Chromium or Firefox profile.
+pub fn is_browser_noise_host(host: &str) -> bool {
+    let bare = normalized_bare_host(host);
     const NOISE_HOSTS: &[&str] = &[
         "clients1.google.com",
         "clients2.google.com",
@@ -135,6 +139,28 @@ pub fn is_browser_noise_host(host: &str) -> bool {
         "incoming.telemetry.mozilla.org",
     ];
     NOISE_HOSTS.iter().any(|&noise| bare == noise)
+}
+
+/// Whether `(host, path)` is browser background noise: either a dedicated telemetry/update host
+/// ([`is_browser_noise_host`]) or a narrow startup ping endpoint on a general-purpose host
+/// (without hiding normal traffic to that host).
+pub fn is_browser_noise(host: &str, path: &str) -> bool {
+    if is_browser_noise_host(host) {
+        return true;
+    }
+    let bare = normalized_bare_host(host);
+    let path_only = path.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    const NOISE_ENDPOINTS: &[(&str, &str)] = &[
+        ("accounts.google.com", "/listaccounts"),
+        ("www.google.com", "/async/folae"),
+    ];
+    NOISE_ENDPOINTS.iter().any(|&(noise_host, prefix)| {
+        bare == noise_host
+            && (path_only == prefix
+                || path_only
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
 }
 
 /// A request for a static file: its path's extension is in `skip_extensions`, or its response
@@ -189,7 +215,7 @@ impl HistoryFilter {
             return false;
         }
         if self.hide_browser_noise
-            && is_browser_noise_host(&e.host)
+            && is_browser_noise(&e.host, &e.path)
             && (scope.include.is_empty() || !scope.is_in_scope(&crate::http::entry_url(e)))
         {
             return false;
@@ -1023,6 +1049,32 @@ mod tests {
         let mut api = entry(4, "http://127.0.0.1:3000/api/users", "200 OK");
         api.mime = "application/json".into();
         assert!(f.matches(&api, &scope, &skip, &hits), "default filter should keep API JSON traffic");
+
+        // Narrow host+path Chromium startup pings are hidden by default
+        for startup_noise in [
+            "https://www.google.com/async/folae?hl=en&async=_fmt:pb",
+            "https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser",
+        ] {
+            let e = entry(5, startup_noise, "200 OK");
+            assert!(!f.matches(&e, &scope, &skip, &hits), "default filter should hide Chromium startup ping: {startup_noise}");
+        }
+
+        // General www.google.com and accounts.google.com traffic stays visible
+        for normal_google in [
+            "https://www.google.com/",
+            "https://www.google.com/search?q=forgeproxy",
+            "https://accounts.google.com/signin",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+        ] {
+            let e = entry(6, normal_google, "200 OK");
+            assert!(f.matches(&e, &scope, &skip, &hits), "default filter must keep normal path: {normal_google}");
+        }
+
+        // Explicit Target > Scope bypasses Hide noise even for narrow host+path rules
+        let mut scoped = TargetScope::default();
+        scoped.add("accounts.google.com");
+        let list_accounts = entry(7, "https://accounts.google.com/ListAccounts?gpsia=1", "200 OK");
+        assert!(f.matches(&list_accounts, &scoped, &skip, &hits), "explicit scope should bypass Hide noise");
     }
 
     /// The messages are on disk: "Search request and response" reads them there, on a worker,

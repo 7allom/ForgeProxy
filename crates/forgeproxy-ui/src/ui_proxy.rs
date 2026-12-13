@@ -1424,8 +1424,19 @@ pub fn filter_ribbon_with_trailing(
                         *on = !*on;
                     }
                 }
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let col = if shown < total { p.accent } else { p.disabled };
-                ui.label(RichText::new(format!("Showing {shown} of {total} requests")).size(theme::FONT_CAPTION).color(col));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Showing {shown} of {total} requests"))
+                            .size(theme::FONT_CAPTION)
+                            .color(col),
+                    )
+                    .extend(),
+                );
                 if searching {
                     ui.add(egui::Spinner::new().size(theme::FONT_CAPTION));
                     ui.label(RichText::new("Searching messages…").size(theme::FONT_CAPTION).color(p.disabled));

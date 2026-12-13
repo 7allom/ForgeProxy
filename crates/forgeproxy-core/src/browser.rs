@@ -212,7 +212,7 @@ pub fn chromium_args(profile: &std::path::Path, host: &str, port: u16, spki_pin:
         "--disable-client-side-phishing-detection".to_string(),
         "--disable-component-extensions-with-background-pages".to_string(),
         "--disable-default-apps".to_string(),
-        "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication".to_string(),
+        "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,AccountConsistency".to_string(),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-search-engine-choice-screen".to_string(),
@@ -225,7 +225,8 @@ pub fn chromium_args(profile: &std::path::Path, host: &str, port: u16, spki_pin:
     }
     args.push("--new-window".to_string());
     args.push("--".to_string());
-    args.push(url.to_string());
+    let start_url = if url.trim().is_empty() { DEFAULT_START_URL } else { url };
+    args.push(start_url.to_string());
     args
 }
 
@@ -376,7 +377,7 @@ mod tests {
             "--disable-client-side-phishing-detection",
             "--disable-component-extensions-with-background-pages",
             "--disable-default-apps",
-            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication",
+            "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication,AccountConsistency",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-search-engine-choice-screen",
