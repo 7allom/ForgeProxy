@@ -2507,4 +2507,31 @@ mod kittest_ui_tests {
             bar_rect.width()
         );
     }
+
+    #[test]
+    fn dashboard_and_proxy_default_chrome_polish() {
+        let mut harness = build_harness(Tab::Dashboard, ThemeMode::DarkWorkstation, WIDE);
+        harness.run_steps(2);
+
+        assert_eq!(harness.state().proxy_sub, 1, "Proxy should default to HTTP history (sub-view 1)");
+
+        // No redundant "Temporary project" label in the bottom status bar (top bar button chip remains)
+        let dup_status_labels = harness
+            .query_all_by_role(egui::accesskit::Role::Label)
+            .filter(|n| n.value().as_deref() == Some("Temporary project"))
+            .count();
+        assert_eq!(dup_status_labels, 0, "bottom status bar should not duplicate Temporary project");
+
+        // No duplicate sidebar "Open browser" CTA (command bar + empty-state CTA = 2, not 3)
+        let open_browser_btns = harness
+            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Open browser")
+            .count();
+        assert_eq!(open_browser_btns, 2, "expected top-bar and empty-state Open browser buttons only, found {open_browser_btns}");
+
+        // Empty live crawl omits the redundant empty right-hand config card
+        assert!(
+            harness.query_by_label("Task configuration").is_none(),
+            "empty Dashboard live crawl should omit redundant right-hand config pane"
+        );
+    }
 }

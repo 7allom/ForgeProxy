@@ -780,7 +780,7 @@ impl App {
             held_edit: String::new(),
             held_loaded: None,
             mr_sel: None,
-            proxy_sub: 0,
+            proxy_sub: 1,
             ws_sel: None,
             ws_compose: String::new(),
             ws_compose_binary: false,

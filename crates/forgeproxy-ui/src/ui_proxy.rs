@@ -306,88 +306,96 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
     };
     sync_held(app);
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().interact_size.y = theme::TOOLBAR_H;
-        ui.spacing_mut().button_padding.y = 3.0;
-        let on = app.proxy.intercept.load(Ordering::SeqCst);
-        let (txt, col, tc) = if on { ("Intercept on", p.accent, p.accent_text) } else { ("Intercept off", p.header, p.text) };
-        let toggle = egui::Button::new(if on { bold(txt, theme::FONT_UI).color(tc) } else { RichText::new(txt).size(theme::FONT_UI).color(tc) })
-            .fill(col)
-            .stroke(if on { egui::Stroke::NONE } else { egui::Stroke::new(1.0_f32, p.border_subtle) })
-            .corner_radius(egui::CornerRadius::same(p.corner))
-            .min_size(egui::vec2(0.0, theme::TOOLBAR_H));
-        if ui.add(toggle).clicked() {
-            toggle_intercept(app);
-        }
-        if theme::plain_button(ui, p, "Forward", held_count > 0).clicked() { forward(app); }
-        if front_kind == Some(HeldKind::Request)
-            && theme::plain_button(ui, p, "Forward + resp", true)
-                .on_hover_text("Forward this request and hold its response when it arrives")
-                .clicked()
-        {
-            forward_and_intercept_response(app);
-        }
-        if theme::plain_button(ui, p, "Drop", held_count > 0).clicked() { drop_held(app); }
-        if held_count > 1 {
-            if theme::plain_button(ui, p, "Forward all", true).clicked() { forward_all(app); }
-            if theme::plain_button(ui, p, "Drop all", true).clicked() { drop_all(app); }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if held_count > 0 && !matches!(front_kind, Some(HeldKind::WebSocket(_))) {
-                crate::ui_inspector::toggle_button(ui, &mut app.inspector);
-            }
-            if theme::plain_button(ui, p, "Open browser", true).clicked() { open_browser(app); }
-            if !app.proxy_msg.is_empty() {
-                let is_err = app.proxy_msg.to_ascii_lowercase().contains("could not")
-                    || app.proxy_msg.to_ascii_lowercase().contains("failed")
-                    || app.proxy_msg.to_ascii_lowercase().contains("error")
-                    || app.proxy_msg.to_ascii_lowercase().contains("cannot");
-                let msg_col = if is_err { p.error } else { p.disabled };
-                let room = (ui.available_width() - 8.0).clamp(0.0, 320.0);
-                if room > 40.0 {
-                    ui.allocate_ui_with_layout(egui::vec2(room, theme::TOOLBAR_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(msg_col)).truncate())
-                            .on_hover_text(&app.proxy_msg);
-                    });
+    egui::Frame::new()
+        .fill(p.deep)
+        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = theme::TOOLBAR_H;
+                ui.spacing_mut().button_padding.y = 3.0;
+                let on = app.proxy.intercept.load(Ordering::SeqCst);
+                let (txt, col, tc) = if on { ("Intercept on", p.accent, p.accent_text) } else { ("Intercept off", p.header, p.text) };
+                let toggle = egui::Button::new(if on { bold(txt, theme::FONT_UI).color(tc) } else { RichText::new(txt).size(theme::FONT_UI).color(tc) })
+                    .fill(col)
+                    .stroke(if on { egui::Stroke::NONE } else { egui::Stroke::new(1.0_f32, p.border_subtle) })
+                    .corner_radius(egui::CornerRadius::same(p.corner))
+                    .min_size(egui::vec2(0.0, theme::TOOLBAR_H));
+                if ui.add(toggle).clicked() {
+                    toggle_intercept(app);
                 }
-            }
+                if theme::plain_button(ui, p, "Forward", held_count > 0).clicked() { forward(app); }
+                if front_kind == Some(HeldKind::Request)
+                    && theme::plain_button(ui, p, "Forward + resp", true)
+                        .on_hover_text("Forward this request and hold its response when it arrives")
+                        .clicked()
+                {
+                    forward_and_intercept_response(app);
+                }
+                if theme::plain_button(ui, p, "Drop", held_count > 0).clicked() { drop_held(app); }
+                if held_count > 1 {
+                    if theme::plain_button(ui, p, "Forward all", true).clicked() { forward_all(app); }
+                    if theme::plain_button(ui, p, "Drop all", true).clicked() { drop_all(app); }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if held_count > 0 && !matches!(front_kind, Some(HeldKind::WebSocket(_))) {
+                        crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                    }
+                    if theme::plain_button(ui, p, "Open browser", true).clicked() { open_browser(app); }
+                    if !app.proxy_msg.is_empty() {
+                        let is_err = app.proxy_msg.to_ascii_lowercase().contains("could not")
+                            || app.proxy_msg.to_ascii_lowercase().contains("failed")
+                            || app.proxy_msg.to_ascii_lowercase().contains("error")
+                            || app.proxy_msg.to_ascii_lowercase().contains("cannot");
+                        let msg_col = if is_err { p.error } else { p.disabled };
+                        let room = (ui.available_width() - 8.0).clamp(0.0, 320.0);
+                        if room > 40.0 {
+                            ui.allocate_ui_with_layout(egui::vec2(room, theme::TOOLBAR_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(msg_col)).truncate())
+                                    .on_hover_text(&app.proxy_msg);
+                            });
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().interact_size.y = 22.0;
+                ui.label(RichText::new("Hold:").size(theme::FONT_CAPTION).color(p.disabled));
+                let mut toggle_flag = |label: &str, flag: &std::sync::atomic::AtomicBool, tip: &str| {
+                    let cur = flag.load(Ordering::SeqCst);
+                    if theme::pill(ui, p, label, cur).on_hover_text(tip).clicked() {
+                        flag.store(!cur, Ordering::SeqCst);
+                    }
+                };
+                toggle_flag("Requests", &app.proxy.intercept_requests, "Hold outgoing HTTP requests while Intercept is on");
+                toggle_flag("Responses", &app.proxy.intercept_responses, "Hold incoming HTTP responses while Intercept is on");
+                toggle_flag("WS -> Server", &app.proxy.intercept_ws_c2s, "Hold client-to-server WebSocket messages while Intercept is on");
+                toggle_flag("WS -> Client", &app.proxy.intercept_ws_s2c, "Hold server-to-client WebSocket messages while Intercept is on");
+                ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
+                    .on_hover_text("Hold only items inside Target > Scope; others forward immediately");
+                let has_include = app.target_scope.include.iter().any(|r| {
+                    r.enabled && (!r.prefix.trim().is_empty() || (app.target_scope.advanced && r.has_parts()))
+                });
+                if app.intercept_only_in_scope && !has_include {
+                    theme::status_badge(ui, p, "Scope empty", p.warning)
+                        .on_hover_text("No include rules in Target > Scope; all traffic counts as in scope");
+                }
+                if held_count > 1 {
+                    let summary = queue_preview
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (k, u))| format!("{}. [{}] {u}", i + 1, k.label()))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.label(RichText::new(format!("{held_count} waiting")).size(theme::FONT_CAPTION).color(p.accent))
+                        .on_hover_text(summary);
+                }
+            });
         });
-    });
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.spacing_mut().interact_size.y = 22.0;
-        ui.label(RichText::new("Hold:").size(theme::FONT_CAPTION).color(p.disabled));
-        let mut toggle_flag = |label: &str, flag: &std::sync::atomic::AtomicBool, tip: &str| {
-            let cur = flag.load(Ordering::SeqCst);
-            if theme::pill(ui, p, label, cur).on_hover_text(tip).clicked() {
-                flag.store(!cur, Ordering::SeqCst);
-            }
-        };
-        toggle_flag("Requests", &app.proxy.intercept_requests, "Hold outgoing HTTP requests while Intercept is on");
-        toggle_flag("Responses", &app.proxy.intercept_responses, "Hold incoming HTTP responses while Intercept is on");
-        toggle_flag("WS -> Server", &app.proxy.intercept_ws_c2s, "Hold client-to-server WebSocket messages while Intercept is on");
-        toggle_flag("WS -> Client", &app.proxy.intercept_ws_s2c, "Hold server-to-client WebSocket messages while Intercept is on");
-        ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
-            .on_hover_text("Hold only items inside Target > Scope; others forward immediately");
-        let has_include = app.target_scope.include.iter().any(|r| {
-            r.enabled && (!r.prefix.trim().is_empty() || (app.target_scope.advanced && r.has_parts()))
-        });
-        if app.intercept_only_in_scope && !has_include {
-            theme::status_badge(ui, p, "Scope empty", p.warning)
-                .on_hover_text("No include rules in Target > Scope; all traffic counts as in scope");
-        }
-        if held_count > 1 {
-            let summary = queue_preview
-                .iter()
-                .enumerate()
-                .map(|(i, (k, u))| format!("{}. [{}] {u}", i + 1, k.label()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            ui.label(RichText::new(format!("{held_count} waiting")).size(theme::FONT_CAPTION).color(p.accent))
-                .on_hover_text(summary);
-        }
-    });
     ui.add_space(6.0);
     // the toolbar may just have forwarded, dropped or released items (Intercept off), so
     // look at the queue again rather than trusting `held_count`
