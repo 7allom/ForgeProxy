@@ -2428,4 +2428,31 @@ mod kittest_ui_tests {
             );
         }
     }
+
+    #[test]
+    fn automation_target_bar_clears_running_status_after_completion() {
+        let mut harness = build_harness(Tab::Automation, ThemeMode::DarkWorkstation, WIDE);
+        let ctx = crate::tooling::ToolContext {
+            url: "http://127.0.0.1:3000/".into(),
+            ..Default::default()
+        };
+        let run_id = harness.state().runs.begin(
+            "Cat test",
+            crate::tooling::RunOrigin::Program("Cat test".into()),
+            &ctx,
+        );
+        harness.state_mut().automation_msg = "Running Cat test.".into();
+        harness.run_steps(2);
+        assert_eq!(harness.state().automation_msg, "Running Cat test.", "status shown while run is active");
+
+        harness.state().runs.finish(run_id, crate::tooling::RunStatus::Succeeded, Some(0), 12);
+        harness.run_steps(2);
+        assert!(harness.state().automation_msg.is_empty(), "stale Running status cleared after run completes");
+        assert!(harness.query_by_label("Running Cat test.").is_none(), "stale Running label no longer rendered");
+
+        // Validation errors stay visible when idle
+        harness.state_mut().automation_msg = "Give a target address before running anything.".into();
+        harness.run_steps(2);
+        assert_eq!(harness.state().automation_msg, "Give a target address before running anything.");
+    }
 }
