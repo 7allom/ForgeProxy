@@ -106,7 +106,8 @@ fn advanced_scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
         });
         // Enabled, Protocol, Host, Port, File
         const COLS: [(f32, f32); 5] = [(70.0, 0.0), (80.0, 0.0), (180.0, 0.4), (70.0, 0.0), (180.0, 0.6)];
-        let table_h = 22.0 + theme::WIDGET_ROW_HEIGHT * 5.0 + 2.0;
+        let rows_h = theme::WIDGET_ROW_HEIGHT * 5.0;
+        let table_h = 22.0 + rows_h + 2.0;
         theme::fitted_table(ui, p, ("scope_table_advanced", exclude), table_h, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Enabled", w[0]), ("Protocol", w[1]), ("Host", w[2]), ("Port", w[3]), ("File", w[4])]);
             let list = if exclude { &mut app.target_scope.exclude } else { &mut app.target_scope.include };
@@ -115,7 +116,7 @@ fn advanced_scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                     ui.label(RichText::new(if exclude { "No exclusions." } else { "No include rules: everything is in scope." }).size(theme::FONT_UI).color(p.disabled));
                 });
             } else {
-                egui::ScrollArea::vertical().id_salt(("scope_adv_rows", exclude)).auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("scope_adv_rows", exclude)).max_height(rows_h).auto_shrink([false, false]).show(ui, |ui| {
                     for i in 0..list.len() {
                         let (resp, cells) = theme::table_row_cells(ui, p, ("scope_adv", exclude, i), w, theme::WIDGET_ROW_HEIGHT, sel == Some(i), i % 2 == 1, None);
                         let mut en = list[i].enabled;
@@ -273,7 +274,8 @@ fn scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
             if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() { remove = sel; }
         });
         const COLS: [(f32, f32); 3] = [(70.0, 0.0), (220.0, 1.0), (100.0, 0.0)];
-        let table_h = 22.0 + theme::WIDGET_ROW_HEIGHT * 5.0 + 2.0;
+        let rows_h = theme::WIDGET_ROW_HEIGHT * 5.0;
+        let table_h = 22.0 + rows_h + 2.0;
         theme::fitted_table(ui, p, ("scope_table", exclude), table_h, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Enabled", w[0]), ("Prefix / Host / URL", w[1]), ("Subdomains", w[2])]);
             let list = if exclude { &mut app.target_scope.exclude } else { &mut app.target_scope.include };
@@ -282,7 +284,7 @@ fn scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                     ui.label(RichText::new(if exclude { "No exclusions." } else { "No include rules: everything is in scope." }).size(theme::FONT_UI).color(p.disabled));
                 });
             } else {
-                egui::ScrollArea::vertical().id_salt(("scope_rows", exclude)).auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("scope_rows", exclude)).max_height(rows_h).auto_shrink([false, false]).show(ui, |ui| {
                     for i in 0..list.len() {
                         let (resp, cells) = theme::table_row_cells(ui, p, ("scope_row", exclude, i), w, theme::WIDGET_ROW_HEIGHT, sel == Some(i), i % 2 == 1, None);
                         let mut en = list[i].enabled;
