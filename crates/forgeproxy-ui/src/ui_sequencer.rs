@@ -377,28 +377,70 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
             let max_bits = a.per_char_entropy.iter().cloned().fold(0.0_f64, f64::max).max(1.0);
             theme::table_well(&mut cols[0], p, panel_h, |ui| {
                 egui::ScrollArea::vertical().id_salt("seq_pos").max_height(inner_pos_h).min_scrolled_height(inner_pos_h).auto_shrink([false, false]).show(ui, |ui| {
-                    egui::Frame::new().inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let label_w = 28.0_f32;
+                        let value_w = 58.0_f32;
+                        let gap = 8.0_f32;
+                        let bar_h = 12.0_f32;
+                        let row_h = theme::ROW_HEIGHT;
                         for (i, &e) in a.per_char_entropy.iter().enumerate() {
                             // avoid "-0.00": a zero entropy can arrive as a negative zero from the sum
                             let e = if e.abs() < 1e-4 { 0.0 } else { e };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{i:>3}")).monospace().size(theme::FONT_CAPTION).color(p.disabled));
-                                let bar_w = (ui.available_width() - 8.0).clamp(80.0, 320.0);
-                                let frac = (e / max_bits) as f32;
-                                let bar_col = if frac >= 0.70 {
-                                    p.st_done
-                                } else if frac >= 0.35 {
-                                    p.medium
-                                } else {
-                                    p.high
-                                };
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .fill(bar_col)
-                                        .desired_width(bar_w)
-                                        .text(format!("{e:.2}")),
-                                );
+                            let frac = (e / max_bits).clamp(0.0, 1.0) as f32;
+                            let bar_col = if frac >= 0.70 {
+                                p.st_done
+                            } else if frac >= 0.35 {
+                                p.medium
+                            } else {
+                                p.high
+                            };
+                            let row_w = ui.available_width().max(label_w + value_w + gap * 2.0 + 40.0);
+                            let (row_rect, _) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::hover());
+                            if i % 2 == 1 {
+                                ui.painter().rect_filled(row_rect, egui::CornerRadius::ZERO, p.row_stripe);
+                            }
+                            ui.painter().text(
+                                egui::pos2(row_rect.left() + label_w - 2.0, row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("{i}"),
+                                egui::FontId::monospace(theme::FONT_CAPTION),
+                                p.disabled,
+                            );
+                            let track_left = row_rect.left() + label_w + gap;
+                            let track_right = (row_rect.right() - value_w - gap).max(track_left + 40.0);
+                            let track_rect = egui::Rect::from_min_max(
+                                egui::pos2(track_left, row_rect.center().y - bar_h * 0.5),
+                                egui::pos2(track_right, row_rect.center().y + bar_h * 0.5),
+                            );
+                            let bar_resp = ui.interact(
+                                track_rect,
+                                ui.id().with(("seq_pos_bar", i)),
+                                egui::Sense::hover(),
+                            );
+                            bar_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::ProgressIndicator,
+                                    true,
+                                    format!("Position {i}: {e:.2} bits"),
+                                )
                             });
+                            bar_resp.on_hover_text(format!("Position {i}: {e:.2} / {max_bits:.2} bits"));
+                            let r = egui::CornerRadius::same(p.corner);
+                            ui.painter().rect_filled(track_rect, r, p.deep);
+                            ui.painter().rect_stroke(track_rect, r, egui::Stroke::new(1.0_f32, p.border_subtle), egui::StrokeKind::Inside);
+                            let fill_w = (track_rect.width() * frac).max(if e > 0.0 { 2.0 } else { 0.0 });
+                            if fill_w > 0.0 {
+                                let fill_rect = egui::Rect::from_min_size(track_rect.min, egui::vec2(fill_w, track_rect.height()));
+                                ui.painter().rect_filled(fill_rect, r, bar_col);
+                            }
+                            ui.painter().text(
+                                egui::pos2(row_rect.right() - 2.0, row_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("{e:.2} b"),
+                                egui::FontId::monospace(theme::FONT_CAPTION),
+                                p.text,
+                            );
                         }
                     });
                 });
