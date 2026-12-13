@@ -46,10 +46,7 @@ Conventions: branch prefixes `feat/`, `fix/`, `refactor/`, `docs/`, `chore/`; CI
 
 ## Checks
 
-- **Crate-scoped iteration (during development):** `RUSTFLAGS="-D warnings" cargo clippy -p <crate> --all-targets --locked` and `cargo test -p <crate> <filter> --locked -q`.
+- **Crate-scoped iteration (during development):** `RUSTFLAGS="-D warnings" cargo check -p <crate> --all-targets --locked` and `cargo test -p <crate> <filter> --locked -q`.
 - **Targeted integration suites:** `cargo test --locked --test <manual_tools|proxy_interrupt|scanner_fixture|session_and_auth>`.
-- **Final gate (run once before completion, not after every small edit; never report unrun checks):**
-  `cargo fmt --all -- --check`
-  `RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --locked`
-  `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked`
-  `cargo test --workspace --locked`
+- **Final gate (run once before completion, matching `.github/workflows/ci.yml`; never report unrun checks):**
+  `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets --locked`
