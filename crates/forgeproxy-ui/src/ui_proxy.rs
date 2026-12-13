@@ -882,19 +882,15 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     if let Some((entry_id, host, path, payload, is_bin, tls)) = send_to_ws_replay {
         let resolved_tls = tls.or_else(|| {
-            app.history
-                .entries()
-                .iter()
-                .find(|e| e.id == entry_id)
-                .and_then(|e| {
-                    if e.url.starts_with("https://") || e.url.starts_with("wss://") {
-                        Some(true)
-                    } else if e.url.starts_with("http://") || e.url.starts_with("ws://") {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                })
+            app.history.row(entry_id).and_then(|e| {
+                if e.url.starts_with("https://") || e.url.starts_with("wss://") {
+                    Some(true)
+                } else if e.url.starts_with("http://") || e.url.starts_with("ws://") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
         });
         crate::actions::send_ws_to_replay(app, &host, &path, &payload, is_bin, resolved_tls);
     }
