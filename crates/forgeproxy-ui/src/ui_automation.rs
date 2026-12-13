@@ -1614,6 +1614,9 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
             run = true;
         }
     });
+    if app.automation_msg.starts_with("Running ") && app.runs.running() == 0 {
+        app.automation_msg.clear();
+    }
     if !app.automation_msg.is_empty() {
         ui.add_space(3.0);
         let lower = app.automation_msg.to_ascii_lowercase();
