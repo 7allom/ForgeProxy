@@ -639,6 +639,17 @@ mod tests {
         });
     }
 
+    #[test]
+    fn multithreaded_sequencer_capture_does_not_overshoot_target_samples() {
+        let (port, served) = canned_server("HTTP/1.1 200 OK\r\nSet-Cookie: sid=token1", Duration::from_millis(15));
+        let (ctx, mut app) = capture_app(port, 6);
+        app.sequencer_threads = 8;
+        start_sequencer(&mut app);
+        drain_capture(&ctx, &mut app);
+        assert_eq!(app.seq_samples.len(), 6, "multi-threaded capture must not overshoot target sample size");
+        assert_eq!(*served.lock().unwrap(), 6, "multi-threaded capture must not send extra requests past target");
+    }
+
     /// The audit worker records what it sends too, under its own name: the page it fetches
     /// and the marker probe that follows it. This is the other background sender that reaches
     /// a target of its own, and it must not be the one tool whose traffic goes unrecorded.

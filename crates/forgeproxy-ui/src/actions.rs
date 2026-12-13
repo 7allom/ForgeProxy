@@ -1749,7 +1749,29 @@ pub fn start_sequencer(app: &mut App) {
             // only a run of them means the request no longer yields one
             const MAX_MISSES: u32 = 5;
             let mut misses = 0u32;
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) && count.load(std::sync::atomic::Ordering::SeqCst) < target {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                // Atomically reserve a sample slot before sending so concurrent workers
+                // never overshoot `target`. Released below if the response yields no token.
+                let reserved = loop {
+                    let cur = count.load(std::sync::atomic::Ordering::SeqCst);
+                    if cur >= target {
+                        break false;
+                    }
+                    if count
+                        .compare_exchange_weak(
+                            cur,
+                            cur + 1,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_ok()
+                    {
+                        break true;
+                    }
+                };
+                if !reserved {
+                    break;
+                }
                 let sent_at = std::time::Instant::now();
                 let r = match &agent {
                     Ok(a) => http::send_with(a, &method, &url, &headers, &body, true, &opts),
@@ -1762,10 +1784,10 @@ pub fn start_sequencer(app: &mut App) {
                 match crate::sequencer::extract_token(&location, &full) {
                     Some(t) => {
                         misses = 0;
-                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let _ = tx.send(Job::SeqToken(run, t));
                     }
                     None => {
+                        count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                         misses += 1;
                         if misses >= MAX_MISSES {
                             let _ = tx.send(Job::SeqMiss(run, r.status.clone()));
