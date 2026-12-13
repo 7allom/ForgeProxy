@@ -162,8 +162,18 @@ impl PreparedRequest {
         if !self.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
             out.push_str(&format!("Host: {host}\n"));
         }
+        let has_framing = self.headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding")
+        });
         for (k, v) in &self.headers {
-            out.push_str(&format!("{k}: {v}\n"));
+            if k.eq_ignore_ascii_case("content-length") {
+                out.push_str(&format!("{k}: {}\n", self.body.len()));
+            } else {
+                out.push_str(&format!("{k}: {v}\n"));
+            }
+        }
+        if !has_framing && !self.body.is_empty() {
+            out.push_str(&format!("Content-Length: {}\n", self.body.len()));
         }
         out.push('\n');
         out.push_str(&self.body);
@@ -1363,6 +1373,51 @@ mod tests {
         assert_eq!(b.body_kind(), BodyKind::Json);
         let points: Vec<String> = b.points().into_iter().map(|p| p.name).collect();
         assert_eq!(points, ["page", "/q", "sid"], "the query, the JSON field (by its pointer) and the cookie");
+    }
+
+    #[test]
+    fn prepared_request_to_raw_includes_wire_content_length_for_body() {
+        let raw = "POST /rest/user/login HTTP/1.1\r\nHost: shop.test\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"q\":\"shoe\"}";
+        let base = BaseRequest::from_raw("https://shop.test/rest/user/login", raw);
+        let pt = base.points().into_iter().find(|p| p.name == "/q").expect("json point");
+        let prepared = base.apply(&pt, "probe-value");
+        let rendered = prepared.to_raw();
+        let expected_cl = format!("Content-Length: {}\n", prepared.body.len());
+        assert!(
+            rendered.contains(&expected_cl),
+            "POST with JSON body must include accurate Content-Length, got:\n{rendered}"
+        );
+
+        // Empty-body GET should not gain a Content-Length header
+        let get_rendered = BaseRequest::get("https://shop.test/items").to_raw();
+        assert!(
+            !get_rendered.to_ascii_lowercase().contains("content-length"),
+            "GET without body should not add Content-Length, got:\n{get_rendered}"
+        );
+
+        // Existing Transfer-Encoding should not be combined with Content-Length
+        let chunked = PreparedRequest {
+            method: "POST".into(),
+            url: "https://shop.test/upload".into(),
+            headers: vec![("Transfer-Encoding".into(), "chunked".into())],
+            body: "hello".into(),
+        }
+        .to_raw();
+        assert!(
+            !chunked.to_ascii_lowercase().contains("content-length"),
+            "Transfer-Encoding request should not gain Content-Length, got:\n{chunked}"
+        );
+
+        // Stale Content-Length is corrected to the body byte length
+        let stale = PreparedRequest {
+            method: "POST".into(),
+            url: "https://shop.test/api".into(),
+            headers: vec![("Content-Length".into(), "999".into())],
+            body: "abc".into(),
+        }
+        .to_raw();
+        assert!(stale.contains("Content-Length: 3\n"), "stale Content-Length should be synced, got:\n{stale}");
+        assert!(!stale.contains("Content-Length: 999"));
     }
 
     use super::*;
