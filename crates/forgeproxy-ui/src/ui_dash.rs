@@ -395,8 +395,13 @@ fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std:
 }
 
 fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: usize) -> Option<Severity> {
-    let kind = match task.kind { TaskKind::Scan { crawl: true } => "Crawl and audit", _ => "Audit" };
-    let limits = format!("Link depth {depth}, up to {max_pages} locations, {} minutes", rules::CRAWL_MAX_TIME_MIN);
+    let (kind, config) = match task.kind {
+        TaskKind::Scan { crawl: true } => (
+            "Crawl and audit",
+            format!("Link depth {depth}, up to {max_pages} locations, {} minutes", rules::CRAWL_MAX_TIME_MIN),
+        ),
+        _ => ("Audit", "Audit only (no crawl)".to_string()),
+    };
     let stopping = task.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
     let paused = task.is_paused();
     let state = match (task.running, stopping, paused) {
@@ -413,7 +418,7 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: 
     let high_n = task.findings.iter().filter(|f| f.severity == Severity::High).count();
     let mut clicked_sev: Option<Severity> = None;
     details_card(ui, p, "scan_task_details", &[
-        ("Task configuration", vec![("Task type", kind.to_string()), ("Scope", task.url.clone()), ("Configuration", limits)]),
+        ("Task configuration", vec![("Task type", kind.to_string()), ("Scope", task.url.clone()), ("Configuration", config)]),
         ("Task progress", vec![("Status", state.to_string()), ("Requests made", task.requests.to_string()), ("Issues found", task.findings.len().to_string())]),
     ], |ui| { if task.running && !paused { ui.spinner(); } });
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { right: 10, ..Default::default() })).show_inside(ui, |ui| {
@@ -1377,5 +1382,43 @@ mod tests {
         click_at(&ctx, &mut app, high_pos);
         assert_eq!(app.task_sub, 1, "clicking severity label switches to Issues");
         assert_eq!(app.report_filter.min_severity, Severity::High);
+    }
+
+    #[test]
+    fn audit_only_summary_omits_crawler_limits() {
+        let (ctx, mut app) = issues_app();
+        app.task_sub = 0; // Summary
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let labels: Vec<String> = update
+            .as_ref()
+            .expect("accesskit output")
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_string))
+            .collect();
+        assert!(
+            !labels.iter().any(|l| l.contains("Link depth") || l.contains("locations")),
+            "audit-only summary should not display crawler limits: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "Audit only (no crawl)"),
+            "audit-only summary should display 'Audit only (no crawl)': {labels:?}"
+        );
+
+        app.tasks[1].kind = TaskKind::Scan { crawl: true };
+        frame(&ctx, &mut app, vec![]);
+        let crawl_update = frame(&ctx, &mut app, vec![]);
+        let crawl_labels: Vec<String> = crawl_update
+            .as_ref()
+            .expect("accesskit output")
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_string))
+            .collect();
+        assert!(
+            crawl_labels.iter().any(|l| l.contains("Link depth") && l.contains("locations")),
+            "crawl-and-audit summary should still display crawler limits: {crawl_labels:?}"
+        );
     }
 }
