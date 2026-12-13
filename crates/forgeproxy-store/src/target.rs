@@ -176,6 +176,11 @@ fn split_origin_path(url: &str) -> (String, String) {
     (format!("{scheme}://{authority}"), path.to_string())
 }
 
+/// The normalized origin ("scheme://authority") that [`SiteMap::insert_url`] groups `url` under.
+pub fn origin_for(url: &str) -> String {
+    split_origin_path(url).0
+}
+
 /// The `SiteMapNode::full_url` key that [`SiteMap::insert_url`] files `url` under.
 pub fn node_url_for(url: &str) -> String {
     let (mut full, path) = split_origin_path(url);
@@ -205,6 +210,21 @@ impl SiteMap {
                 .or_insert_with(|| SiteMapNode::new(seg, full));
         }
         node.record(history_id, method, status, &qparams);
+    }
+
+    /// Whether a node for `url` already exists in the site map.
+    pub fn contains_url(&self, url: &str) -> bool {
+        let (origin, path) = split_origin_path(url);
+        let Some(mut node) = self.roots.get(&origin) else {
+            return false;
+        };
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            match node.children.get(seg) {
+                Some(child) => node = child,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// Every history id filed under the node whose `full_url` is `path` (the node itself and

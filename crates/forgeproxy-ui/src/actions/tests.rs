@@ -1042,4 +1042,61 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn sync_site_map_filters_duplicate_soft_404_probe_paths() {
+        let spa_shell = format!(
+            "<!doctype html><html><head><title>App</title></head><body><app-root></app-root><!-- {} --></body></html>",
+            "x".repeat(300)
+        );
+        let login_json = r#"{"authentication":{"token":"eyJabc123","umail":"user@example.test","bid":1},"status":"ok","role":"customer"}"#;
+        let real_file = format!("backup_config_v2\n{}\n", "entry=value\n".repeat(25));
+
+        let make_entry = |id: usize, tool: &str, path: &str, mime: &str, body: &str| {
+            let mut e = crate::test_utils::HttpFixture::get("127.0.0.1:3000", path)
+                .with_response("200 OK", body)
+                .into_history_entry(id, tool);
+            e.row.mime = mime.to_string();
+            e.row.length = body.len();
+            e
+        };
+
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        // Phase 1: baseline root + real API route
+        app.history.push(make_entry(1, "Proxy", "/", "text/html", &spa_shell));
+        app.history.push(make_entry(2, "Proxy", "/rest/user/login", "application/json", login_json));
+        sync_site_map(&mut app);
+
+        // Phase 2: incremental sync with duplicate SPA fallback probes + one real discovered route + repeat hit on known route
+        app.history.push(make_entry(3, "Scanner", "/%22%3cprobe%3e/user/login", "text/html", &spa_shell));
+        app.history.push(make_entry(4, "Scanner", "/.env", "text/html", &spa_shell));
+        app.history.push(make_entry(5, "Scanner", "/fpznxtvd22ay.txt", "text/html", &spa_shell));
+        app.history.push(make_entry(6, "Scanner", "/ftp/backup.txt", "text/plain", &real_file));
+        app.history.push(make_entry(7, "Scanner", "/rest/user/login", "application/json", login_json));
+        sync_site_map(&mut app);
+
+        let origin = app.site_map.roots.keys().next().expect("origin root present").clone();
+        assert_eq!(
+            app.site_map.collect_history_ids(&format!("{origin}/rest/user/login")),
+            vec![2, 7],
+            "real API route kept with repeat request attached"
+        );
+        assert_eq!(
+            app.site_map.collect_history_ids(&format!("{origin}/ftp/backup.txt")),
+            vec![6],
+            "distinct scanner discovery kept"
+        );
+        assert!(
+            app.site_map.collect_history_ids(&format!("{origin}/.env")).is_empty(),
+            "duplicate SPA fallback /.env filtered"
+        );
+        assert!(
+            app.site_map.collect_history_ids(&format!("{origin}/fpznxtvd22ay.txt")).is_empty(),
+            "duplicate SPA fallback probe filtered"
+        );
+        assert!(
+            app.site_map.collect_history_ids(&format!("{origin}/%22%3cprobe%3e/user/login")).is_empty(),
+            "duplicate SPA fallback mutated path filtered"
+        );
+    }
 }
