@@ -8,10 +8,15 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) fn url(&self, path: &str) -> String {
-        let (scheme, default) = if self.https { ("https", 443) } else { ("http", 80) };
+    pub(super) fn authority(&self) -> String {
+        let default = if self.https { 443 } else { 80 };
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        if self.port == default { format!("{scheme}://{host}{path}") } else { format!("{scheme}://{host}:{}{path}", self.port) }
+        if self.port == default { host } else { format!("{host}:{}", self.port) }
+    }
+
+    pub(super) fn url(&self, path: &str) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        format!("{scheme}://{}{path}", self.authority())
     }
 }
 

@@ -95,6 +95,10 @@ pub struct WsMessage {
     pub host: String,
     #[serde(default)]
     pub path: String,
+    /// Whether the underlying WebSocket connection used TLS (`wss://`).
+    /// `None` when loaded from older project files that did not record scheme.
+    #[serde(default)]
+    pub tls: Option<bool>,
     #[serde(default)]
     pub direction: Direction,
     #[serde(default)]

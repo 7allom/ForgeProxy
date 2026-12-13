@@ -1429,6 +1429,8 @@ mod tests {
         assert_eq!(hist.len(), 1, "one entry for the handshake");
         assert!(hist[0].status.starts_with("101"), "{:?}", hist[0].status);
         assert_eq!(kept[0].entry_id, hist[0].id, "the messages point back at it");
+        assert_eq!(kept[0].host, format!("127.0.0.1:{target}"), "non-default port is preserved in WsMessage host");
+        assert_eq!(kept[0].tls, Some(false), "plaintext HTTP upgrade records tls = Some(false)");
 
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -1545,7 +1547,10 @@ mod tests {
         // the open connection is listed, with the handshake it belongs to
         wait_for(|| !sh.ws_live.lock().unwrap().is_empty());
         let link = sh.ws_live.lock().unwrap().first().cloned().expect("a live connection");
-        assert_eq!((link.host.as_str(), link.path.as_str()), ("127.0.0.1", "/socket"));
+        assert_eq!(
+            (link.host.as_str(), link.path.as_str()),
+            (format!("127.0.0.1:{target}").as_str(), "/socket")
+        );
 
         let composed = crate::websocket::encode(
             crate::websocket::Opcode::Text,

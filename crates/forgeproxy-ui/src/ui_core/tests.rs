@@ -1080,6 +1080,7 @@ mod chrome_tests {
                         time: 0,
                         host: "shop.test".into(),
                         path: "/ws".into(),
+                        tls: Some(false),
                         direction: crate::websocket::Direction::ClientToServer,
                         opcode: crate::websocket::Opcode::Text,
                         length: 5,
