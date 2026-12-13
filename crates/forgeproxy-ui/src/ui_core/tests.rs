@@ -1192,6 +1192,48 @@ mod chrome_tests {
         }
     }
 
+    #[test]
+    fn ws_replay_composer_holds_dragged_height_without_drifting() {
+        for (direction, dy) in [("growing", -90.0_f32), ("shrinking", 40.0)] {
+            let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Repeater).build_with_ctx();
+            ctx.enable_accesskit();
+            app.rep_ws_mode = true;
+            frame(&ctx, &mut app);
+            frame(&ctx, &mut app);
+            let id = egui::Id::new("ws_rep_composer");
+            let r = panel_rect_id(&ctx, id);
+            let before = r.height();
+            let grip = egui::pos2(r.center().x, r.top());
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            events(&ctx, &mut app, vec![egui::Event::PointerMoved(grip)]);
+            events(&ctx, &mut app, vec![button(grip, true)]);
+            for step in 1..=4 {
+                let to = egui::pos2(grip.x, grip.y + dy * (step as f32 / 4.0));
+                events(&ctx, &mut app, vec![egui::Event::PointerMoved(to)]);
+            }
+            events(&ctx, &mut app, vec![button(egui::pos2(grip.x, grip.y + dy), false)]);
+            let released = panel_rect_id(&ctx, id).height();
+            for _ in 0..8 {
+                frame(&ctx, &mut app);
+            }
+            let settled = panel_rect_id(&ctx, id).height();
+            if dy < 0.0 {
+                assert!(released > before + 50.0, "ws_rep_composer ({direction}): did not grow ({before} -> {released})");
+            } else {
+                assert!(released < before - 20.0, "ws_rep_composer ({direction}): did not shrink ({before} -> {released})");
+            }
+            assert!(
+                (settled - released).abs() < 0.5,
+                "ws_rep_composer ({direction}): drifted after release ({released} -> {settled})"
+            );
+        }
+    }
+
     /// Press and release the primary button at `at`, a frame each, with the pointer moved
     /// there first.
     fn click_at(ctx: &egui::Context, app: &mut App, at: egui::Pos2) {
