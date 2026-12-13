@@ -1665,6 +1665,70 @@ mod subcommand_tests {
     }
 
     #[test]
+    fn scan_json_report_links_issues_to_project_entry_ids() {
+        let origin = serve(|path, _| {
+            let q = path.split("q=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
+            (200, format!("<title>Index of /files</title>reflected:{q}"))
+        });
+        let dir = work_dir("scan-entry-id");
+        let report1 = dir.join("report1.json");
+        let report2 = dir.join("report2.json");
+        let report_no_proj = dir.join("report_no_proj.json");
+        let project = dir.join("s.forge");
+        let url = format!("{origin}/files/");
+
+        let (code, _, err) = run(
+            sub_scan,
+            &[&url, "--report", report1.to_str().unwrap(), "--project", project.to_str().unwrap()],
+        );
+        assert_eq!(code, EXIT_OK, "first scan failed: {err}");
+        let v1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report1).unwrap()).unwrap();
+        let issues1 = v1["issues"].as_array().expect("issues array");
+        assert!(!issues1.is_empty(), "expected findings");
+        let saved1 = crate::project::read_all(&project.display().to_string()).expect("project 1");
+        let ids1: std::collections::HashSet<usize> = saved1.history.iter().map(|e| e.id).collect();
+        for issue in issues1 {
+            let eid = issue["entry_id"].as_u64().unwrap_or_else(|| panic!("missing entry_id on issue: {issue}")) as usize;
+            assert!(ids1.contains(&eid), "entry_id {eid} not found in saved history {ids1:?}");
+        }
+        let max_id_after_first = *ids1.iter().max().unwrap();
+
+        // Second scan appending to the same project must offset entry_id past the first scan's entries.
+        let (code, _, err) = run(
+            sub_scan,
+            &[&url, "--report", report2.to_str().unwrap(), "--project", project.to_str().unwrap()],
+        );
+        assert_eq!(code, EXIT_OK, "second scan failed: {err}");
+        let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report2).unwrap()).unwrap();
+        let issues2 = v2["issues"].as_array().expect("issues2 array");
+        assert!(!issues2.is_empty(), "expected findings in second scan");
+        let saved2 = crate::project::read_all(&project.display().to_string()).expect("project 2");
+        let ids2: std::collections::HashSet<usize> = saved2.history.iter().map(|e| e.id).collect();
+        for issue in issues2 {
+            let eid = issue["entry_id"].as_u64().unwrap_or_else(|| panic!("missing entry_id on issue2: {issue}")) as usize;
+            assert!(
+                eid > max_id_after_first && ids2.contains(&eid),
+                "second scan entry_id {eid} should exceed {max_id_after_first} and exist in history"
+            );
+        }
+
+        // Without --project, no .forge store is written so entry_id should be null.
+        let (code, _, err) = run(
+            sub_scan,
+            &[&url, "--report", report_no_proj.to_str().unwrap()],
+        );
+        assert_eq!(code, EXIT_OK, "no-project scan failed: {err}");
+        let v3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report_no_proj).unwrap()).unwrap();
+        let issues3 = v3["issues"].as_array().expect("issues3 array");
+        assert!(!issues3.is_empty());
+        for issue in issues3 {
+            assert!(issue["entry_id"].is_null(), "expected null entry_id without --project: {issue}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn every_subcommand_is_documented() {
         let html = forgeproxy_manual::page("cli").expect("manual should contain cli.html");
         for name in SUBCOMMANDS {

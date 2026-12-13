@@ -476,6 +476,9 @@ pub struct Finding {
     /// Byte offsets `(start, end)` highlighting the key signal inside `response`.
     #[serde(default)]
     pub resp_highlights: Vec<(usize, usize)>,
+    /// Optional link to the recorded `.forge` history entry (`entries.id`) that produced this finding.
+    #[serde(default)]
+    pub entry_id: Option<usize>,
 }
 
 impl Default for Finding {
@@ -498,6 +501,7 @@ impl Default for Finding {
             severity_override: None,
             req_highlights: Vec::new(),
             resp_highlights: Vec::new(),
+            entry_id: None,
         }
     }
 }
@@ -637,7 +641,12 @@ pub fn consolidate(fs: Vec<Finding>) -> Vec<Finding> {
             Some(&i) => {
                 counts[i] += 1;
                 if f.confidence.rank() > out[i].confidence.rank() {
+                    if f.entry_id.is_none() {
+                        f.entry_id = out[i].entry_id;
+                    }
                     out[i] = f;
+                } else if out[i].entry_id.is_none() && f.entry_id.is_some() {
+                    out[i].entry_id = f.entry_id;
                 }
             }
             None => {

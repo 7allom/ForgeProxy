@@ -159,6 +159,7 @@ pub fn passive_audit_entry_with_scripts(
                  the cookie alone. Unless the server verifies the Origin header, another site can open \
                  this socket on a logged-in user's behalf (cross-site WebSocket hijacking).");
             f.point = "WebSocket handshake".to_string();
+            f.entry_id = (e.id > 0).then_some(e.id);
             out.push(f);
         }
         // the passive checks read the response as text
@@ -182,6 +183,13 @@ pub fn passive_audit_entry_with_scripts(
                 in_scope,
             );
             out.extend(script_findings);
+        }
+    }
+    if e.id > 0 {
+        for f in &mut out {
+            if f.entry_id.is_none() {
+                f.entry_id = Some(e.id);
+            }
         }
     }
     out
@@ -1232,6 +1240,57 @@ fn record_exchange(
     });
 }
 
+/// Normalize CRLF to LF and trim outer whitespace for request/response matching.
+fn normalize_http_text(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_string()
+}
+
+/// Link active/OAST findings whose `entry_id` is `None` back to the recorded `HttpEntry`
+/// in `entries` that produced them.
+fn attach_entry_ids(findings: &mut [Finding], entries: &[crate::http::HttpEntry]) {
+    if entries.is_empty() {
+        return;
+    }
+    for f in findings.iter_mut() {
+        if f.entry_id.is_some() {
+            continue;
+        }
+        let req_norm = (!f.request.is_empty()).then(|| normalize_http_text(&f.request));
+        if let Some(ref rn) = req_norm {
+            if let Some(e) = entries.iter().rev().find(|e| normalize_http_text(&e.request.text()) == *rn) {
+                f.entry_id = Some(e.id);
+                continue;
+            }
+            if let Some(first_line) = rn.lines().next().filter(|l| !l.is_empty()) {
+                if let Some(e) = entries.iter().rev().find(|e| {
+                    e.host.eq_ignore_ascii_case(&f.host)
+                        && e.request.text().lines().next().map(str::trim) == Some(first_line.trim())
+                }) {
+                    f.entry_id = Some(e.id);
+                    continue;
+                }
+            }
+        }
+        if !f.response.is_empty() {
+            let resp_norm = normalize_http_text(&f.response);
+            if let Some(e) = entries.iter().rev().find(|e| {
+                e.host.eq_ignore_ascii_case(&f.host)
+                    && normalize_http_text(&e.response.text()) == resp_norm
+            }) {
+                f.entry_id = Some(e.id);
+                continue;
+            }
+        }
+        let clean_path = f.path.split('?').next().unwrap_or(&f.path);
+        if let Some(e) = entries.iter().rev().find(|e| {
+            e.host.eq_ignore_ascii_case(&f.host)
+                && (e.path == f.path || e.path.split('?').next().unwrap_or(&e.path) == clean_path)
+        }) {
+            f.entry_id = Some(e.id);
+        }
+    }
+}
+
 /// Crawl (when `crawl` is set) and audit `start`, synchronously, with no app behind it.
 ///
 /// This is the single scan engine: the drawn app drives it on a worker thread and a command
@@ -1591,8 +1650,16 @@ pub fn run_scan(
         let prepared = crate::insertion::PreparedRequest { method: method.clone(), url: page.clone(), headers, body };
         let raw = prepared.to_raw();
         record_exchange(&mut history, &mut next_id, &method, &page, &raw, elapsed, &r);
+        let page_entry_id = next_id;
         let (host, path) = crate::http::split_url(&page);
-        findings.extend(passive_checks_filtered(&host, &path, page.starts_with("https"), &r.headers, &r.body, &limits.disabled_checks));
+        findings.extend(
+            passive_checks_filtered(&host, &path, page.starts_with("https"), &r.headers, &r.body, &limits.disabled_checks)
+                .into_iter()
+                .map(|mut f| {
+                    f.entry_id = Some(page_entry_id);
+                    f
+                }),
+        );
         if !ctx.scripts.is_empty() {
             let hdr_pairs = parse_header_lines(&r.headers);
             let (script_findings, script_msgs) = crate::script::run_passive_checks(
@@ -1604,7 +1671,10 @@ pub fn run_scan(
                 &r.body,
                 in_scope(&page),
             );
-            findings.extend(script_findings);
+            findings.extend(script_findings.into_iter().map(|mut f| {
+                f.entry_id = Some(page_entry_id);
+                f
+            }));
             for m in script_msgs {
                 push_warning(m);
             }
@@ -1721,7 +1791,8 @@ pub fn run_scan(
             // keyed on where the form submits, so one site-wide form is one finding, not one
             // for every page it appears on
             let (fhost, fpath) = crate::http::split_url(form.action.split('?').next().unwrap_or(&form.action));
-            if let Some(f) = crate::crawler::csrf_finding(&form, &fhost, &fpath) {
+            if let Some(mut f) = crate::crawler::csrf_finding(&form, &fhost, &fpath) {
+                f.entry_id = Some(page_entry_id);
                 findings.push(f);
             }
             if active && form_sigs.insert(form.signature()) {
@@ -1783,6 +1854,8 @@ pub fn run_scan(
     if limits.intensity > crate::checks::Intensity::PassiveOnly && !stop.load(Ordering::Relaxed) {
         let (host, path) = crate::http::split_url(start);
         let base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
+        let active_findings_start = findings.len();
+        let active_history_start = history.len();
         let mut session_warnings: Vec<String> = Vec::new();
         let mut send = |p: &crate::insertion::PreparedRequest, follow: bool| -> crate::http::SendResult {
             wait_if_paused(limits.pause.as_ref(), stop);
@@ -1902,6 +1975,7 @@ pub fn run_scan(
             findings.extend(crate::checks::active::tls::audit_websocket_origin(ft, opts));
         }
         drop(send);
+        attach_entry_ids(&mut findings[active_findings_start..], &history[active_history_start..]);
         for w in session_warnings {
             push_warning(w);
         }
@@ -1955,12 +2029,15 @@ pub fn run_scan(
                     }
                 },
             );
+            let script_findings_start = findings.len();
+            let script_history_start = history.len();
             findings.extend(script_findings);
             for (m, u, hdrs, b, res) in sent_log.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 let raw = crate::insertion::PreparedRequest { method: m.clone(), url: u.clone(), headers: hdrs, body: b }.to_raw();
                 record_exchange(&mut history, &mut next_id, &m, &u, &raw, res.elapsed, &res);
                 sink(&m, &u, &raw, res.elapsed, &res);
             }
+            attach_entry_ids(&mut findings[script_findings_start..], &history[script_history_start..]);
             for msg in script_msgs {
                 push_warning(msg);
             }
@@ -2026,14 +2103,16 @@ pub fn run_scan(
                                 };
                                 let raw = replay_req.to_raw();
                                 record_exchange(&mut history, &mut next_id, &replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
+                                let replay_entry_id = next_id;
                                 sink(&replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
-                                if let Some(f) = crate::session::compare_identity_replay(
+                                if let Some(mut f) = crate::session::compare_identity_replay(
                                     candidate,
                                     &id.identity,
                                     &replay_req,
                                     &replay_resp,
                                     anon_rejected,
                                 ) {
+                                    f.entry_id = Some(replay_entry_id);
                                     findings.push(f);
                                 }
                             }
@@ -2061,11 +2140,14 @@ pub fn run_scan(
                     mgr.prepare_request(crate::session::SessionTool::Scanner, start, &mut oast_headers);
                 }
             }
+            let oast_history_start = history.len();
             for ex in oast.plant(start, &targets, &oast_headers, &net) {
                 record_exchange(&mut history, &mut next_id, &ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
                 sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
             }
+            let oast_findings_start = findings.len();
             findings.extend(oast.collect_with_stop(limits.oast_settle, opts, stop));
+            attach_entry_ids(&mut findings[oast_findings_start..], &history[oast_history_start..]);
         }
     }
 

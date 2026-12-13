@@ -736,6 +736,7 @@ pub fn report_with_options(
                         "response": evidence(&f.response),
                         "req_highlights": f.req_highlights,
                         "resp_highlights": f.resp_highlights,
+                        "entry_id": f.entry_id,
                         "fingerprint": finding_fingerprint(f),
                     })
                 })
