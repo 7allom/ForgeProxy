@@ -1080,6 +1080,7 @@ mod tests {
             entry_id: 7,
             host: "shop.test".into(),
             path: "/socket".into(),
+            tls: Some(false),
             direction: crate::websocket::Direction::ServerToClient,
             opcode: crate::websocket::Opcode::Text,
             frames: 2,

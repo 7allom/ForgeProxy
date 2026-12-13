@@ -343,8 +343,14 @@ pub fn send_to_repeater(app: &mut App, method: &str, url: &str, request: &str) {
 }
 
 /// Open WebSocket Replay pre-filled with a captured WebSocket endpoint and message (C12).
-pub fn send_ws_to_replay(app: &mut App, host: &str, path: &str, payload: &str, binary: bool) {
-    let scheme = if host.ends_with(":80") { "ws" } else { "wss" };
+pub fn send_ws_to_replay(app: &mut App, host: &str, path: &str, payload: &str, binary: bool, tls: Option<bool>) {
+    let scheme = match tls {
+        Some(true) => "wss",
+        Some(false) => "ws",
+        None => {
+            if host.ends_with(":80") { "ws" } else { "wss" }
+        }
+    };
     let clean_path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
     if !host.is_empty() {
         app.ws_rep_url = format!("{scheme}://{host}{clean_path}");

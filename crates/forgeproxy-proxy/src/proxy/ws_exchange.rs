@@ -190,7 +190,7 @@ fn relay_handshake<S, U>(
     sh.ws_live.lock().unwrap_or_else(|e| e.into_inner()).push(crate::websocket::LiveLink {
         link_id,
         entry_id,
-        host: at.host.clone(),
+        host: at.authority(),
         path: path.to_string(),
         opened: started,
         send: tx,
@@ -604,8 +604,9 @@ fn record_message(sh: &Shared, m: crate::websocket::Message, direction: crate::w
     let message = crate::websocket::WsMessage {
         id: 0,
         entry_id,
-        host: at.host.clone(),
+        host: at.authority(),
         path: path.to_string(),
+        tls: Some(at.https),
         direction,
         opcode: m.opcode,
         frames: m.frames,

@@ -727,7 +727,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     let selected = app.ws_sel.and_then(|id| filtered_messages.iter().find(|m| m.id == id)).cloned();
     let mut clicked = None;
     let mut close_ws = false;
-    let mut send_to_ws_replay: Option<(String, String, String, bool)> = None;
+    let mut send_to_ws_replay: Option<(usize, String, String, String, bool, Option<bool>)> = None;
     let avail = ui.available_height();
     if let Some(m) = &selected {
         egui::TopBottomPanel::bottom("ws_detail")
@@ -745,7 +745,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                         }
                         if theme::plain_button(ui, p, "WebSocket Replay", true).on_hover_text("Open this endpoint and message in WebSocket Replay").clicked() {
                             let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
-                            send_to_ws_replay = Some((m.host.clone(), m.path.clone(), m.payload.clone(), is_bin));
+                            send_to_ws_replay = Some((m.entry_id, m.host.clone(), m.path.clone(), m.payload.clone(), is_bin, m.tls));
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.label(bold(format!("#{}", m.id), theme::FONT_UI).color(p.strong));
@@ -862,7 +862,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                     row.context_menu(|ui| {
                         if ui.button("Send to WebSocket Replay").clicked() {
                             let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
-                            send_to_ws_replay = Some((m.host.clone(), m.path.clone(), m.payload.clone(), is_bin));
+                            send_to_ws_replay = Some((m.entry_id, m.host.clone(), m.path.clone(), m.payload.clone(), is_bin, m.tls));
                             ui.close_menu();
                         }
                         if ui.button("Copy payload").clicked() {
@@ -880,8 +880,23 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     } else if let Some(id) = clicked {
         app.ws_sel = Some(id);
     }
-    if let Some((host, path, payload, is_bin)) = send_to_ws_replay {
-        crate::actions::send_ws_to_replay(app, &host, &path, &payload, is_bin);
+    if let Some((entry_id, host, path, payload, is_bin, tls)) = send_to_ws_replay {
+        let resolved_tls = tls.or_else(|| {
+            app.history
+                .entries()
+                .iter()
+                .find(|e| e.id == entry_id)
+                .and_then(|e| {
+                    if e.url.starts_with("https://") || e.url.starts_with("wss://") {
+                        Some(true)
+                    } else if e.url.starts_with("http://") || e.url.starts_with("ws://") {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+        });
+        crate::actions::send_ws_to_replay(app, &host, &path, &payload, is_bin, resolved_tls);
     }
 }
 
@@ -1989,7 +2004,7 @@ mod tests {
             (2, crate::websocket::Direction::ServerToClient, "{\"type\":\"data\"}"),
         ] {
             app.proxy.ws_messages.lock().unwrap().push(std::sync::Arc::new(crate::websocket::WsMessage {
-                id, entry_id: 1, host: "shop.test".into(), path: "/socket".into(), direction,
+                id, entry_id: 1, host: "shop.test".into(), path: "/socket".into(), tls: Some(false), direction,
                 opcode: crate::websocket::Opcode::Text, frames: 1, compressed: false, truncated: false,
                 length: payload.len(), payload: payload.into(), time: 1000 + id as u64, 
             }));
@@ -2052,6 +2067,18 @@ mod tests {
         let y1 = find(&update, "Message #1 To server Text").y;
         let y2 = find(&update, "Message #2 To client Text").y;
         assert!(y1 < y2, "clicking 'Length' again should sort descending (20 B before 15 B): y1={y1}, y2={y2}");
+    }
+
+    #[test]
+    fn send_ws_to_replay_preserves_scheme_and_non_default_port() {
+        let (_ctx, mut app) = intercept_app();
+        crate::actions::send_ws_to_replay(&mut app, "127.0.0.1:3001", "/socket.io/?EIO=4", "42[\"hi\"]", false, Some(false));
+        assert_eq!(app.ws_rep_url, "ws://127.0.0.1:3001/socket.io/?EIO=4");
+        assert!(app.rep_ws_mode);
+        assert_eq!(app.tab, crate::state::Tab::Repeater);
+
+        crate::actions::send_ws_to_replay(&mut app, "example.com:8443", "/ws", "hello", false, Some(true));
+        assert_eq!(app.ws_rep_url, "wss://example.com:8443/ws");
     }
 
     /// A composer is only useful while there is something to send on. With a connection open
