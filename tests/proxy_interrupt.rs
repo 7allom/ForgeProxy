@@ -130,3 +130,101 @@ fn an_interrupted_headless_proxy_saves_its_capture_and_exits_zero() {
     let meta: String = db.query_row("SELECT value FROM meta WHERE key = 'project'", [], |r| r.get(0)).expect("the project's own state");
     assert!(serde_json::from_str::<serde_json::Value>(&meta).is_ok(), "kept as JSON");
 }
+
+#[test]
+fn an_interrupted_headless_scan_flushes_project_and_report() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let Ok(read_half) = stream.try_clone() else { continue };
+            let mut reader = BufReader::new(read_half);
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            if path != "/page-0" {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let links: String = (1..=30).map(|i| format!("<a href=\"/page-{i}\">p{i}</a>")).collect();
+            let body = format!("<html><head><title>Index of {path}</title></head><body>{links}</body></html>");
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = stream;
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("forge-scan-interrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = dir.join("scan.forge");
+    let report = dir.join("report.json");
+    let start_url = format!("http://{addr}/page-0");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_forgeproxy"))
+        .args([
+            "scan",
+            &start_url,
+            "--crawl",
+            "--intensity",
+            "passive",
+            "--project",
+        ])
+        .arg(&project)
+        .arg("--report")
+        .arg(&report)
+        .arg("--config")
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the scan starts");
+    let mut guard = ChildGuard { child, dir: dir.clone() };
+    let mut stderr = BufReader::new(guard.child.stderr.take().unwrap());
+
+    // Wait until at least the first page has been fetched.
+    let mut seen = String::new();
+    while !seen.contains("GET http://") {
+        let mut line = String::new();
+        if stderr.read_line(&mut line).unwrap_or(0) == 0 {
+            panic!("the scan ended before fetching /page-0: {seen}");
+        }
+        seen.push_str(&line);
+    }
+
+    let status = Command::new("kill").args(["-INT", &guard.child.id().to_string()]).status().expect("kill runs");
+    assert!(status.success());
+
+    let asked = Instant::now();
+    let exit = loop {
+        if let Some(exit) = guard.child.try_wait().unwrap() {
+            break exit;
+        }
+        if asked.elapsed() > Duration::from_secs(10) {
+            panic!("the scan did not stop after SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut rest = String::new();
+    let _ = stderr.read_to_string(&mut rest);
+    assert_eq!(exit.code(), Some(0), "expected clean exit after SIGINT; stderr: {seen}{rest}");
+
+    let head = std::fs::read(&project).expect("the project file was flushed on SIGINT");
+    assert!(head.starts_with(b"SQLite format 3\0"), "the project is a SQLite database");
+    let db = rusqlite::Connection::open_with_flags(&project, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).expect("it opens");
+    let count: i64 = db.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).expect("entries count");
+    assert!(count >= 1, "expected partial traffic flushed to .forge, got {count}");
+
+    let rep: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).expect("report written")).expect("valid JSON");
+    let issues = rep["issues"].as_array().expect("issues array");
+    assert!(!issues.is_empty(), "expected partial findings flushed to report.json");
+}

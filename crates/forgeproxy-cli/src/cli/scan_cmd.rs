@@ -38,6 +38,7 @@ Options:
                          missing authorization.
   --depth <n>            How far to follow links when crawling (default 4).
   --max-pages <n>        Stop after this many pages (default 1500).
+  --max-duration <secs>  Stop after this many seconds and flush partial results.
   --project <path>       Keep the findings and the traffic in this .forge file.
   --report <path>        Write issues to this file (.sarif, .md, .json, .xml, else HTML).
   --baseline <path>      Compare against a previous JSON or SARIF report and surface/gate only
@@ -126,10 +127,19 @@ pub(super) fn parse_cli_proxy(raw: &str) -> Result<crate::upstream::UpstreamProx
 }
 
 pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    sub_scan_until(argv, out, err, None)
+}
+
+pub(super) fn sub_scan_until(
+    argv: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
         &[
-            "--depth", "--max-pages", "--project", "--report", "--config", "--interactor",
+            "--depth", "--max-pages", "--max-duration", "--project", "--report", "--config", "--interactor",
             "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user",
             "--login-password", "--login-password-file", "--login-url", "--fail-on", "--min-confidence",
             "--profile", "--baseline", "--proxy", "--timeout", "--cookie", "--delay-ms",
@@ -344,6 +354,13 @@ pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write
         };
         opts.timeout = std::time::Duration::from_secs(secs);
     }
+    let max_duration = match parsed.value("--max-duration") {
+        None => None,
+        Some(v) => match v.trim().parse::<u64>().ok().filter(|&s| s > 0) {
+            Some(s) => Some(std::time::Duration::from_secs(s)),
+            None => return refuse(err, &format!("--max-duration wants a positive number of seconds, not {v:?}.")),
+        },
+    };
     let crawl = parsed.has("--crawl");
     // An Interactor relay from the flag, else the one settings name; absent means no out-of-band
     // probing at all.
@@ -354,9 +371,36 @@ pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write
         let _ = writeln!(err, "Out-of-band checks via {}...", crate::interactor::server_host(&relay));
     }
     let _ = writeln!(err, "{} {url} at {} intensity...", if crawl { "Crawling and auditing" } else { "Auditing" }, limits.intensity.label().to_ascii_lowercase());
-    // A command-line scan runs to completion; the flag is here so the one engine has a stop to
-    // read, and so a future signal handler can set it.
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    // Stop cleanly on Ctrl+C / SIGTERM (or a caller-supplied shutdown flag / --max-duration),
+    // so partial crawl/audit traffic and findings flush to --project and --report.
+    let stop = shutdown.unwrap_or_else(|| proxy_cmd::interrupt_flag(err));
+    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timer_guard = max_duration.map(|dur| {
+        let pair = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let pair_bg = std::sync::Arc::clone(&pair);
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let timed_out_bg = std::sync::Arc::clone(&timed_out);
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*pair_bg;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + dur;
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    timed_out_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    stop_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                };
+                let (guard, res) = cvar.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner());
+                done = guard;
+                if res.timed_out() && !*done {
+                    timed_out_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    stop_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+        (pair, handle)
+    });
     let password = match parsed.value("--login-password") {
         Some(p) => p.to_string(),
         None => match parsed.value("--login-password-file") {
@@ -448,6 +492,19 @@ pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write
         }
         let _ = writeln!(err, "  {method} {u} — {}", r.status);
     });
+    if let Some((pair, handle)) = timer_guard {
+        let (lock, cvar) = &*pair;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+        let _ = handle.join();
+    }
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = writeln!(err, "Scan reached --max-duration limit; flushing partial results...");
+        } else {
+            let _ = writeln!(err, "Scan interrupted; flushing partial results...");
+        }
+    }
 
     // Anything the run was told to do but could not: said before the findings, so it is not
     // lost at the end of a long report.

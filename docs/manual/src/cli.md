@@ -87,6 +87,7 @@ forgeproxy scan [<url>] [options]
 | `--compare-anonymous` | Replay authenticated endpoints with credentials stripped. |
 | `--depth <n>` | Maximum crawl depth (default `4`). |
 | `--max-pages <n>` | Maximum crawled pages (default `1500`). |
+| `--max-duration <secs>` | Stop the scan after this many seconds and flush partial results. |
 | `--project <path>` | Save findings and captured traffic into a `.forge` file. |
 | `--report <path>` | Write findings (`.sarif`, `.md`, `.json`, `.xml`, else HTML). |
 | `--baseline <path>` | Compare against a prior JSON/SARIF report and gate only new findings. |
