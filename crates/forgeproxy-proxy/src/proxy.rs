@@ -39,8 +39,8 @@ impl HeldKind {
         match self {
             HeldKind::Request => "Request",
             HeldKind::Response => "Response",
-            HeldKind::WebSocket(crate::websocket::Direction::ClientToServer) => "WS → Server",
-            HeldKind::WebSocket(crate::websocket::Direction::ServerToClient) => "WS ← Client",
+            HeldKind::WebSocket(crate::websocket::Direction::ClientToServer) => "WS -> Server",
+            HeldKind::WebSocket(crate::websocket::Direction::ServerToClient) => "WS -> Client",
         }
     }
 }

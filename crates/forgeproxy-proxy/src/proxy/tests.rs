@@ -2844,4 +2844,19 @@ mod tests {
 
         up_handle.join().unwrap();
     }
+
+    #[test]
+    fn held_kind_labels_are_ascii_and_match_ws_direction() {
+        let cases = [
+            (HeldKind::Request, "Request"),
+            (HeldKind::Response, "Response"),
+            (HeldKind::WebSocket(crate::websocket::Direction::ClientToServer), "WS -> Server"),
+            (HeldKind::WebSocket(crate::websocket::Direction::ServerToClient), "WS -> Client"),
+        ];
+        for (kind, expected) in cases {
+            let label = kind.label();
+            assert!(label.is_ascii(), "label must be ASCII for bundled font: {label:?}");
+            assert_eq!(label, expected);
+        }
+    }
 }
