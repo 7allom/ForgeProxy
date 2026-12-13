@@ -364,6 +364,61 @@ mod tests {
     }
 
     #[test]
+    fn passive_audit_normalizes_host_with_port_from_url_before_consolidating() {
+        let make = |id: usize, host: &str, url: &str, path: &str| crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                host: host.into(),
+                path: path.into(),
+                status: "200 OK".into(),
+                length: 0,
+                mime: "application/json".into(),
+                url: url.into(),
+                truncated: false,
+                time: 0,
+                elapsed_ms: 0,
+                graphql: String::new(),
+                ..Default::default()
+            },
+            request: format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").into(),
+            response: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: acme/1.2\r\nSet-Cookie: sid=abc; Path=/\r\n\r\n{}".into(),
+        };
+        let entries = vec![
+            make(1, "127.0.0.1", "http://127.0.0.1:3001/api/Quantitys/", "/api/Quantitys/"),
+            make(2, "127.0.0.1:3001", "http://127.0.0.1:3001/api/Quantitys/", "/api/Quantitys/"),
+            make(3, "example.com:80", "http://example.com:80/login", "/login"),
+            make(4, "example.com", "http://example.com/login", "/login"),
+        ];
+        let findings = passive_audit_history(&entries);
+
+        let local_banners: Vec<_> = findings
+            .iter()
+            .filter(|f| f.name == VERSION_BANNER.1 && f.host.starts_with("127.0.0.1"))
+            .collect();
+        assert_eq!(local_banners.len(), 1, "expected 1 consolidated banner for 127.0.0.1:3001, got {local_banners:?}");
+        assert_eq!(local_banners[0].host, "127.0.0.1:3001");
+
+        let local_cookie_issues: Vec<_> = findings
+            .iter()
+            .filter(|f| f.path == "/api/Quantitys/" && f.point.contains("sid"))
+            .collect();
+        assert!(!local_cookie_issues.is_empty(), "expected per-path cookie findings");
+        assert!(
+            local_cookie_issues.iter().all(|f| f.host == "127.0.0.1:3001"),
+            "all findings for 127.0.0.1:3001 should use canonical host:port, got {local_cookie_issues:?}"
+        );
+
+        let default_port_banners: Vec<_> = findings
+            .iter()
+            .filter(|f| f.name == VERSION_BANNER.1 && f.host.starts_with("example.com"))
+            .collect();
+        assert_eq!(default_port_banners.len(), 1, "expected 1 consolidated banner for example.com, got {default_port_banners:?}");
+        assert_eq!(default_port_banners[0].host, "example.com");
+    }
+
+    #[test]
     fn session_ids_reads_only_session_cookies() {
         let h = "set-cookie: sessionid=abc; Path=/\nset-cookie: theme=dark\nset-cookie: user_sid=xyz; HttpOnly";
         let ids = session_ids(h);

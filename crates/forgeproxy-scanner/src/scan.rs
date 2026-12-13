@@ -119,6 +119,27 @@ pub fn passive_audit_entry(e: &crate::http::HttpEntry) -> Vec<Finding> {
     passive_audit_entry_with_scripts(e, &[], None)
 }
 
+/// Canonical `host` (with non-default `:port` when present) for passive findings on a recorded
+/// exchange. Proxy entries often store only the bare hostname in `e.host` while scanner/repeater
+/// entries include `:port`; deriving from `e.url` keeps both consistent for consolidation.
+fn canonical_entry_host(e: &crate::http::HttpEntry) -> String {
+    if let Some((scheme, host, port)) = crate::http::origin_of_url(&e.url) {
+        let host_fmt = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443);
+        if is_default {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{port}")
+        }
+    } else {
+        e.host.trim().to_ascii_lowercase()
+    }
+}
+
 /// Passive audit of one recorded exchange, also running any enabled user `PassiveCheck` scripts.
 pub fn passive_audit_entry_with_scripts(
     e: &crate::http::HttpEntry,
@@ -126,13 +147,14 @@ pub fn passive_audit_entry_with_scripts(
     scope: Option<&crate::scope::TargetScope>,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
+    let host = canonical_entry_host(e);
     {
         // A cookie-authenticated WebSocket handshake: the browser attaches the cookie across
         // sites, and a WebSocket is not covered by the same-origin rules that guard fetch, so
         // unless the server checks Origin another site can open an authenticated socket.
         let request = e.request.text();
         if is_ws_handshake(&request) && request_has_cookie(&request) {
-            let mut f = Finding::new(CSWSH, Confidence::Tentative, &e.host, &e.path,
+            let mut f = Finding::new(CSWSH, Confidence::Tentative, &host, &e.path,
                 "A WebSocket handshake carried a session cookie, so the connection is authenticated by \
                  the cookie alone. Unless the server verifies the Origin header, another site can open \
                  this socket on a logged-in user's behalf (cross-site WebSocket hijacking).");
@@ -146,13 +168,13 @@ pub fn passive_audit_entry_with_scripts(
         }
         let secure = e.url.starts_with("https");
         let (headers, body) = split_recorded_response(&response);
-        out.extend(passive_checks(&e.host, &e.path, secure, headers, body));
+        out.extend(passive_checks(&host, &e.path, secure, headers, body));
         if !scripts.is_empty() {
             let hdr_pairs = parse_header_lines(headers);
             let in_scope = scope.map_or(true, |s| s.is_in_scope(&e.url));
             let (script_findings, _) = crate::script::run_passive_checks(
                 scripts,
-                &e.host,
+                &host,
                 &e.path,
                 secure,
                 &hdr_pairs,
