@@ -275,6 +275,10 @@ pub struct App {
     /// tree; one that reads the messages is checked on a worker.
     pub site_map_expression: String,
     pub site_map_expression_search: crate::history::BackgroundHits,
+    /// Unified Site map filter bar mode: true edits `site_map_expression`, false edits search.
+    pub site_map_expr_mode: bool,
+    /// When `site_map_expr_mode` is false, search request/response headers & bodies across all traffic.
+    pub site_map_search_messages: bool,
     /// Global text search across ALL captured requests and responses (C8).
     pub site_map_global_search: String,
     pub site_map_global_hits: crate::history::BackgroundHits,
@@ -638,6 +642,8 @@ pub struct App {
     // traffic filter bar (HTTP history, site map, Logger)
     /// HTTP history / Logger / site map filter ribbon and sort order.
     pub history_filter: crate::history::HistoryFilter,
+    /// Unified history/Logger filter bar mode: true edits `history_filter.expression`, false edits `search_term`.
+    pub history_expr_mode: bool,
     /// "Search request and response": reads the messages on disk on a worker.
     pub message_search: crate::history::MessageSearch,
     /// A filter expression that reads the messages: checked against the store on a worker.
@@ -785,6 +791,8 @@ impl App {
             site_map_search: String::new(),
             site_map_expression: String::new(),
             site_map_expression_search: Default::default(),
+            site_map_expr_mode: false,
+            site_map_search_messages: false,
             site_map_global_search: String::new(),
             site_map_global_hits: Default::default(),
             site_map_panel_tab: 0,
@@ -1009,6 +1017,7 @@ impl App {
             event_log: events,
             history_sel: None,
             history_filter: crate::history::HistoryFilter::default(),
+            history_expr_mode: false,
             message_search: Default::default(),
             expression_search: Default::default(),
             find_in_message: false,

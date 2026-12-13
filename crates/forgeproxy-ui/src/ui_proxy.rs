@@ -1338,6 +1338,7 @@ pub fn filter_ribbon_with_trailing(
     searching: bool,
     trailing: impl FnOnce(&mut Ui),
 ) {
+    let expr_mode = app.history_expr_mode || !app.history_filter.expression.is_empty();
     let f = &mut app.history_filter;
     egui::Frame::new()
         .fill(p.panel)
@@ -1349,32 +1350,50 @@ pub fn filter_ribbon_with_trailing(
             let bar_w = ui.max_rect().width();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                // search, with an "×" to clear it; red while a regex doesn't compile
-                let bad = f.regex_error();
-                let hint = if f.is_regex { "Regex search" } else { "Search host, path, status…" };
-                let search_w = (bar_w * 0.22).clamp(130.0, 220.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let mut edit = egui::TextEdit::singleline(&mut f.search_term).id_salt("history_search").hint_text(hint).desired_width(search_w);
-                    let tip = "Matches method, host, path, status code or MIME type (case-insensitive)";
-                    if bad {
-                        edit = edit.text_color(p.error);
-                    }
-                    let r = ui.add(edit).on_hover_text(tip);
-                    if bad {
-                        r.on_hover_text("Invalid regular expression");
-                    }
-                    if !f.search_term.is_empty()
-                        && ui.add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false)).on_hover_text("Clear search").clicked()
-                    {
-                        f.search_term.clear();
-                    }
-                });
-                if pill(ui, p, ".* Regex", f.is_regex).on_hover_text("Regular expression search (case-insensitive)").clicked() {
-                    f.is_regex = !f.is_regex;
+                if expr_mode {
+                    expression_field(ui, p, &mut f.expression, "history_expression");
+                } else {
+                    // search, with an "×" to clear it; red while a regex doesn't compile
+                    let bad = f.regex_error();
+                    let hint = if f.is_regex { "Regex search" } else { "Search host, path, status…" };
+                    let search_w = (bar_w * 0.24).clamp(150.0, 260.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let mut edit = egui::TextEdit::singleline(&mut f.search_term).id_salt("history_search").hint_text(hint).desired_width(search_w);
+                        let tip = "Matches method, host, path, status code or MIME type (case-insensitive)";
+                        if bad {
+                            edit = edit.text_color(p.error);
+                        }
+                        let r = ui.add(edit).on_hover_text(tip);
+                        if bad {
+                            r.on_hover_text("Invalid regular expression");
+                        }
+                        if !f.search_term.is_empty()
+                            && ui.add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false)).on_hover_text("Clear search").clicked()
+                        {
+                            f.search_term.clear();
+                        }
+                    });
                 }
-                if pill(ui, p, "In messages", f.search_messages).on_hover_text("Search the full requests and responses too: headers, parameters and bodies").clicked() {
-                    f.search_messages = !f.search_messages;
+                if pill(ui, p, "Expr", expr_mode)
+                    .on_hover_text("Switch between quick search and filter expression syntax (e.g. status == 4xx and method == POST)")
+                    .clicked()
+                {
+                    let next = !expr_mode;
+                    app.history_expr_mode = next;
+                    if next {
+                        f.search_term.clear();
+                    } else {
+                        f.expression.clear();
+                    }
+                }
+                if !expr_mode {
+                    if pill(ui, p, ".* Regex", f.is_regex).on_hover_text("Regular expression search (case-insensitive)").clicked() {
+                        f.is_regex = !f.is_regex;
+                    }
+                    if pill(ui, p, "In messages", f.search_messages).on_hover_text("Search the full requests and responses too: headers, parameters and bodies").clicked() {
+                        f.search_messages = !f.search_messages;
+                    }
                 }
                 if pill(ui, p, "Scope only", f.only_in_scope).on_hover_text("Only requests inside Target > Scope").clicked() {
                     f.only_in_scope = !f.only_in_scope;
@@ -1405,7 +1424,6 @@ pub fn filter_ribbon_with_trailing(
                         *on = !*on;
                     }
                 }
-                expression_field(ui, p, &mut f.expression, "history_expression");
                 let col = if shown < total { p.accent } else { p.disabled };
                 ui.label(RichText::new(format!("Showing {shown} of {total} requests")).size(theme::FONT_CAPTION).color(col));
                 if searching {
@@ -1414,6 +1432,7 @@ pub fn filter_ribbon_with_trailing(
                 }
                 if !f.is_default_filter() && theme::plain_button(ui, p, "Reset", true).on_hover_text("Reset filters").clicked() {
                     f.reset_filter();
+                    app.history_expr_mode = false;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
             });
