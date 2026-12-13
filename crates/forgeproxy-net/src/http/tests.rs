@@ -900,4 +900,81 @@ mod client_tests {
         let r3 = send_with(&a, "GET", &format!("http://127.0.0.1:{port}/public"), &[], "", true, &opts);
         assert!(!r3.body.to_ascii_lowercase().contains("x-api-key"), "non-matching path should not get key: {}", r3.body);
     }
+
+    #[test]
+    fn entry_row_serializes_numeric_status_code_and_round_trips() {
+        let cases: [(&str, Option<u64>); 4] = [
+            ("200 OK", Some(200)),
+            ("404 Not Found", Some(404)),
+            ("Tunnel (encrypted)", Some(200)),
+            (CONNECTION_FAILED, None),
+        ];
+        for (status, want_code) in cases {
+            let row = EntryRow {
+                id: 1,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                host: "app.test".into(),
+                path: "/".into(),
+                status: status.into(),
+                ..Default::default()
+            };
+            let v: serde_json::Value = serde_json::to_value(&row).expect("serialize row");
+            assert_eq!(v["status"], status);
+            assert_eq!(v.get("status_code").and_then(|c| c.as_u64()), want_code, "status={status:?} json={v}");
+            assert!(v.get("status_code").is_some(), "status_code key must be present: {v}");
+            let back: EntryRow = serde_json::from_value(v).expect("deserialize row");
+            assert_eq!(back.status, status);
+            assert_eq!(back.status_code(), want_code.map(|c| c as u16));
+        }
+
+        // Flattened HttpEntry also carries status_code and round-trips.
+        let entry = HttpEntry {
+            row: EntryRow {
+                id: 7,
+                tool: "Scanner".into(),
+                method: "POST".into(),
+                host: "api.test".into(),
+                path: "/items".into(),
+                status: "201 Created".into(),
+                ..Default::default()
+            },
+            request: "POST /items HTTP/1.1\r\nHost: api.test\r\n\r\n".into(),
+            response: "HTTP/1.1 201 Created\r\n\r\n".into(),
+        };
+        let ev: serde_json::Value = serde_json::to_value(&entry).expect("serialize entry");
+        assert_eq!(ev["status"], "201 Created");
+        assert_eq!(ev["status_code"], 201);
+        let back: HttpEntry = serde_json::from_value(ev).expect("deserialize entry");
+        assert_eq!(back.status_code(), Some(201));
+
+        // Legacy JSON without status_code still deserializes.
+        let legacy = serde_json::json!({
+            "id": 2,
+            "tool": "Proxy",
+            "method": "GET",
+            "host": "old.test",
+            "path": "/missing",
+            "status": "404 Not Found",
+            "length": 0,
+            "mime": ""
+        });
+        let legacy_row: EntryRow = serde_json::from_value(legacy).expect("deserialize legacy");
+        assert_eq!(legacy_row.status_code(), Some(404));
+
+        // Numeric-only status_code with empty status string is accepted.
+        let numeric_only = serde_json::json!({
+            "id": 3,
+            "tool": "Proxy",
+            "method": "GET",
+            "host": "num.test",
+            "path": "/err",
+            "status": "",
+            "status_code": 503,
+            "length": 0,
+            "mime": ""
+        });
+        let num_row: EntryRow = serde_json::from_value(numeric_only).expect("deserialize numeric_only");
+        assert_eq!(num_row.status_code(), Some(503));
+    }
 }
