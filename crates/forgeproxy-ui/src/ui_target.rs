@@ -231,8 +231,11 @@ fn draw_node(
     }
 }
 
-/// The site map's top toolbar: expression filter, global traffic search, and API import.
+/// The site map's unified top toolbar: single search/expression filter bar, mode pills,
+/// scope toggle, and API import.
 fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let expr_mode = app.site_map_expr_mode || !app.site_map_expression.is_empty();
+    let msg_mode = !expr_mode && (app.site_map_search_messages || !app.site_map_global_search.is_empty());
     egui::Frame::new()
         .fill(p.panel)
         .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
@@ -240,25 +243,80 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
         .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let bar_w = ui.max_rect().width();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                crate::ui_proxy::expression_field(ui, p, &mut app.site_map_expression, "site_map_expression");
-                theme::chrome_divider(ui, p);
-                let global_w = ui.available_width().min(220.0).max(120.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.site_map_global_search)
-                        .id_salt("site_map_global_search")
-                        .hint_text("Search all traffic…")
-                        .desired_width(global_w),
-                )
-                .on_hover_text("Search request and response headers and bodies across all captured traffic");
-                if !app.site_map_global_search.is_empty()
-                    && ui
-                        .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
-                        .on_hover_text("Clear traffic search")
+                if expr_mode {
+                    crate::ui_proxy::expression_field(ui, p, &mut app.site_map_expression, "site_map_expression");
+                } else {
+                    let search_w = (bar_w * 0.28).clamp(160.0, 300.0);
+                    let (buf, salt, hint, tip) = if msg_mode {
+                        (
+                            &mut app.site_map_global_search,
+                            "site_map_global_search",
+                            "Search all traffic headers & bodies…",
+                            "Search request and response headers and bodies across all captured traffic",
+                        )
+                    } else {
+                        (
+                            &mut app.site_map_search,
+                            "site_map_search",
+                            "Filter site map host, path, URL…",
+                            "Matches host, path segment, or full address (case-insensitive)",
+                        )
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.add(egui::TextEdit::singleline(buf).id_salt(salt).hint_text(hint).desired_width(search_w))
+                            .on_hover_text(tip);
+                        if !buf.is_empty()
+                            && ui
+                                .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
+                                .on_hover_text("Clear search")
+                                .clicked()
+                        {
+                            buf.clear();
+                        }
+                    });
+                }
+                if theme::pill(ui, p, "Expr", expr_mode)
+                    .on_hover_text("Switch between quick search and filter expression syntax")
+                    .clicked()
+                {
+                    let next = !expr_mode;
+                    app.site_map_expr_mode = next;
+                    if next {
+                        app.site_map_search.clear();
+                        app.site_map_global_search.clear();
+                        app.site_map_search_messages = false;
+                    } else {
+                        app.site_map_expression.clear();
+                    }
+                }
+                if !expr_mode
+                    && theme::pill(ui, p, "In messages", msg_mode)
+                        .on_hover_text("Search full request and response headers and bodies across all traffic")
                         .clicked()
                 {
-                    app.site_map_global_search.clear();
+                    let next = !msg_mode;
+                    app.site_map_search_messages = next;
+                    if next {
+                        if app.site_map_global_search.is_empty() && !app.site_map_search.is_empty() {
+                            app.site_map_global_search = std::mem::take(&mut app.site_map_search);
+                        } else {
+                            app.site_map_search.clear();
+                        }
+                    } else if app.site_map_search.is_empty() && !app.site_map_global_search.is_empty() {
+                        app.site_map_search = std::mem::take(&mut app.site_map_global_search);
+                    } else {
+                        app.site_map_global_search.clear();
+                    }
+                }
+                if theme::pill(ui, p, "Scope only", app.site_map_scope_only)
+                    .on_hover_text("Hide items outside Target > Scope")
+                    .clicked()
+                {
+                    app.site_map_scope_only = !app.site_map_scope_only;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::plain_button(ui, p, "Import API…", true)
@@ -334,8 +392,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     let avail_w = ui.available_width().max(0.0);
     let tree_widest = (avail_w * 0.6).max(0.0);
     let tree_narrowest = 180.0_f32.min(tree_widest);
-    let mut tree_search = app.site_map_search.clone();
-    let mut tree_scope_only = app.site_map_scope_only;
+    let query = app.site_map_search.clone();
+    let filter = crate::target::SiteMapFilter { scope: &scope, scope_only: app.site_map_scope_only, query: &query };
     egui::SidePanel::left("site_map_tree")
         .resizable(true)
         .default_width(280.0)
@@ -343,59 +401,19 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         .frame(egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(8)))
         .show_separator_line(false)
         .show_inside(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let clear_w = if tree_search.is_empty() { 0.0 } else { 20.0 };
-                ui.add(
-                    egui::TextEdit::singleline(&mut tree_search)
-                        .id_salt("site_map_search")
-                        .hint_text("Filter site map...")
-                        .desired_width((ui.available_width() - clear_w).max(60.0)),
-                )
-                .on_hover_text("Matches host, path segment, or full address (case-insensitive)");
-                if !tree_search.is_empty()
-                    && ui
-                        .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
-                        .on_hover_text("Clear filter")
-                        .clicked()
-                {
-                    tree_search.clear();
-                }
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if theme::pill(ui, p, "Scope only", tree_scope_only)
-                    .on_hover_text("Hide items outside Target > Scope")
-                    .clicked()
-                {
-                    tree_scope_only = !tree_scope_only;
-                }
-            });
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-            let live_filter = crate::target::SiteMapFilter {
-                scope: &scope,
-                scope_only: tree_scope_only,
-                query: &tree_search,
-            };
             egui::ScrollArea::both().id_salt("site_map_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 if app.site_map.roots.is_empty() {
                     ui.label(RichText::new("No requests recorded yet.").size(theme::FONT_UI).color(p.disabled));
                 }
-                let shown = app.site_map.roots.values().filter(|r| live_filter.keeps(r)).count();
+                let shown = app.site_map.roots.values().filter(|r| filter.keeps(r)).count();
                 for root in app.site_map.roots.values() {
-                    draw_node(ui, p, root, 0, live_filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools, &all_findings_refs);
+                    draw_node(ui, p, root, 0, filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools, &all_findings_refs);
                 }
                 if shown == 0 && !app.site_map.roots.is_empty() {
                     ui.label(RichText::new("Nothing here matches the filter.").size(theme::FONT_UI).color(p.disabled));
                 }
             });
         });
-    app.site_map_search = tree_search;
-    app.site_map_scope_only = tree_scope_only;
-    let query = app.site_map_search.clone();
-    let filter = crate::target::SiteMapFilter { scope: &scope, scope_only: app.site_map_scope_only, query: &query };
 
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
         let expression_keeps = site_map_keeps(app, ui.ctx());
@@ -655,6 +673,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 app.site_map_search.clear();
                                 app.site_map_expression.clear();
                                 app.site_map_global_search.clear();
+                                app.site_map_expr_mode = false;
+                                app.site_map_search_messages = false;
                                 app.site_map_scope_only = false;
                             }
                         });

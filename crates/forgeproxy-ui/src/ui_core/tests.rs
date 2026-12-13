@@ -2366,4 +2366,36 @@ mod kittest_ui_tests {
             );
         }
     }
+
+    #[test]
+    fn logger_and_site_map_use_single_search_input() {
+        let entry = crate::test_utils::HttpFixture::get("127.0.0.1:3000", "/api/items")
+            .with_response("200 OK", r#"{"ok":true}"#)
+            .into_history_entry(1, "Proxy");
+
+        // 1. Logger exposes a single search/expression input with an Expr toggle
+        let mut harness = build_harness(Tab::Logger, ThemeMode::DarkWorkstation, WIDE);
+        harness.state_mut().history.push(entry.clone());
+        harness.run_steps(2);
+        let logger_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
+        assert_eq!(logger_inputs, 1, "Logger should expose a single search input, found {logger_inputs}");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Expr").simulate_click();
+        harness.run_steps(2);
+        let logger_expr_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
+        assert_eq!(logger_expr_inputs, 1, "Logger in Expr mode should expose a single input, found {logger_expr_inputs}");
+        assert!(harness.query_by_role_and_label(egui::accesskit::Role::Button, ".* Regex").is_none());
+
+        // 2. Site Map exposes a single unified search/expression input
+        let mut harness = build_harness(Tab::Target, ThemeMode::DarkWorkstation, WIDE);
+        harness.state_mut().target_sub = 0;
+        harness.state_mut().history.push(entry);
+        crate::actions::sync_site_map(harness.state_mut());
+        harness.run_steps(2);
+        let sm_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
+        assert_eq!(sm_inputs, 1, "Site Map should expose a single search input, found {sm_inputs}");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Expr").simulate_click();
+        harness.run_steps(2);
+        let sm_expr_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
+        assert_eq!(sm_expr_inputs, 1, "Site Map in Expr mode should expose a single input, found {sm_expr_inputs}");
+    }
 }
