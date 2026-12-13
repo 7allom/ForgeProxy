@@ -87,7 +87,11 @@ impl Task {
                 format!("Crawl and audit of {}", crate::http::split_url(&self.url).0)
             }
             TaskKind::Scan { crawl: false } => {
-                format!("Audit of {}", crate::http::split_url(&self.url).0)
+                if self.url.starts_with("Passive audit ") || self.url.starts_with("Audit of ") {
+                    self.url.clone()
+                } else {
+                    format!("Audit of {}", crate::http::split_url(&self.url).0)
+                }
             }
         }
     }
@@ -436,4 +440,48 @@ pub struct Overrides {
     #[serde(default)]
     pub client_certs: Option<Vec<crate::auth::ClientCertRule>>,
     pub verify_upstream_tls: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_task(kind: TaskKind, url: &str) -> Task {
+        Task {
+            id: 1,
+            stop: None,
+            pause: None,
+            kind,
+            url: url.into(),
+            capturing: false,
+            running: false,
+            requests: 0,
+            findings: Vec::new(),
+            log: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn task_title_avoids_duplicate_audit_prefix_for_passive_audit() {
+        assert_eq!(
+            make_task(TaskKind::LiveCrawl, "").title(),
+            "Live passive crawl from Proxy (all traffic)"
+        );
+        assert_eq!(
+            make_task(TaskKind::Scan { crawl: true }, "https://example.com/a").title(),
+            "Crawl and audit of example.com"
+        );
+        assert_eq!(
+            make_task(TaskKind::Scan { crawl: false }, "http://example.com/").title(),
+            "Audit of example.com"
+        );
+        assert_eq!(
+            make_task(TaskKind::Scan { crawl: false }, "POST http://127.0.0.1:3001/rest/user/login").title(),
+            "Audit of 127.0.0.1:3001"
+        );
+        assert_eq!(
+            make_task(TaskKind::Scan { crawl: false }, "Passive audit of 1525 captured responses").title(),
+            "Passive audit of 1525 captured responses"
+        );
+    }
 }
