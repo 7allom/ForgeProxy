@@ -2483,4 +2483,28 @@ mod kittest_ui_tests {
             payload_rect.height()
         );
     }
+
+    #[test]
+    fn sequencer_entropy_bars_fill_available_column_width() {
+        let mut harness = build_harness(Tab::Sequencer, ThemeMode::DarkWorkstation, WIDE);
+        harness.state_mut().seq_sub = 2;
+        let samples: Vec<String> = (0..30)
+            .map(|i| format!("tok_{:04x}_{:04x}_{:04x}", i * 7919 % 65535, i * 6271 % 65535, i * 4447 % 65535))
+            .collect();
+        harness.state_mut().seq_analysis =
+            crate::sequencer::analyze_tokens_with_format(&samples, crate::sequencer::TokenFormat::Auto);
+        harness.state_mut().seq_samples = samples;
+        harness.run_steps(2);
+
+        let bar_rect = harness
+            .query_all_by_role(egui::accesskit::Role::ProgressIndicator)
+            .filter_map(|n| rect_from_node(&n))
+            .next()
+            .expect("expected per-position entropy bar indicator");
+        assert!(
+            bar_rect.width() > 400.0,
+            "per-position entropy bar should fill available column width on WIDE viewport, got {:.1}px",
+            bar_rect.width()
+        );
+    }
 }
