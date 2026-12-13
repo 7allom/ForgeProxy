@@ -2051,7 +2051,7 @@ mod kittest_ui_tests {
         harness.state_mut().show_settings = false;
         harness.run_steps(2);
 
-        // 4. Project chip menu -> Scope navigates to Target > Scope
+        // 4. Project chip menu shows project actions (without redundant Scope entry) and New project... opens modal
         let chip = harness
             .query_all_by_role_and_label(egui::accesskit::Role::Button, "Temporary project")
             .next()
@@ -2059,29 +2059,18 @@ mod kittest_ui_tests {
         chip.simulate_click();
         harness.run_steps(2);
         let mut proj_items = Vec::new();
-        for label in ["New project...", "Save project", "Scope"] {
+        for label in ["New project...", "Open project...", "Save project", "Save project as...", "Load configuration file..."] {
             let r = rect_from_node(&harness.get_by_label(label)).unwrap();
             assert!(viewport.contains_rect(r), "project menu item {label:?} outside viewport");
             proj_items.push((label, r));
         }
         assert_no_overlap(&proj_items, "project menu");
+        assert!(harness.query_by_label("Scope").is_none(), "redundant Scope item omitted from project menu");
 
-        harness.get_by_label("Scope").simulate_click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().tab, Tab::Target, "Scope navigated to Target");
-        assert_eq!(harness.state().target_sub, 1, "Scope selected sub-view 1");
-        assert!(harness.query_by_label("New project...").is_none(), "project menu closed");
-
-        // 5. Project chip -> New project... opens modal
-        let chip = harness
-            .query_all_by_role_and_label(egui::accesskit::Role::Button, "Temporary project")
-            .next()
-            .expect("project chip");
-        chip.simulate_click();
-        harness.run_steps(2);
         harness.get_by_label("New project...").simulate_click();
         harness.run_steps(2);
         assert!(harness.state().show_new_project_dialog, "New project dialog opened");
+        assert!(harness.query_by_label("Open project...").is_none(), "project menu closed");
     }
 
     /// Real clicking on rail items, segmented sub-views, and the narrow-viewport overlay rail
