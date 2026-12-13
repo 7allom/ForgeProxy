@@ -682,6 +682,12 @@ pub fn send_with(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
+    // When a raw-mode request target carries literal spaces, bypass ureq so the
+    // request line goes out on the wire verbatim rather than being silently
+    // percent-encoded or truncated.
+    if url.trim().contains(' ') {
+        return send_raw(method, url, headers, body, false, unpack, opts);
+    }
     if opts.net.platform_auth.is_empty() {
         return send_with_limit(agent, method, url, headers, body, unpack, opts.max_body);
     }
@@ -754,6 +760,15 @@ fn send_with_limit_untimed(
     unpack: bool,
     max_body: u64,
 ) -> SendResult {
+    let url = url.trim();
+    let has_ctrl = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
+    if has_ctrl(method) || has_ctrl(url) || method.chars().any(char::is_whitespace) {
+        return SendResult::transport_error("Request line contains invalid whitespace or control characters");
+    }
+    if url.contains(' ') {
+        let opts = SendOptions { max_body, ..Default::default() };
+        return send_raw_untimed(method, url, headers, body, false, unpack, &opts);
+    }
     let mut req = agent.request(method, url);
     for (k, v) in headers {
         if !k.trim().is_empty() {
@@ -1237,7 +1252,7 @@ pub fn dechunk(raw: &[u8]) -> Vec<u8> {
 /// needs: a Host when none was given, and a close so the read ends at the response.
 fn request_bytes(method: &str, path: &str, authority: &str, headers: &[(String, String)], body: &str) -> Result<Vec<u8>, String> {
     let has_crlf = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
-    if has_crlf(method) || has_crlf(path) || has_crlf(authority) || method.chars().any(char::is_whitespace) || path.chars().any(char::is_whitespace) {
+    if has_crlf(method) || has_crlf(path) || has_crlf(authority) || method.chars().any(char::is_whitespace) || authority.chars().any(char::is_whitespace) {
         return Err("Request line contains invalid whitespace or control characters".into());
     }
     let mut out = format!("{method} {path} HTTP/1.1\r\n");
@@ -1450,9 +1465,32 @@ pub fn set_host_header(raw: &str, authority: &str) -> String {
     lines.join("\n")
 }
 
+/// Parse an HTTP request line (`METHOD TARGET [HTTP/x.y]`) without truncating `TARGET`
+/// when it contains unencoded whitespace (for example, a raw-mode payload in a query string).
+fn parse_request_line(first: &str) -> (&str, Option<&str>, Option<&str>) {
+    let line = first.trim_end_matches('\r').trim_start();
+    if line.is_empty() {
+        return ("", None, None);
+    }
+    let Some((method, rest)) = line.split_once(char::is_whitespace) else {
+        return (line, None, None);
+    };
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return (method, None, None);
+    }
+    if let Some((target, version)) = rest.rsplit_once(char::is_whitespace) {
+        if version.starts_with("HTTP/") {
+            let target = target.trim_end();
+            return (method, (!target.is_empty()).then_some(target), Some(version));
+        }
+    }
+    (method, Some(rest.trim_end()), None)
+}
+
 /// The request-line target ("/path?query", or an absolute URL), if the line has one.
 pub fn request_target(raw: &str) -> Option<String> {
-    raw.lines().next()?.split_whitespace().nth(1).map(String::from)
+    parse_request_line(raw.lines().next()?).1.map(String::from)
 }
 
 /// The request line's method ("GET"), if it has one.
@@ -1491,15 +1529,14 @@ pub fn set_request_target(raw: &str, target: &str) -> String {
         None => (raw, None),
     };
     let cr = if first.ends_with('\r') { "\r" } else { "" };
-    let parts: Vec<&str> = first.trim_end_matches('\r').split_whitespace().collect();
-    if parts.len() < 2 {
+    let (method, existing_target, version) = parse_request_line(first);
+    if method.is_empty() || existing_target.is_none() {
         return raw.to_string();
     }
-    let mut line = format!("{} {target}", parts[0]);
-    for p in &parts[2..] {
-        line.push(' ');
-        line.push_str(p);
-    }
+    let line = match version {
+        Some(ver) => format!("{method} {target} {ver}"),
+        None => format!("{method} {target}"),
+    };
     match rest {
         Some(r) => format!("{line}{cr}\n{r}"),
         None => format!("{line}{cr}"),
@@ -1553,9 +1590,9 @@ pub fn parse_raw_request(raw: &str) -> (String, String, Vec<(String, String)>, S
     let (head, body) = split_head_body(raw);
     let mut lines = head.lines().map(|l| l.trim_end_matches('\r'));
     let first = lines.next().unwrap_or("GET / HTTP/1.1");
-    let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let path = parts.next().unwrap_or("/").to_string();
+    let (m, p, _) = parse_request_line(first);
+    let method = if m.is_empty() { "GET" } else { m }.to_string();
+    let path = p.unwrap_or("/").to_string();
     let headers = lines
         .filter_map(|l| l.split_once(':'))
         .filter(|(k, _)| {

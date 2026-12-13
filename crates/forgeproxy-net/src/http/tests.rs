@@ -145,6 +145,61 @@ mod tests {
             assert_eq!(body, exp_body, "req case #{idx} ({name}) body");
         });
 
+        // Raw request line containing spaces in the target must not be silently truncated
+        let raw_with_space = "GET /rest/products/search?q=', '))-- HTTP/1.1\nHost: shop.test\n\n";
+        let (m, p, _, _) = parse_raw_request(raw_with_space);
+        assert_eq!(m, "GET");
+        assert_eq!(p, "/rest/products/search?q=', '))--");
+        assert_eq!(request_target(raw_with_space).as_deref(), Some("/rest/products/search?q=', '))--"));
+        assert_eq!(
+            set_request_target(raw_with_space, "/clean"),
+            "GET /clean HTTP/1.1\nHost: shop.test\n\n"
+        );
+
+        // Sending a raw-mode URL with unencoded spaces via send_with must transmit the full
+        // request line verbatim on the wire (neither truncating nor silently percent-encoding).
+        {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad");
+                String::from_utf8_lossy(&buf).into_owned()
+            });
+            let opts = SendOptions::default();
+            let ag = agent(false, &opts).unwrap();
+            let url = format!("http://{addr}/rest/products/search?q=', '))--");
+            let res = send_with(&ag, "GET", &url, &[], "", true, &opts);
+            let wire = server.join().unwrap();
+            let first_line = wire.lines().next().unwrap_or("");
+            assert_eq!(first_line, "GET /rest/products/search?q=', '))-- HTTP/1.1");
+            assert_eq!(res.status, "400 Bad Request");
+        }
+
+        // Control characters in the request line are still rejected explicitly.
+        let opts = SendOptions::default();
+        let ag = agent(false, &opts).unwrap();
+        let res = send_with(&ag, "GET", "http://127.0.0.1:1/bad\r\nX-Injected: 1", &[], "", true, &opts);
+        assert!(
+            res.error.as_deref().is_some_and(|e| e.contains("control")),
+            "expected control-character error, got status={:?} error={:?}",
+            res.status,
+            res.error
+        );
+
         // 2. Raw HTTP response parsing across HTTP/1.0 and HTTP/1.1 (CRLF and LF)
         let resp_cases: [(&str, &[u8], &str, Option<u16>, Vec<(&str, &str)>, &[u8]); 4] = [
             (
