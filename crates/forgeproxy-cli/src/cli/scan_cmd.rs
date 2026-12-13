@@ -442,7 +442,7 @@ pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
     }
     let mut any_ok = false;
-    let outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, _request, _elapsed, r| {
+    let mut outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, _request, _elapsed, r| {
         if r.error.is_none() {
             any_ok = true;
         }
@@ -453,6 +453,19 @@ pub(super) fn sub_scan(argv: &[String], out: &mut dyn Write, err: &mut dyn Write
     // lost at the end of a long report.
     for w in &outcome.warnings {
         let _ = writeln!(err, "Warning: {w}");
+    }
+
+    // Link finding entry_ids to the final SQLite entries(id) when saving to --project,
+    // or clear them when no .forge store is being written.
+    if let Some((_, file)) = project.as_ref() {
+        let id_offset = file.history.iter().map(|e| e.id).max().unwrap_or(0).max(file.next_entry_id);
+        for f in &mut outcome.findings {
+            f.entry_id = f.entry_id.map(|id| id + id_offset);
+        }
+    } else {
+        for f in &mut outcome.findings {
+            f.entry_id = None;
+        }
     }
 
     // Apply baseline comparison when --baseline was given so CI output/reports/gating focus on
@@ -577,6 +590,7 @@ fn findings_json(findings: &[crate::scan::Finding]) -> String {
                 "path": f.path,
                 "cwe": f.cwe,
                 "detail": f.detail,
+                "entry_id": f.entry_id,
             })
         })
         .collect();
