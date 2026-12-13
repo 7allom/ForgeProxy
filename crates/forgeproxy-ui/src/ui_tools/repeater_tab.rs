@@ -692,8 +692,16 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 });
             });
             ui.add_space(4.0);
-            let h = (ui.available_height() - 2.0).max(40.0);
-            let _ = editor::message_editor(ui, p, "ws_rep_draft", &mut app.ws_rep_draft, true, true, h);
+            // Bound the editor in an auto_shrink([false, false]) scroll area so the bottom panel
+            // keeps the exact height it was dragged to without content-driven drift.
+            egui::ScrollArea::vertical()
+                .id_salt("ws_rep_composer_scroll")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let h = (ui.available_height() - 2.0).max(40.0);
+                    let _ = editor::message_editor(ui, p, "ws_rep_draft", &mut app.ws_rep_draft, true, true, h);
+                });
         });
 
     // Center: live WebSocket Replay message log
