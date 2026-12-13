@@ -550,7 +550,7 @@ fn jwt_layout(text: &str, colors: [Color32; 3], dot: Color32, size: f32) -> egui
 }
 
 /// Read-only, selectable JSON viewer with syntax highlighting and bounded scroll so Header and Payload share height.
-fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, json: &str) {
+fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, json: &str, pane_h: f32) {
     ui.horizontal(|ui| {
         ui.label(bold(title, theme::FONT_UI).color(color));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -564,32 +564,40 @@ fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, js
         });
     });
     ui.add_space(2.0);
+    let rows = (pane_h / 18.0).floor().max(8.0) as usize;
     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(220.0).auto_shrink([false, false]).show(ui, |ui| {
-            let mut text: &str = json;
-            let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
-                let mut job = crate::viewer::pretty_job(p, s, crate::viewer::BodyKind::Json, theme::FONT_CODE);
-                job.wrap.max_width = wrap;
-                ui.fonts(|f| f.layout_job(job))
-            };
-            ui.add(
-                egui::TextEdit::multiline(&mut text)
-                    .id_salt(id)
-                    .font(FontId::monospace(theme::FONT_CODE))
-                    .frame(false)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(8)
-                    .layouter(&mut layouter),
-            );
-        });
+        egui::ScrollArea::vertical()
+            .id_salt((id, "scroll"))
+            .max_height(pane_h)
+            .min_scrolled_height(pane_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut text: &str = json;
+                let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
+                    let mut job = crate::viewer::pretty_job(p, s, crate::viewer::BodyKind::Json, theme::FONT_CODE);
+                    job.wrap.max_width = wrap;
+                    ui.fonts(|f| f.layout_job(job))
+                };
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .id_salt(id)
+                        .font(FontId::monospace(theme::FONT_CODE))
+                        .frame(false)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(rows)
+                        .layouter(&mut layouter),
+                );
+            });
     });
 }
 
 fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
     let colors = [p.jwt_header, p.jwt_payload, p.jwt_sig];
+    let outer_h = ui.available_height();
     egui::ScrollArea::vertical().id_salt("jwt_page").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_max_width(ui.available_width());
+        let page_top = ui.cursor().top();
         ui.add_space(6.0);
         theme::section_title(ui, p, "JWT Inspector", "Decoded locally without verifying the signature.");
         ui.add_space(6.0);
@@ -692,9 +700,11 @@ fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.end_row();
         });
         ui.add_space(10.0);
+        let used = (ui.cursor().top() - page_top).max(0.0);
+        let pane_h = (outer_h - used - 48.0).max(220.0);
         theme::columns(ui, 2, |cols| {
-            json_view(&mut cols[0], p, "jwt_header", "Header", colors[0], &j.header_json);
-            json_view(&mut cols[1], p, "jwt_payload", "Payload", colors[1], &j.payload_json);
+            json_view(&mut cols[0], p, "jwt_header", "Header", colors[0], &j.header_json, pane_h);
+            json_view(&mut cols[1], p, "jwt_payload", "Payload", colors[1], &j.payload_json, pane_h);
         });
     });
 }

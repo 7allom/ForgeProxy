@@ -2455,4 +2455,32 @@ mod kittest_ui_tests {
         harness.run_steps(2);
         assert_eq!(harness.state().automation_msg, "Give a target address before running anything.");
     }
+
+    #[test]
+    fn jwt_inspector_json_panes_fill_available_viewport_height() {
+        let b64url = |s: &str| crate::codec::base64_encode(s.as_bytes(), true, false);
+        let hdr = b64url(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload_obj = r#"{"sub":"1234567890","name":"Alice","email":"alice@example.test","role":"admin","org":"acme","dept":"sec","tier":"pro","isActive":true,"verified":true,"mfa":true,"region":"us-east-1","locale":"en-US","theme":"dark","scopes":["read","write","admin"],"iat":1700000000,"exp":1900000000}"#;
+        let pay = b64url(payload_obj);
+        let jwt = format!("{hdr}.{pay}.sigbytes");
+
+        let mut harness = build_harness(Tab::Decoder, ThemeMode::DarkWorkstation, WIDE);
+        harness.state_mut().dec_view = 1;
+        harness.state_mut().jwt_input = jwt;
+        harness.run_steps(2);
+
+        let inputs: Vec<egui::Rect> = harness
+            .query_all_by_role(egui::accesskit::Role::MultilineTextInput)
+            .filter_map(|n| rect_from_node(&n))
+            .collect();
+        assert_eq!(inputs.len(), 3, "expected JWT input, Header, and Payload editors");
+        let header_rect = inputs[1];
+        let payload_rect = inputs[2];
+        assert!(
+            header_rect.height() > 300.0 && payload_rect.height() > 300.0,
+            "JWT Header ({:.1}px) and Payload ({:.1}px) panes should expand to fill available viewport height",
+            header_rect.height(),
+            payload_rect.height()
+        );
+    }
 }
