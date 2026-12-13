@@ -1385,8 +1385,17 @@ pub fn filter_ribbon_with_trailing(
                 if pill(ui, p, "Annotated", f.only_annotated).on_hover_text("Only rows with a comment or tag").clicked() {
                     f.only_annotated = !f.only_annotated;
                 }
-                if pill(ui, p, "Hide static", f.hide_static_assets).on_hover_text("Hide skipped static asset extensions").clicked() {
+                if pill(ui, p, "Hide static", f.hide_static_assets)
+                    .on_hover_text("Hide skipped static asset extensions and media/font MIME types")
+                    .clicked()
+                {
                     f.hide_static_assets = !f.hide_static_assets;
+                }
+                if pill(ui, p, "Hide noise", f.hide_browser_noise)
+                    .on_hover_text("Hide background browser telemetry, update, and autofill traffic")
+                    .clicked()
+                {
+                    f.hide_browser_noise = !f.hide_browser_noise;
                 }
                 if pill(ui, p, "Hide failed", f.hide_no_response).on_hover_text("Hide requests with no HTTP response").clicked() {
                     f.hide_no_response = !f.hide_no_response;
@@ -2184,7 +2193,9 @@ mod tests {
             });
         }
         frame(&ctx, &mut app, vec![]);
-        assert!(try_find(&frame(&ctx, &mut app, vec![]), "Showing 3 of 3 requests").is_some());
+        assert!(app.history_filter.hide_static_assets, "Hide static is enabled by default");
+        assert!(app.history_filter.hide_browser_noise, "Hide noise is enabled by default");
+        assert!(try_find(&frame(&ctx, &mut app, vec![]), "Showing 2 of 3 requests").is_some());
         // header clicks: Length ascending, then descending
         click(&ctx, &mut app, "Length");
         assert_eq!((app.history_filter.sort_column, app.history_filter.sort_ascending), (Some(crate::history::HistorySortColumn::Length), true));
@@ -2192,13 +2203,13 @@ mod tests {
         assert!(!app.history_filter.sort_ascending);
         let ids: Vec<usize> = app.history.entries().iter().map(|e| e.id).collect();
         assert_eq!(ids, [1, 2, 3], "sorting the table never reorders the recorded history");
-        // pills: hide 4xx, hide static assets
+        // pills: toggle Hide static off to reveal static asset, then hide 4xx
+        click(&ctx, &mut app, "Hide static");
+        assert!(!app.history_filter.hide_static_assets);
+        assert!(try_find(&frame(&ctx, &mut app, vec![]), "Showing 3 of 3 requests").is_some());
         click(&ctx, &mut app, "4xx");
         assert!(!app.history_filter.show_4xx);
         assert!(try_find(&frame(&ctx, &mut app, vec![]), "Showing 2 of 3 requests").is_some());
-        click(&ctx, &mut app, "Hide static");
-        assert!(app.history_filter.hide_static_assets);
-        assert!(try_find(&frame(&ctx, &mut app, vec![]), "Showing 1 of 3 requests").is_some());
         click(&ctx, &mut app, "Reset");
         assert!(app.history_filter.is_default_filter());
         assert_eq!(app.history_filter.sort_column, Some(crate::history::HistorySortColumn::Length), "Reset keeps the sort");

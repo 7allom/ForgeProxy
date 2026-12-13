@@ -369,6 +369,13 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                         if !app.history_filter.is_default_filter() && theme::compact_button(ui, p, "Reset filters", true).clicked() {
                             app.history_filter.reset_filter();
                         }
+                        if in_view_len > 0
+                            && (app.history_filter.hide_static_assets || app.history_filter.hide_browser_noise)
+                            && theme::compact_button(ui, p, "Show all", true).clicked()
+                        {
+                            app.history_filter.hide_static_assets = false;
+                            app.history_filter.hide_browser_noise = false;
+                        }
                     });
                 });
                 return;
