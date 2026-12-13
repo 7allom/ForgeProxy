@@ -588,6 +588,46 @@ struct WsFilterState {
     direction: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WsSortCol {
+    Id,
+    Time,
+    Host,
+    Path,
+    Direction,
+    Opcode,
+    Length,
+    Payload,
+}
+
+#[derive(Clone, Copy)]
+struct WsSortState {
+    col: WsSortCol,
+    asc: bool,
+}
+
+impl Default for WsSortState {
+    fn default() -> Self {
+        Self { col: WsSortCol::Id, asc: false }
+    }
+}
+
+fn sort_ws_messages(messages: &mut [std::sync::Arc<crate::websocket::WsMessage>], sort: WsSortState) {
+    messages.sort_by(|a, b| {
+        let ord = match sort.col {
+            WsSortCol::Id => a.id.cmp(&b.id),
+            WsSortCol::Time => a.time.cmp(&b.time).then_with(|| a.id.cmp(&b.id)),
+            WsSortCol::Host => a.host.cmp(&b.host).then_with(|| a.id.cmp(&b.id)),
+            WsSortCol::Path => a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)),
+            WsSortCol::Direction => a.direction.label().cmp(b.direction.label()).then_with(|| a.id.cmp(&b.id)),
+            WsSortCol::Opcode => a.opcode.label().cmp(&b.opcode.label()).then_with(|| a.id.cmp(&b.id)),
+            WsSortCol::Length => a.length.cmp(&b.length).then_with(|| a.id.cmp(&b.id)),
+            WsSortCol::Payload => a.payload.cmp(&b.payload).then_with(|| a.id.cmp(&b.id)),
+        };
+        if sort.asc { ord } else { ord.reverse() }
+    });
+}
+
 fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     let messages = app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let any_open = !app.proxy.ws_live.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -609,8 +649,10 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
 
     let filter_id = egui::Id::new("ws_filter_state");
     let mut ws_filter: WsFilterState = ui.ctx().data(|d| d.get_temp(filter_id)).unwrap_or_default();
+    let sort_id = egui::Id::new("ws_sort_state");
+    let mut ws_sort: WsSortState = ui.ctx().data(|d| d.get_temp(sort_id)).unwrap_or_default();
     let q_low = ws_filter.query.trim().to_ascii_lowercase();
-    let filtered_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>> = messages
+    let mut filtered_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>> = messages
         .iter()
         .filter(|m| {
             let dir_ok = match ws_filter.direction {
@@ -631,6 +673,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
         })
         .cloned()
         .collect();
+    sort_ws_messages(&mut filtered_messages, ws_sort);
 
     egui::Frame::new()
         .fill(p.panel)
@@ -737,8 +780,25 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
         let table_h = ui.available_height().max(120.0);
         theme::fitted_table(ui, p, "ws_table", table_h, &WS_COLS, |ui, w| {
-            theme::table_header(ui, p, &[("#", w[0]), ("Time", w[1]), ("Host", w[2]), ("Path", w[3]),
-                ("Direction", w[4]), ("Opcode", w[5]), ("Length", w[6]), ("Payload", w[7])]);
+            let cols = [
+                ("#", w[0], WsSortCol::Id),
+                ("Time", w[1], WsSortCol::Time),
+                ("Host", w[2], WsSortCol::Host),
+                ("Path", w[3], WsSortCol::Path),
+                ("Direction", w[4], WsSortCol::Direction),
+                ("Opcode", w[5], WsSortCol::Opcode),
+                ("Length", w[6], WsSortCol::Length),
+                ("Payload", w[7], WsSortCol::Payload),
+            ];
+            if let Some(col) = theme::sort_header(ui, p, &cols, Some(ws_sort.col), ws_sort.asc) {
+                if ws_sort.col == col {
+                    ws_sort.asc = !ws_sort.asc;
+                } else {
+                    ws_sort.col = col;
+                    ws_sort.asc = true;
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(sort_id, ws_sort));
+            }
             let sel = app.ws_sel;
             if filtered_messages.is_empty() && !messages.is_empty() {
                 let (_, reset) = theme::empty_state(
@@ -1962,6 +2022,36 @@ mod tests {
             nodes.iter().any(|(_, n)| n.value().is_some_and(|v| v.contains("\"type\":\"data\""))),
             "and its payload is shown",
         );
+    }
+
+    #[test]
+    fn the_websockets_table_sorts_newest_first_and_supports_column_sorting() {
+        let (ctx, mut app) = ws_app();
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let y1 = find(&update, "Message #1 To server Text").y;
+        let y2 = find(&update, "Message #2 To client Text").y;
+        assert!(y2 < y1, "newest WebSocket frame (#2) should appear above older frame (#1): y2={y2}, y1={y1}");
+
+        // Clicking '#' reverses to oldest-first.
+        click(&ctx, &mut app, "#");
+        let update = frame(&ctx, &mut app, vec![]);
+        let y1 = find(&update, "Message #1 To server Text").y;
+        let y2 = find(&update, "Message #2 To client Text").y;
+        assert!(y1 < y2, "clicking '#' should reverse to oldest-first: y1={y1}, y2={y2}");
+
+        // Clicking 'Length' sorts by payload length (#2 is 15 B, #1 is 20 B) ascending, then descending.
+        click(&ctx, &mut app, "Length");
+        let update = frame(&ctx, &mut app, vec![]);
+        let y1 = find(&update, "Message #1 To server Text").y;
+        let y2 = find(&update, "Message #2 To client Text").y;
+        assert!(y2 < y1, "clicking 'Length' should sort ascending (15 B before 20 B): y2={y2}, y1={y1}");
+
+        click(&ctx, &mut app, "Length");
+        let update = frame(&ctx, &mut app, vec![]);
+        let y1 = find(&update, "Message #1 To server Text").y;
+        let y2 = find(&update, "Message #2 To client Text").y;
+        assert!(y1 < y2, "clicking 'Length' again should sort descending (20 B before 15 B): y1={y1}, y2={y2}");
     }
 
     /// A composer is only useful while there is something to send on. With a connection open
