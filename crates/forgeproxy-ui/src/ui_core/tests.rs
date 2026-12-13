@@ -2336,4 +2336,34 @@ mod kittest_ui_tests {
             assert!(harness.state().org_new_collection.is_none(), "{vp_name}: Cancel closed inline collection editor");
         }
     }
+
+    #[test]
+    fn target_scope_table_stays_bounded_with_rules() {
+        let mut harness = build_harness(Tab::Target, ThemeMode::DarkWorkstation, WIDE);
+        harness.state_mut().target_sub = 1;
+        harness.state_mut().target_scope.add("127.0.0.1");
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDE[0], WIDE[1]));
+
+        for advanced in [false, true] {
+            harness.state_mut().target_scope.advanced = advanced;
+            harness.run_steps(2);
+            let mode = if advanced { "advanced" } else { "simple" };
+            let exclude_rect = rect_from_node(&harness.get_by_label("Exclude from scope"))
+                .unwrap_or_else(|| panic!("{mode}: Exclude from scope heading missing"));
+            let check_rect = rect_from_node(&harness.get_by_label("Check a URL:"))
+                .unwrap_or_else(|| panic!("{mode}: Check a URL label missing"));
+            assert!(
+                exclude_rect.max.y <= viewport.max.y,
+                "{mode}: Exclude from scope pushed off viewport (max.y={} > viewport={})",
+                exclude_rect.max.y,
+                viewport.max.y
+            );
+            assert!(
+                check_rect.max.y <= viewport.max.y,
+                "{mode}: Check a URL pushed off viewport (max.y={} > viewport={})",
+                check_rect.max.y,
+                viewport.max.y
+            );
+        }
+    }
 }
