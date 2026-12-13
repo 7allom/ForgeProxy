@@ -25,7 +25,7 @@ pub(super) fn sub_proxy(argv: &[String], out: &mut dyn Write, err: &mut dyn Writ
 /// A flag that turns true when the process is asked to stop (Ctrl+C, or a termination
 /// request), set up once per process; later calls hand back the same flag. When the handler
 /// cannot be set up, the flag still works for `--duration` and the process can be ended as before.
-fn interrupt_flag(err: &mut dyn Write) -> Arc<AtomicBool> {
+pub(super) fn interrupt_flag(err: &mut dyn Write) -> Arc<AtomicBool> {
     static FLAG: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
     let mut failure = None;
     let flag = FLAG.get_or_init(|| {

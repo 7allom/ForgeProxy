@@ -1729,6 +1729,59 @@ mod subcommand_tests {
     }
 
     #[test]
+    fn scan_max_duration_stops_early_and_flushes_partial_results() {
+        let origin = serve(|path, _| {
+            if path != "/p0" {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            let links: String = (1..=25).map(|i| format!("<a href=\"/p{i}\">p{i}</a>")).collect();
+            (200, format!("<html><head><title>Index of {path}</title></head><body>{links}</body></html>"))
+        });
+        let dir = work_dir("scan-max-duration");
+        let project = dir.join("partial.forge");
+        let report = dir.join("partial.json");
+        let url = format!("{origin}/p0");
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let argv: Vec<String> = [
+            url.as_str(),
+            "--crawl",
+            "--intensity",
+            "passive",
+            "--max-duration",
+            "1",
+            "--project",
+            project.to_str().unwrap(),
+            "--report",
+            report.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = scan_cmd::sub_scan_until(&argv, &mut out, &mut err, Some(shutdown));
+        let err_s = String::from_utf8_lossy(&err);
+        assert_eq!(code, EXIT_OK, "stderr: {err_s}");
+        assert!(err_s.contains("--max-duration"), "expected duration notice: {err_s}");
+
+        let saved = crate::project::read_all(&project.display().to_string()).expect("partial project saved");
+        assert!(!saved.history.is_empty(), "expected at least one captured exchange");
+        assert!(saved.history.len() < 20, "expected scan to stop before crawling all 25 pages, got {}", saved.history.len());
+        let rep: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&report).expect("report")).expect("json");
+        assert!(!rep["issues"].as_array().unwrap().is_empty(), "expected partial findings in report");
+
+        // Invalid values are refused cleanly.
+        let (code0, _, err0) = run(sub_scan, &[&url, "--max-duration", "0"]);
+        assert_eq!(code0, EXIT_FAILED);
+        assert!(err0.contains("--max-duration"), "{err0}");
+        let (code_bad, _, err_bad) = run(sub_scan, &[&url, "--max-duration", "abc"]);
+        assert_eq!(code_bad, EXIT_FAILED);
+        assert!(err_bad.contains("--max-duration"), "{err_bad}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn every_subcommand_is_documented() {
         let html = forgeproxy_manual::page("cli").expect("manual should contain cli.html");
         for name in SUBCOMMANDS {
