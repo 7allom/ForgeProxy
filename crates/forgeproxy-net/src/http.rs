@@ -95,7 +95,7 @@ impl<'de> serde::Deserialize<'de> for Message {
 /// What the traffic tables, the site map and the filters read of a recorded exchange: every
 /// column, and none of the bodies. The store keeps these in memory and leaves the request and
 /// response on disk until something opens them (see [`crate::store::Store::load`]).
-#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, Debug)]
 pub struct EntryRow {
     pub id: usize,
     pub tool: String,
@@ -106,39 +106,139 @@ pub struct EntryRow {
     pub length: usize,
     pub mime: String,
     /// Full address of the request (scheme, host, path).
-    #[serde(default)]
     pub url: String,
     /// The response was too large to keep (over the proxy's 32 MiB buffer): it was streamed
     /// to the client, and `response` holds only its head and a note.
-    #[serde(default)]
     pub truncated: bool,
     /// When it was recorded: Unix time in milliseconds (0 in projects saved before this).
-    #[serde(default)]
     pub time: u64,
     /// How long the request took, from the moment it was sent to the last byte of the
     /// response, in milliseconds. 0 when it was not timed: entries recorded by a tunnel,
     /// and those read from a project saved before this was kept.
-    #[serde(default)]
     pub elapsed_ms: u64,
     /// The GraphQL operation the request carries ("mutation SignIn"), or empty when it carries
     /// none. Worked out once, when the entry is recorded, because the history table filters and
     /// sorts on it and re-reading every request body each frame would not keep up. Projects
     /// saved before this have none, and `project::apply_all` fills them in on load.
-    #[serde(default)]
     pub graphql: String,
     /// Row highlight colour index into `theme::HIGHLIGHTS`, or `None` when unhighlighted.
-    #[serde(default)]
     pub highlight: Option<usize>,
     /// User comment attached to this entry, saved with the project.
-    #[serde(default)]
     pub comment: String,
     /// User tags attached to this entry (e.g. `["auth", "idor"]`), saved with the project.
-    #[serde(default)]
     pub tags: Vec<String>,
     /// Negotiated HTTP protocol version (`"HTTP/2"`, `"HTTP/1.1"`, etc.). Empty in older
     /// projects, treated as `"HTTP/1.1"`.
-    #[serde(default)]
     pub protocol: String,
+}
+
+impl serde::Serialize for EntryRow {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct EntryRowWire<'a> {
+            id: usize,
+            tool: &'a str,
+            method: &'a str,
+            host: &'a str,
+            path: &'a str,
+            status: &'a str,
+            status_code: Option<u16>,
+            length: usize,
+            mime: &'a str,
+            url: &'a str,
+            truncated: bool,
+            time: u64,
+            elapsed_ms: u64,
+            graphql: &'a str,
+            highlight: Option<usize>,
+            comment: &'a str,
+            tags: &'a [String],
+            protocol: &'a str,
+        }
+        EntryRowWire {
+            id: self.id,
+            tool: &self.tool,
+            method: &self.method,
+            host: &self.host,
+            path: &self.path,
+            status: &self.status,
+            status_code: self.status_code(),
+            length: self.length,
+            mime: &self.mime,
+            url: &self.url,
+            truncated: self.truncated,
+            time: self.time,
+            elapsed_ms: self.elapsed_ms,
+            graphql: &self.graphql,
+            highlight: self.highlight,
+            comment: &self.comment,
+            tags: &self.tags,
+            protocol: &self.protocol,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EntryRow {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct EntryRowDe {
+            id: usize,
+            tool: String,
+            method: String,
+            host: String,
+            path: String,
+            #[serde(default)]
+            status: String,
+            #[serde(default)]
+            status_code: Option<u16>,
+            length: usize,
+            mime: String,
+            #[serde(default)]
+            url: String,
+            #[serde(default)]
+            truncated: bool,
+            #[serde(default)]
+            time: u64,
+            #[serde(default)]
+            elapsed_ms: u64,
+            #[serde(default)]
+            graphql: String,
+            #[serde(default)]
+            highlight: Option<usize>,
+            #[serde(default)]
+            comment: String,
+            #[serde(default)]
+            tags: Vec<String>,
+            #[serde(default)]
+            protocol: String,
+        }
+        let mut de = EntryRowDe::deserialize(deserializer)?;
+        if de.status.trim().is_empty() {
+            if let Some(code) = de.status_code {
+                de.status = code.to_string();
+            }
+        }
+        Ok(EntryRow {
+            id: de.id,
+            tool: de.tool,
+            method: de.method,
+            host: de.host,
+            path: de.path,
+            status: de.status,
+            length: de.length,
+            mime: de.mime,
+            url: de.url,
+            truncated: de.truncated,
+            time: de.time,
+            elapsed_ms: de.elapsed_ms,
+            graphql: de.graphql,
+            highlight: de.highlight,
+            comment: de.comment,
+            tags: de.tags,
+            protocol: de.protocol,
+        })
+    }
 }
 
 /// A recorded exchange whole: its row, and the request and response themselves. It reads as
