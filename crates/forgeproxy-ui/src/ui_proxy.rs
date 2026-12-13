@@ -251,6 +251,52 @@ fn held_kind_color(p: &Palette, kind: HeldKind) -> egui::Color32 {
     }
 }
 
+fn held_kind_short(kind: HeldKind) -> &'static str {
+    match kind {
+        HeldKind::Request => "Req",
+        HeldKind::Response => "Resp",
+        HeldKind::WebSocket(crate::websocket::Direction::ClientToServer) => "WS->S",
+        HeldKind::WebSocket(crate::websocket::Direction::ServerToClient) => "WS->C",
+    }
+}
+
+fn split_url_authority_path(url: &str) -> Option<(&str, &str)> {
+    let (_, rest) = url.split_once("://")?;
+    match rest.find('/') {
+        Some(idx) => Some((&rest[..idx], &rest[idx..])),
+        None => Some((rest, "/")),
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() > max_chars {
+        let keep = max_chars.saturating_sub(3);
+        format!("{}...", text.chars().take(keep).collect::<String>())
+    } else {
+        text.to_string()
+    }
+}
+
+/// Compact pill label for the Intercept queue strip that prioritizes the endpoint path over the
+/// scheme/host prefix so queued requests to the same host stay distinguishable at a glance.
+fn queue_pill_label(idx: usize, kind: HeldKind, url: &str, multi_host: bool) -> String {
+    let short_u = match split_url_authority_path(url) {
+        Some((authority, path)) => {
+            if !multi_host && path != "/" {
+                truncate_chars(path, 34)
+            } else if path == "/" {
+                truncate_chars(&format!("{authority}/"), 34)
+            } else {
+                let host = truncate_chars(authority, 16);
+                let path = truncate_chars(path, 22);
+                format!("{host}{path}")
+            }
+        }
+        None => truncate_chars(url, 34),
+    };
+    format!("#{} {} {short_u}", idx + 1, held_kind_short(kind))
+}
+
 fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
     let (held_count, front_kind, queue_preview): (usize, Option<HeldKind>, Vec<(HeldKind, String)>) = {
         let held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -368,19 +414,21 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
                                     bold(format!("Queue ({live_held_count}):"), theme::FONT_CAPTION)
                                         .color(p.accent),
                                 );
+                                let first_host = live_queue_preview
+                                    .first()
+                                    .and_then(|(_, u)| split_url_authority_path(u).map(|(h, _)| h));
+                                let multi_host = live_queue_preview
+                                    .iter()
+                                    .any(|(_, u)| split_url_authority_path(u).map(|(h, _)| h) != first_host);
                                 for (idx, (k, u)) in live_queue_preview.iter().enumerate() {
-                                    let short_u = if u.chars().count() > 28 {
-                                        format!("{}…", u.chars().take(27).collect::<String>())
-                                    } else {
-                                        u.clone()
-                                    };
-                                    let tag = format!("#{} {} {}", idx + 1, k.label(), short_u);
+                                    let tag = queue_pill_label(idx, *k, u, multi_host);
                                     let col = if idx == 0 {
                                         held_kind_color(p, *k)
                                     } else {
                                         p.disabled
                                     };
-                                    theme::status_badge(ui, p, &tag, col).on_hover_text(u);
+                                    theme::status_badge(ui, p, &tag, col)
+                                        .on_hover_text(format!("[{}] {u}", k.label()));
                                 }
                                 if live_held_count > live_queue_preview.len() {
                                     ui.label(
@@ -1719,6 +1767,26 @@ mod tests {
         app.held_edit = app.held_edit.replace("/first", "/edited");
         toggle_intercept(&mut app);
         assert!(matches!(rx.try_recv(), Ok(Decision::Forward(raw)) if raw.contains("/edited")));
+    }
+
+    #[test]
+    fn queue_pills_show_distinct_endpoint_paths_on_same_host() {
+        let u1 = "https://juice-shop.example.com:3000/rest/user/whoami";
+        let u2 = "https://juice-shop.example.com:3000/rest/products/search?q=apple";
+        let p1 = queue_pill_label(0, HeldKind::Request, u1, false);
+        let p2 = queue_pill_label(1, HeldKind::Request, u2, false);
+        assert_eq!(p1, "#1 Req /rest/user/whoami");
+        assert_eq!(p2, "#2 Req /rest/products/search?q=apple");
+        assert_ne!(p1, p2);
+
+        // Multi-host queues keep both a bounded host and the endpoint path visible.
+        let pm = queue_pill_label(0, HeldKind::Request, u1, true);
+        assert!(pm.contains("/rest/user/whoami"), "multi-host pill should keep path: {pm}");
+        assert!(!pm.contains("https://"), "pill should omit scheme: {pm}");
+
+        // Root path retains the host so it isn't reduced to "/".
+        let root = queue_pill_label(0, HeldKind::Response, "http://127.0.0.1:3001/", false);
+        assert_eq!(root, "#1 Resp 127.0.0.1:3001/");
     }
 
     /// Every label a frame's accessibility tree carries, menus included.
