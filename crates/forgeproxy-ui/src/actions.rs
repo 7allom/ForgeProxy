@@ -34,6 +34,7 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
     tab.waiting = true;
     tab.send_gen = tab.send_gen.wrapping_add(1).max(1);
     tab.status_text = "Sending...".into();
+    tab.request = http::sync_content_length(std::mem::take(&mut tab.request));
     tab.url = repeater_target(&tab.request, &tab.url);
     let tab_id = tab.id;
     let gen = tab.send_gen;
@@ -59,6 +60,37 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
         session: app.session.clone(),
         events: app.proxy.events.clone(),
     })
+}
+
+/// Ensure a logged raw request carrying a non-empty body records the `Content-Length`
+/// header that the HTTP sender writes on the wire.
+fn ensure_wire_content_length(raw: String, body: &str) -> String {
+    if body.is_empty() {
+        return raw;
+    }
+    let (head, _) = http::split_head_body(&raw);
+    let has_framing = head.lines().skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(k, _)| {
+            k.trim().eq_ignore_ascii_case("content-length") || k.trim().eq_ignore_ascii_case("transfer-encoding")
+        })
+    });
+    if has_framing {
+        return raw;
+    }
+    let (sep, split_idx) = match (raw.find("\r\n\r\n"), raw.find("\n\n")) {
+        (Some(a), Some(b)) if a <= b => ("\r\n\r\n", a),
+        (Some(_), Some(b)) => ("\n\n", b),
+        (Some(a), None) => ("\r\n\r\n", a),
+        (None, Some(b)) => ("\n\n", b),
+        (None, None) => return raw,
+    };
+    let line_sep = if sep == "\r\n\r\n" { "\r\n" } else { "\n" };
+    format!(
+        "{}{line_sep}Content-Length: {}{sep}{}",
+        &raw[..split_idx],
+        body.len(),
+        &raw[split_idx + sep.len()..]
+    )
 }
 
 fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::Barrier>>) {
@@ -118,7 +150,8 @@ fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::
         }
     }
     let logged_req = if htext == orig_htext && body2 == body && hv == hv_before_session {
-        req_sent
+        let synced = http::sync_content_length(req_sent);
+        ensure_wire_content_length(synced, &body2)
     } else {
         let first_line = req_sent.lines().next().unwrap_or("GET / HTTP/1.1").trim_end_matches('\r');
         let mut wire = String::from(first_line);
@@ -128,11 +161,18 @@ fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::
                 wire.push_str(&host);
             }
         }
+        let has_te = hv.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
         for (k, v) in &hv {
+            if k.eq_ignore_ascii_case("content-length") {
+                continue;
+            }
             wire.push('\n');
             wire.push_str(k);
             wire.push_str(": ");
             wire.push_str(v);
+        }
+        if !body2.is_empty() && !has_te {
+            wire.push_str(&format!("\nContent-Length: {}", body2.len()));
         }
         wire.push_str("\n\n");
         wire.push_str(&body2);
