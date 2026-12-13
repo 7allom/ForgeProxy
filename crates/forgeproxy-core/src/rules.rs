@@ -6,8 +6,8 @@ pub const PROXY_PORT: u16 = 8080;
 /// enable_proxy_interception_at_startup = never.
 pub const INTERCEPT_AT_STARTUP: bool = false;
 /// Request intercept rule: file extension does not match these.
-pub const SKIP_EXTENSIONS: [&str; 11] =
-    ["gif", "jpg", "png", "css", "js", "ico", "svg", "eot", "woff", "woff2", "ttf"];
+pub const SKIP_EXTENSIONS: [&str; 14] =
+    ["gif", "jpg", "jpeg", "png", "webp", "avif", "css", "js", "ico", "svg", "eot", "woff", "woff2", "ttf"];
 
 /// Repeater: follow_redirections = never.
 pub const REPEATER_FOLLOW_REDIRECTS: bool = false;

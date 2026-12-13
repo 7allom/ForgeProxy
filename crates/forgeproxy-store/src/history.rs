@@ -38,8 +38,12 @@ pub struct HistoryFilter {
     /// Show only entries with a comment or tag.
     pub only_annotated: bool,
     /// Hide requests for files whose extension is in Settings > Proxy > Skipped file
-    /// extensions (images, scripts, style sheets, fonts...).
+    /// extensions (images, scripts, style sheets, fonts...) or whose MIME type is a static
+    /// media/font/stylesheet asset.
     pub hide_static_assets: bool,
+    /// Hide background browser telemetry, update, and autofill traffic (e.g. Chromium/Firefox
+    /// background services) unless explicitly included in Target > Scope.
+    pub hide_browser_noise: bool,
     /// Hide requests that got no HTTP response (connection failed, or still waiting).
     pub hide_no_response: bool,
     pub show_2xx: bool,
@@ -62,7 +66,8 @@ impl Default for HistoryFilter {
             only_in_scope: false,
             only_highlighted: false,
             only_annotated: false,
-            hide_static_assets: false,
+            hide_static_assets: true,
+            hide_browser_noise: true,
             hide_no_response: false,
             show_2xx: true,
             show_3xx: true,
@@ -81,9 +86,62 @@ pub fn status_class(e: &EntryRow) -> Option<u8> {
     e.status_code().map(|c| (c / 100) as u8)
 }
 
-/// A request for a static file: its path's extension is in `skip_extensions`.
+/// Static media, font, and stylesheet MIME types hidden when `hide_static_assets` is active.
+fn is_static_mime(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    m.starts_with("image/")
+        || m.starts_with("font/")
+        || m.starts_with("audio/")
+        || m.starts_with("video/")
+        || matches!(
+            m.as_str(),
+            "text/css"
+                | "application/font-woff"
+                | "application/font-woff2"
+                | "application/vnd.ms-fontobject"
+        )
+}
+
+/// Well-known browser background telemetry, update, autofill, and static CDN hosts
+/// generated automatically when launching an isolated Chromium or Firefox profile.
+pub fn is_browser_noise_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[');
+    let bare = if let Some((addr, _)) = h.split_once(']') {
+        addr
+    } else {
+        h.split(':').next().unwrap_or(h)
+    };
+    let bare = bare.trim_end_matches('.').to_ascii_lowercase();
+    const NOISE_HOSTS: &[&str] = &[
+        "clients1.google.com",
+        "clients2.google.com",
+        "clients4.google.com",
+        "clients2.googleusercontent.com",
+        "update.googleapis.com",
+        "content-autofill.googleapis.com",
+        "safebrowsing.googleapis.com",
+        "safebrowsing-cache.google.com",
+        "optimizationguide-pa.googleapis.com",
+        "chromefeedcontentsuggestions-pa.googleapis.com",
+        "www.gstatic.com",
+        "ssl.gstatic.com",
+        "fonts.gstatic.com",
+        "edgedl.me.gvt1.com",
+        "redirector.gvt1.com",
+        "firefox.settings.services.mozilla.com",
+        "detectportal.firefox.com",
+        "push.services.mozilla.com",
+        "shavar.services.mozilla.com",
+        "incoming.telemetry.mozilla.org",
+    ];
+    NOISE_HOSTS.iter().any(|&noise| bare == noise)
+}
+
+/// A request for a static file: its path's extension is in `skip_extensions`, or its response
+/// MIME type is a static media/font/stylesheet asset (when `skip_extensions` is non-empty).
 pub fn is_static_asset(e: &EntryRow, skip_extensions: &[String]) -> bool {
     !crate::rules::would_intercept(&e.path, skip_extensions)
+        || (!skip_extensions.is_empty() && is_static_mime(&e.mime))
 }
 
 impl HistoryFilter {
@@ -128,6 +186,12 @@ impl HistoryFilter {
             return false;
         }
         if self.hide_static_assets && is_static_asset(e, skip_extensions) {
+            return false;
+        }
+        if self.hide_browser_noise
+            && is_browser_noise_host(&e.host)
+            && (scope.include.is_empty() || !scope.is_in_scope(&crate::http::entry_url(e)))
+        {
             return false;
         }
         match status_class(e) {
@@ -925,9 +989,40 @@ mod tests {
         });
 
         assert!(HistoryFilter::default().is_default_filter());
-        assert!(!HistoryFilter { hide_static_assets: true, ..Default::default() }.is_default_filter());
+        assert!(!HistoryFilter { hide_static_assets: false, ..Default::default() }.is_default_filter());
+        assert!(!HistoryFilter { hide_browser_noise: false, ..Default::default() }.is_default_filter());
         assert!(HistoryFilter { search_term: "(unclosed".into(), is_regex: true, ..Default::default() }.regex_error());
         assert!(!HistoryFilter { search_term: "(unclosed".into(), is_regex: false, ..Default::default() }.regex_error());
+    }
+
+    #[test]
+    fn default_filter_hides_browser_noise_and_static_assets() {
+        let f = HistoryFilter::default();
+        let scope = TargetScope::default();
+        let skip = crate::rules::default_skip_extensions();
+        let hits = FilterHits::default();
+
+        for noise_url in [
+            "https://clients2.google.com/service/update2/crx",
+            "https://www.gstatic.com/chrome/profile/avatar",
+            "https://update.googleapis.com/service/update2/json",
+            "https://content-autofill.googleapis.com/v1/pages/abc",
+        ] {
+            let e = entry(1, noise_url, "200 OK");
+            assert!(!f.matches(&e, &scope, &skip, &hits), "default filter should hide browser noise: {noise_url}");
+        }
+
+        let mut avif = entry(2, "http://127.0.0.1:3000/img/hero", "200 OK");
+        avif.mime = "image/avif".into();
+        assert!(!f.matches(&avif, &scope, &skip, &hits), "default filter should hide image/avif MIME");
+
+        let mut woff2 = entry(3, "http://127.0.0.1:3000/fonts/main", "200 OK");
+        woff2.mime = "font/woff2".into();
+        assert!(!f.matches(&woff2, &scope, &skip, &hits), "default filter should hide font/woff2 MIME");
+
+        let mut api = entry(4, "http://127.0.0.1:3000/api/users", "200 OK");
+        api.mime = "application/json".into();
+        assert!(f.matches(&api, &scope, &skip, &hits), "default filter should keep API JSON traffic");
     }
 
     /// The messages are on disk: "Search request and response" reads them there, on a worker,
