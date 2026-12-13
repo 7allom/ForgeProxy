@@ -1539,17 +1539,38 @@ pub fn chrome_divider(ui: &mut Ui, p: &Palette) {
     );
 }
 
-/// Small rounded on/off toggle (the Settings scope filter, the history filter ribbon).
+/// Small rounded on/off toggle (the Settings scope filter, the history filter ribbon, Proxy Hold bar).
 pub fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_CAPTION), if on { p.strong } else { p.text });
-    let size = egui::vec2(galley.size().x + 14.0, (galley.size().y + 6.0).max(22.0));
+    let text_col = if on { p.selection_text } else { p.disabled };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_CAPTION), text_col);
+    let dot_space = if on { 10.0 } else { 0.0 };
+    let size = egui::vec2(galley.size().x + 14.0 + dot_space, (galley.size().y + 6.0).max(22.0));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, label));
-    let fill = if on { p.selection } else if resp.hovered() { p.hover } else { p.header };
-    let border = if on { p.accent } else { p.border_subtle };
+    let fill = if on {
+        p.selection
+    } else if resp.hovered() {
+        p.hover
+    } else {
+        p.deep
+    };
+    let border = if on {
+        Stroke::new(1.25_f32, p.accent)
+    } else if resp.hovered() {
+        Stroke::new(1.0_f32, p.border_focus)
+    } else {
+        Stroke::new(1.0_f32, p.border_subtle)
+    };
     ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), fill);
-    ui.painter().rect_stroke(rect, egui::CornerRadius::same(p.corner), Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::same(p.corner), border, egui::StrokeKind::Inside);
+    if on {
+        let dot_pos = egui::pos2(rect.left() + 8.0, rect.center().y);
+        ui.painter().circle_filled(dot_pos, 2.5, p.accent);
+        let text_x = rect.left() + 14.0 + (rect.width() - 14.0 - 6.0 - galley.size().x).max(0.0) * 0.5;
+        ui.painter().galley(egui::pos2(text_x, rect.center().y - galley.size().y * 0.5), galley, text_col);
+    } else {
+        ui.painter().galley(rect.center() - galley.size() / 2.0, galley, text_col);
+    }
     resp
 }
 

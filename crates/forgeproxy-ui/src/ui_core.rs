@@ -507,14 +507,13 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     .map(|m| ui.painter().layout_no_wrap(m.clone(), FontId::monospace(theme::FONT_CAPTION), p.disabled).size().x + 12.0)
                     .unwrap_or(0.0);
 
-                // the project this work belongs to, shortened from the left so the file shows
-                let project = match &app.project_path {
-                    Some(path) => path.clone(),
-                    None => "Temporary project".to_string(),
-                };
-                if ui.available_width() > mem_w + 60.0 {
-                    ui.label(RichText::new(ellipsize_left(&project, 44)).size(theme::FONT_CAPTION).color(p.disabled))
-                        .on_hover_text(&project);
+                // when a saved project file is open, show its full path on disk (the top bar chip
+                // already displays "Temporary project" or the short filename)
+                if let Some(path) = &app.project_path {
+                    if ui.available_width() > mem_w + 60.0 {
+                        ui.label(RichText::new(ellipsize_left(path, 44)).size(theme::FONT_CAPTION).color(p.disabled))
+                            .on_hover_text(path);
+                    }
                 }
 
                 if !app.project_msg.is_empty() {

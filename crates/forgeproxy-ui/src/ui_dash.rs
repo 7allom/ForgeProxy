@@ -21,22 +21,16 @@ fn sev_color(p: &Palette, s: Severity) -> Color32 {
 }
 
 pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let tasks_w = 228.0_f32.min((ui.available_width() * 0.34).max(170.0));
+    let tasks_w = 256.0_f32.min((ui.available_width() * 0.34).max(170.0));
     egui::SidePanel::left("tasks").resizable(false).exact_width(tasks_w)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 4, right: 10, top: 4, bottom: 4 }))
         .show_separator_line(true)
         .show_inside(ui, |ui| {
             ui.label(bold("Tasks", theme::FONT_TITLE).color(p.strong));
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if theme::plain_button(ui, p, "New scan", true).clicked() {
-                    app.show_new_scan = true;
-                }
-                if theme::primary_button(ui, p, "Open browser").clicked() {
-                    crate::ui_proxy::open_browser(app);
-                }
-            });
+            if theme::primary_button(ui, p, "New scan").clicked() {
+                app.show_new_scan = true;
+            }
             ui.add_space(10.0);
             let mut remove_task: Option<usize> = None;
             egui::ScrollArea::vertical().id_salt("dash_tasks").auto_shrink([false, false]).show(ui, |ui| {
@@ -182,11 +176,11 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) -> bool {
                             remove_clicked = true;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(bold(format!("{}. {}", i + 1, t.title()), theme::FONT_UI).color(title_col)).truncate());
+                            ui.add(egui::Label::new(bold(format!("{}. {}", i + 1, t.title()), theme::FONT_UI).color(title_col)).wrap());
                         });
                     });
                 } else {
-                    ui.add(egui::Label::new(bold(format!("{}. {}", i + 1, t.title()), theme::FONT_UI).color(title_col)).truncate());
+                    ui.add(egui::Label::new(bold(format!("{}. {}", i + 1, t.title()), theme::FONT_UI).color(title_col)).wrap());
                 }
             });
             ui.add_space(3.0);
@@ -315,18 +309,20 @@ fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std:
     let mut picked: Option<&crate::http::EntryRow> = None;
     let mut menu_pick: Option<(std::sync::Arc<crate::http::EntryRow>, String, crate::ui_proxy::RowAction)> = None;
     let added = items.iter().map(|e| (e.host.clone(), e.path.clone())).collect::<std::collections::HashSet<_>>().len();
-    details_card(ui, p, "live_task_details", &[
-        ("Task configuration", vec![
-            ("Task type", "Live passive crawl".to_string()),
-            ("Scope", "Proxy (all traffic)".to_string()),
-            ("Configuration", "Add links. Add item itself, same domain and URLs in suite scope.".to_string()),
-            ("Capturing", if task.capturing { "On" } else { "Off" }.to_string()),
-        ]),
-        ("Task progress", vec![
-            ("Site map items added", added.to_string()),
-            ("Responses processed", items.len().to_string()),
-        ]),
-    ], |_| {});
+    if !items.is_empty() {
+        details_card(ui, p, "live_task_details", &[
+            ("Task configuration", vec![
+                ("Task type", "Live passive crawl".to_string()),
+                ("Scope", "Proxy (all traffic)".to_string()),
+                ("Configuration", "Add links. Add item itself, same domain and URLs in suite scope.".to_string()),
+                ("Capturing", if task.capturing { "On" } else { "Off" }.to_string()),
+            ]),
+            ("Task progress", vec![
+                ("Site map items added", added.to_string()),
+                ("Responses processed", items.len().to_string()),
+            ]),
+        ], |_| {});
+    }
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { right: 10, ..Default::default() })).show_inside(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
