@@ -114,5 +114,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 
+      - name: Check non-test targets (warnings are errors)
+        run: cargo check --workspace --bins --lib --locked
+
       - name: Build & test (warnings are errors)
         run: cargo test --workspace --all-targets --locked
