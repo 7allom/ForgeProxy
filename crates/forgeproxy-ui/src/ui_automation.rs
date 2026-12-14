@@ -428,13 +428,45 @@ fn script_kind_color(kind: crate::script::ScriptKind, p: &Palette) -> egui::Colo
     }
 }
 
+fn add_blank_script(app: &mut App, kind: crate::script::ScriptKind) {
+    let id = next_script_id(&app.settings.scripts);
+    let script = crate::script::UserScript::blank(id, kind);
+    app.settings.scripts.push(script);
+    app.script_sel = Some(app.settings.scripts.len() - 1);
+    app.script_test_outcome = None;
+    app.script_msg = format!("Created blank {} script.", kind.label());
+    app.script_revision = app.script_revision.wrapping_add(1);
+}
+
 fn add_script_from_template(app: &mut App, kind: crate::script::ScriptKind) {
     let id = next_script_id(&app.settings.scripts);
     let script = crate::script::UserScript::template(id, kind);
     app.settings.scripts.push(script);
     app.script_sel = Some(app.settings.scripts.len() - 1);
     app.script_test_outcome = None;
-    app.script_msg = format!("Created {} script from template.", kind.label());
+    app.script_msg = format!("Added {} example script.", kind.label());
+    app.script_revision = app.script_revision.wrapping_add(1);
+}
+
+fn import_script_source(app: &mut App, name: String, description: String, raw_source: &str) {
+    let id = next_script_id(&app.settings.scripts);
+    let imported = crate::script::import_rhai_source(id, name.clone(), description, raw_source);
+    let kind_label = imported.script.kind.label();
+    let elevated = imported.requested_permissions.is_some_and(|p| {
+        p.modify_traffic || p.report_findings || p.network_send
+    });
+    app.settings.scripts.push(imported.script);
+    app.script_sel = Some(app.settings.scripts.len() - 1);
+    app.script_test_outcome = None;
+    app.script_msg = if elevated {
+        format!(
+            "Imported '{name}' as {kind_label} (disabled, read-only). Elevated @permissions were kept off—review before enabling."
+        )
+    } else {
+        format!(
+            "Imported '{name}' as {kind_label} (disabled, read-only). Review the code and permissions before enabling."
+        )
+    };
     app.script_revision = app.script_revision.wrapping_add(1);
 }
 
@@ -456,7 +488,8 @@ fn scripts_view(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let mut create_kind: Option<crate::script::ScriptKind> = None;
+    let mut create_blank_kind: Option<crate::script::ScriptKind> = None;
+    let mut create_example_kind: Option<crate::script::ScriptKind> = None;
     let mut delete_sel = false;
     let mut import_file = false;
     let mut export_file = false;
@@ -465,7 +498,16 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         theme::menu_button(ui, p, "scripts_new", "+ New script", |ui| {
             for kind in crate::script::ScriptKind::ALL {
                 if ui.button(kind.label()).clicked() {
-                    create_kind = Some(kind);
+                    create_blank_kind = Some(kind);
+                    theme::close_bar_popup(ui);
+                }
+            }
+        });
+        theme::menu_button(ui, p, "scripts_examples", "Examples", |ui| {
+            for kind in crate::script::ScriptKind::ALL {
+                let label = format!("{}: {}", kind.label(), crate::script::UserScript::example_name(kind));
+                if ui.button(label).clicked() {
+                    create_example_kind = Some(kind);
                     theme::close_bar_popup(ui);
                 }
             }
@@ -477,14 +519,14 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     ui.horizontal_wrapped(|ui| {
         if theme::plain_button(ui, p, "Import .rhai…", true)
-            .on_hover_text("Load a .rhai source file as a new disabled script with read-only permissions.")
+            .on_hover_text("Load a .rhai source file as a new disabled script with auto-detected kind and read-only permissions.")
             .clicked()
         {
             import_file = true;
         }
         let has_sel = app.script_sel.is_some_and(|i| i < app.settings.scripts.len());
         if theme::plain_button(ui, p, "Export .rhai…", has_sel)
-            .on_hover_text("Save the selected script source to a .rhai file.")
+            .on_hover_text("Save the selected script source to a .rhai file with @kind and @permissions metadata.")
             .clicked()
         {
             export_file = true;
@@ -500,7 +542,7 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         .show(ui, |ui| {
             if app.settings.scripts.is_empty() {
                 ui.label(
-                    RichText::new("No scripts yet. Use '+ New script' to add a starter template.")
+                    RichText::new("No scripts yet. Use '+ New script' or 'Examples' to get started.")
                         .size(theme::FONT_CAPTION)
                         .color(p.disabled),
                 );
@@ -545,7 +587,10 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         app.script_revision = app.script_revision.wrapping_add(1);
     }
 
-    if let Some(kind) = create_kind {
+    if let Some(kind) = create_blank_kind {
+        add_blank_script(app, kind);
+    }
+    if let Some(kind) = create_example_kind {
         add_script_from_template(app, kind);
     }
     if delete_sel {
@@ -569,30 +614,12 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         {
             match std::fs::read_to_string(&path) {
                 Ok(source) => {
-                    let id = next_script_id(&app.settings.scripts);
                     let name = path
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("Imported script")
                         .to_string();
-                    // Imported scripts always start disabled with least-privilege read-only permissions.
-                    let script = crate::script::UserScript {
-                        id,
-                        name: name.clone(),
-                        enabled: false,
-                        kind: crate::script::ScriptKind::TrafficHook,
-                        permissions: crate::script::ScriptPermissions::default(),
-                        in_scope_only: true,
-                        description: format!("Imported from {}", path.display()),
-                        source,
-                    };
-                    app.settings.scripts.push(script);
-                    app.script_sel = Some(app.settings.scripts.len() - 1);
-                    app.script_test_outcome = None;
-                    app.script_msg = format!(
-                        "Imported '{name}' (disabled, read-only). Review the code and permissions before enabling."
-                    );
-                    app.script_revision = app.script_revision.wrapping_add(1);
+                    import_script_source(app, name, format!("Imported from {}", path.display()), &source);
                 }
                 Err(e) => {
                     app.script_msg = format!("Failed to read {}: {e}", path.display());
@@ -615,7 +642,8 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .set_file_name(&default_name)
                 .save_file()
             {
-                match std::fs::write(&path, &script.source) {
+                let content = crate::script::export_rhai_source(script);
+                match std::fs::write(&path, content) {
                     Ok(()) => app.script_msg = format!("Exported script to {}.", path.display()),
                     Err(e) => app.script_msg = format!("Failed to write {}: {e}", path.display()),
                 }
@@ -643,17 +671,38 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .wrap(),
                 );
                 ui.add_space(10.0);
-                ui.label(bold("Start from a template", theme::FONT_UI).color(p.strong));
+                ui.label(bold("New blank script", theme::FONT_UI).color(p.strong));
                 ui.add_space(4.0);
-                let mut pick_kind: Option<crate::script::ScriptKind> = None;
+                let mut pick_blank: Option<crate::script::ScriptKind> = None;
                 ui.horizontal_wrapped(|ui| {
                     for kind in crate::script::ScriptKind::ALL {
-                        if theme::plain_button(ui, p, &format!("+ {}", kind.label()), true).clicked() {
-                            pick_kind = Some(kind);
+                        if theme::plain_button(ui, p, &format!("+ {}", kind.label()), true)
+                            .on_hover_text(kind.runs_in_hint())
+                            .clicked()
+                        {
+                            pick_blank = Some(kind);
                         }
                     }
                 });
-                if let Some(kind) = pick_kind {
+                ui.add_space(10.0);
+                ui.label(bold("Examples", theme::FONT_UI).color(p.strong));
+                ui.add_space(4.0);
+                let mut pick_example: Option<crate::script::ScriptKind> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for kind in crate::script::ScriptKind::ALL {
+                        let ex_name = crate::script::UserScript::example_name(kind);
+                        if theme::plain_button(ui, p, ex_name, true)
+                            .on_hover_text(format!("{} example — {}", kind.label(), kind.runs_in_hint()))
+                            .clicked()
+                        {
+                            pick_example = Some(kind);
+                        }
+                    }
+                });
+                if let Some(kind) = pick_blank {
+                    add_blank_script(app, kind);
+                }
+                if let Some(kind) = pick_example {
                     add_script_from_template(app, kind);
                 }
                 if !app.script_msg.is_empty() {
@@ -667,9 +716,11 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     };
 
     let font_size = app.eff().editor_font_size;
+    let recent_exchanges = recent_targets(app);
     let mut edited = false;
     let mut run_test = false;
-    let mut reset_tpl = false;
+    let mut load_example = false;
+    let mut open_scripting_docs = false;
 
     egui::ScrollArea::vertical()
         .id_salt("script_editor_scroll")
@@ -708,6 +759,14 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                     edited = true;
                 }
             });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Runs in: {}", script.kind.runs_in_hint()))
+                        .size(theme::FONT_CAPTION)
+                        .color(p.disabled),
+                )
+                .wrap(),
+            );
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -772,18 +831,43 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 if theme::primary_button(ui, p, "Compile & Test").clicked() {
                     run_test = true;
                 }
-                if theme::plain_button(ui, p, "Reset template", true)
-                    .on_hover_text("Replace the script source with the starter template for the current kind.")
+                if script.kind != crate::script::ScriptKind::InputGenerator {
+                    let picked_label = app
+                        .script_test_exchange
+                        .and_then(|id| recent_exchanges.iter().find(|(eid, _)| *eid == id).map(|(_, l)| l.clone()))
+                        .unwrap_or_else(|| "Test against recent exchange…".to_string());
+                    egui::ComboBox::from_id_salt(("script_test_exchange", script.id))
+                        .selected_text(picked_label)
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(app.script_test_exchange.is_none(), "Synthetic sample (example.test)")
+                                .clicked()
+                            {
+                                app.script_test_exchange = None;
+                            }
+                            if recent_exchanges.is_empty() {
+                                ui.label(
+                                    RichText::new("No captured exchanges yet.")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(p.disabled),
+                                );
+                            } else {
+                                ui.separator();
+                                for (id, label) in &recent_exchanges {
+                                    if ui.selectable_label(app.script_test_exchange == Some(*id), label).clicked() {
+                                        app.script_test_exchange = Some(*id);
+                                    }
+                                }
+                            }
+                        });
+                }
+                if theme::plain_button(ui, p, "Load example", true)
+                    .on_hover_text("Replace the script source with the built-in example for the current kind.")
                     .clicked()
                 {
-                    reset_tpl = true;
+                    load_example = true;
                 }
-                ui.label(
-                    RichText::new(script.kind.entry_hint())
-                        .size(theme::FONT_CAPTION)
-                        .monospace()
-                        .color(p.disabled),
-                );
             });
 
             ui.add_space(4.0);
@@ -879,52 +963,46 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
 
             ui.add_space(6.0);
-            egui::CollapsingHeader::new(
-                RichText::new("API reference & sandbox limits").size(theme::FONT_CAPTION).color(p.strong),
-            )
-            .id_salt("script_api_ref")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Helpers: header_get(headers, name), header_set(headers, name, val), header_remove(headers, name), \
-                         url_encode(s), url_decode(s), base64_encode(s), base64_decode(s), hex_encode(s), hex_decode(s), \
-                         sha256(s), md5(s), regex_match(pat, text), json_parse(text), log(msg).",
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(script.kind.contract_hint())
+                            .size(theme::FONT_CAPTION)
+                            .monospace()
+                            .color(p.disabled),
                     )
-                    .size(theme::FONT_CAPTION)
-                    .monospace()
-                    .color(p.text),
+                    .wrap(),
                 );
-                ui.label(
-                    RichText::new(
-                        "Scanner checks: report(name, severity, confidence, detail), report_cwe(cwe, name, severity, confidence, detail). \
-                         Active checks (requires 'Send network requests'): send_request(method, url, headers_text, body) -> #{ ok, status, headers, body, error }.",
-                    )
-                    .size(theme::FONT_CAPTION)
-                    .monospace()
-                    .color(p.text),
-                );
-                ui.label(
-                    RichText::new(
-                        "Sandbox caps: max 50,000 operations, max call depth 16, max string 256 KiB, max 16 active requests/target, no filesystem/env/shell access.",
-                    )
-                    .size(theme::FONT_CAPTION)
-                    .color(p.disabled),
-                );
+                if theme::plain_button(ui, p, "Scripting docs", true)
+                    .on_hover_text("Open the bundled Scripting reference (helpers, fields, and sandbox limits).")
+                    .clicked()
+                {
+                    open_scripting_docs = true;
+                }
             });
         });
 
-    if reset_tpl {
+    if load_example {
         let kind = app.settings.scripts[sel].kind;
         let tpl = crate::script::UserScript::template(app.settings.scripts[sel].id, kind);
         app.settings.scripts[sel].source = tpl.source;
         app.script_test_outcome = None;
-        app.script_msg = format!("Reset source to {} template.", kind.label());
+        app.script_msg = format!("Loaded {} example source.", kind.label());
         edited = true;
     }
     if run_test {
-        let outcome = crate::script::test_script_dry_run(&app.settings.scripts[sel]);
+        let exchange = app.script_test_exchange.and_then(|id| app.history.load(id));
+        if app.script_test_exchange.is_some() && exchange.is_none() {
+            app.script_test_exchange = None;
+        }
+        let outcome = crate::script::test_script_dry_run_with_exchange(
+            &app.settings.scripts[sel],
+            exchange.as_deref(),
+        );
         app.script_test_outcome = Some(outcome);
+    }
+    if open_scripting_docs {
+        crate::actions::open_docs_page(app, "scripting");
     }
     if edited {
         app.script_revision = app.script_revision.wrapping_add(1);
