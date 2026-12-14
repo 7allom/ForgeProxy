@@ -5,7 +5,7 @@
 //! access. Every privileged capability is gated behind explicit least-privilege
 //! [`ScriptPermissions`] flags on each [`UserScript`].
 
-use crate::http::EntryRow;
+use crate::http::{EntryRow, HttpEntry};
 use crate::findings::{Confidence, Finding, Severity, NO_CWE};
 use md5::Md5;
 use rhai::{Dynamic, Engine, Map, Scope, AST};
@@ -81,6 +81,67 @@ impl ScriptKind {
             ScriptKind::ActiveCheck => "fn check_active(target)",
             ScriptKind::TrafficFilter => "fn matches(row)",
             ScriptKind::InputGenerator => "fn item_at(index) / fn generate(count)",
+        }
+    }
+
+    /// Short single-line summary of where scripts of this kind take effect.
+    pub fn runs_in_hint(self) -> &'static str {
+        match self {
+            ScriptKind::TrafficHook => "Hooks live proxy requests and responses.",
+            ScriptKind::PassiveCheck => "Runs during Dashboard passive audits on captured and crawled traffic.",
+            ScriptKind::ActiveCheck => "Runs during Dashboard active scans against in-scope targets.",
+            ScriptKind::TrafficFilter => "Appears in the HTTP History and Logger filter bar.",
+            ScriptKind::InputGenerator => "Selectable as a payload source in Intruder.",
+        }
+    }
+
+    /// Compact entry-point signature and input fields contract for the editor footer.
+    pub fn contract_hint(self) -> &'static str {
+        match self {
+            ScriptKind::TrafficHook => {
+                "fn on_request(req) / fn on_response(resp) — fields: url, method, path, status, headers, body"
+            }
+            ScriptKind::PassiveCheck => {
+                "fn check_passive(exchange) — fields: host, path, url, secure, headers, body; report(...)"
+            }
+            ScriptKind::ActiveCheck => {
+                "fn check_active(target) — fields: url, host, path; send_request(...), report(...)"
+            }
+            ScriptKind::TrafficFilter => {
+                "fn matches(row) -> bool — fields: id, tool, method, host, path, url, status, status_code, length, mime, protocol"
+            }
+            ScriptKind::InputGenerator => {
+                "fn item_at(index) -> string  or  fn generate(count) -> array"
+            }
+        }
+    }
+
+    /// Stable lowercase identifier used in `// @kind <key>` `.rhai` metadata headers.
+    pub fn as_meta_key(self) -> &'static str {
+        match self {
+            ScriptKind::TrafficHook => "traffic_hook",
+            ScriptKind::PassiveCheck => "passive_check",
+            ScriptKind::ActiveCheck => "active_check",
+            ScriptKind::TrafficFilter => "traffic_filter",
+            ScriptKind::InputGenerator => "input_generator",
+        }
+    }
+
+    /// Parse a `// @kind <key>` metadata value (case-insensitive, tolerates spaces/hyphens).
+    pub fn from_meta_key(raw: &str) -> Option<Self> {
+        let normalized: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        match normalized.as_str() {
+            "traffichook" => Some(ScriptKind::TrafficHook),
+            "passivecheck" => Some(ScriptKind::PassiveCheck),
+            "activecheck" => Some(ScriptKind::ActiveCheck),
+            "trafficfilter" => Some(ScriptKind::TrafficFilter),
+            "inputgenerator" => Some(ScriptKind::InputGenerator),
+            _ => None,
         }
     }
 }
@@ -165,7 +226,54 @@ impl Default for UserScript {
 }
 
 impl UserScript {
-    /// Create a starter template for `kind` with benign, immediately runnable Rhai code.
+    /// Create a clean minimal blank skeleton for `kind` (entry-point function + 1-line comment).
+    pub fn blank(id: u64, kind: ScriptKind) -> Self {
+        let (name, source) = match kind {
+            ScriptKind::TrafficHook => (
+                "Untitled traffic hook",
+                "// Modify `req.headers` or `req.body` and return `req`.\nfn on_request(req) {\n    req\n}\n",
+            ),
+            ScriptKind::PassiveCheck => (
+                "Untitled passive check",
+                "// Inspect `exchange` (host, path, url, headers, body) and call `report(...)`.\nfn check_passive(exchange) {\n}\n",
+            ),
+            ScriptKind::ActiveCheck => (
+                "Untitled active check",
+                "// Probe `target` (url, host, path) with `send_request(...)` and call `report(...)`.\nfn check_active(target) {\n}\n",
+            ),
+            ScriptKind::TrafficFilter => (
+                "Untitled traffic filter",
+                "// Return true to keep `row` in HTTP History and Logger.\nfn matches(row) {\n    true\n}\n",
+            ),
+            ScriptKind::InputGenerator => (
+                "Untitled input generator",
+                "// Return the test vector string for 0-based `index`.\nfn item_at(index) {\n    index.to_string()\n}\n",
+            ),
+        };
+        UserScript {
+            id,
+            name: name.into(),
+            enabled: false,
+            kind,
+            permissions: ScriptPermissions::for_kind(kind),
+            in_scope_only: true,
+            description: String::new(),
+            source: source.into(),
+        }
+    }
+
+    /// Short title of the built-in example script for `kind`.
+    pub fn example_name(kind: ScriptKind) -> &'static str {
+        match kind {
+            ScriptKind::TrafficHook => "Add trace header",
+            ScriptKind::PassiveCheck => "Check Cache-Control header",
+            ScriptKind::ActiveCheck => "Probe OPTIONS method",
+            ScriptKind::TrafficFilter => "API JSON responses",
+            ScriptKind::InputGenerator => "Indexed test vectors",
+        }
+    }
+
+    /// Create a built-in example script for `kind` with benign, immediately runnable Rhai code.
     pub fn template(id: u64, kind: ScriptKind) -> Self {
         let (name, description, source) = match kind {
             ScriptKind::TrafficHook => (
@@ -984,9 +1092,267 @@ pub fn run_input_generator_preview(script: &UserScript, preview_count: usize) ->
     Ok(items)
 }
 
+/// Result of importing a `.rhai` source file.
+///
+/// The returned `script` always starts disabled with safe read-only [`ScriptPermissions::default()`]
+/// and `in_scope_only = true`. If the file contained a `// @permissions ...` metadata header, the
+/// parsed flags are exposed in `requested_permissions` so the UI can inform the user without
+/// auto-granting elevated permissions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedScript {
+    pub script: UserScript,
+    pub requested_permissions: Option<ScriptPermissions>,
+}
+
+fn parse_meta_header_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("//")?.trim();
+    let rest = rest.strip_prefix('@')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let key = parts.next()?.trim();
+    let value = parts.next().unwrap_or("").trim();
+    Some((key, value))
+}
+
+fn format_meta_permissions(perms: ScriptPermissions) -> String {
+    let mut flags = Vec::new();
+    if perms.read_traffic {
+        flags.push("read_traffic");
+    }
+    if perms.modify_traffic {
+        flags.push("modify_traffic");
+    }
+    if perms.report_findings {
+        flags.push("report_findings");
+    }
+    if perms.network_send {
+        flags.push("network_send");
+    }
+    if flags.is_empty() {
+        "none".into()
+    } else {
+        flags.join(", ")
+    }
+}
+
+fn parse_meta_permissions(raw: &str) -> ScriptPermissions {
+    let mut perms = ScriptPermissions {
+        read_traffic: false,
+        modify_traffic: false,
+        report_findings: false,
+        network_send: false,
+    };
+    for token in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "read_traffic" | "read" => perms.read_traffic = true,
+            "modify_traffic" | "modify" => perms.modify_traffic = true,
+            "report_findings" | "report" => perms.report_findings = true,
+            "network_send" | "network" => perms.network_send = true,
+            _ => {}
+        }
+    }
+    perms
+}
+
+fn strip_leading_meta_headers(source: &str) -> String {
+    let mut lines = source.lines().peekable();
+    let mut stripped_any = false;
+    while let Some(&line) = lines.peek() {
+        if let Some((key, _)) = parse_meta_header_line(line) {
+            if key.eq_ignore_ascii_case("kind") || key.eq_ignore_ascii_case("permissions") {
+                lines.next();
+                stripped_any = true;
+                continue;
+            }
+        }
+        break;
+    }
+    if !stripped_any {
+        return source.to_string();
+    }
+    // Consume one optional blank separator line after metadata headers.
+    if matches!(lines.peek(), Some(l) if l.trim().is_empty()) {
+        lines.next();
+    }
+    let mut out = lines.collect::<Vec<_>>().join("\n");
+    if source.ends_with('\n') && !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Detect a script's [`ScriptKind`] from leading `// @kind` metadata or its entry-point function.
+pub fn detect_script_kind(source: &str) -> Option<ScriptKind> {
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = parse_meta_header_line(trimmed) {
+            if key.eq_ignore_ascii_case("kind") {
+                if let Some(kind) = ScriptKind::from_meta_key(value) {
+                    return Some(kind);
+                }
+            }
+            continue;
+        }
+        if !trimmed.starts_with("//") {
+            break;
+        }
+    }
+
+    let engine = build_base_engine(Arc::new(Mutex::new(Vec::new())));
+    if let Ok(ast) = engine.compile(source) {
+        if ast_has_fn(&ast, "on_request", 1) || ast_has_fn(&ast, "on_response", 1) {
+            return Some(ScriptKind::TrafficHook);
+        }
+        if ast_has_fn(&ast, "check_passive", 1) {
+            return Some(ScriptKind::PassiveCheck);
+        }
+        if ast_has_fn(&ast, "check_active", 1) {
+            return Some(ScriptKind::ActiveCheck);
+        }
+        if ast_has_fn(&ast, "matches", 1) {
+            return Some(ScriptKind::TrafficFilter);
+        }
+        if ast_has_fn(&ast, "item_at", 1) || ast_has_fn(&ast, "generate", 1) {
+            return Some(ScriptKind::InputGenerator);
+        }
+        return None;
+    }
+
+    // Fallback scan for drafts with syntax errors.
+    for line in source.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("fn ") else { continue };
+        let fn_name = rest.trim_start().split('(').next().unwrap_or("").trim();
+        match fn_name {
+            "on_request" | "on_response" => return Some(ScriptKind::TrafficHook),
+            "check_passive" => return Some(ScriptKind::PassiveCheck),
+            "check_active" => return Some(ScriptKind::ActiveCheck),
+            "matches" => return Some(ScriptKind::TrafficFilter),
+            "item_at" | "generate" => return Some(ScriptKind::InputGenerator),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Format a [`UserScript`] as a `.rhai` file with `// @kind` and `// @permissions` headers.
+pub fn export_rhai_source(script: &UserScript) -> String {
+    let body = strip_leading_meta_headers(&script.source);
+    let kind_key = script.kind.as_meta_key();
+    let perms = format_meta_permissions(script.permissions);
+    if body.trim().is_empty() {
+        format!("// @kind {kind_key}\n// @permissions {perms}\n")
+    } else {
+        format!("// @kind {kind_key}\n// @permissions {perms}\n\n{body}")
+    }
+}
+
+/// Import a `.rhai` source file into a new disabled [`UserScript`] with safe read-only defaults.
+///
+/// Auto-detects `ScriptKind` from `// @kind` or the entry-point function, falling back to
+/// [`ScriptKind::TrafficHook`]. Never auto-grants elevated permissions.
+pub fn import_rhai_source(
+    id: u64,
+    name: String,
+    description: String,
+    raw_source: &str,
+) -> ImportedScript {
+    let mut requested_permissions = None;
+    for line in raw_source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = parse_meta_header_line(trimmed) {
+            if key.eq_ignore_ascii_case("permissions") {
+                requested_permissions = Some(parse_meta_permissions(value));
+            }
+            continue;
+        }
+        if !trimmed.starts_with("//") {
+            break;
+        }
+    }
+
+    let kind = detect_script_kind(raw_source).unwrap_or(ScriptKind::TrafficHook);
+    let source = strip_leading_meta_headers(raw_source);
+
+    ImportedScript {
+        script: UserScript {
+            id,
+            name,
+            enabled: false,
+            kind,
+            permissions: ScriptPermissions::default(),
+            in_scope_only: true,
+            description,
+            source,
+        },
+        requested_permissions,
+    }
+}
+
+fn split_http_message(raw: &str) -> (String, String) {
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .or_else(|| raw.split_once("\n\n"))
+        .unwrap_or((raw, ""));
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or("");
+    // Skip HTTP request/status start-line when present (no ':' or starts with "HTTP/").
+    let header_lines: Vec<&str> = if first.starts_with("HTTP/") || !first.contains(':') {
+        lines.collect()
+    } else {
+        std::iter::once(first).chain(lines).collect()
+    };
+    let headers = header_lines
+        .into_iter()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (headers, body.to_string())
+}
+
+fn parse_header_pairs(headers_block: &str) -> Vec<(String, String)> {
+    headers_block
+        .lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            let k = k.trim();
+            if k.is_empty() {
+                None
+            } else {
+                Some((k.to_string(), v.trim().to_string()))
+            }
+        })
+        .collect()
+}
+
+fn exchange_url(entry: &HttpEntry) -> String {
+    if !entry.url.trim().is_empty() {
+        return entry.url.clone();
+    }
+    let path = if entry.path.is_empty() { "/" } else { entry.path.as_str() };
+    format!("https://{}{}", entry.host, path)
+}
+
 /// Compile and execute `script` against a safe synthetic sample so the Script Manager can verify
 /// syntax, runtime behavior, permissions, and output immediately without sending live traffic.
 pub fn test_script_dry_run(script: &UserScript) -> ScriptTestOutcome {
+    test_script_dry_run_with_exchange(script, None)
+}
+
+/// Compile and execute `script` against either a real captured [`HttpEntry`] or a synthetic sample.
+/// Never sends live network traffic (active checks receive a loopback response from the exchange
+/// or synthetic stub).
+pub fn test_script_dry_run_with_exchange(
+    script: &UserScript,
+    exchange: Option<&HttpEntry>,
+) -> ScriptTestOutcome {
     if let Err(err) = compile_check(&script.source) {
         return ScriptTestOutcome {
             ok: false,
@@ -1013,22 +1379,48 @@ pub fn test_script_dry_run(script: &UserScript) -> ScriptTestOutcome {
                     preview_items: Vec::new(),
                 };
             }
+            let (url, method, path, req_headers, req_body, status, resp_headers, resp_body, label) =
+                match exchange {
+                    Some(entry) => {
+                        let req_text = entry.request.text();
+                        let resp_text = entry.response.text();
+                        let (req_h, req_b) = split_http_message(&req_text);
+                        let (resp_h, resp_b) = split_http_message(&resp_text);
+                        let url = exchange_url(entry);
+                        let method = if entry.method.is_empty() { "GET".into() } else { entry.method.clone() };
+                        let path = if entry.path.is_empty() { "/".into() } else { entry.path.clone() };
+                        let status = if entry.status.is_empty() { "200 OK".into() } else { entry.status.clone() };
+                        let label = format!("#{} {} {}", entry.id, method, path);
+                        (url, method, path, req_h, req_b, status, resp_h, resp_b, label)
+                    }
+                    None => (
+                        "https://example.test/api/items".into(),
+                        "GET".into(),
+                        "/api/items".into(),
+                        "Host: example.test\nAccept: application/json".into(),
+                        String::new(),
+                        "200 OK".into(),
+                        "Content-Type: application/json".into(),
+                        "{\"ok\":true}".into(),
+                        "synthetic exchange".into(),
+                    ),
+                };
             let (req_h, req_b, mut logs) = run_request_hooks(
                 &[draft.clone()],
-                "https://example.test/api/items",
+                &url,
                 true,
-                "GET",
-                "/api/items",
-                "Host: example.test\nAccept: application/json",
-                "",
+                &method,
+                &path,
+                &req_headers,
+                &req_body,
             );
             let (resp_h, _resp_b, resp_logs) = run_response_hooks(
                 &[draft],
-                "https://example.test/api/items",
+                &url,
                 true,
-                "200 OK",
-                "Content-Type: application/json",
-                "{\"ok\":true}",
+                &status,
+                &resp_headers,
+                &resp_body,
             );
             logs.extend(resp_logs);
             let preview_items = vec![
@@ -1041,7 +1433,7 @@ pub fn test_script_dry_run(script: &UserScript) -> ScriptTestOutcome {
             ];
             ScriptTestOutcome {
                 ok: true,
-                summary: "Compiled & ran TrafficHook dry run against synthetic exchange.".into(),
+                summary: format!("Compiled & ran TrafficHook dry run against {label}."),
                 logs,
                 findings: Vec::new(),
                 preview_items,
@@ -1057,22 +1449,40 @@ pub fn test_script_dry_run(script: &UserScript) -> ScriptTestOutcome {
                     preview_items: Vec::new(),
                 };
             }
-            let headers = vec![
-                ("Content-Type".into(), "application/json".into()),
-                ("Cache-Control".into(), "public, max-age=60".into()),
-            ];
+            let (host, path, secure, headers, body, label) = match exchange {
+                Some(entry) => {
+                    let resp_text = entry.response.text();
+                    let (resp_h, resp_b) = split_http_message(&resp_text);
+                    let url = exchange_url(entry);
+                    let secure = !url.starts_with("http://");
+                    let path = if entry.path.is_empty() { "/".into() } else { entry.path.clone() };
+                    let label = format!("against #{} {}{}", entry.id, entry.host, path);
+                    (entry.host.clone(), path, secure, parse_header_pairs(&resp_h), resp_b, label)
+                }
+                None => (
+                    "example.test".into(),
+                    "/api/items".into(),
+                    true,
+                    vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Cache-Control".into(), "public, max-age=60".into()),
+                    ],
+                    "{\"items\":[]}".into(),
+                    "against synthetic exchange".into(),
+                ),
+            };
             let (findings, logs) = run_passive_checks(
                 &[draft],
-                "example.test",
-                "/api/items",
-                true,
+                &host,
+                &path,
+                secure,
                 &headers,
-                "{\"items\":[]}",
+                &body,
                 true,
             );
             ScriptTestOutcome {
                 ok: true,
-                summary: format!("Compiled & ran PassiveCheck dry run: {} finding(s).", findings.len()),
+                summary: format!("Compiled & ran PassiveCheck dry run {label}: {} finding(s).", findings.len()),
                 logs,
                 findings,
                 preview_items: Vec::new(),
@@ -1088,24 +1498,46 @@ pub fn test_script_dry_run(script: &UserScript) -> ScriptTestOutcome {
                     preview_items: Vec::new(),
                 };
             }
-            let (findings, logs) = run_active_checks(
-                &[draft],
-                "https://example.test/api/items",
-                "example.test",
-                "/api/items",
-                |_| true,
-                |_method, _url, _headers, _body| {
-                    Ok(ActiveResponse {
+            let (url, host, path, loopback, label) = match exchange {
+                Some(entry) => {
+                    let resp_text = entry.response.text();
+                    let (resp_h, resp_b) = split_http_message(&resp_text);
+                    let url = exchange_url(entry);
+                    let path = if entry.path.is_empty() { "/".into() } else { entry.path.clone() };
+                    let status = entry.status_code().unwrap_or(200);
+                    let label = format!("against #{} {}{} (recorded response)", entry.id, entry.host, path);
+                    (
+                        url,
+                        entry.host.clone(),
+                        path,
+                        ActiveResponse { status, headers: resp_h, body: resp_b },
+                        label,
+                    )
+                }
+                None => (
+                    "https://example.test/api/items".into(),
+                    "example.test".into(),
+                    "/api/items".into(),
+                    ActiveResponse {
                         status: 200,
                         headers: "Content-Type: application/json\nAllow: GET, OPTIONS".into(),
                         body: "{\"ok\":true}".into(),
-                    })
-                },
+                    },
+                    "(simulated loopback response)".into(),
+                ),
+            };
+            let (findings, logs) = run_active_checks(
+                &[draft],
+                &url,
+                &host,
+                &path,
+                |_| true,
+                move |_method, _url, _headers, _body| Ok(loopback.clone()),
             );
             ScriptTestOutcome {
                 ok: true,
                 summary: format!(
-                    "Compiled & ran ActiveCheck dry run (simulated loopback response): {} finding(s).",
+                    "Compiled & ran ActiveCheck dry run {label}: {} finding(s).",
                     findings.len()
                 ),
                 logs,
@@ -1114,25 +1546,35 @@ pub fn test_script_dry_run(script: &UserScript) -> ScriptTestOutcome {
             }
         }
         ScriptKind::TrafficFilter => {
-            let sample = EntryRow {
-                id: 1,
-                time: 0,
-                tool: "Proxy".into(),
-                method: "GET".into(),
-                host: "example.test".into(),
-                path: "/api/items".into(),
-                url: "https://example.test/api/items".into(),
-                status: "200 OK".into(),
-                length: 128,
-                mime: "application/json".into(),
-                protocol: "HTTP/1.1".into(),
-                ..Default::default()
+            let (sample, label) = match exchange {
+                Some(entry) => {
+                    let mime = if entry.mime.is_empty() { "unknown" } else { entry.mime.as_str() };
+                    let label = format!("#{} {} {} ({mime})", entry.id, entry.method, entry.path);
+                    (entry.row.clone(), label)
+                }
+                None => (
+                    EntryRow {
+                        id: 1,
+                        time: 0,
+                        tool: "Proxy".into(),
+                        method: "GET".into(),
+                        host: "example.test".into(),
+                        path: "/api/items".into(),
+                        url: "https://example.test/api/items".into(),
+                        status: "200 OK".into(),
+                        length: 128,
+                        mime: "application/json".into(),
+                        protocol: "HTTP/1.1".into(),
+                        ..Default::default()
+                    },
+                    "GET /api/items (application/json)".into(),
+                ),
             };
             let matched = run_traffic_filters(&[draft], &sample, true);
             ScriptTestOutcome {
                 ok: true,
                 summary: format!(
-                    "Compiled & ran TrafficFilter dry run on GET /api/items (application/json): matched = {matched}."
+                    "Compiled & ran TrafficFilter dry run on {label}: matched = {matched}."
                 ),
                 logs: Vec::new(),
                 findings: Vec::new(),
@@ -1326,5 +1768,153 @@ mod tests {
         };
         assert!(run_traffic_filters(&[s.clone()], &api_json, true));
         assert!(!run_traffic_filters(&[s], &html_home, true));
+    }
+
+    #[test]
+    fn blank_scripts_are_minimal_valid_skeletons_for_every_kind() {
+        for (idx, kind) in ScriptKind::ALL.iter().enumerate() {
+            let blank = UserScript::blank((idx + 1) as u64, *kind);
+            let example = UserScript::template((idx + 100) as u64, *kind);
+
+            assert_eq!(blank.kind, *kind);
+            assert!(!blank.enabled);
+            assert_eq!(blank.permissions, ScriptPermissions::for_kind(*kind));
+            assert!(blank.description.is_empty(), "blank script should not carry example prose");
+            assert!(
+                blank.source.lines().count() <= 6,
+                "blank skeleton for {:?} should be minimal, got:\n{}",
+                kind,
+                blank.source
+            );
+            assert_ne!(blank.source, example.source, "blank skeleton must differ from example for {:?}", kind);
+
+            let outcome = test_script_dry_run(&blank);
+            assert!(outcome.ok, "blank {:?} failed dry run: {}", kind, outcome.summary);
+        }
+    }
+
+    #[test]
+    fn dry_run_against_captured_exchange_uses_real_entry_data() {
+        use crate::http::{HttpEntry, Message};
+
+        let make_entry = |id: usize, host: &str, path: &str, mime: &str, resp_headers: &str, resp_body: &str| HttpEntry {
+            row: EntryRow {
+                id,
+                tool: "Proxy".into(),
+                method: "POST".into(),
+                host: host.into(),
+                path: path.into(),
+                url: format!("https://{host}{path}"),
+                status: "200 OK".into(),
+                length: resp_body.len(),
+                mime: mime.into(),
+                protocol: "HTTP/1.1".into(),
+                ..Default::default()
+            },
+            request: Message::from(format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nX-Origin: captured\r\n\r\n{{\"id\":7}}"
+            )),
+            response: Message::from(format!("HTTP/1.1 200 OK\r\n{resp_headers}\r\n\r\n{resp_body}")),
+        };
+
+        // 1. TrafficHook sees captured request headers/body.
+        let hook = UserScript::template(1, ScriptKind::TrafficHook);
+        let entry = make_entry(42, "shop.test", "/api/orders", "application/json", "Content-Type: application/json", "{\"ok\":true}");
+        let hook_out = test_script_dry_run_with_exchange(&hook, Some(&entry));
+        assert!(hook_out.ok, "{}", hook_out.summary);
+        assert!(hook_out.summary.contains("#42"), "summary should cite exchange id: {}", hook_out.summary);
+        assert!(
+            hook_out.preview_items.iter().any(|p| p.contains("X-Origin: captured") && p.contains("X-ForgeProxy-Trace: 1")),
+            "hook dry run should preserve captured headers and add trace header: {:?}",
+            hook_out.preview_items
+        );
+
+        // 2. PassiveCheck flags missing no-store on captured API exchange, but stays quiet when present.
+        let passive = UserScript::template(2, ScriptKind::PassiveCheck);
+        let missing_cc = test_script_dry_run_with_exchange(&passive, Some(&entry));
+        assert!(missing_cc.ok);
+        assert_eq!(missing_cc.findings.len(), 1);
+        assert_eq!(missing_cc.findings[0].host, "shop.test");
+        assert_eq!(missing_cc.findings[0].path, "/api/orders");
+
+        let safe_entry = make_entry(
+            43,
+            "shop.test",
+            "/api/orders",
+            "application/json",
+            "Content-Type: application/json\r\nCache-Control: no-store",
+            "{\"ok\":true}",
+        );
+        let with_cc = test_script_dry_run_with_exchange(&passive, Some(&safe_entry));
+        assert!(with_cc.ok);
+        assert!(with_cc.findings.is_empty(), "no-store response should not trigger finding");
+
+        // 3. ActiveCheck loopback uses recorded response headers.
+        let mut active = UserScript::template(3, ScriptKind::ActiveCheck);
+        active.permissions.network_send = true;
+        let allow_entry = make_entry(44, "shop.test", "/api/orders", "application/json", "Allow: GET, POST", "");
+        let active_out = test_script_dry_run_with_exchange(&active, Some(&allow_entry));
+        assert!(active_out.ok);
+        assert_eq!(active_out.findings.len(), 1);
+        assert!(active_out.findings[0].detail.contains("GET, POST"));
+
+        // 4. TrafficFilter evaluates against the captured row.
+        let filter = UserScript::template(4, ScriptKind::TrafficFilter);
+        let html_entry = make_entry(45, "shop.test", "/home", "text/html", "Content-Type: text/html", "<h1>Hi</h1>");
+        let matched_out = test_script_dry_run_with_exchange(&filter, Some(&entry));
+        let rejected_out = test_script_dry_run_with_exchange(&filter, Some(&html_entry));
+        assert!(matched_out.summary.contains("matched = true"), "{}", matched_out.summary);
+        assert!(rejected_out.summary.contains("matched = false"), "{}", rejected_out.summary);
+    }
+
+    #[test]
+    fn rhai_export_and_import_round_trip_preserves_kind_and_enforces_safe_defaults() {
+        for (idx, kind) in ScriptKind::ALL.iter().enumerate() {
+            let mut original = UserScript::template((idx + 1) as u64, *kind);
+            original.enabled = true;
+            original.permissions = ScriptPermissions {
+                read_traffic: true,
+                modify_traffic: true,
+                report_findings: true,
+                network_send: true,
+            };
+
+            let exported = export_rhai_source(&original);
+            assert!(exported.starts_with("// @kind "), "exported source should begin with metadata header:\n{exported}");
+
+            let imported = import_rhai_source(99, "imported".into(), "from test".into(), &exported);
+            assert_eq!(imported.script.kind, *kind, "kind must round-trip for {:?}", kind);
+            assert!(!imported.script.enabled, "imported script must start disabled");
+            assert_eq!(
+                imported.script.permissions,
+                ScriptPermissions::default(),
+                "imported script must keep safe read-only default permissions"
+            );
+            assert!(imported.script.in_scope_only, "imported script must default to in_scope_only");
+            assert_eq!(imported.requested_permissions, Some(original.permissions));
+            assert_eq!(imported.script.source.trim(), original.source.trim());
+
+            // Re-exporting the imported script must not duplicate @kind headers.
+            let reexported = export_rhai_source(&imported.script);
+            assert_eq!(reexported.matches("// @kind ").count(), 1, "re-export must not duplicate @kind header");
+        }
+    }
+
+    #[test]
+    fn detect_script_kind_infers_kind_from_entry_point_without_headers() {
+        let cases = [
+            ("fn on_request(req) { req }", Some(ScriptKind::TrafficHook)),
+            ("fn on_response(resp) { resp }", Some(ScriptKind::TrafficHook)),
+            ("fn check_passive(exchange) {}", Some(ScriptKind::PassiveCheck)),
+            ("fn check_active(target) {}", Some(ScriptKind::ActiveCheck)),
+            ("fn matches(row) { true }", Some(ScriptKind::TrafficFilter)),
+            ("fn item_at(index) { index.to_string() }", Some(ScriptKind::InputGenerator)),
+            ("fn generate(count) { [] }", Some(ScriptKind::InputGenerator)),
+            ("// syntax error draft\nfn check_passive(exchange) { let = ; }", Some(ScriptKind::PassiveCheck)),
+            ("fn helper(x) { x + 1 }", None),
+        ];
+        for (src, expected) in cases {
+            assert_eq!(detect_script_kind(src), expected, "source: {src}");
+        }
     }
 }
