@@ -71,6 +71,10 @@ pub struct ExternalTool {
     /// receives one can see what they are being offered before they register it.
     #[serde(default)]
     pub description: String,
+    /// Launch this program in the user's native system terminal instead of the embedded
+    /// console (for interactive TUIs, prompts, or long-running sessions).
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 impl Default for ExternalTool {
@@ -84,6 +88,7 @@ impl Default for ExternalTool {
             import_findings: false,
             show_in_menu: true,
             description: String::new(),
+            interactive: false,
         }
     }
 }

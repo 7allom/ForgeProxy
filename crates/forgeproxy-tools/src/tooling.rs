@@ -373,7 +373,15 @@ pub fn sweep_stale_temp_files_in(dir: &std::path::Path, max_age: std::time::Dura
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         // Leave temporary SQLite project files (`tmp-*.forge*`) alone; sweep only automation handoffs.
-        if !(name.starts_with("req-") || name.starts_with("res-") || name.starts_with("out-") || name.starts_with("prev-")) {
+        if !(name.starts_with("req-")
+            || name.starts_with("res-")
+            || name.starts_with("request-")
+            || name.starts_with("response-")
+            || name.starts_with("stdin-")
+            || name.starts_with("term-")
+            || name.starts_with("out-")
+            || name.starts_with("prev-"))
+        {
             continue;
         }
         let stale = entry
@@ -447,8 +455,15 @@ pub struct ToolRun {
     /// started, or that was stopped before it finished.
     pub exit_code: Option<i32>,
     pub elapsed_ms: u128,
+    /// Resolved `$ <command> <args>` line recorded when the process starts.
+    pub command_line: String,
     pub stdout: String,
     pub stderr: String,
+    /// Chronological interleaved stdout + stderr stream for the Combined console tab.
+    pub combined: String,
+    stdout_pending_cr: bool,
+    stderr_pending_cr: bool,
+    combined_pending_cr: bool,
     /// How many findings this run put into the issue store.
     pub imported_count: usize,
     /// One line per finding taken in, for the console's third tab.
@@ -514,6 +529,66 @@ const TICK: std::time::Duration = std::time::Duration::from_millis(200);
 /// with what it has instead, and the reading is left to end in its own time.
 const READER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Append a chunk of terminal output to `buf`, collapsing `\r\n` to `\n` and handling
+/// standalone `\r` carriage returns as in-place overwrites of the current line (for CLI
+/// progress bars and spinners), including across read chunk boundaries via `pending_cr`.
+pub fn append_terminal_text(buf: &mut String, pending_cr: &mut bool, chunk: &str) {
+    for ch in chunk.chars() {
+        if *pending_cr {
+            *pending_cr = false;
+            if ch == '\n' {
+                buf.push('\n');
+                continue;
+            }
+            if ch == '\r' {
+                *pending_cr = true;
+                continue;
+            }
+            let line_start = buf.rfind('\n').map_or(0, |i| i + 1);
+            buf.truncate(line_start);
+            buf.push(ch);
+            continue;
+        }
+        if ch == '\r' {
+            *pending_cr = true;
+        } else {
+            buf.push(ch);
+        }
+    }
+}
+
+/// Format a resolved executable and argument list for display in the console `$ ...` header.
+pub fn format_command_line(program: &str, argv: &[String]) -> String {
+    let mut parts = Vec::with_capacity(argv.len() + 1);
+    parts.push(format_preview_arg(program));
+    for arg in argv {
+        parts.push(format_preview_arg(arg));
+    }
+    parts.join(" ")
+}
+
+/// Environment variable overrides to encourage ANSI color output over pipes when a tool is
+/// not parsing structured JSON findings from `stdout`, while preserving explicit user overrides
+/// and respecting `NO_COLOR`.
+pub fn color_env_overrides(
+    import_findings: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, &'static str)> {
+    if import_findings {
+        return Vec::new();
+    }
+    if env_lookup("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return Vec::new();
+    }
+    let mut vars = Vec::with_capacity(2);
+    for key in ["FORCE_COLOR", "CLICOLOR_FORCE"] {
+        if env_lookup(key).is_none() {
+            vars.push((key, "1"));
+        }
+    }
+    vars
+}
+
 /// Keep at most `max` bytes of `text`, cut on a character boundary, saying so when it was cut.
 fn keep_within(text: &mut String, max: usize) {
     if text.len() <= max {
@@ -572,8 +647,13 @@ impl RunLog {
             status: RunStatus::Running,
             exit_code: None,
             elapsed_ms: 0,
+            command_line: String::new(),
             stdout: String::new(),
             stderr: String::new(),
+            combined: String::new(),
+            stdout_pending_cr: false,
+            stderr_pending_cr: false,
+            combined_pending_cr: false,
             imported_count: 0,
             imported: Vec::new(),
             pending_findings: Vec::new(),
@@ -619,17 +699,27 @@ impl RunLog {
             .count()
     }
 
+    pub fn set_command_line(&self, id: u64, line: &str) {
+        self.with(id, |run| {
+            run.command_line = line.to_string();
+        });
+    }
+
     pub fn append_stdout(&self, id: u64, text: &str) {
         self.with(id, |run| {
-            run.stdout.push_str(text);
+            append_terminal_text(&mut run.stdout, &mut run.stdout_pending_cr, text);
             keep_within(&mut run.stdout, MAX_STREAM_KEPT);
+            append_terminal_text(&mut run.combined, &mut run.combined_pending_cr, text);
+            keep_within(&mut run.combined, MAX_STREAM_KEPT * 2);
         });
     }
 
     pub fn append_stderr(&self, id: u64, text: &str) {
         self.with(id, |run| {
-            run.stderr.push_str(text);
+            append_terminal_text(&mut run.stderr, &mut run.stderr_pending_cr, text);
             keep_within(&mut run.stderr, MAX_STREAM_KEPT);
+            append_terminal_text(&mut run.combined, &mut run.combined_pending_cr, text);
+            keep_within(&mut run.combined, MAX_STREAM_KEPT * 2);
         });
     }
 
@@ -881,16 +971,22 @@ fn execute(
     );
     let feed = stdin_bytes(tool, ctx);
     let program = tool.command.trim().to_string();
-    let mut child = match Command::new(&program)
-        .args(&argv)
+    if let Some(runs) = runs {
+        runs.set_command_line(id, &format_command_line(&program, &argv));
+    }
+    let mut cmd = Command::new(&program);
+    cmd.args(&argv)
         .stdin(if feed.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    for (k, v) in color_env_overrides(tool.import_findings, |key| std::env::var(key).ok()) {
+        cmd.env(k, v);
+    }
+    let mut child = match cmd.spawn()
     {
         Ok(child) => child,
         Err(e) => return failed(format!("{}: couldn't start {program}: {e}", tool.name)),
@@ -1713,6 +1809,9 @@ fn stream_until_done(
             if text.len() < *sent {
                 *sent = text.len();
             }
+            while *sent > 0 && !text.is_char_boundary(*sent) {
+                *sent -= 1;
+            }
             if text.len() > *sent {
                 let _ = out.write_all(text[*sent..].as_bytes());
                 let _ = out.flush();
@@ -1916,6 +2015,7 @@ impl ToolPreset {
             import_findings: self.import_findings,
             show_in_menu: true,
             description: self.description.to_string(),
+            interactive: false,
         }
     }
 }
@@ -2259,6 +2359,13 @@ pub fn pipeline_chain_nodes(plan: &AutomationPlan, tools: &[ExternalTool]) -> Ve
         })
         .collect()
 }
+
+pub mod terminal;
+pub use terminal::{
+    build_terminal_invocation, cleanup_detached_temp_files, launch_in_system_terminal,
+    prepare_detached_temp_files, register_detached_temp_files, TargetOs, TerminalInvocation,
+    TerminalLaunchSpec,
+};
 
 #[cfg(test)]
 mod tests;

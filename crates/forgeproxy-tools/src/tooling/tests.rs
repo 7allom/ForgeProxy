@@ -1781,4 +1781,286 @@ mod bundle_tests {
         let missing_preview = preview_pipeline_step(&missing, 0, &tools, &ctx, None);
         assert_eq!(missing_preview.severity, PreviewSeverity::Error);
     }
+
+    #[test]
+    fn append_terminal_text_handles_cr_overwrites_and_crlf() {
+        let mut buf = String::new();
+        let mut pending_cr = false;
+
+        // In-place progress overwrite within a single chunk
+        append_terminal_text(&mut buf, &mut pending_cr, "Downloading 10%\rDownloading 50%\rDownloading 100%\n");
+        assert_eq!(buf, "Downloading 100%\n");
+        assert!(!pending_cr);
+
+        // CRLF stays a normal newline without erasing the line
+        append_terminal_text(&mut buf, &mut pending_cr, "line two\r\n");
+        assert_eq!(buf, "Downloading 100%\nline two\n");
+        assert!(!pending_cr);
+
+        // Split CRLF across chunk boundary: chunk 1 ends with '\r', chunk 2 starts with '\n'
+        append_terminal_text(&mut buf, &mut pending_cr, "line three\r");
+        assert_eq!(buf, "Downloading 100%\nline two\nline three");
+        assert!(pending_cr);
+        append_terminal_text(&mut buf, &mut pending_cr, "\nline four");
+        assert_eq!(buf, "Downloading 100%\nline two\nline three\nline four");
+        assert!(!pending_cr);
+
+        // Split overwrite across chunk boundary: chunk 1 ends with '\r', chunk 2 overwrites current line
+        append_terminal_text(&mut buf, &mut pending_cr, "\r");
+        assert!(pending_cr);
+        append_terminal_text(&mut buf, &mut pending_cr, "replaced four\n");
+        assert_eq!(buf, "Downloading 100%\nline two\nline three\nreplaced four\n");
+        assert!(!pending_cr);
+    }
+
+    #[test]
+    fn combined_stream_preserves_chronological_order_and_command_line() {
+        let runs = RunLog::default();
+        let ctx = tool_context("https://example.test/", "", "");
+        let id = runs.begin("Demo", RunOrigin::Program("Demo".into()), &ctx);
+        runs.set_command_line(id, "demo --url https://example.test/");
+        runs.append_stdout(id, "out-1\n");
+        runs.append_stderr(id, "err-1\n");
+        runs.append_stdout(id, "step 1\rstep 2\n");
+        runs.append_stderr(id, "err-2\n");
+
+        let run = runs.get(id).expect("run recorded");
+        assert_eq!(run.command_line, "demo --url https://example.test/");
+        assert_eq!(run.stdout, "out-1\nstep 2\n");
+        assert_eq!(run.stderr, "err-1\nerr-2\n");
+        assert_eq!(run.combined, "out-1\nerr-1\nstep 2\nerr-2\n");
+    }
+
+    #[test]
+    fn color_env_overrides_respects_findings_import_and_user_env() {
+        let empty_env = |_: &str| None;
+        // Normal run: both FORCE_COLOR and CLICOLOR_FORCE enabled
+        assert_eq!(
+            color_env_overrides(false, empty_env),
+            vec![("FORCE_COLOR", "1"), ("CLICOLOR_FORCE", "1")]
+        );
+        // Findings import run: never force ANSI color into JSON stdout
+        assert!(color_env_overrides(true, empty_env).is_empty());
+        // Preserve explicit user override for FORCE_COLOR
+        let user_force = |k: &str| (k == "FORCE_COLOR").then(|| "0".to_string());
+        assert_eq!(
+            color_env_overrides(false, user_force),
+            vec![("CLICOLOR_FORCE", "1")]
+        );
+        // Respect NO_COLOR
+        let no_color = |k: &str| (k == "NO_COLOR").then(|| "1".to_string());
+        assert!(color_env_overrides(false, no_color).is_empty());
+    }
+
+    #[test]
+    fn execute_records_command_line_combined_and_conditional_force_color() {
+        let dir = std::env::temp_dir().join(format!("fp-tier1-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        let mut tool = {
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("color_probe.sh");
+            std::fs::write(
+                &script,
+                "printf 'fc=%s\\n' \"${FORCE_COLOR:-unset}\"\nprintf 'err-line\\n' >&2\n",
+            )
+            .unwrap();
+            ExternalTool {
+                name: "color_probe".into(),
+                command: "/bin/sh".into(),
+                args: format!("\"{}\" {{url}}", script.display()),
+                ..Default::default()
+            }
+        };
+        #[cfg(windows)]
+        let mut tool = {
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("color_probe.ps1");
+            std::fs::write(
+                &script,
+                "Write-Output \"fc=$($env:FORCE_COLOR)\"\n[Console]::Error.WriteLine('err-line')\n",
+            )
+            .unwrap();
+            ExternalTool {
+                name: "color_probe".into(),
+                command: "powershell".into(),
+                args: format!(
+                    "-NoProfile -ExecutionPolicy Bypass -File \"{}\" {{url}}",
+                    script.display()
+                ),
+                ..Default::default()
+            }
+        };
+        let ctx = tool_context("https://probe.test/path", "", "");
+
+        // Normal run (import_findings = false): sets FORCE_COLOR=1, populates command_line & combined
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
+        let id = runs.begin(&tool.name, RunOrigin::Program(tool.name.clone()), &ctx);
+        run_tool_blocking(&tool, &ctx, &runs, id, &events);
+        let run = runs.get(id).expect("normal run");
+        assert_eq!(run.status, RunStatus::Succeeded);
+        assert!(
+            run.command_line.contains("https://probe.test/path"),
+            "resolved command_line should contain target URL: {:?}",
+            run.command_line
+        );
+        assert!(
+            run.combined.contains("fc=") && run.combined.contains("err-line"),
+            "combined should contain stdout and stderr: {:?}",
+            run.combined
+        );
+        if std::env::var_os("NO_COLOR").is_none() && std::env::var_os("FORCE_COLOR").is_none() {
+            assert!(
+                run.stdout.contains("fc=1"),
+                "expected FORCE_COLOR=1 on non-findings run, got {:?}",
+                run.stdout
+            );
+        }
+
+        // Findings import run (import_findings = true): must not force FORCE_COLOR
+        tool.import_findings = true;
+        let (runs2, events2) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
+        let id2 = runs2.begin(&tool.name, RunOrigin::Program(tool.name.clone()), &ctx);
+        run_tool_blocking(&tool, &ctx, &runs2, id2, &events2);
+        let run2 = runs2.get(id2).expect("findings run");
+        if std::env::var_os("FORCE_COLOR").is_none() {
+            assert!(
+                !run2.stdout.contains("fc=1"),
+                "findings run must not force FORCE_COLOR=1, got {:?}",
+                run2.stdout
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_terminal_invocation_linux_macos_windows_matrix() {
+        let req = std::path::PathBuf::from("/tmp/req-1.txt");
+        let stdin = std::path::PathBuf::from("/tmp/stdin-1.json");
+        let cleanup = vec![req.clone(), stdin.clone()];
+        let argv = vec!["-r".to_string(), "/tmp/req-1.txt".to_string()];
+
+        // 1. Linux with $TERMINAL=gnome-terminal uses `--`
+        let spec = TerminalLaunchSpec {
+            program: "sqlmap",
+            argv: &argv,
+            stdin_file: Some(&stdin),
+            cleanup_files: &cleanup,
+            macos_script_path: None,
+            os: TargetOs::Linux,
+            env_terminal: Some("gnome-terminal"),
+        };
+        let inv = build_terminal_invocation(&spec, |bin| bin == "gnome-terminal").expect("gnome-terminal");
+        assert_eq!(inv.program, "gnome-terminal");
+        assert_eq!(inv.args[0], "--");
+        assert_eq!(inv.args[1], "sh");
+        assert_eq!(inv.args[2], "-c");
+        assert!(inv.args[3].contains("trap cleanup EXIT"), "script cleans up on exit: {}", inv.args[3]);
+        assert!(inv.args[3].contains("/tmp/req-1.txt"));
+        assert!(inv.args[3].contains("< /tmp/stdin-1.json"));
+
+        // 2. Linux fallback prefers wezterm -> konsole -> xterm in order
+        let spec_fallback = TerminalLaunchSpec {
+            env_terminal: None,
+            ..spec
+        };
+        let inv_wez = build_terminal_invocation(&spec_fallback, |bin| bin == "wezterm" || bin == "xterm")
+            .expect("wezterm fallback");
+        assert_eq!(inv_wez.program, "wezterm");
+        assert_eq!(&inv_wez.args[..2], &["start", "--"]);
+
+        let inv_xterm = build_terminal_invocation(&spec_fallback, |bin| bin == "xterm")
+            .expect("xterm fallback");
+        assert_eq!(inv_xterm.program, "xterm");
+        assert_eq!(inv_xterm.args[0], "-e");
+
+        let err_none = build_terminal_invocation(&spec_fallback, |_| false).unwrap_err();
+        assert!(err_none.contains("$TERMINAL"));
+
+        // 3. macOS builds `open -a Terminal <script.command>` with self-cleaning trap
+        let mac_script = std::path::PathBuf::from("/tmp/term-1.command");
+        let spec_mac = TerminalLaunchSpec {
+            os: TargetOs::MacOs,
+            macos_script_path: Some(&mac_script),
+            env_terminal: None,
+            ..spec
+        };
+        let inv_mac = build_terminal_invocation(&spec_mac, |_| false).expect("macOS Terminal.app");
+        assert_eq!(inv_mac.program, "open");
+        assert_eq!(inv_mac.args, vec!["-a", "Terminal", "/tmp/term-1.command"]);
+        let (path, body) = inv_mac.launcher_script.expect("macOS launcher script");
+        assert_eq!(path, mac_script);
+        assert!(body.starts_with("#!/bin/sh\n"));
+        assert!(body.contains("/tmp/term-1.command"), "macOS script cleans itself up");
+        assert!(body.contains("/tmp/req-1.txt"), "macOS script cleans req_file");
+
+        // 4. Windows prefers wt.exe, then pwsh.exe, then powershell.exe, then cmd.exe
+        let spec_win = TerminalLaunchSpec {
+            os: TargetOs::Windows,
+            macos_script_path: None,
+            env_terminal: None,
+            ..spec
+        };
+        let inv_wt = build_terminal_invocation(&spec_win, |b| b == "wt.exe" || b == "powershell.exe")
+            .expect("wt.exe");
+        assert_eq!(inv_wt.program, "wt.exe");
+        assert_eq!(inv_wt.args[0], "new-tab");
+        assert!(inv_wt.args.last().unwrap().contains("Remove-Item"));
+
+        let inv_ps = build_terminal_invocation(&spec_win, |b| b == "powershell.exe")
+            .expect("powershell.exe");
+        assert_eq!(inv_ps.program, "powershell.exe");
+        assert!(inv_ps.args.last().unwrap().contains("finally"));
+
+        let inv_cmd = build_terminal_invocation(&spec_win, |_| false).expect("cmd.exe fallback");
+        assert_eq!(inv_cmd.program, "cmd.exe");
+        assert_eq!(inv_cmd.args[0], "/k");
+        assert!(inv_cmd.args[1].contains("del /f /q"));
+    }
+
+    #[test]
+    fn detached_temp_files_survive_prepare_and_clean_up_on_exit() {
+        let tool = ExternalTool {
+            name: "Interactive inspect".into(),
+            command: "less".into(),
+            args: "{req_file} {res_file}".into(),
+            stdin_mode: ToolStdinMode::JsonEnvelope,
+            interactive: true,
+            ..Default::default()
+        };
+        let ctx = tool_context(
+            "https://example.test/login",
+            "GET /login HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nhi",
+        );
+
+        let (req_file, res_file, stdin_file, created) =
+            prepare_detached_temp_files(&tool, &ctx).expect("prepare detached temp files");
+        assert!(req_file.is_some());
+        assert!(res_file.is_some());
+        assert!(stdin_file.is_some());
+        assert_eq!(created.len(), 3);
+        for path in &created {
+            assert!(path.exists(), "temp file must stay on disk after prepare: {path:?}");
+        }
+
+        register_detached_temp_files(created.clone());
+        for path in &created {
+            assert!(path.exists(), "temp file must remain until exit cleanup: {path:?}");
+        }
+
+        let removed = cleanup_detached_temp_files();
+        assert!(removed >= 3, "expected at least 3 detached files removed, got {removed}");
+        for path in &created {
+            assert!(!path.exists(), "temp file should be removed on app exit: {path:?}");
+        }
+    }
+
+    #[test]
+    fn external_tool_interactive_defaults_false_for_legacy_json() {
+        let legacy = r#"{"name":"curl","command":"curl","args":"{url}"}"#;
+        let tool: ExternalTool = serde_json::from_str(legacy).expect("legacy ExternalTool JSON");
+        assert!(!tool.interactive);
+    }
 }
