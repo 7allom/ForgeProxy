@@ -1777,14 +1777,6 @@ fn format_preview_line(preview: &CommandPreview) -> String {
     }
 }
 
-fn preview_border(severity: PreviewSeverity, p: &Palette) -> egui::Color32 {
-    match severity {
-        PreviewSeverity::Ok => p.border_subtle,
-        PreviewSeverity::Warning => p.warning,
-        PreviewSeverity::Error => p.error,
-    }
-}
-
 fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
     let (ctx, source_id) = preview_context(app);
     match app.automation_sel {
@@ -1792,7 +1784,7 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
             let prev = preview_tool_command(&app.settings.external_tools[i], &ctx, source_id);
             egui::Frame::new()
                 .fill(p.deep)
-                .stroke(egui::Stroke::new(1.0_f32, preview_border(prev.severity, p)))
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
                 .corner_radius(p.corner)
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
@@ -1817,10 +1809,6 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                         )
                         .wrap(),
                     );
-                    if let Some(warn) = &prev.warning {
-                        let warn_col = if prev.severity == PreviewSeverity::Error { p.error } else { p.warning };
-                        ui.add(egui::Label::new(RichText::new(warn).size(theme::FONT_CAPTION).color(warn_col)).wrap());
-                    }
                 });
         }
         AutomationSel::Pipeline(i) if i < app.settings.automation_plans.len() => {
@@ -1831,18 +1819,9 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                 .enumerate()
                 .map(|(n, step)| preview_pipeline_step(step, n, &app.settings.external_tools, &ctx, source_id))
                 .collect();
-            let worst = if plan.steps.is_empty() {
-                PreviewSeverity::Warning
-            } else if step_previews.iter().any(|sp| sp.severity == PreviewSeverity::Error) {
-                PreviewSeverity::Error
-            } else if step_previews.iter().any(|sp| sp.severity == PreviewSeverity::Warning) {
-                PreviewSeverity::Warning
-            } else {
-                PreviewSeverity::Ok
-            };
             egui::Frame::new()
                 .fill(p.deep)
-                .stroke(egui::Stroke::new(1.0_f32, preview_border(worst, p)))
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
                 .corner_radius(p.corner)
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
@@ -1853,9 +1832,9 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                     );
                     if step_previews.is_empty() {
                         ui.label(
-                            RichText::new("Add at least one step before running this pipeline.")
+                            RichText::new("No steps configured yet.")
                                 .size(theme::FONT_CAPTION)
-                                .color(p.warning),
+                                .color(p.disabled),
                         );
                     } else {
                         for (n, sp) in step_previews.iter().enumerate() {
@@ -1869,17 +1848,6 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                                 )
                                 .wrap(),
                             );
-                            if let Some(warn) = &sp.warning {
-                                let warn_col = if sp.severity == PreviewSeverity::Error { p.error } else { p.warning };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("   Step {}: {warn}", n + 1))
-                                            .size(theme::FONT_CAPTION)
-                                            .color(warn_col),
-                                    )
-                                    .wrap(),
-                                );
-                            }
                         }
                     }
                 });
@@ -1899,7 +1867,7 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
         let typed = ui.add(
             egui::TextEdit::singleline(&mut app.automation_target)
                 .desired_width(target_w)
-                .hint_text("https://shop.test/cart"),
+                .hint_text("https://example.com"),
         );
         if typed.changed() {
             // an address typed by hand is no longer the exchange that was picked

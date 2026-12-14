@@ -1606,6 +1606,11 @@ mod bundle_tests {
         let jq = presets.iter().find(|p| p.command == "jq").expect("jq preset");
         assert_eq!(jq.to_tool().stdin_mode, ToolStdinMode::JsonEnvelope);
 
+        let ffuf = presets.iter().find(|p| p.command == "ffuf").expect("ffuf preset");
+        assert_eq!(ffuf.args, "-u {url}/FUZZ -w /path/to/wordlist.txt");
+        assert!(!ffuf.args.contains("{var:"), "ffuf preset should not depend on unset {{var:...}}");
+        assert!(!ffuf.description.contains("{var:"), "ffuf description should not reference {{var:...}}");
+
         // Adding a preset never overwrites an existing user tool with the same name.
         let mut registry = vec![ExternalTool {
             name: jq.name.to_string(),
