@@ -515,4 +515,124 @@ mod tests {
         app.script_test_outcome = Some(outcome);
         frame(&ctx, &mut app);
     }
+
+    #[test]
+    fn starter_presets_can_be_added_without_overwriting_existing_tools() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+
+        frame(&ctx, &mut app);
+        let seen = labels(&frame(&ctx, &mut app));
+        assert!(
+            seen.iter().any(|l| l == "+ jq: Pretty-print exchange"),
+            "empty state offers starter presets: {seen:?}"
+        );
+
+        click(&ctx, &mut app, "+ jq: Pretty-print exchange");
+        assert_eq!(app.settings.external_tools.len(), 1);
+        assert_eq!(app.automation_sel, AutomationSel::Program(0));
+        assert_eq!(app.settings.external_tools[0].command, "jq");
+        assert_eq!(app.settings.external_tools[0].stdin_mode, ToolStdinMode::JsonEnvelope);
+
+        // Customize the user's tool, return to empty selection, and add the same preset again.
+        app.settings.external_tools[0].command = "/custom/jq".into();
+        app.automation_sel = AutomationSel::None;
+        click(&ctx, &mut app, "+ jq: Pretty-print exchange");
+        assert_eq!(app.settings.external_tools.len(), 2);
+        assert_eq!(app.settings.external_tools[0].command, "/custom/jq", "existing tool preserved");
+        assert_eq!(app.settings.external_tools[1].name, "jq: Pretty-print exchange (2)");
+        assert_eq!(app.automation_sel, AutomationSel::Program(1));
+    }
+
+    #[test]
+    fn live_preview_shows_resolved_command_stdin_and_warnings() {
+        let entry = crate::test_utils::HttpFixture::get("shop.test", "/cart")
+            .with_response("200 OK", r#"{"ok":true}"#)
+            .into_history_entry(1, "Proxy");
+        let (ctx, mut app) = MockAppBuilder::new()
+            .with_tab(Tab::Automation)
+            .with_history_entry(entry)
+            .build_with_ctx();
+        ctx.enable_accesskit();
+
+        let jq = crate::tooling::STARTER_PRESETS[0].to_tool();
+        app.settings.external_tools = vec![jq];
+        app.automation_sel = AutomationSel::Program(0);
+        app.automation_source = Some(1);
+        app.automation_target = "https://shop.test/cart".into();
+
+        frame(&ctx, &mut app);
+        let seen = labels(&frame(&ctx, &mut app));
+        assert!(
+            seen.iter().any(|l| l.contains("jq .") && l.contains("JSON envelope from #1")),
+            "live preview shows resolved command and stdin source: {seen:?}"
+        );
+
+        // Clearing target surfaces a clear warning before Run.
+        app.automation_source = None;
+        app.automation_target.clear();
+        frame(&ctx, &mut app);
+        let seen = labels(&frame(&ctx, &mut app));
+        assert!(
+            seen.iter().any(|l| l.contains("Enter a target URL")),
+            "live preview warns when target is empty: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_placeholder_chip_inserts_into_arguments() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+
+        app.settings.external_tools = vec![ExternalTool {
+            name: "Probe".into(),
+            command: "curl".into(),
+            args: "-u".into(),
+            ..Default::default()
+        }];
+        app.automation_sel = AutomationSel::Program(0);
+
+        click(&ctx, &mut app, "{url}");
+        assert_eq!(app.settings.external_tools[0].args, "-u {url}");
+
+        frame(&ctx, &mut app);
+        let seen = labels(&frame(&ctx, &mut app));
+        assert!(
+            seen.iter().any(|l| l == "Placeholder reference"),
+            "collapsible placeholder reference is available: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn program_and_pipeline_editors_are_visually_distinct_with_chain_flow() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+
+        app.settings.external_tools = vec![
+            ExternalTool { name: "Fetch".into(), command: "curl".into(), args: "-s {url}".into(), ..Default::default() },
+            ExternalTool { name: "Parse".into(), command: "jq".into(), args: ". {prev_out_file}".into(), ..Default::default() },
+        ];
+        app.settings.automation_plans = vec![AutomationPlan {
+            name: "Fetch and parse".into(),
+            steps: vec![
+                PipelineStep { tool_name: "Fetch".into(), ..Default::default() },
+                PipelineStep { tool_name: "Parse".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        }];
+
+        app.automation_sel = AutomationSel::Program(0);
+        frame(&ctx, &mut app);
+        let prog_labels = labels(&frame(&ctx, &mut app));
+        assert!(prog_labels.iter().any(|l| l == "PROGRAM"), "program badge shown: {prog_labels:?}");
+
+        app.automation_sel = AutomationSel::Pipeline(0);
+        frame(&ctx, &mut app);
+        let pipe_labels = labels(&frame(&ctx, &mut app));
+        assert!(pipe_labels.iter().any(|l| l == "PIPELINE"), "pipeline badge shown: {pipe_labels:?}");
+        assert!(
+            pipe_labels.iter().any(|l| l.contains("stdout -> {prev_out_file}")),
+            "pipeline flow indicator shown: {pipe_labels:?}"
+        );
+    }
 }
