@@ -29,6 +29,9 @@ fn run_status_colour(status: crate::tooling::RunStatus, p: &Palette) -> egui::Co
     }
 }
 
+pub mod console;
+pub use console::ConsoleTab;
+
 /// What the editor is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutomationSel {
@@ -37,25 +40,6 @@ pub enum AutomationSel {
     Program(usize),
     /// A pipeline, by its place in the plan list.
     Pipeline(usize),
-}
-
-/// Which of the console's tabs is showing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConsoleTab {
-    Stdout,
-    Stderr,
-    Imported,
-}
-
-impl ConsoleTab {
-    pub const ALL: [ConsoleTab; 3] = [ConsoleTab::Stdout, ConsoleTab::Stderr, ConsoleTab::Imported];
-    pub fn label(self) -> &'static str {
-        match self {
-            ConsoleTab::Stdout => "Standard output",
-            ConsoleTab::Stderr => "Standard error",
-            ConsoleTab::Imported => "Imported issues",
-        }
-    }
 }
 
 /// How wide the sidebar may be: never more than this share of the tab, so the editor beside
@@ -1552,6 +1536,12 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                 "Show in right-click menus on traffic items. Turn off for pipeline-only helpers.",
             );
             ui.end_row();
+
+            theme::grid_label(ui, p, "Terminal:");
+            ui.checkbox(&mut tool.interactive, "Interactive (run in system terminal)").on_hover_text(
+                "Launch in your native system terminal instead of the embedded console (for interactive TUIs or prompts).",
+            );
+            ui.end_row();
         });
     }
     if browse {
@@ -1899,8 +1889,13 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                     ui.horizontal(|ui| {
                         ui.label(bold("Command preview", theme::FONT_CAPTION).color(p.strong));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mode_label = if app.settings.external_tools[i].interactive {
+                                "System terminal (interactive)"
+                            } else {
+                                "Direct exec (no shell)"
+                            };
                             ui.label(
-                                RichText::new("Direct exec (no shell)")
+                                RichText::new(mode_label)
                                     .size(theme::FONT_CAPTION)
                                     .color(p.disabled),
                             );
@@ -1968,6 +1963,7 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(4.0);
     let recent = recent_targets(app);
     let mut run = false;
+    let mut run_in_terminal = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(bold("Target", theme::FONT_UI).color(p.strong));
         let target_w = (ui.available_width() * 0.45).clamp(160.0, 340.0);
@@ -2011,11 +2007,19 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         let can_run = !matches!(app.automation_sel, AutomationSel::None);
+        let is_program = matches!(app.automation_sel, AutomationSel::Program(_));
         if theme::action_button(ui, p, "Run", can_run, egui::vec2(56.0, theme::CONTROL_H))
             .on_disabled_hover_text("Select a program or pipeline on the left first")
             .clicked()
         {
             run = true;
+        }
+        if is_program
+            && theme::plain_button(ui, p, "Run in Terminal", true)
+                .on_hover_text("Launch this program in your native system terminal.")
+                .clicked()
+        {
+            run_in_terminal = true;
         }
         if app.automation_msg.starts_with("Running ") && app.runs.running() == 0 {
             app.automation_msg.clear();
@@ -2033,6 +2037,9 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     if run {
         crate::actions::run_automation_selection(app);
+    }
+    if run_in_terminal {
+        crate::actions::run_automation_in_terminal(app);
     }
 }
 
@@ -2091,7 +2098,7 @@ fn console(app: &mut App, ui: &mut Ui, p: &Palette) {
     let pane_h = (ui.available_height() - 4.0).max(40.0);
     theme::columns(ui, 2, |cols| {
         run_history(&mut cols[0], p, &rows, selected.as_ref().map(|r| r.id), pane_h, &mut pick);
-        output_pane(app, &mut cols[1], p, selected.as_ref(), pane_h);
+        console::output_pane(app, &mut cols[1], p, selected.as_ref(), pane_h);
     });
 
     if let Some(id) = pick {
@@ -2250,64 +2257,6 @@ fn rhai_highlight_job(p: &Palette, src: &str, font_size: f32) -> egui::text::Lay
         job.append("", 0.0, fmt(p.ed_text));
     }
     job
-}
-
-fn output_pane(app: &mut App, ui: &mut Ui, p: &Palette, run: Option<&ToolRun>, height: f32) {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let active_text = run.map(|r| match app.automation_console {
-        ConsoleTab::Stdout => r.stdout.clone(),
-        ConsoleTab::Stderr => r.stderr.clone(),
-        ConsoleTab::Imported => {
-            if r.imported.is_empty() {
-                String::new()
-            } else {
-                r.imported.join("\n")
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let items: Vec<(ConsoleTab, &str)> = ConsoleTab::ALL.iter().map(|t| (*t, t.label())).collect();
-        theme::underline_tabs(ui, p, &items, &mut app.automation_console, theme::TOOLBAR_H);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let has_text = active_text.as_deref().is_some_and(|t| !t.trim().is_empty());
-            if theme::compact_button(ui, p, "Copy", has_text)
-                .on_hover_text("Copy active console output to clipboard")
-                .clicked()
-            {
-                if let Some(ref t) = active_text {
-                    ui.ctx().copy_text(t.clone());
-                    theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied console output");
-                }
-            }
-        });
-    });
-    let body_h = (height - theme::TOOLBAR_H).max(30.0);
-    theme::table_well(ui, p, body_h, |ui| {
-        let Some(text) = active_text else {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("No run selected — run a program or pipeline to view its output.").size(theme::FONT_CAPTION).color(p.disabled));
-            });
-            return;
-        };
-        let empty = match app.automation_console {
-            ConsoleTab::Stdout => "Nothing on standard output yet.",
-            ConsoleTab::Stderr => "Nothing on standard error.",
-            ConsoleTab::Imported => "No issues were imported by this run.",
-        };
-        egui::ScrollArea::vertical().id_salt("automation_output_scroll").auto_shrink([false, false]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                if text.trim().is_empty() {
-                    ui.label(RichText::new(empty).size(theme::FONT_CAPTION).color(p.disabled));
-                } else {
-                    ui.add(
-                        egui::Label::new(RichText::new(&text).size(theme::FONT_CODE - 0.5).monospace().color(p.ed_text))
-                            .wrap(),
-                    );
-                }
-            });
-        });
-    });
 }
 
 /// Open the Automation tab, from wherever asked (Settings, the command palette).

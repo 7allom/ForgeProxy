@@ -940,7 +940,7 @@ impl App {
             automation_import: None,
             automation_target: String::new(),
             automation_source: None,
-            automation_console: crate::ui_automation::ConsoleTab::Stdout,
+            automation_console: crate::ui_automation::ConsoleTab::Combined,
             automation_run_sel: None,
             automation_msg: String::new(),
             automation_subtab: 0,
@@ -1501,6 +1501,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = crate::tooling::cleanup_detached_temp_files();
         self.proxy.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         for l in &self.extra_listeners {
             l.stop.store(true, std::sync::atomic::Ordering::SeqCst);

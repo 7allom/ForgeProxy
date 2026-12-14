@@ -266,6 +266,50 @@ pub fn palette(mode: ThemeMode) -> Palette {
     }
 }
 
+impl Palette {
+    /// Theme-aware ANSI 16-color palette (indices 0..15) for the Automation console.
+    pub fn ansi_color(&self, idx: u8) -> Color32 {
+        match idx {
+            0 => self.disabled,
+            1 => self.error,
+            2 => self.success,
+            3 => self.warning,
+            4 => self.low,
+            5 => self.jwt_payload,
+            6 => self.badge_info,
+            7 => self.ed_text,
+            8 => self.disabled,
+            9 => self.high,
+            10 => self.st_done,
+            11 => self.medium,
+            12 => self.accent,
+            13 => self.syn_literal,
+            14 => self.syn_key,
+            15 => self.strong,
+            _ => self.ed_text,
+        }
+    }
+
+    /// Map an xterm 256-color index (0..=255) to a `Color32`, using theme tokens for 0..=15.
+    pub fn ansi_256_color(&self, idx: u8) -> Color32 {
+        match idx {
+            0..=15 => self.ansi_color(idx),
+            16..=231 => {
+                let v = idx - 16;
+                let r = v / 36;
+                let g = (v % 36) / 6;
+                let b = v % 6;
+                let level = |c: u8| if c == 0 { 0 } else { 55 + c * 40 };
+                Color32::from_rgb(level(r), level(g), level(b))
+            }
+            232..=255 => {
+                let gray = 8 + (idx - 232) * 10;
+                Color32::from_rgb(gray, gray, gray)
+            }
+        }
+    }
+}
+
 /// Noto Sans for the interface, Noto Sans Mono for messages and metrics.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -957,7 +1001,7 @@ pub fn row_tint(base: Color32, highlight: Color32) -> Color32 {
 }
 
 /// `over` mixed into `under` by `amount` of its strength, as an opaque colour.
-fn blend(under: Color32, over: Color32, amount: f32) -> Color32 {
+pub fn blend(under: Color32, over: Color32, amount: f32) -> Color32 {
     let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgb(mix(under.r(), over.r()), mix(under.g(), over.g()), mix(under.b(), over.b()))
 }
