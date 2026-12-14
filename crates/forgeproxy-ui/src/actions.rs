@@ -1571,7 +1571,13 @@ pub fn run_external_tool(app: &App, index: usize, url: &str, request: &str, resp
         return;
     };
     let ctx = tool_context(url, request, response);
-    crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log);
+    if tool.interactive {
+        if let Err(err) = crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.event_log) {
+            crate::events::log_error(&app.event_log, err);
+        }
+    } else {
+        crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log);
+    }
 }
 
 /// The message the Automation tab's target address stands for: the exchange it was picked
@@ -1601,6 +1607,18 @@ pub fn run_automation_selection(app: &mut App) {
     let started = match app.automation_sel {
         crate::ui_automation::AutomationSel::Program(i) => {
             match app.settings.external_tools.get(i).filter(|t| t.is_runnable()) {
+                Some(tool) if tool.interactive => {
+                    match crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.event_log) {
+                        Ok(id) => {
+                            app.automation_msg = format!("Launched {} in system terminal.", tool.display_name());
+                            Some(id)
+                        }
+                        Err(err) => {
+                            app.automation_msg = err;
+                            None
+                        }
+                    }
+                }
                 Some(tool) => {
                     let id = crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log);
                     app.automation_msg = format!("Running {}.", tool.display_name());
@@ -1636,6 +1654,39 @@ pub fn run_automation_selection(app: &mut App) {
     }
 }
 
+/// Launch the currently selected program in the user's native system terminal.
+pub fn run_automation_in_terminal(app: &mut App) {
+    let ctx = automation_context(app);
+    if ctx.url.is_empty() {
+        app.automation_msg = "Give a target address before running anything.".into();
+        return;
+    }
+    match app.automation_sel {
+        crate::ui_automation::AutomationSel::Program(i) => {
+            match app.settings.external_tools.get(i).filter(|t| t.is_runnable()) {
+                Some(tool) => match crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.event_log) {
+                    Ok(id) => {
+                        app.automation_msg = format!("Launched {} in system terminal.", tool.display_name());
+                        app.automation_run_sel = Some(id);
+                    }
+                    Err(err) => {
+                        app.automation_msg = err;
+                    }
+                },
+                None => {
+                    app.automation_msg = "This program needs a menu label and an executable before it can run.".into();
+                }
+            }
+        }
+        crate::ui_automation::AutomationSel::Pipeline(_) => {
+            app.automation_msg = "Select an individual program to launch in the system terminal.".into();
+        }
+        crate::ui_automation::AutomationSel::None => {
+            app.automation_msg = "Choose a program on the left first.".into();
+        }
+    }
+}
+
 /// Start a recorded run again, on the message it was started on the first time.
 pub fn rerun_automation(app: &mut App, id: u64) {
     let Some(run) = app.runs.get(id) else { return };
@@ -1643,6 +1694,15 @@ pub fn rerun_automation(app: &mut App, id: u64) {
     let started = match &run.origin {
         crate::tooling::RunOrigin::Program(name) => {
             match app.settings.external_tools.iter().find(|t| t.name.trim() == name && t.is_runnable()) {
+                Some(tool) if tool.interactive => {
+                    match crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.event_log) {
+                        Ok(id) => Some(id),
+                        Err(err) => {
+                            app.automation_msg = err;
+                            None
+                        }
+                    }
+                }
                 Some(tool) => Some(crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log)),
                 None => {
                     app.automation_msg = format!("There is no registered program called \"{name}\" any more.");

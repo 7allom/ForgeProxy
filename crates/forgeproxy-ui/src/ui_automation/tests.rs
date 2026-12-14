@@ -770,4 +770,47 @@ mod tests {
         assert!(imported.in_scope_only);
         assert!(app.script_msg.contains("Traffic filter"));
     }
+
+    #[test]
+    fn console_shows_resolved_command_combined_tab_and_terminal_controls() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.settings.external_tools = vec![ExternalTool {
+            name: "Probe".into(),
+            command: "curl".into(),
+            args: "-i {url}".into(),
+            ..Default::default()
+        }];
+        app.automation_sel = AutomationSel::Program(0);
+        let run_ctx = crate::tooling::tool_context("https://demo.test/v1", "", "");
+        let id = app.runs.begin("Probe", crate::tooling::RunOrigin::Program("Probe".into()), &run_ctx);
+        app.runs.set_command_line(id, "curl -i https://demo.test/v1");
+        app.runs.append_stdout(id, "\x1b[32mHTTP/1.1 200 OK\x1b[0m\n");
+        app.runs.append_stderr(id, "note: connected\n");
+        app.runs.finish(id, crate::tooling::RunStatus::Succeeded, Some(0), 42);
+        app.automation_run_sel = Some(id);
+        app.automation_console = ConsoleTab::Combined;
+
+        frame(&ctx, &mut app);
+        let seen = labels(&frame(&ctx, &mut app));
+
+        for want in [
+            "Combined",
+            "Standard output",
+            "Standard error",
+            "Imported issues",
+            "Interactive (run in system terminal)",
+            "Run in Terminal",
+        ] {
+            assert!(seen.iter().any(|l| l == want), "expected {want:?} in Automation UI: {seen:?}");
+        }
+        assert!(
+            seen.iter().any(|l| l.contains("$ curl -i https://demo.test/v1")),
+            "expected resolved command header in console: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|l| l.contains("HTTP/1.1 200 OK") && l.contains("note: connected")),
+            "expected combined ANSI-stripped output in console: {seen:?}"
+        );
+    }
 }
