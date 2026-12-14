@@ -660,13 +660,45 @@ mod tests {
         // Return to empty state and click a built-in example.
         app.script_sel = None;
         frame(&ctx, &mut app);
-        click(&ctx, &mut app, "Check Cache-Control header");
+        click(&ctx, &mut app, "Detect API keys & secrets");
         assert_eq!(app.settings.scripts.len(), 2);
         assert_eq!(app.settings.scripts[1].kind, crate::script::ScriptKind::PassiveCheck);
-        assert_eq!(
-            app.settings.scripts[1].source,
-            crate::script::UserScript::template(2, crate::script::ScriptKind::PassiveCheck).source
+        assert_eq!(app.settings.scripts[1].name, "Detect API keys & secrets");
+        assert!(app.settings.scripts[1].source.contains("AKIA"));
+    }
+
+    #[test]
+    fn scripts_examples_dropdown_and_load_example_menu_load_real_world_examples() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.automation_subtab = 1;
+
+        // Fresh session sidebar stays empty until the user adds a script.
+        assert!(app.settings.scripts.is_empty());
+        frame(&ctx, &mut app);
+
+        // Open the sidebar Examples menu and pick a real-world ActiveCheck example.
+        click(&ctx, &mut app, "Examples");
+        let menu_labels = labels(&frame(&ctx, &mut app));
+        assert!(
+            menu_labels.iter().any(|l| l == "Probe CORS origin reflection"),
+            "grouped Examples menu should list real-world active check: {menu_labels:?}"
         );
+        click(&ctx, &mut app, "Probe CORS origin reflection");
+        assert_eq!(app.settings.scripts.len(), 1);
+        assert_eq!(app.settings.scripts[0].kind, crate::script::ScriptKind::ActiveCheck);
+        assert!(app.settings.scripts[0].source.contains("Access-Control-Allow-Origin"));
+
+        // Open Load example in the editor toolbar and swap to another ActiveCheck example.
+        frame(&ctx, &mut app);
+        click(&ctx, &mut app, "Load example");
+        let load_labels = labels(&frame(&ctx, &mut app));
+        assert!(
+            load_labels.iter().any(|l| l == "Probe X-Forwarded-Host reflection"),
+            "Load example menu should list examples for the current kind: {load_labels:?}"
+        );
+        click(&ctx, &mut app, "Probe X-Forwarded-Host reflection");
+        assert!(app.settings.scripts[0].source.contains("X-Forwarded-Host"));
     }
 
     #[test]
