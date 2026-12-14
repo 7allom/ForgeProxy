@@ -1891,5 +1891,374 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
 }
 
 
+/// A curated one-click starter preset for the Automation > External tools sub-tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub command: &'static str,
+    pub args: &'static str,
+    pub stdin_mode: ToolStdinMode,
+    pub timeout_secs: u64,
+    pub import_findings: bool,
+}
+
+impl ToolPreset {
+    /// Materialize this preset as an editable [`ExternalTool`].
+    pub fn to_tool(&self) -> ExternalTool {
+        ExternalTool {
+            name: self.name.to_string(),
+            command: self.command.to_string(),
+            args: self.args.to_string(),
+            stdin_mode: self.stdin_mode,
+            timeout_secs: self.timeout_secs,
+            import_findings: self.import_findings,
+            show_in_menu: true,
+            description: self.description.to_string(),
+        }
+    }
+}
+
+/// Curated starter presets so new users immediately see how Program, Arguments, and stdin work
+/// together without starting from an empty form.
+pub const STARTER_PRESETS: [ToolPreset; 5] = [
+    ToolPreset {
+        id: "jq",
+        name: "jq: Pretty-print exchange",
+        description: "Pretty-print the selected exchange's JSON envelope on standard input.",
+        command: "jq",
+        args: ".",
+        stdin_mode: ToolStdinMode::JsonEnvelope,
+        timeout_secs: 30,
+        import_findings: false,
+    },
+    ToolPreset {
+        id: "curl",
+        name: "curl: Replay request",
+        description: "Replay the target URL with response headers using curl.",
+        command: "curl",
+        args: "-i -s -X {method} {url}",
+        stdin_mode: ToolStdinMode::None,
+        timeout_secs: 30,
+        import_findings: false,
+    },
+    ToolPreset {
+        id: "ffuf",
+        name: "ffuf: Path discovery",
+        description: "Run ffuf path discovery against the target URL using {var:WORDLIST}.",
+        command: "ffuf",
+        args: "-u {url}/FUZZ -w {var:WORDLIST}",
+        stdin_mode: ToolStdinMode::None,
+        timeout_secs: 120,
+        import_findings: false,
+    },
+    ToolPreset {
+        id: "nuclei",
+        name: "nuclei: Template scan",
+        description: "Run nuclei template checks against the target URL.",
+        command: "nuclei",
+        args: "-u {url} -silent",
+        stdin_mode: ToolStdinMode::None,
+        timeout_secs: 120,
+        import_findings: false,
+    },
+    ToolPreset {
+        id: "sqlmap",
+        name: "sqlmap: Request check",
+        description: "Run sqlmap in batch mode against the captured raw request file.",
+        command: "sqlmap",
+        args: "-r {req_file} --batch",
+        stdin_mode: ToolStdinMode::None,
+        timeout_secs: 180,
+        import_findings: false,
+    },
+];
+
+/// Return the curated starter presets.
+pub fn starter_presets() -> Vec<ToolPreset> {
+    STARTER_PRESETS.to_vec()
+}
+
+/// Add `preset` to `tools` without overwriting any existing user tool. If a tool with the same
+/// name already exists, the new entry receives a unique numbered suffix. Returns the new index.
+pub fn add_preset_tool(tools: &mut Vec<ExternalTool>, preset: &ToolPreset) -> usize {
+    let taken: Vec<String> = tools.iter().map(|t| t.name.trim().to_string()).collect();
+    let mut tool = preset.to_tool();
+    tool.name = free_name(&tool.name, &taken);
+    tools.push(tool);
+    tools.len() - 1
+}
+
+/// Insert a placeholder token (such as `{url}` or `{prev_out_file}`) into an arguments template,
+/// adding a separating space when appropriate and attaching directly after `=`.
+pub fn insert_placeholder(args: &mut String, token: &str) {
+    if !args.is_empty() && !args.ends_with(char::is_whitespace) && !args.ends_with('=') {
+        args.push(' ');
+    }
+    args.push_str(token);
+}
+
+/// Severity of a live command preview check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewSeverity {
+    Ok,
+    Warning,
+    Error,
+}
+
+/// Resolved command line, stdin source, and pre-run diagnostics shown above the Run button.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandPreview {
+    pub command_line: String,
+    pub stdin_summary: Option<String>,
+    pub warning: Option<String>,
+    pub severity: PreviewSeverity,
+}
+
+fn format_preview_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+        if !arg.contains('\'') {
+            format!("'{arg}'")
+        } else {
+            format!("\"{}\"", arg.replace('"', "\\\""))
+        }
+    } else {
+        arg.to_string()
+    }
+}
+
+fn source_suffix(source_id: Option<usize>) -> String {
+    match source_id {
+        Some(id) => format!(" from #{id}"),
+        None => String::new(),
+    }
+}
+
+fn unresolved_var_names(template: &str, ctx: &ToolContext) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut rest = template;
+    while let Some(at) = rest.find("{var:") {
+        let after = &rest[at + 5..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let key = after[..end].trim();
+        if !key.is_empty()
+            && !ctx.vars.get(key).is_some_and(|v| !v.is_empty())
+            && !missing.iter().any(|k| k == key)
+        {
+            missing.push(key.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    missing
+}
+
+fn preview_command_inner(
+    tool: &ExternalTool,
+    args_template: &str,
+    ctx: &ToolContext,
+    source_id: Option<usize>,
+    in_pipeline: bool,
+) -> CommandPreview {
+    let cmd = tool.command.trim();
+    if cmd.is_empty() {
+        return CommandPreview {
+            command_line: "(no program configured)".to_string(),
+            stdin_summary: None,
+            warning: Some("Set a program executable before running.".to_string()),
+            severity: PreviewSeverity::Error,
+        };
+    }
+
+    let raw_args = tokenize(args_template);
+    let resolved = fill(&raw_args, ctx, Some("<req_file>"), Some("<res_file>"));
+    let mut parts = Vec::with_capacity(resolved.len() + 1);
+    parts.push(format_preview_arg(cmd));
+    for arg in &resolved {
+        parts.push(format_preview_arg(arg));
+    }
+    let command_line = parts.join(" ");
+
+    let mut warnings: Vec<String> = Vec::new();
+    let has_target = !ctx.url.trim().is_empty();
+    if !has_target {
+        warnings.push("Enter a target URL or pick a recent exchange before running.".to_string());
+    }
+
+    let stdin_summary = match tool.stdin_mode {
+        ToolStdinMode::None => None,
+        ToolStdinMode::RawRequest => {
+            if ctx.request.is_empty() {
+                warnings.push(
+                    "Target has no captured request; stdin will be empty. Pick a recent exchange to populate it."
+                        .to_string(),
+                );
+                Some("Raw request (empty)".to_string())
+            } else {
+                Some(format!("Raw request{}", source_suffix(source_id)))
+            }
+        }
+        ToolStdinMode::RawResponse => {
+            if ctx.response.is_empty() {
+                warnings.push(
+                    "Target has no captured response; stdin will be empty. Pick a recent exchange to populate it."
+                        .to_string(),
+                );
+                Some("Raw response (empty)".to_string())
+            } else {
+                Some(format!("Raw response{}", source_suffix(source_id)))
+            }
+        }
+        ToolStdinMode::JsonEnvelope => {
+            if !has_target {
+                Some("JSON envelope (no target)".to_string())
+            } else if ctx.request.is_empty() && ctx.response.is_empty() {
+                warnings.push(
+                    "No captured exchange selected; JSON envelope will have empty request and response bodies."
+                        .to_string(),
+                );
+                Some("JSON envelope (URL only)".to_string())
+            } else {
+                Some(format!("JSON envelope{}", source_suffix(source_id)))
+            }
+        }
+    };
+
+    let (wants_req, wants_res) = wants_files(args_template);
+    if wants_req && ctx.request.is_empty() {
+        warnings.push(
+            "{req_file} will be empty; pick a recent exchange to supply a captured request."
+                .to_string(),
+        );
+    }
+    if wants_res && ctx.response.is_empty() {
+        warnings.push(
+            "{res_file} will be empty; pick a recent exchange to supply a captured response."
+                .to_string(),
+        );
+    }
+    if !in_pipeline && args_template.contains("{prev_out_file}") {
+        warnings.push(
+            "Uses {prev_out_file}, which is only populated when run inside a pipeline.".to_string(),
+        );
+    }
+    let missing_vars = unresolved_var_names(args_template, ctx);
+    if !missing_vars.is_empty() {
+        let joined = missing_vars
+            .iter()
+            .map(|k| format!("{{var:{k}}}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        warnings.push(format!("Unset variable placeholder(s): {joined}."));
+    }
+
+    let severity = if warnings.is_empty() {
+        PreviewSeverity::Ok
+    } else {
+        PreviewSeverity::Warning
+    };
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" "))
+    };
+    CommandPreview {
+        command_line,
+        stdin_summary,
+        warning,
+        severity,
+    }
+}
+
+/// Preview the exact resolved command and stdin source for a standalone program.
+pub fn preview_tool_command(
+    tool: &ExternalTool,
+    ctx: &ToolContext,
+    source_id: Option<usize>,
+) -> CommandPreview {
+    preview_command_inner(tool, &tool.args, ctx, source_id, false)
+}
+
+/// Preview the exact resolved command and stdin source for one step inside a pipeline.
+pub fn preview_pipeline_step(
+    step: &PipelineStep,
+    step_index: usize,
+    tools: &[ExternalTool],
+    ctx: &ToolContext,
+    source_id: Option<usize>,
+) -> CommandPreview {
+    let Some(tool) = step.resolve(tools) else {
+        return CommandPreview {
+            command_line: format!("<missing: {}>", step.display_target()),
+            stdin_summary: None,
+            warning: Some(format!(
+                "Program \"{}\" is not registered.",
+                step.display_target()
+            )),
+            severity: PreviewSeverity::Error,
+        };
+    };
+    let mut step_ctx = ctx.clone();
+    if step_index > 0 {
+        step_ctx.prev_out_file = format!("<step_{step_index}_stdout>");
+    }
+    let args_template = if step.args_override.trim().is_empty() {
+        tool.args.as_str()
+    } else {
+        step.args_override.as_str()
+    };
+    preview_command_inner(tool, args_template, &step_ctx, source_id, true)
+}
+
+/// Return whether `step` references `{prev_out_file}` in its effective argument template
+/// (either its step override or its resolved program's default template).
+pub fn pipeline_step_uses_prev_out(step: &PipelineStep, tools: &[ExternalTool]) -> bool {
+    let effective = if step.args_override.trim().is_empty() {
+        step.resolve(tools).map(|t| t.args.as_str()).unwrap_or("")
+    } else {
+        step.args_override.as_str()
+    };
+    effective.contains("{prev_out_file}")
+}
+
+/// One node in a pipeline's visual step-by-step chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineChainNode {
+    pub step_index: usize,
+    pub label: String,
+    pub resolved: bool,
+    pub reads_prev_out: bool,
+    pub on_failure: StepFailurePolicy,
+    pub import_findings: bool,
+}
+
+/// Summarize each step of a pipeline for visual chain rendering.
+pub fn pipeline_chain_nodes(plan: &AutomationPlan, tools: &[ExternalTool]) -> Vec<PipelineChainNode> {
+    plan.steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let resolved_tool = step.resolve(tools);
+            let label = resolved_tool
+                .map(ExternalTool::display_name)
+                .unwrap_or_else(|| step.display_target());
+            PipelineChainNode {
+                step_index: i,
+                label,
+                resolved: resolved_tool.is_some(),
+                reads_prev_out: i > 0 && pipeline_step_uses_prev_out(step, tools),
+                on_failure: step.on_failure,
+                import_findings: step.import_findings
+                    || resolved_tool.is_some_and(|t| t.import_findings),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

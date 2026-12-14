@@ -1585,4 +1585,195 @@ mod bundle_tests {
         assert!(proj.exists(), "temporary project file preserved");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn starter_presets_are_runnable_and_do_not_overwrite_user_tools() {
+        let presets = starter_presets();
+        let commands: Vec<&str> = presets.iter().map(|p| p.command).collect();
+        for expected in ["jq", "curl", "ffuf", "nuclei", "sqlmap"] {
+            assert!(
+                commands.contains(&expected),
+                "expected starter preset for {expected:?}, got {commands:?}"
+            );
+        }
+        for preset in &presets {
+            let tool = preset.to_tool();
+            assert!(tool.is_runnable(), "preset {:?} must be runnable", preset.id);
+            assert!(!tool.description.trim().is_empty(), "preset {:?} must have a description", preset.id);
+            assert!(TIMEOUT_RANGE.contains(&tool.timeout_secs));
+        }
+
+        let jq = presets.iter().find(|p| p.command == "jq").expect("jq preset");
+        assert_eq!(jq.to_tool().stdin_mode, ToolStdinMode::JsonEnvelope);
+
+        // Adding a preset never overwrites an existing user tool with the same name.
+        let mut registry = vec![ExternalTool {
+            name: jq.name.to_string(),
+            command: "/custom/my-jq".into(),
+            args: "-r .url".into(),
+            ..Default::default()
+        }];
+        let idx = add_preset_tool(&mut registry, jq);
+        assert_eq!(idx, 1);
+        assert_eq!(registry.len(), 2);
+        assert_eq!(registry[0].command, "/custom/my-jq", "existing tool untouched");
+        assert_eq!(registry[0].args, "-r .url", "existing tool args untouched");
+        assert_eq!(registry[1].name, format!("{} (2)", jq.name));
+        assert_eq!(registry[1].command, "jq");
+    }
+
+    #[test]
+    fn command_and_stdin_preview_resolves_and_warns_matrix() {
+        let full_ctx = tool_context(
+            "https://shop.test/cart?id=7",
+            "POST /cart?id=7 HTTP/1.1\r\nHost: shop.test\r\n\r\nitem=1",
+            "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}",
+        );
+        let url_only_ctx = tool_context("https://shop.test/cart", "", "");
+        let empty_ctx = tool_context("", "", "");
+
+        // 1. jq with captured exchange #1518
+        let jq = starter_presets()
+            .into_iter()
+            .find(|p| p.command == "jq")
+            .unwrap()
+            .to_tool();
+        let prev = preview_tool_command(&jq, &full_ctx, Some(1518));
+        assert_eq!(prev.command_line, "jq .");
+        assert_eq!(prev.stdin_summary.as_deref(), Some("JSON envelope from #1518"));
+        assert_eq!(prev.severity, PreviewSeverity::Ok);
+        assert!(prev.warning.is_none(), "unexpected warning: {:?}", prev.warning);
+
+        // 2. curl with captured exchange
+        let curl = starter_presets()
+            .into_iter()
+            .find(|p| p.command == "curl")
+            .unwrap()
+            .to_tool();
+        let prev = preview_tool_command(&curl, &full_ctx, Some(1518));
+        assert_eq!(prev.command_line, "curl -i -s -X POST https://shop.test/cart?id=7");
+        assert!(prev.stdin_summary.is_none());
+        assert_eq!(prev.severity, PreviewSeverity::Ok);
+
+        // 3. Empty target URL warns clearly
+        let prev = preview_tool_command(&curl, &empty_ctx, None);
+        assert_eq!(prev.severity, PreviewSeverity::Warning);
+        assert!(prev.warning.as_deref().is_some_and(|w| w.contains("target")));
+
+        // 4. RawRequest stdin with URL-only context warns about empty stdin
+        let raw_req_tool = ExternalTool {
+            name: "Inspect raw".into(),
+            command: "cat".into(),
+            args: String::new(),
+            stdin_mode: ToolStdinMode::RawRequest,
+            ..Default::default()
+        };
+        let prev = preview_tool_command(&raw_req_tool, &url_only_ctx, None);
+        assert_eq!(prev.severity, PreviewSeverity::Warning);
+        assert!(prev.stdin_summary.as_deref().is_some_and(|s| s.contains("empty")));
+        assert!(prev.warning.as_deref().is_some_and(|w| w.contains("empty")));
+
+        // 5. {req_file} with URL-only context warns about empty request file
+        let sqlmap = starter_presets()
+            .into_iter()
+            .find(|p| p.command == "sqlmap")
+            .unwrap()
+            .to_tool();
+        let prev = preview_tool_command(&sqlmap, &url_only_ctx, None);
+        assert_eq!(prev.command_line, "sqlmap -r <req_file> --batch");
+        assert_eq!(prev.severity, PreviewSeverity::Warning);
+        assert!(prev.warning.as_deref().is_some_and(|w| w.contains("{req_file}")));
+
+        // 6. Standalone tool using {prev_out_file} warns
+        let prev_out_tool = ExternalTool {
+            name: "Consumer".into(),
+            command: "grep".into(),
+            args: "token {prev_out_file}".into(),
+            ..Default::default()
+        };
+        let prev = preview_tool_command(&prev_out_tool, &full_ctx, Some(1));
+        assert_eq!(prev.severity, PreviewSeverity::Warning);
+        assert!(prev.warning.as_deref().is_some_and(|w| w.contains("{prev_out_file}")));
+
+        // 7. Missing executable is an error
+        let blank_tool = ExternalTool { name: "Broken".into(), ..Default::default() };
+        let prev = preview_tool_command(&blank_tool, &full_ctx, Some(1));
+        assert_eq!(prev.severity, PreviewSeverity::Error);
+    }
+
+    #[test]
+    fn insert_placeholder_handles_spacing_and_equals() {
+        let cases = [
+            ("", "{url}", "{url}"),
+            ("-u", "{url}", "-u {url}"),
+            ("-u ", "{url}", "-u {url}"),
+            ("--url=", "{url}", "--url={url}"),
+            ("-r {req_file}", "{var:KEY}", "-r {req_file} {var:KEY}"),
+        ];
+        assert_table!(cases, |idx, (initial, token, expected)| {
+            let mut buf = initial.to_string();
+            insert_placeholder(&mut buf, token);
+            assert_eq!(buf, expected, "case #{idx}: {initial:?} + {token:?}");
+        });
+    }
+
+    #[test]
+    fn pipeline_flow_and_step_preview_track_prev_out_file() {
+        let tools = vec![
+            ExternalTool {
+                name: "Fetch".into(),
+                command: "curl".into(),
+                args: "-s {url}".into(),
+                ..Default::default()
+            },
+            ExternalTool {
+                name: "Parse".into(),
+                command: "jq".into(),
+                args: ". {prev_out_file}".into(),
+                ..Default::default()
+            },
+            ExternalTool {
+                name: "Report".into(),
+                command: "python3".into(),
+                args: "report.py".into(),
+                ..Default::default()
+            },
+        ];
+        let plan = AutomationPlan {
+            name: "Fetch and parse".into(),
+            description: String::new(),
+            steps: vec![
+                PipelineStep { tool_name: "Fetch".into(), ..Default::default() },
+                PipelineStep { tool_name: "Parse".into(), ..Default::default() },
+                PipelineStep {
+                    tool_name: "Report".into(),
+                    args_override: "report.py --in {prev_out_file}".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        assert!(!pipeline_step_uses_prev_out(&plan.steps[0], &tools));
+        assert!(pipeline_step_uses_prev_out(&plan.steps[1], &tools), "from tool default args");
+        assert!(pipeline_step_uses_prev_out(&plan.steps[2], &tools), "from step args_override");
+
+        let chain = pipeline_chain_nodes(&plan, &tools);
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0].label, "Fetch");
+        assert!(!chain[0].reads_prev_out);
+        assert_eq!(chain[1].label, "Parse");
+        assert!(chain[1].reads_prev_out);
+        assert_eq!(chain[2].label, "Report");
+        assert!(chain[2].reads_prev_out);
+
+        let ctx = tool_context("https://shop.test/api", "GET /api HTTP/1.1\r\n\r\n", "");
+        let step2_preview = preview_pipeline_step(&plan.steps[1], 1, &tools, &ctx, Some(9));
+        assert_eq!(step2_preview.command_line, "jq . <step_1_stdout>");
+        assert_eq!(step2_preview.severity, PreviewSeverity::Ok);
+
+        // Missing tool in pipeline step produces Error preview
+        let missing = PipelineStep { tool_name: "Ghost".into(), ..Default::default() };
+        let missing_preview = preview_pipeline_step(&missing, 0, &tools, &ctx, None);
+        assert_eq!(missing_preview.severity, PreviewSeverity::Error);
+    }
 }
