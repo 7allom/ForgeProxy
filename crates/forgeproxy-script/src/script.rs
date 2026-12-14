@@ -225,6 +225,351 @@ impl Default for UserScript {
     }
 }
 
+/// One built-in, practical Rhai script example shipped with ForgeProxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptExample {
+    pub kind: ScriptKind,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub source: &'static str,
+}
+
+impl ScriptExample {
+    /// All built-in examples matching `kind`, in display order.
+    pub fn for_kind(kind: ScriptKind) -> impl Iterator<Item = &'static ScriptExample> {
+        SCRIPT_EXAMPLES.iter().filter(move |ex| ex.kind == kind)
+    }
+
+    /// Primary built-in example for `kind`.
+    pub fn default_for_kind(kind: ScriptKind) -> &'static ScriptExample {
+        SCRIPT_EXAMPLES
+            .iter()
+            .find(|ex| ex.kind == kind)
+            .unwrap_or(&SCRIPT_EXAMPLES[0])
+    }
+}
+
+/// Curated library of practical web security and API testing Rhai script examples.
+pub const SCRIPT_EXAMPLES: &[ScriptExample] = &[
+    // --- TrafficHook ----------------------------------------------------------------------------
+    ScriptExample {
+        kind: ScriptKind::TrafficHook,
+        name: "Sign API requests (SHA-256)",
+        description: "Attaches an X-Body-SHA256 digest on write requests, strips conditional cache headers, and logs non-2xx responses.",
+        source: r#"// Attach a SHA-256 body digest on mutating requests and bypass 304 cache hits.
+fn on_request(req) {
+    req.headers = header_remove(req.headers, "If-None-Match");
+    req.headers = header_remove(req.headers, "If-Modified-Since");
+    if req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        let digest = sha256(req.body);
+        req.headers = header_set(req.headers, "X-Body-SHA256", digest);
+    }
+    req
+}
+
+fn on_response(resp) {
+    if !resp.status.starts_with("2") {
+        log(`Non-2xx (${resp.status}) on ${resp.url}`);
+    }
+    resp
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::TrafficHook,
+        name: "Swap Bearer token (authz replay)",
+        description: "Replaces the Authorization Bearer token on /api/ requests with a secondary test token to spot broken access control.",
+        source: r#"// Replay a privileged session using a low-privilege token to test access control.
+fn on_request(req) {
+    let low_priv_token = "REPLACE_WITH_LOW_PRIV_TOKEN";
+    if req.path.starts_with("/api/") {
+        let auth = header_get(req.headers, "Authorization");
+        if auth.to_lower().starts_with("bearer ") {
+            req.headers = header_set(req.headers, "Authorization", `Bearer ${low_priv_token}`);
+            log(`Swapped Bearer token on ${req.method} ${req.path}`);
+        }
+    }
+    req
+}
+
+fn on_response(resp) {
+    if resp.status.starts_with("200") {
+        log(`Authorized 200 OK with swapped token: ${resp.url}`);
+    }
+    resp
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::TrafficHook,
+        name: "Strip CSP & framing headers",
+        description: "Removes Content-Security-Policy and X-Frame-Options from proxied responses during client-side and framing tests.",
+        source: r#"// Strip response framing and CSP headers while testing client-side behavior.
+fn on_response(resp) {
+    let csp = header_get(resp.headers, "Content-Security-Policy");
+    let xfo = header_get(resp.headers, "X-Frame-Options");
+    if csp.len() > 0 || xfo.len() > 0 {
+        resp.headers = header_remove(resp.headers, "Content-Security-Policy");
+        resp.headers = header_remove(resp.headers, "Content-Security-Policy-Report-Only");
+        resp.headers = header_remove(resp.headers, "X-Frame-Options");
+        log(`Stripped CSP/XFO on ${resp.url}`);
+    }
+    resp
+}
+"#,
+    },
+    // --- PassiveCheck ---------------------------------------------------------------------------
+    ScriptExample {
+        kind: ScriptKind::PassiveCheck,
+        name: "Check Cache-Control on APIs",
+        description: "Flags /api/ responses missing a no-store Cache-Control directive (CWE-524).",
+        source: r#"// Flag API responses that allow shared or browser caching of sensitive payloads.
+fn check_passive(exchange) {
+    if exchange.path.starts_with("/api/") {
+        let cc = header_get(exchange.headers, "Cache-Control").to_lower();
+        if !cc.contains("no-store") {
+            report_cwe(
+                524,
+                "API response without Cache-Control: no-store",
+                "Low",
+                "Firm",
+                `Response for ${exchange.path} had Cache-Control: "${cc}"`
+            );
+        }
+    }
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::PassiveCheck,
+        name: "Detect API keys & secrets",
+        description: "Scans response bodies for leaked AWS access keys, PEM private keys, or embedded JWTs (CWE-798).",
+        source: r#"// Passively scan responses for high-signal secret and credential patterns.
+fn check_passive(exchange) {
+    if regex_match("AKIA[0-9A-Z]{16}", exchange.body) {
+        report_cwe(
+            798,
+            "AWS access key ID exposed in response",
+            "High",
+            "Firm",
+            `Matched AKIA key pattern in response body for ${exchange.path}`
+        );
+    }
+    if regex_match("-----BEGIN [A-Z ]*PRIVATE KEY-----", exchange.body) {
+        report_cwe(
+            321,
+            "Private key material exposed in response",
+            "High",
+            "Certain",
+            `Matched PEM private key header in response body for ${exchange.path}`
+        );
+    }
+    if regex_match("eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}", exchange.body) {
+        report_cwe(
+            200,
+            "JWT token observed in response body",
+            "Info",
+            "Firm",
+            `JWT-formatted token found in ${exchange.path}`
+        );
+    }
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::PassiveCheck,
+        name: "Audit permissive CORS headers",
+        description: "Flags wildcard/null Access-Control-Allow-Origin paired with Access-Control-Allow-Credentials: true (CWE-942).",
+        source: r#"// Audit CORS response headers for overly permissive cross-origin trust.
+fn check_passive(exchange) {
+    let acao = header_get(exchange.headers, "Access-Control-Allow-Origin").trim();
+    let acac = header_get(exchange.headers, "Access-Control-Allow-Credentials").to_lower();
+    if acao == "null" && acac == "true" {
+        report_cwe(
+            942,
+            "Permissive CORS trusts null origin with credentials",
+            "High",
+            "Certain",
+            `${exchange.url} returned ACAO: null with ACAC: true`
+        );
+    } else if acao == "*" && acac == "true" {
+        report_cwe(
+            942,
+            "Wildcard CORS paired with Allow-Credentials",
+            "Medium",
+            "Certain",
+            `${exchange.url} returned ACAO: * with ACAC: true`
+        );
+    }
+}
+"#,
+    },
+    // --- ActiveCheck ----------------------------------------------------------------------------
+    ScriptExample {
+        kind: ScriptKind::ActiveCheck,
+        name: "Audit HTTP methods (OPTIONS / TRACE)",
+        description: "Probes OPTIONS for advertised Allow methods and checks whether TRACE is enabled (CWE-16).",
+        source: r#"// Enable "Send network requests" before running live active probes.
+fn check_active(target) {
+    let opt = send_request("OPTIONS", target.url, "", "");
+    if opt.ok {
+        let allow = header_get(opt.headers, "Allow");
+        if allow.len() > 0 {
+            report(
+                "HTTP methods advertised via OPTIONS",
+                "Info",
+                "Certain",
+                `OPTIONS ${target.url} returned Allow: ${allow}`
+            );
+        }
+    }
+    let trace = send_request("TRACE", target.url, "X-Probe: forgeproxy-trace", "");
+    if trace.ok && trace.status == 200 && trace.body.contains("forgeproxy-trace") {
+        report_cwe(
+            16,
+            "HTTP TRACE method enabled",
+            "Medium",
+            "Certain",
+            `TRACE ${target.url} echoed request headers with HTTP 200`
+        );
+    }
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::ActiveCheck,
+        name: "Probe CORS origin reflection",
+        description: "Sends a scoped GET with an untrusted Origin header to detect reflected ACAO with credentials (CWE-942).",
+        source: r#"// Enable "Send network requests" before running live active probes.
+fn check_active(target) {
+    let probe_origin = "https://untrusted.invalid";
+    let resp = send_request("GET", target.url, `Origin: ${probe_origin}`, "");
+    if resp.ok {
+        let acao = header_get(resp.headers, "Access-Control-Allow-Origin").trim();
+        let acac = header_get(resp.headers, "Access-Control-Allow-Credentials").to_lower();
+        if acao == probe_origin {
+            let sev = if acac == "true" { "High" } else { "Medium" };
+            report_cwe(
+                942,
+                "Arbitrary Origin reflected in CORS header",
+                sev,
+                "Certain",
+                `GET ${target.url} with Origin: ${probe_origin} returned ACAO: ${acao} (ACAC: ${acac})`
+            );
+        }
+    }
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::ActiveCheck,
+        name: "Probe X-Forwarded-Host reflection",
+        description: "Tests whether X-Forwarded-Host is reflected into redirects or response bodies (CWE-644).",
+        source: r#"// Enable "Send network requests" before running live active probes.
+fn check_active(target) {
+    let canary = "fh-probe.invalid";
+    let resp = send_request("GET", target.url, `X-Forwarded-Host: ${canary}`, "");
+    if resp.ok {
+        let loc = header_get(resp.headers, "Location");
+        if loc.contains(canary) || resp.body.contains(canary) {
+            report_cwe(
+                644,
+                "X-Forwarded-Host reflected in response",
+                "Medium",
+                "Firm",
+                `Canary host "${canary}" was reflected by ${target.url} (Location: "${loc}")`
+            );
+        }
+    }
+}
+"#,
+    },
+    // --- TrafficFilter --------------------------------------------------------------------------
+    ScriptExample {
+        kind: ScriptKind::TrafficFilter,
+        name: "Focus on API & JSON traffic",
+        description: "Keeps /api/ or JSON/GraphQL traffic while hiding static assets (.js, .css, images, fonts).",
+        source: r#"// Keep API and JSON responses; hide static front-end assets.
+fn matches(row) {
+    let p = row.path.to_lower();
+    let is_static = p.ends_with(".js") || p.ends_with(".css") || p.ends_with(".png")
+        || p.ends_with(".svg") || p.ends_with(".ico") || p.ends_with(".woff2");
+    if is_static {
+        return false;
+    }
+    row.path.starts_with("/api/") || row.mime.to_lower().contains("json")
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::TrafficFilter,
+        name: "Auth boundaries & 5xx errors",
+        description: "Shows 401/403 access-control responses, 5xx server errors, and auth/admin endpoints.",
+        source: r#"// Highlight access-control boundaries, auth flows, and server-side errors.
+fn matches(row) {
+    let code = row.status_code;
+    if code == 401 || code == 403 || code >= 500 {
+        return true;
+    }
+    let p = row.path.to_lower();
+    p.contains("/auth") || p.contains("/login") || p.contains("/token")
+        || p.contains("/oauth") || p.contains("/admin")
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::TrafficFilter,
+        name: "State-changing mutations",
+        description: "Shows only in-scope POST, PUT, PATCH, and DELETE requests for business-logic and CSRF review.",
+        source: r#"// Focus on state-changing HTTP methods inside the current target scope.
+fn matches(row) {
+    row.in_scope && (
+        row.method == "POST" || row.method == "PUT"
+            || row.method == "PATCH" || row.method == "DELETE"
+    )
+}
+"#,
+    },
+    // --- InputGenerator -------------------------------------------------------------------------
+    ScriptExample {
+        kind: ScriptKind::InputGenerator,
+        name: "Zero-padded object IDs",
+        description: "Generates lazy zero-padded identifiers (`vec-0001`, `vec-0002`, ...) for sequential ID enumeration.",
+        source: r#"// Called lazily for each index 0..count; adjust `prefix` and `width` as needed.
+fn item_at(index) {
+    let prefix = "vec-";
+    let n = (index + 1).to_string();
+    while n.len() < 4 {
+        n = "0" + n;
+    }
+    prefix + n
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::InputGenerator,
+        name: "Base64 JSON object IDs",
+        description: "Generates Base64-encoded JSON identifiers (`{\"id\":1}`, ...) for opaque cursor and GraphQL ID testing.",
+        source: r#"// Lazily encode sequential JSON object IDs in Base64 (e.g., Relay/GraphQL cursors).
+fn item_at(index) {
+    let id = index + 1;
+    base64_encode(`{"id":${id}}`)
+}
+"#,
+    },
+    ScriptExample {
+        kind: ScriptKind::InputGenerator,
+        name: "Hashed token sequence (SHA-256)",
+        description: "Generates truncated SHA-256 digests of sequential seeds to test predictable token schemes.",
+        source: r#"// Lazily hash sequential seeds for testing predictable invite or reset tokens.
+fn item_at(index) {
+    let seed = `token-${index + 1}`;
+    sha256(seed).sub_string(0, 16)
+}
+"#,
+    },
+];
+
 impl UserScript {
     /// Create a clean minimal blank skeleton for `kind` (entry-point function + 1-line comment).
     pub fn blank(id: u64, kind: ScriptKind) -> Self {
@@ -262,110 +607,28 @@ impl UserScript {
         }
     }
 
-    /// Short title of the built-in example script for `kind`.
-    pub fn example_name(kind: ScriptKind) -> &'static str {
-        match kind {
-            ScriptKind::TrafficHook => "Add trace header",
-            ScriptKind::PassiveCheck => "Check Cache-Control header",
-            ScriptKind::ActiveCheck => "Probe OPTIONS method",
-            ScriptKind::TrafficFilter => "API JSON responses",
-            ScriptKind::InputGenerator => "Indexed test vectors",
-        }
-    }
-
-    /// Create a built-in example script for `kind` with benign, immediately runnable Rhai code.
-    pub fn template(id: u64, kind: ScriptKind) -> Self {
-        let (name, description, source) = match kind {
-            ScriptKind::TrafficHook => (
-                "Add trace header",
-                "Adds an X-ForgeProxy-Trace header to in-scope requests and logs non-2xx responses.",
-                r#"// Return the updated request map with modified `headers` or `body`.
-fn on_request(req) {
-    req.headers = header_set(req.headers, "X-ForgeProxy-Trace", "1");
-    req
-}
-
-// Optional response hook: inspect or modify `headers` and `body`.
-fn on_response(resp) {
-    if !resp.status.starts_with("2") {
-        log(`Non-2xx response (${resp.status}) for ${resp.url}`);
-    }
-    resp
-}
-"#,
-            ),
-            ScriptKind::PassiveCheck => (
-                "Check Cache-Control header",
-                "Flags API responses missing a no-store Cache-Control directive.",
-                r#"// Inspect `exchange.host`, `exchange.path`, `exchange.url`, `exchange.headers`, `exchange.body`.
-fn check_passive(exchange) {
-    if exchange.path.starts_with("/api/") {
-        let cc = header_get(exchange.headers, "Cache-Control").to_lower();
-        if !cc.contains("no-store") {
-            report(
-                "API response without Cache-Control: no-store",
-                "Low",
-                "Firm",
-                `Response for ${exchange.path} had Cache-Control: "${cc}"`
-            );
-        }
-    }
-}
-"#,
-            ),
-            ScriptKind::ActiveCheck => (
-                "Probe OPTIONS method",
-                "Checks whether an in-scope endpoint advertises an Allow header on OPTIONS.",
-                r#"// Enable the "Send network requests" permission before running live active probes.
-fn check_active(target) {
-    let resp = send_request("OPTIONS", target.url, "", "");
-    if resp.ok {
-        let allow = header_get(resp.headers, "Allow");
-        if allow.len() > 0 {
-            report(
-                "HTTP methods advertised via OPTIONS",
-                "Info",
-                "Certain",
-                `OPTIONS ${target.url} returned Allow: ${allow}`
-            );
-        }
-    }
-}
-"#,
-            ),
-            ScriptKind::TrafficFilter => (
-                "API JSON responses",
-                "Shows only HTTP rows targeting /api/ paths with JSON content.",
-                r#"// Return true to keep `row` in HTTP History / Logger, false to hide it.
-fn matches(row) {
-    row.path.starts_with("/api/") && row.mime.to_lower().contains("json")
-}
-"#,
-            ),
-            ScriptKind::InputGenerator => (
-                "Indexed test vectors",
-                "Generates lazy indexed test vectors (`vec-0001`, `vec-0002`, ...) for Intruder.",
-                r#"// Called lazily for each index 0..count so large input iteration sets use minimal RAM.
-fn item_at(index) {
-    let n = (index + 1).to_string();
-    while n.len() < 4 {
-        n = "0" + n;
-    }
-    "vec-" + n
-}
-"#,
-            ),
-        };
+    /// Create a [`UserScript`] initialized from a built-in [`ScriptExample`].
+    pub fn from_example(id: u64, example: &ScriptExample) -> Self {
         UserScript {
             id,
-            name: name.into(),
+            name: example.name.into(),
             enabled: false,
-            kind,
-            permissions: ScriptPermissions::for_kind(kind),
+            kind: example.kind,
+            permissions: ScriptPermissions::for_kind(example.kind),
             in_scope_only: true,
-            description: description.into(),
-            source: source.into(),
+            description: example.description.into(),
+            source: example.source.into(),
         }
+    }
+
+    /// Short title of the primary built-in example script for `kind`.
+    pub fn example_name(kind: ScriptKind) -> &'static str {
+        ScriptExample::default_for_kind(kind).name
+    }
+
+    /// Create the primary built-in example script for `kind` with benign, immediately runnable Rhai code.
+    pub fn template(id: u64, kind: ScriptKind) -> Self {
+        Self::from_example(id, ScriptExample::default_for_kind(kind))
     }
 }
 
@@ -1824,8 +2087,8 @@ mod tests {
         assert!(hook_out.ok, "{}", hook_out.summary);
         assert!(hook_out.summary.contains("#42"), "summary should cite exchange id: {}", hook_out.summary);
         assert!(
-            hook_out.preview_items.iter().any(|p| p.contains("X-Origin: captured") && p.contains("X-ForgeProxy-Trace: 1")),
-            "hook dry run should preserve captured headers and add trace header: {:?}",
+            hook_out.preview_items.iter().any(|p| p.contains("X-Origin: captured") && p.contains("X-Body-SHA256:")),
+            "hook dry run should preserve captured headers and add SHA-256 digest header: {:?}",
             hook_out.preview_items
         );
 
@@ -1915,6 +2178,51 @@ mod tests {
         ];
         for (src, expected) in cases {
             assert_eq!(detect_script_kind(src), expected, "source: {src}");
+        }
+    }
+
+    #[test]
+    fn every_builtin_example_compiles_and_passes_dry_run_for_all_kinds() {
+        for kind in ScriptKind::ALL {
+            let examples: Vec<&ScriptExample> = ScriptExample::for_kind(kind).collect();
+            assert!(
+                examples.len() >= 2,
+                "expected at least 2 built-in examples for {:?}, found {}",
+                kind,
+                examples.len()
+            );
+            for (idx, ex) in examples.iter().enumerate() {
+                assert_eq!(ex.kind, kind);
+                assert!(!ex.name.trim().is_empty());
+                assert!(!ex.description.trim().is_empty());
+                assert_eq!(
+                    detect_script_kind(ex.source),
+                    Some(kind),
+                    "example '{}' should auto-detect as {:?}",
+                    ex.name,
+                    kind
+                );
+
+                let mut script = UserScript::from_example((idx + 1) as u64, ex);
+                if kind == ScriptKind::ActiveCheck {
+                    script.permissions.network_send = true;
+                }
+                let outcome = test_script_dry_run(&script);
+                assert!(
+                    outcome.ok,
+                    "example '{}' ({:?}) failed dry run: {}",
+                    ex.name,
+                    kind,
+                    outcome.summary
+                );
+                assert!(
+                    !outcome.logs.iter().any(|l| l.contains("error:")),
+                    "example '{}' ({:?}) logged runtime error: {:?}",
+                    ex.name,
+                    kind,
+                    outcome.logs
+                );
+            }
         }
     }
 }

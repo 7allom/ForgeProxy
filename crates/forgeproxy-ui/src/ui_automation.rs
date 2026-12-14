@@ -438,14 +438,19 @@ fn add_blank_script(app: &mut App, kind: crate::script::ScriptKind) {
     app.script_revision = app.script_revision.wrapping_add(1);
 }
 
-fn add_script_from_template(app: &mut App, kind: crate::script::ScriptKind) {
+fn add_script_from_example(app: &mut App, example: &crate::script::ScriptExample) {
     let id = next_script_id(&app.settings.scripts);
-    let script = crate::script::UserScript::template(id, kind);
+    let script = crate::script::UserScript::from_example(id, example);
     app.settings.scripts.push(script);
     app.script_sel = Some(app.settings.scripts.len() - 1);
     app.script_test_outcome = None;
-    app.script_msg = format!("Added {} example script.", kind.label());
+    app.script_msg = format!("Added example '{}'.", example.name);
     app.script_revision = app.script_revision.wrapping_add(1);
+}
+
+#[cfg(test)]
+fn add_script_from_template(app: &mut App, kind: crate::script::ScriptKind) {
+    add_script_from_example(app, crate::script::ScriptExample::default_for_kind(kind));
 }
 
 fn import_script_source(app: &mut App, name: String, description: String, raw_source: &str) {
@@ -489,7 +494,7 @@ fn scripts_view(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut create_blank_kind: Option<crate::script::ScriptKind> = None;
-    let mut create_example_kind: Option<crate::script::ScriptKind> = None;
+    let mut create_example: Option<&'static crate::script::ScriptExample> = None;
     let mut delete_sel = false;
     let mut import_file = false;
     let mut export_file = false;
@@ -504,11 +509,21 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
         theme::menu_button(ui, p, "scripts_examples", "Examples", |ui| {
-            for kind in crate::script::ScriptKind::ALL {
-                let label = format!("{}: {}", kind.label(), crate::script::UserScript::example_name(kind));
-                if ui.button(label).clicked() {
-                    create_example_kind = Some(kind);
-                    theme::close_bar_popup(ui);
+            for (group_idx, kind) in crate::script::ScriptKind::ALL.iter().enumerate() {
+                if group_idx > 0 {
+                    ui.separator();
+                }
+                ui.label(
+                    RichText::new(kind.label())
+                        .size(theme::FONT_CAPTION)
+                        .strong()
+                        .color(script_kind_color(*kind, p)),
+                );
+                for ex in crate::script::ScriptExample::for_kind(*kind) {
+                    if ui.button(ex.name).on_hover_text(ex.description).clicked() {
+                        create_example = Some(ex);
+                        theme::close_bar_popup(ui);
+                    }
                 }
             }
         });
@@ -590,8 +605,8 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     if let Some(kind) = create_blank_kind {
         add_blank_script(app, kind);
     }
-    if let Some(kind) = create_example_kind {
-        add_script_from_template(app, kind);
+    if let Some(ex) = create_example {
+        add_script_from_example(app, ex);
     }
     if delete_sel {
         if let Some(idx) = app.script_sel.filter(|&i| i < app.settings.scripts.len()) {
@@ -687,23 +702,34 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add_space(10.0);
                 ui.label(bold("Examples", theme::FONT_UI).color(p.strong));
                 ui.add_space(4.0);
-                let mut pick_example: Option<crate::script::ScriptKind> = None;
-                ui.horizontal_wrapped(|ui| {
-                    for kind in crate::script::ScriptKind::ALL {
-                        let ex_name = crate::script::UserScript::example_name(kind);
-                        if theme::plain_button(ui, p, ex_name, true)
-                            .on_hover_text(format!("{} example — {}", kind.label(), kind.runs_in_hint()))
-                            .clicked()
-                        {
-                            pick_example = Some(kind);
+                let mut pick_example: Option<&'static crate::script::ScriptExample> = None;
+                for kind in crate::script::ScriptKind::ALL {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized(
+                            egui::vec2(104.0, theme::ROW_HEIGHT),
+                            egui::Label::new(
+                                RichText::new(kind.label())
+                                    .size(theme::FONT_CAPTION)
+                                    .strong()
+                                    .color(script_kind_color(kind, p)),
+                            ),
+                        );
+                        for ex in crate::script::ScriptExample::for_kind(kind) {
+                            if theme::plain_button(ui, p, ex.name, true)
+                                .on_hover_text(ex.description)
+                                .clicked()
+                            {
+                                pick_example = Some(ex);
+                            }
                         }
-                    }
-                });
+                    });
+                    ui.add_space(2.0);
+                }
                 if let Some(kind) = pick_blank {
                     add_blank_script(app, kind);
                 }
-                if let Some(kind) = pick_example {
-                    add_script_from_template(app, kind);
+                if let Some(ex) = pick_example {
+                    add_script_from_example(app, ex);
                 }
                 if !app.script_msg.is_empty() {
                     let col = if app.script_msg.starts_with("Failed") { p.error } else { p.disabled };
@@ -719,7 +745,7 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     let recent_exchanges = recent_targets(app);
     let mut edited = false;
     let mut run_test = false;
-    let mut load_example = false;
+    let mut load_example: Option<&'static crate::script::ScriptExample> = None;
     let mut open_scripting_docs = false;
 
     egui::ScrollArea::vertical()
@@ -862,12 +888,14 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                             }
                         });
                 }
-                if theme::plain_button(ui, p, "Load example", true)
-                    .on_hover_text("Replace the script source with the built-in example for the current kind.")
-                    .clicked()
-                {
-                    load_example = true;
-                }
+                theme::menu_button(ui, p, "script_load_example", "Load example", |ui| {
+                    for ex in crate::script::ScriptExample::for_kind(script.kind) {
+                        if ui.button(ex.name).on_hover_text(ex.description).clicked() {
+                            load_example = Some(ex);
+                            theme::close_bar_popup(ui);
+                        }
+                    }
+                });
             });
 
             ui.add_space(4.0);
@@ -982,12 +1010,13 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
         });
 
-    if load_example {
-        let kind = app.settings.scripts[sel].kind;
-        let tpl = crate::script::UserScript::template(app.settings.scripts[sel].id, kind);
-        app.settings.scripts[sel].source = tpl.source;
+    if let Some(ex) = load_example {
+        app.settings.scripts[sel].source = ex.source.into();
+        if app.settings.scripts[sel].description.trim().is_empty() {
+            app.settings.scripts[sel].description = ex.description.into();
+        }
         app.script_test_outcome = None;
-        app.script_msg = format!("Loaded {} example source.", kind.label());
+        app.script_msg = format!("Loaded example '{}'.", ex.name);
         edited = true;
     }
     if run_test {
