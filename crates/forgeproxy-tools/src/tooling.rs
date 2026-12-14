@@ -1946,9 +1946,9 @@ pub const STARTER_PRESETS: [ToolPreset; 5] = [
     ToolPreset {
         id: "ffuf",
         name: "ffuf: Path discovery",
-        description: "Run ffuf path discovery against the target URL using {var:WORDLIST}.",
+        description: "Run ffuf path discovery against the target URL with a wordlist file.",
         command: "ffuf",
-        args: "-u {url}/FUZZ -w {var:WORDLIST}",
+        args: "-u {url}/FUZZ -w /path/to/wordlist.txt",
         stdin_mode: ToolStdinMode::None,
         timeout_secs: 120,
         import_findings: false,

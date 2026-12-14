@@ -545,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn live_preview_shows_resolved_command_stdin_and_warnings() {
+    fn live_preview_shows_resolved_command_and_stdin_without_warning_banner() {
         let entry = crate::test_utils::HttpFixture::get("shop.test", "/cart")
             .with_response("200 OK", r#"{"ok":true}"#)
             .into_history_entry(1, "Proxy");
@@ -568,14 +568,18 @@ mod tests {
             "live preview shows resolved command and stdin source: {seen:?}"
         );
 
-        // Clearing target surfaces a clear warning before Run.
+        // Clearing target updates the preview line cleanly without rendering a warning banner.
         app.automation_source = None;
         app.automation_target.clear();
         frame(&ctx, &mut app);
         let seen = labels(&frame(&ctx, &mut app));
         assert!(
-            seen.iter().any(|l| l.contains("Enter a target URL")),
-            "live preview warns when target is empty: {seen:?}"
+            seen.iter().any(|l| l.contains("jq .") && l.contains("JSON envelope (no target)")),
+            "live preview updates stdin summary when target is empty: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|l| l.contains("Enter a target URL")),
+            "preview card should not render warning text: {seen:?}"
         );
     }
 
