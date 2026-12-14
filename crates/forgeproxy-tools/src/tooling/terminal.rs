@@ -1,0 +1,578 @@
+//! Cross-platform native system terminal launcher ("Run in System Terminal" escape hatch)
+//! and detached temporary file lifecycle management.
+
+use super::{
+    fill, format_command_line, stdin_bytes, temp_file, wants_files, ExternalTool, RunLog,
+    RunOrigin, RunStatus, ToolContext,
+};
+use crate::tokenize::tokenize;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+/// Operating system target for terminal invocation building (injectable for cross-platform tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetOs {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl TargetOs {
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// A resolved native terminal command ready to spawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalInvocation {
+    pub program: String,
+    pub args: Vec<String>,
+    pub terminal_name: String,
+    /// Optional launcher script `(path, content)` that must be written (executable on Unix)
+    /// before spawning (used on macOS `open -a Terminal <script.command>`).
+    pub launcher_script: Option<(PathBuf, String)>,
+}
+
+/// Ordered Linux terminal emulator fallbacks when `$TERMINAL` is unset or unavailable.
+pub const LINUX_TERMINALS: &[&str] = &[
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "konsole",
+    "gnome-terminal",
+    "xfce4-terminal",
+    "xterm",
+];
+
+/// Quote an argument safely for POSIX `/bin/sh`.
+pub fn posix_shell_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'+')
+    }) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Quote an argument safely as a PowerShell single-quoted literal.
+pub fn powershell_single_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "''"))
+}
+
+/// Quote an argument safely for Windows `cmd.exe`.
+pub fn cmd_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'\\' | b':' | b'=')
+    }) {
+        return arg.to_string();
+    }
+    format!("\"{}\"", arg.replace('"', "\"\""))
+}
+
+/// Build the POSIX `/bin/sh` wrapper script that prints the command, runs it, cleans up
+/// temporary handoff files on exit (even on window close via `trap ... EXIT`), and waits
+/// for Enter before closing the terminal.
+pub fn build_posix_wrapper_script(
+    program: &str,
+    argv: &[String],
+    stdin_file: Option<&Path>,
+    cleanup_files: &[PathBuf],
+) -> String {
+    let mut script = String::new();
+    if !cleanup_files.is_empty() {
+        let rm_targets: Vec<String> = cleanup_files
+            .iter()
+            .map(|p| posix_shell_quote(&p.to_string_lossy()))
+            .collect();
+        script.push_str(&format!(
+            "cleanup() {{ rm -f -- {}; }}\ntrap cleanup EXIT HUP INT TERM\n",
+            rm_targets.join(" ")
+        ));
+    }
+    let display_cmd = format_command_line(program, argv);
+    script.push_str(&format!(
+        "printf '$ %s\\n' {}\n",
+        posix_shell_quote(&display_cmd)
+    ));
+    let mut cmd_parts = Vec::with_capacity(argv.len() + 1);
+    cmd_parts.push(posix_shell_quote(program));
+    for arg in argv {
+        cmd_parts.push(posix_shell_quote(arg));
+    }
+    let mut run_line = cmd_parts.join(" ");
+    if let Some(stdin) = stdin_file {
+        run_line.push_str(" < ");
+        run_line.push_str(&posix_shell_quote(&stdin.to_string_lossy()));
+    }
+    script.push_str(&format!(
+        "{run_line}\nstatus=$?\nprintf '\\n[ForgeProxy] Process exited with status %d. Press Enter to close... ' \"$status\"\nread _\nexit \"$status\"\n"
+    ));
+    script
+}
+
+/// Build the PowerShell wrapper script for Windows Terminal / PowerShell.
+pub fn build_powershell_wrapper_script(
+    program: &str,
+    argv: &[String],
+    stdin_file: Option<&Path>,
+    cleanup_files: &[PathBuf],
+) -> String {
+    let display_cmd = format_command_line(program, argv);
+    let mut call_parts = Vec::with_capacity(argv.len() + 1);
+    call_parts.push(format!("& {}", powershell_single_quote(program)));
+    for arg in argv {
+        call_parts.push(powershell_single_quote(arg));
+    }
+    let invocation = if let Some(stdin) = stdin_file {
+        format!(
+            "Get-Content -Raw -Path {} | {}",
+            powershell_single_quote(&stdin.to_string_lossy()),
+            call_parts.join(" ")
+        )
+    } else {
+        call_parts.join(" ")
+    };
+    let cleanup = if cleanup_files.is_empty() {
+        String::new()
+    } else {
+        let paths: Vec<String> = cleanup_files
+            .iter()
+            .map(|p| powershell_single_quote(&p.to_string_lossy()))
+            .collect();
+        format!(
+            "Remove-Item -Force -ErrorAction SilentlyContinue -- {}",
+            paths.join(", ")
+        )
+    };
+    format!(
+        "Write-Host {}; try {{ {} }} finally {{ {} }}; Read-Host 'Press Enter to close'",
+        powershell_single_quote(&format!("$ {display_cmd}")),
+        invocation,
+        cleanup
+    )
+}
+
+/// Build the `cmd.exe` fallback wrapper command line for Windows.
+pub fn build_cmd_wrapper_command(
+    program: &str,
+    argv: &[String],
+    stdin_file: Option<&Path>,
+    cleanup_files: &[PathBuf],
+) -> String {
+    let mut parts = Vec::with_capacity(argv.len() + 1);
+    parts.push(cmd_quote(program));
+    for arg in argv {
+        parts.push(cmd_quote(arg));
+    }
+    let mut line = parts.join(" ");
+    if let Some(stdin) = stdin_file {
+        line.push_str(" < ");
+        line.push_str(&cmd_quote(&stdin.to_string_lossy()));
+    }
+    for path in cleanup_files {
+        line.push_str(" & del /f /q ");
+        line.push_str(&cmd_quote(&path.to_string_lossy()));
+        line.push_str(" 2>nul");
+    }
+    line
+}
+
+fn linux_terminal_args(terminal_bin: &str, script: String) -> Vec<String> {
+    let base = Path::new(terminal_bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(terminal_bin);
+    match base {
+        "gnome-terminal" => vec!["--".into(), "sh".into(), "-c".into(), script],
+        "xfce4-terminal" => vec!["-x".into(), "sh".into(), "-c".into(), script],
+        "wezterm" => vec!["start".into(), "--".into(), "sh".into(), "-c".into(), script],
+        _ => vec!["-e".into(), "sh".into(), "-c".into(), script],
+    }
+}
+
+/// Inputs for building a cross-platform native terminal invocation.
+pub struct TerminalLaunchSpec<'a> {
+    pub program: &'a str,
+    pub argv: &'a [String],
+    pub stdin_file: Option<&'a Path>,
+    pub cleanup_files: &'a [PathBuf],
+    pub macos_script_path: Option<&'a Path>,
+    pub os: TargetOs,
+    pub env_terminal: Option<&'a str>,
+}
+
+/// Build a cross-platform native terminal invocation without executing anything.
+pub fn build_terminal_invocation(
+    spec: &TerminalLaunchSpec<'_>,
+    which: impl Fn(&str) -> bool,
+) -> Result<TerminalInvocation, String> {
+    let prog = spec.program.trim();
+    if prog.is_empty() {
+        return Err("No program executable is configured.".to_string());
+    }
+    match spec.os {
+        TargetOs::Linux => {
+            let script =
+                build_posix_wrapper_script(prog, spec.argv, spec.stdin_file, spec.cleanup_files);
+            let chosen = spec
+                .env_terminal
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .filter(|t| Path::new(t).is_absolute() || which(t))
+                .map(str::to_string)
+                .or_else(|| {
+                    LINUX_TERMINALS
+                        .iter()
+                        .find(|t| which(t))
+                        .map(|t| (*t).to_string())
+                })
+                .ok_or_else(|| {
+                    "No supported system terminal emulator found (tried $TERMINAL, kitty, alacritty, wezterm, konsole, gnome-terminal, xfce4-terminal, xterm). Set $TERMINAL to your preferred terminal.".to_string()
+                })?;
+            let args = linux_terminal_args(&chosen, script);
+            Ok(TerminalInvocation {
+                terminal_name: chosen.clone(),
+                program: chosen,
+                args,
+                launcher_script: None,
+            })
+        }
+        TargetOs::MacOs => {
+            let script_path = spec
+                .macos_script_path
+                .ok_or_else(|| "Missing macOS launcher script path.".to_string())?
+                .to_path_buf();
+            let mut all_cleanup = spec.cleanup_files.to_vec();
+            all_cleanup.push(script_path.clone());
+            let body = format!(
+                "#!/bin/sh\n{}",
+                build_posix_wrapper_script(prog, spec.argv, spec.stdin_file, &all_cleanup)
+            );
+            Ok(TerminalInvocation {
+                program: "open".to_string(),
+                args: vec![
+                    "-a".to_string(),
+                    "Terminal".to_string(),
+                    script_path.to_string_lossy().into_owned(),
+                ],
+                terminal_name: "Terminal.app".to_string(),
+                launcher_script: Some((script_path, body)),
+            })
+        }
+        TargetOs::Windows => {
+            let ps_script = build_powershell_wrapper_script(
+                prog,
+                spec.argv,
+                spec.stdin_file,
+                spec.cleanup_files,
+            );
+            if which("wt.exe") {
+                let shell = if which("pwsh.exe") {
+                    "pwsh.exe"
+                } else {
+                    "powershell.exe"
+                };
+                Ok(TerminalInvocation {
+                    program: "wt.exe".to_string(),
+                    args: vec![
+                        "new-tab".into(),
+                        "--".into(),
+                        shell.into(),
+                        "-NoLogo".into(),
+                        "-Command".into(),
+                        ps_script,
+                    ],
+                    terminal_name: "Windows Terminal".to_string(),
+                    launcher_script: None,
+                })
+            } else if which("pwsh.exe") {
+                Ok(TerminalInvocation {
+                    program: "pwsh.exe".to_string(),
+                    args: vec!["-NoLogo".into(), "-Command".into(), ps_script],
+                    terminal_name: "PowerShell".to_string(),
+                    launcher_script: None,
+                })
+            } else if which("powershell.exe") {
+                Ok(TerminalInvocation {
+                    program: "powershell.exe".to_string(),
+                    args: vec!["-NoLogo".into(), "-Command".into(), ps_script],
+                    terminal_name: "Windows PowerShell".to_string(),
+                    launcher_script: None,
+                })
+            } else {
+                let cmd_line =
+                    build_cmd_wrapper_command(prog, spec.argv, spec.stdin_file, spec.cleanup_files);
+                Ok(TerminalInvocation {
+                    program: "cmd.exe".to_string(),
+                    args: vec!["/k".into(), cmd_line],
+                    terminal_name: "Command Prompt".to_string(),
+                    launcher_script: None,
+                })
+            }
+        }
+    }
+}
+
+/// Check whether `name` is an executable found on `PATH`.
+pub fn command_on_path(name: &str) -> bool {
+    let candidate = Path::new(name);
+    if candidate.is_absolute() {
+        return candidate.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(name);
+        if full.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        if !name.contains('.') {
+            for ext in ["exe", "cmd", "bat"] {
+                if dir.join(format!("{name}.{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Registry of temporary handoff files created for detached system-terminal runs, so they
+/// are NOT deleted right after spawning and are cleaned up on application exit if the
+/// terminal wrapper has not already removed them.
+fn detached_registry() -> &'static Mutex<Vec<PathBuf>> {
+    static REGISTRY: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register temp files created for a detached terminal run.
+pub fn register_detached_temp_files(paths: impl IntoIterator<Item = PathBuf>) {
+    let mut reg = detached_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.extend(paths);
+}
+
+/// Remove any remaining detached terminal temp files (called on application exit).
+pub fn cleanup_detached_temp_files() -> usize {
+    let paths: Vec<PathBuf> = {
+        let mut reg = detached_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *reg)
+    };
+    let mut removed = 0usize;
+    for path in paths {
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Prepare temporary handoff files for a detached terminal run, returning `(req_file, res_file,
+/// stdin_file, all_paths)` without wrapping them in `StepFiles` so they outlive the spawn call.
+pub fn prepare_detached_temp_files(
+    tool: &ExternalTool,
+    ctx: &ToolContext,
+) -> Result<(Option<String>, Option<String>, Option<PathBuf>, Vec<PathBuf>), String> {
+    let (wants_req, wants_res) = wants_files(&tool.args);
+    let mut created: Vec<PathBuf> = Vec::new();
+    let cleanup_on_err = |paths: &[PathBuf]| {
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+
+    let req_file = if wants_req {
+        match temp_file("request", &ctx.request) {
+            Ok(path) => {
+                let s = path.to_string_lossy().into_owned();
+                created.push(path);
+                Some(s)
+            }
+            Err(e) => {
+                cleanup_on_err(&created);
+                return Err(format!(
+                    "{}: couldn't write the request to a file: {e}",
+                    tool.display_name()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let res_file = if wants_res {
+        match temp_file("response", &ctx.response) {
+            Ok(path) => {
+                let s = path.to_string_lossy().into_owned();
+                created.push(path);
+                Some(s)
+            }
+            Err(e) => {
+                cleanup_on_err(&created);
+                return Err(format!(
+                    "{}: couldn't write the response to a file: {e}",
+                    tool.display_name()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let stdin_file = if let Some(bytes) = stdin_bytes(tool, ctx) {
+        let text = String::from_utf8_lossy(&bytes);
+        match temp_file("stdin", &text) {
+            Ok(path) => {
+                created.push(path.clone());
+                Some(path)
+            }
+            Err(e) => {
+                cleanup_on_err(&created);
+                return Err(format!(
+                    "{}: couldn't write standard input to a file: {e}",
+                    tool.display_name()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok((req_file, res_file, stdin_file, created))
+}
+
+/// Launch a registered external tool in the user's native system terminal.
+///
+/// Temporary placeholder files (`{req_file}`, `{res_file}`, optional stdin file) are kept
+/// alive after spawning, deleted by the wrapper script when the command exits, and also
+/// registered for cleanup on application exit.
+pub fn launch_in_system_terminal(
+    tool: &ExternalTool,
+    ctx: &ToolContext,
+    runs: &RunLog,
+    events: &crate::events::Events,
+) -> Result<u64, String> {
+    let program = tool.command.trim();
+    if program.is_empty() {
+        return Err("Set a program executable before launching in a terminal.".to_string());
+    }
+    let (req_file, res_file, stdin_file, mut created) = prepare_detached_temp_files(tool, ctx)?;
+    let argv = fill(
+        &tokenize(&tool.args),
+        ctx,
+        req_file.as_deref(),
+        res_file.as_deref(),
+    );
+
+    let os = TargetOs::current();
+    let macos_script_path = if os == TargetOs::MacOs {
+        let dir = crate::paths::data_dir().join("tmp");
+        crate::paths::create_private_dir(&dir)
+            .map_err(|e| format!("couldn't prepare launcher directory: {e}"))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Some(dir.join(format!("term-{}-{stamp}.command", std::process::id())))
+    } else {
+        None
+    };
+
+    let env_terminal = std::env::var("TERMINAL").ok();
+    let spec = TerminalLaunchSpec {
+        program,
+        argv: &argv,
+        stdin_file: stdin_file.as_deref(),
+        cleanup_files: &created,
+        macos_script_path: macos_script_path.as_deref(),
+        os,
+        env_terminal: env_terminal.as_deref(),
+    };
+    let invocation = match build_terminal_invocation(&spec, command_on_path) {
+        Ok(inv) => inv,
+        Err(e) => {
+            for p in &created {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some((ref script_path, ref body)) = invocation.launcher_script {
+        if let Err(e) = crate::paths::write_private(script_path, body.as_bytes()) {
+            for p in &created {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(format!("couldn't write terminal launcher script: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o700));
+        }
+        created.push(script_path.clone());
+    }
+
+    let spawn_res = Command::new(&invocation.program)
+        .args(&invocation.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    match spawn_res {
+        Ok(_child) => {
+            register_detached_temp_files(created);
+            let id = runs.begin(
+                &tool.display_name(),
+                RunOrigin::Program(tool.name.trim().to_string()),
+                ctx,
+            );
+            runs.set_command_line(id, &format_command_line(program, &argv));
+            runs.append_stdout(
+                id,
+                &format!(
+                    "Launched in system terminal ({}).\n",
+                    invocation.terminal_name
+                ),
+            );
+            runs.finish(id, RunStatus::Succeeded, Some(0), 0);
+            crate::events::log(
+                events,
+                format!(
+                    "Launched {} in {}",
+                    tool.display_name(),
+                    invocation.terminal_name
+                ),
+            );
+            Ok(id)
+        }
+        Err(e) => {
+            for p in &created {
+                let _ = std::fs::remove_file(p);
+            }
+            Err(format!(
+                "Couldn't launch {} ({}): {e}",
+                invocation.terminal_name, invocation.program
+            ))
+        }
+    }
+}
