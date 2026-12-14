@@ -639,4 +639,103 @@ mod tests {
             "pipeline flow indicator shown: {pipe_labels:?}"
         );
     }
+
+    #[test]
+    fn scripts_empty_state_separates_blank_scripts_from_examples() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.automation_subtab = 1;
+
+        frame(&ctx, &mut app);
+        let seen = labels(&frame(&ctx, &mut app));
+        assert!(seen.iter().any(|l| l == "New blank script"), "blank section heading shown: {seen:?}");
+        assert!(seen.iter().any(|l| l == "Examples"), "examples section heading shown: {seen:?}");
+
+        // Clicking a blank kind creates a minimal skeleton, not the full example.
+        click(&ctx, &mut app, "+ Traffic hook");
+        assert_eq!(app.settings.scripts.len(), 1);
+        assert_eq!(app.settings.scripts[0].kind, crate::script::ScriptKind::TrafficHook);
+        assert_eq!(app.settings.scripts[0].source, crate::script::UserScript::blank(1, crate::script::ScriptKind::TrafficHook).source);
+
+        // Return to empty state and click a built-in example.
+        app.script_sel = None;
+        frame(&ctx, &mut app);
+        click(&ctx, &mut app, "Check Cache-Control header");
+        assert_eq!(app.settings.scripts.len(), 2);
+        assert_eq!(app.settings.scripts[1].kind, crate::script::ScriptKind::PassiveCheck);
+        assert_eq!(
+            app.settings.scripts[1].source,
+            crate::script::UserScript::template(2, crate::script::ScriptKind::PassiveCheck).source
+        );
+    }
+
+    #[test]
+    fn scripts_editor_shows_runs_in_indicator_compact_contract_and_docs_link() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.automation_subtab = 1;
+        add_blank_script(&mut app, crate::script::ScriptKind::PassiveCheck);
+
+        frame(&ctx, &mut app);
+        let seen = labels(&frame(&ctx, &mut app));
+        assert!(
+            seen.iter().any(|l| l.contains(crate::script::ScriptKind::PassiveCheck.runs_in_hint())),
+            "where-it-runs indicator should be visible: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|l| l.contains("fn check_passive(exchange)")),
+            "compact contract hint should be visible: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|l| l == "Scripting docs"),
+            "Scripting docs link should be visible: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|l| l == "API reference & sandbox limits"),
+            "bulky inline API reference collapsing wall should be removed: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn scripts_compile_and_test_runs_against_selected_captured_exchange() {
+        let entry = crate::test_utils::HttpFixture::get("shop.test", "/api/orders")
+            .with_response("200 OK", r#"{"ok":true}"#)
+            .into_history_entry(1, "Proxy");
+        let (ctx, mut app) = MockAppBuilder::new()
+            .with_tab(Tab::Automation)
+            .with_history_entry(entry)
+            .build_with_ctx();
+        ctx.enable_accesskit();
+        app.automation_subtab = 1;
+        add_script_from_template(&mut app, crate::script::ScriptKind::PassiveCheck);
+        app.script_test_exchange = Some(1);
+
+        frame(&ctx, &mut app);
+        click(&ctx, &mut app, "Compile & Test");
+
+        let outcome = app.script_test_outcome.as_ref().expect("dry run outcome recorded");
+        assert!(outcome.ok, "dry run should succeed: {}", outcome.summary);
+        assert!(outcome.summary.contains("#1"), "outcome should reference captured exchange #1: {}", outcome.summary);
+        assert_eq!(outcome.findings.len(), 1);
+        assert_eq!(outcome.findings[0].host, "shop.test");
+    }
+
+    #[test]
+    fn importing_rhai_source_preserves_detected_kind_and_safe_defaults() {
+        let (_, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        let mut exported_script = crate::script::UserScript::template(1, crate::script::ScriptKind::TrafficFilter);
+        exported_script.permissions.modify_traffic = true;
+        exported_script.permissions.network_send = true;
+        let raw = crate::script::export_rhai_source(&exported_script);
+
+        import_script_source(&mut app, "my_filter".into(), "from unit test".into(), &raw);
+
+        assert_eq!(app.settings.scripts.len(), 1);
+        let imported = &app.settings.scripts[0];
+        assert_eq!(imported.kind, crate::script::ScriptKind::TrafficFilter);
+        assert!(!imported.enabled);
+        assert_eq!(imported.permissions, crate::script::ScriptPermissions::default());
+        assert!(imported.in_scope_only);
+        assert!(app.script_msg.contains("Traffic filter"));
+    }
 }

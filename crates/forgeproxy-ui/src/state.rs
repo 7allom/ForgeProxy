@@ -511,6 +511,8 @@ pub struct App {
     pub automation_subtab: u8,
     /// Currently selected script index in `settings.scripts`.
     pub script_sel: Option<usize>,
+    /// Selected captured exchange ID for `Compile & Test` dry runs (`None` = synthetic sample).
+    pub script_test_exchange: Option<usize>,
     /// Last Compile & Test result shown in the Script Manager console.
     pub script_test_outcome: Option<crate::script::ScriptTestOutcome>,
     /// Status banner message in the Script Manager (import/export/delete feedback).
@@ -943,6 +945,7 @@ impl App {
             automation_msg: String::new(),
             automation_subtab: 0,
             script_sel: None,
+            script_test_exchange: None,
             script_test_outcome: None,
             script_msg: String::new(),
             script_revision: 0,

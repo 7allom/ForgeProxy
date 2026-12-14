@@ -1963,8 +1963,21 @@ pub fn open_docs(app: &mut App) {
     open_docs_with(app, forgeproxy_manual::open_url);
 }
 
+/// Open a specific bundled offline manual page (by slug, e.g. `"scripting"`) in the default browser.
+pub fn open_docs_page(app: &mut App, slug: &str) {
+    open_docs_page_with(app, Some(slug), forgeproxy_manual::open_url);
+}
+
 pub(crate) fn open_docs_with(app: &mut App, launch: impl FnOnce(&str) -> std::io::Result<()>) {
-    match forgeproxy_manual::open_with(None, launch) {
+    open_docs_page_with(app, None, launch);
+}
+
+pub(crate) fn open_docs_page_with(
+    app: &mut App,
+    slug: Option<&str>,
+    launch: impl FnOnce(&str) -> std::io::Result<()>,
+) {
+    match forgeproxy_manual::open_with(slug, launch) {
         Ok(_) => app.toast(crate::theme::NoticeKind::Info, "Documentation opened in your browser"),
         Err(msg) => app.toast(crate::theme::NoticeKind::Warning, msg),
     }
