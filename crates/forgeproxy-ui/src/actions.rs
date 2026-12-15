@@ -1577,28 +1577,12 @@ pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, 
         return;
     };
     let ctx = tool_context(url, request, response);
-    if tool.interactive {
-        match crate::tooling::launch_in_system_terminal(&tool, &ctx, &app.runs, &app.event_log) {
-            Ok(id) => {
-                app.automation_run_sel = Some(id);
-                app.toast(
-                    crate::theme::NoticeKind::Success,
-                    format!("Launched {} in system terminal", tool.display_name()),
-                );
-            }
-            Err(err) => {
-                crate::events::log_error(&app.event_log, err.clone());
-                app.toast(crate::theme::NoticeKind::Error, err);
-            }
-        }
-    } else {
-        let id = crate::tooling::run_tracked(&tool, &ctx, &app.runs, &app.event_log);
-        app.automation_run_sel = Some(id);
-        app.toast(
-            crate::theme::NoticeKind::Info,
-            format!("Running {} in Automation", tool.display_name()),
-        );
-    }
+    let id = crate::tooling::run_tracked(&tool, &ctx, &app.runs, &app.event_log);
+    app.automation_run_sel = Some(id);
+    app.toast(
+        crate::theme::NoticeKind::Info,
+        format!("Running {} in Automation", tool.display_name()),
+    );
 }
 
 /// The message the Automation tab's target address stands for: the exchange it was picked
@@ -1628,18 +1612,6 @@ pub fn run_automation_selection(app: &mut App) {
     let started = match app.automation_sel {
         crate::ui_automation::AutomationSel::Program(i) => {
             match app.settings.external_tools.get(i).filter(|t| t.is_runnable()) {
-                Some(tool) if tool.interactive => {
-                    match crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.event_log) {
-                        Ok(id) => {
-                            app.automation_msg = format!("Launched {} in system terminal.", tool.display_name());
-                            Some(id)
-                        }
-                        Err(err) => {
-                            app.automation_msg = err;
-                            None
-                        }
-                    }
-                }
                 Some(tool) => {
                     if let Err(e) = crate::tooling::tokenize_strict(&tool.args) {
                         app.automation_msg = format!("Error: {e}");
@@ -1720,15 +1692,6 @@ pub fn rerun_automation(app: &mut App, id: u64) {
     let started = match &run.origin {
         crate::tooling::RunOrigin::Program(name) => {
             match app.settings.external_tools.iter().find(|t| t.name.trim() == name && t.is_runnable()) {
-                Some(tool) if tool.interactive => {
-                    match crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.event_log) {
-                        Ok(id) => Some(id),
-                        Err(err) => {
-                            app.automation_msg = err;
-                            None
-                        }
-                    }
-                }
                 Some(tool) => Some(crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log)),
                 None => {
                     app.automation_msg = format!("There is no registered program called \"{name}\" any more.");

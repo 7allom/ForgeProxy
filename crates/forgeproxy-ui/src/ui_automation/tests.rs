@@ -95,7 +95,7 @@ mod tests {
                     "{host}",
                     "{req_file}",
                     "Copy sample JSON schema",
-                    MENU_VISIBILITY_LABEL,
+                    "Run in Terminal",
                 ],
             },
             Case {
@@ -695,12 +695,25 @@ mod tests {
         app.automation_sel = AutomationSel::Program(0);
         frame(&ctx, &mut app);
         let prog_labels = labels(&frame(&ctx, &mut app));
-        assert!(prog_labels.iter().any(|l| l == "PROGRAM"), "program badge shown: {prog_labels:?}");
+        assert!(!prog_labels.iter().any(|l| l == "PROGRAM"), "redundant program badge removed: {prog_labels:?}");
+        assert!(!prog_labels.iter().any(|l| l == "Idle"), "idle status pill removed: {prog_labels:?}");
+        assert!(!prog_labels.iter().any(|l| l == "Re-run"), "Re-run button removed: {prog_labels:?}");
+        assert!(
+            !prog_labels.iter().any(|l| l == "Show in right-click menus"),
+            "Menus checkbox removed: {prog_labels:?}"
+        );
+        assert!(
+            !prog_labels.iter().any(|l| l.contains("Interactive (run in system terminal)")),
+            "Terminal checkbox removed: {prog_labels:?}"
+        );
+        assert!(prog_labels.iter().any(|l| l == "Run in Terminal"), "Run in Terminal kept: {prog_labels:?}");
+        let col_names: Vec<&str> = RUN_HISTORY_COLUMNS.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(col_names, vec!["Status", "Tool", "Target", "Duration", "Findings"]);
 
         app.automation_sel = AutomationSel::Pipeline(0);
         frame(&ctx, &mut app);
         let pipe_labels = labels(&frame(&ctx, &mut app));
-        assert!(pipe_labels.iter().any(|l| l == "PIPELINE"), "pipeline badge shown: {pipe_labels:?}");
+        assert!(!pipe_labels.iter().any(|l| l == "PIPELINE"), "redundant pipeline badge removed: {pipe_labels:?}");
         assert!(
             pipe_labels.iter().any(|l| l.contains("stdout -> {prev_out_file}")),
             "pipeline flow indicator shown: {pipe_labels:?}"
@@ -866,11 +879,14 @@ mod tests {
             "Standard output",
             "Standard error",
             "Imported issues",
-            "Interactive (run in system terminal)",
             "Run in Terminal",
         ] {
             assert!(seen.iter().any(|l| l == want), "expected {want:?} in Automation UI: {seen:?}");
         }
+        assert!(
+            !seen.iter().any(|l| l.contains("Interactive (run in system terminal)")),
+            "interactive checkbox should be removed: {seen:?}"
+        );
         assert!(
             seen.iter().any(|l| l.contains("$ curl -i https://demo.test/v1")),
             "expected resolved command header in console: {seen:?}"
@@ -950,21 +966,20 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_preview_warns_on_interactive_step_and_console_shows_all_step_commands() {
+    fn pipeline_console_shows_all_step_commands() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
         app.automation_target = "https://demo.test/".into();
         app.settings.external_tools = vec![ExternalTool {
-            name: "InteractiveStep".into(),
-            command: "less".into(),
-            args: "{req_file}".into(),
-            interactive: true,
+            name: "FetchStep".into(),
+            command: "curl".into(),
+            args: "-i -s {url}".into(),
             ..Default::default()
         }];
         app.settings.automation_plans = vec![AutomationPlan {
-            name: "InteractivePipe".into(),
+            name: "FetchPipe".into(),
             steps: vec![PipelineStep {
-                tool_name: "InteractiveStep".into(),
+                tool_name: "FetchStep".into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -973,8 +988,8 @@ mod tests {
 
         let run_ctx = crate::tooling::tool_context("https://demo.test/", "", "");
         let id = app.runs.begin(
-            "InteractivePipe",
-            crate::tooling::RunOrigin::Pipeline("InteractivePipe".into()),
+            "FetchPipe",
+            crate::tooling::RunOrigin::Pipeline("FetchPipe".into()),
             &run_ctx,
         );
         app.runs.set_command_line(id, "curl -i -s https://demo.test/");
@@ -987,10 +1002,6 @@ mod tests {
 
         frame(&ctx, &mut app);
         let seen = labels(&frame(&ctx, &mut app));
-        assert!(
-            seen.iter().any(|l| l.contains("marked interactive") && l.contains("piped")),
-            "expected interactive-in-pipeline warning in preview: {seen:?}"
-        );
         assert!(
             seen.iter()
                 .any(|l| l.contains("$ curl -i -s https://demo.test/") && l.contains("$ jq . /tmp/step1")),

@@ -453,7 +453,6 @@ mod settings_tests {
             // landing on its default either way
             show_in_menu: false,
             description: "Reads the response and reports what it finds.".into(),
-            interactive: true,
         }];
         s.automation_plans = vec![crate::tooling::AutomationPlan {
             name: "Collect and report".into(),

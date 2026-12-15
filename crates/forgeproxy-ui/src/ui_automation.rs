@@ -54,8 +54,6 @@ const CONSOLE_MIN: f32 = 120.0;
 const CONSOLE_DEFAULT: f32 = 260.0;
 /// How many recent exchanges the target bar offers to pick from.
 const QUICK_PICK_ROWS: usize = 20;
-/// What the program editor's menu-visibility checkbox says.
-pub const MENU_VISIBILITY_LABEL: &str = "Show in right-click menus";
 
 /// One edit the sidebar's buttons ask for, carried out after the lists have been drawn (a
 /// list cannot be added to or removed from while it is being walked).
@@ -376,12 +374,13 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if app.automation_subtab == 0 {
                 let going = app.runs.running();
-                let (badge, colour) = match going {
-                    0 => ("Idle".to_string(), p.disabled),
-                    1 => ("1 run in progress".to_string(), p.badge_info),
-                    n => (format!("{n} runs in progress"), p.badge_info),
-                };
-                theme::status_badge(ui, p, &badge, colour);
+                if going > 0 {
+                    let badge = match going {
+                        1 => "1 run in progress".to_string(),
+                        n => format!("{n} runs in progress"),
+                    };
+                    theme::status_badge(ui, p, &badge, p.badge_info);
+                }
             } else {
                 let active = app.settings.scripts.iter().filter(|s| s.enabled).count();
                 let (badge, colour) = match active {
@@ -1511,17 +1510,6 @@ fn arguments_field_with_chips(
 }
 
 fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
-    ui.horizontal_wrapped(|ui| {
-        theme::status_badge(ui, p, "PROGRAM", p.accent)
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "PROGRAM"));
-        ui.label(bold("Program", theme::FONT_TITLE - 1.0).color(p.strong));
-        ui.label(
-            RichText::new("Single executable invoked directly (no shell).")
-                .size(theme::FONT_CAPTION)
-                .color(p.disabled),
-        );
-    });
-    ui.add_space(4.0);
     let mut browse = false;
     let mut copy_schema = false;
     let field_w = (ui.available_width() - 150.0).clamp(180.0, 420.0);
@@ -1593,18 +1581,6 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
             ui.checkbox(&mut tool.import_findings, "Import JSON findings from standard output")
                 .on_hover_text("Parse stdout as a findings document and add reported issues.");
             ui.end_row();
-
-            theme::grid_label(ui, p, "Menus:");
-            ui.checkbox(&mut tool.show_in_menu, MENU_VISIBILITY_LABEL).on_hover_text(
-                "Show in right-click menus on traffic items. Turn off for pipeline-only helpers.",
-            );
-            ui.end_row();
-
-            theme::grid_label(ui, p, "Terminal:");
-            ui.checkbox(&mut tool.interactive, "Interactive (run in system terminal)").on_hover_text(
-                "Launch in your native system terminal instead of the embedded console (for interactive TUIs or prompts).",
-            );
-            ui.end_row();
         });
     }
     if browse {
@@ -1664,17 +1640,6 @@ enum StepEdit {
 }
 
 fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
-    ui.horizontal_wrapped(|ui| {
-        theme::status_badge(ui, p, "PIPELINE", p.badge_info)
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "PIPELINE"));
-        ui.label(bold("Pipeline", theme::FONT_TITLE - 1.0).color(p.strong));
-        ui.label(
-            RichText::new("Multi-step sequence; each step's stdout can feed the next via {prev_out_file}.")
-                .size(theme::FONT_CAPTION)
-                .color(p.disabled),
-        );
-    });
-    ui.add_space(4.0);
     let field_w = (ui.available_width() - 140.0).clamp(180.0, 420.0);
     let names: Vec<String> = app
         .settings
@@ -1954,13 +1919,8 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                     ui.horizontal(|ui| {
                         ui.label(bold("Command preview", theme::FONT_CAPTION).color(p.strong));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let mode_label = if app.settings.external_tools[i].interactive {
-                                "System terminal (interactive)"
-                            } else {
-                                "Direct exec (no shell)"
-                            };
                             ui.label(
-                                RichText::new(mode_label)
+                                RichText::new("Direct exec (no shell)")
                                     .size(theme::FONT_CAPTION)
                                     .color(p.disabled),
                             );
@@ -2039,22 +1999,6 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                                         .wrap(),
                                     );
                                 }
-                            } else if plan
-                                .steps
-                                .get(n)
-                                .and_then(|s| s.resolve(&app.settings.external_tools))
-                                .is_some_and(|t| t.interactive)
-                            {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(
-                                            "   Note: marked interactive, but pipeline steps run piped (non-interactive).",
-                                        )
-                                        .size(theme::FONT_CAPTION)
-                                        .color(p.warning),
-                                    )
-                                    .wrap(),
-                                );
                             }
                         }
                     }
@@ -2176,7 +2120,6 @@ fn console(app: &mut App, ui: &mut Ui, p: &Palette) {
         .or_else(|| rows.first().cloned());
 
     let mut cancel: Option<u64> = None;
-    let mut rerun: Option<u64> = None;
     let mut clear = false;
     let mut pick: Option<u64> = None;
 
@@ -2189,9 +2132,6 @@ fn console(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .clicked()
             {
                 clear = true;
-            }
-            if theme::plain_button(ui, p, "Re-run", selected.is_some()).clicked() {
-                rerun = selected.as_ref().map(|r| r.id);
             }
             if theme::plain_button(ui, p, "Cancel", running).clicked() {
                 cancel = selected.as_ref().map(|r| r.id);
@@ -2217,10 +2157,16 @@ fn console(app: &mut App, ui: &mut Ui, p: &Palette) {
         app.runs.clear_finished();
         app.automation_run_sel = None;
     }
-    if let Some(id) = rerun {
-        crate::actions::rerun_automation(app, id);
-    }
 }
+
+/// Run history table columns as `(header, min_width, spare_weight)`.
+const RUN_HISTORY_COLUMNS: [(&str, f32, f32); 5] = [
+    ("Status", 80.0, 0.0),
+    ("Tool", 120.0, 0.35),
+    ("Target", 150.0, 0.65),
+    ("Duration", 72.0, 0.0),
+    ("Findings", 68.0, 0.0),
+];
 
 fn run_history(
     ui: &mut Ui,
@@ -2230,14 +2176,10 @@ fn run_history(
     height: f32,
     pick: &mut Option<u64>,
 ) {
-    // (minimum width, share of the spare width): Status, What, Target, Took, Issues
-    const COLS: [(f32, f32); 5] = [(80.0, 0.0), (120.0, 0.35), (150.0, 0.65), (60.0, 0.0), (50.0, 0.0)];
-    theme::fitted_table(ui, p, "automation_runs", height, &COLS, |ui, w| {
-        theme::table_header(
-            ui,
-            p,
-            &[("Status", w[0]), ("What", w[1]), ("Target", w[2]), ("Took", w[3]), ("Issues", w[4])],
-        );
+    let cols: [(f32, f32); 5] = RUN_HISTORY_COLUMNS.map(|(_, min_w, weight)| (min_w, weight));
+    theme::fitted_table(ui, p, "automation_runs", height, &cols, |ui, w| {
+        let headers: [(&str, f32); 5] = std::array::from_fn(|i| (RUN_HISTORY_COLUMNS[i].0, w[i]));
+        theme::table_header(ui, p, &headers);
         if rows.is_empty() {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                 ui.label(RichText::new("Nothing has been run yet.").size(theme::FONT_CAPTION).color(p.disabled));

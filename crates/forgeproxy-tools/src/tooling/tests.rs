@@ -2066,7 +2066,6 @@ mod bundle_tests {
             command: "less".into(),
             args: "{req_file} {res_file}".into(),
             stdin_mode: ToolStdinMode::JsonEnvelope,
-            interactive: true,
             ..Default::default()
         };
         let ctx = tool_context(
@@ -2098,10 +2097,11 @@ mod bundle_tests {
     }
 
     #[test]
-    fn external_tool_interactive_defaults_false_for_legacy_json() {
-        let legacy = r#"{"name":"curl","command":"curl","args":"{url}"}"#;
+    fn external_tool_ignores_legacy_interactive_field_on_deserialize() {
+        let legacy = r#"{"name":"curl","command":"curl","args":"{url}","interactive":true}"#;
         let tool: ExternalTool = serde_json::from_str(legacy).expect("legacy ExternalTool JSON");
-        assert!(!tool.interactive);
+        assert_eq!(tool.name, "curl");
+        assert!(tool.show_in_menu);
     }
 
     #[test]
@@ -2379,7 +2379,7 @@ mod bundle_tests {
     }
 
     #[test]
-    fn pipeline_notes_stay_out_of_stdout_and_interactive_steps_warn() {
+    fn pipeline_notes_stay_out_of_stdout_and_preserve_all_step_commands() {
         let runs = RunLog::default();
         let ctx = tool_context("https://shop.test/", "", "");
         let id = runs.begin("Pipe", RunOrigin::Pipeline("Pipe".into()), &ctx);
@@ -2414,28 +2414,6 @@ mod bundle_tests {
                 .iter()
                 .any(|s| s.stream == ConsoleStream::Note && s.text.contains("Step 1 of 2: Fetch")),
             "Combined segments must tag pipeline notes as ConsoleStream::Note"
-        );
-
-        // Interactive tool inside a pipeline warns in preview.
-        let interactive_tool = ExternalTool {
-            name: "TUI".into(),
-            command: "less".into(),
-            args: "{req_file}".into(),
-            interactive: true,
-            ..Default::default()
-        };
-        let step = PipelineStep {
-            tool_name: "TUI".into(),
-            ..Default::default()
-        };
-        let prev = preview_pipeline_step(&step, 0, &[interactive_tool], &ctx, Some(1));
-        assert_eq!(prev.severity, PreviewSeverity::Warning);
-        assert!(
-            prev.warning
-                .as_deref()
-                .is_some_and(|w| w.to_ascii_lowercase().contains("interactive") && w.contains("piped")),
-            "expected interactive-in-pipeline warning, got {:?}",
-            prev.warning
         );
     }
 }

@@ -1516,15 +1516,6 @@ pub fn run_plan_blocking(
             id,
             &format!("Step {step_no} of {total}: {}", tool.display_name()),
         );
-        if tool.interactive {
-            runs.note(
-                id,
-                &format!(
-                    "Note: {} is marked interactive, but pipeline steps run piped (non-interactive).",
-                    tool.display_name()
-                ),
-            );
-        }
         let outcome = execute(&tool, &step_ctx, Some(runs), id, &cancel);
         last_code = outcome.exit_code;
         if tool.import_findings {
@@ -2248,7 +2239,6 @@ impl ToolPreset {
             import_findings: self.import_findings,
             show_in_menu: true,
             description: self.description.to_string(),
-            interactive: false,
         }
     }
 }
@@ -2519,12 +2509,6 @@ fn preview_command_inner(
     if !in_pipeline && args_template.contains("{prev_out_file}") {
         warnings.push(
             "Uses {prev_out_file}, which is only populated when run inside a pipeline.".to_string(),
-        );
-    }
-    if in_pipeline && tool.interactive {
-        warnings.push(
-            "Marked interactive (system terminal), but pipeline steps run piped (non-interactive)."
-                .to_string(),
         );
     }
 
