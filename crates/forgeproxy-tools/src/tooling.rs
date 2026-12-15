@@ -153,25 +153,28 @@ pub fn rename_in_steps(plans: &mut [AutomationPlan], from: &str, to: &str) {
     }
 }
 
-/// Every placeholder an argument template may carry, with what each one stands for.
-///
-/// Shown on the Settings page, and held by a test to matching what [`fill`] replaces.
-pub const PLACEHOLDERS: [(&str, &str); 10] = [
+/// Every placeholder a standalone program template may carry, with what each one stands for.
+pub const PROGRAM_PLACEHOLDERS: [(&str, &str); 5] = [
     ("{url}", "the whole address"),
-    ("{scheme}", "http or https"),
     ("{host}", "host name, with the port when there is one"),
-    ("{port}", "port number"),
-    ("{method}", "request method"),
+    ("{path}", "path and query"),
+    ("{req_file}", "a temporary file holding the raw request"),
+    ("{res_file}", "a temporary file holding the raw response"),
+];
+
+/// Every placeholder an argument template may carry (including pipeline step handoff),
+/// with what each one stands for.
+///
+/// Shown in the Automation tab's reference, and held by a test to matching what [`fill`] replaces.
+pub const PLACEHOLDERS: [(&str, &str); 6] = [
+    ("{url}", "the whole address"),
+    ("{host}", "host name, with the port when there is one"),
     ("{path}", "path and query"),
     ("{req_file}", "a temporary file holding the raw request"),
     ("{res_file}", "a temporary file holding the raw response"),
     (
         "{prev_out_file}",
         "a temporary file holding the previous pipeline step's output",
-    ),
-    (
-        "{var:KEY}",
-        "a value given for KEY when the run was started",
     ),
 ];
 
@@ -189,9 +192,6 @@ pub struct ToolContext {
     /// The file holding the output of the step before this one, while a pipeline is running.
     /// Blank for a program run on its own, which has no step before it.
     pub prev_out_file: String,
-    /// Values given for this run, reached from a template as `{var:KEY}`. Ordered, so a
-    /// message about them reads the same every time.
-    pub vars: std::collections::BTreeMap<String, String>,
 }
 
 /// What one message is, for filling a program's argument template in.
@@ -211,12 +211,11 @@ pub fn tool_context(url: &str, request: &str, response: &str) -> ToolContext {
         request: request.to_string(),
         response: response.to_string(),
         prev_out_file: String::new(),
-        vars: Default::default(),
     }
 }
 
-/// Fill all placeholders in a single left-to-right pass so substituted values (such as a URL or
-/// `{var:KEY}` containing `{req_file}` or `{path}`) are never re-expanded by later passes.
+/// Fill all placeholders in a single left-to-right pass so substituted values (such as a URL
+/// containing `{req_file}` or `{path}`) are never re-expanded by later passes.
 fn fill_one(
     arg: &str,
     ctx: &ToolContext,
@@ -228,10 +227,7 @@ fn fill_one(
     }
     let static_tokens = [
         ("{url}", ctx.url.as_str()),
-        ("{scheme}", ctx.scheme.as_str()),
         ("{host}", ctx.host.as_str()),
-        ("{port}", ctx.port.as_str()),
-        ("{method}", ctx.method.as_str()),
         ("{path}", ctx.path.as_str()),
         ("{req_file}", req_file.unwrap_or("")),
         ("{res_file}", res_file.unwrap_or("")),
@@ -242,20 +238,6 @@ fn fill_one(
     while let Some(at) = rest.find('{') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        if let Some(after_var) = rest.strip_prefix("{var:") {
-            if let Some(end) = after_var.find('}') {
-                out.push_str(
-                    ctx.vars
-                        .get(after_var[..end].trim())
-                        .map(String::as_str)
-                        .unwrap_or(""),
-                );
-                rest = &after_var[end + 1..];
-                continue;
-            }
-            out.push_str(rest);
-            return out;
-        }
         if let Some((tok, val)) = static_tokens.iter().find(|(t, _)| rest.starts_with(*t)) {
             out.push_str(val);
             rest = &rest[tok.len()..];
@@ -2058,7 +2040,7 @@ pub const STARTER_PRESETS: [ToolPreset; 5] = [
         name: "curl: Replay request",
         description: "Replay the target URL with response headers using curl.",
         command: "curl",
-        args: "-i -s -X {method} {url}",
+        args: "-i -s {url}",
         stdin_mode: ToolStdinMode::None,
         timeout_secs: 30,
         import_findings: false,
@@ -2119,6 +2101,43 @@ pub fn insert_placeholder(args: &mut String, token: &str) {
     args.push_str(token);
 }
 
+/// Convert a UTF-8 character index to a byte index in `s`, clamping to `s.len()`.
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(s.len())
+}
+
+/// Insert a placeholder token at the given character cursor/selection range `(start, end)` in
+/// `args`, returning the new character cursor position immediately after the inserted token.
+///
+/// When `cursor_range` is `Some((a, b))`, the token is inserted verbatim at `min(a, b)..max(a, b)`
+/// (replacing any selected text without adding unwanted extra spaces, so patterns like
+/// `-H "Host: {host}"` or `FUZZ.{host}` work cleanly). When `cursor_range` is `None` (the text
+/// box had no prior cursor position), this falls back to [`insert_placeholder`] at the end.
+pub fn insert_placeholder_at_cursor(
+    args: &mut String,
+    token: &str,
+    cursor_range: Option<(usize, usize)>,
+) -> usize {
+    match cursor_range {
+        Some((a, b)) => {
+            let char_len = args.chars().count();
+            let start = a.min(b).min(char_len);
+            let end = a.max(b).min(char_len);
+            let byte_start = char_to_byte_idx(args, start);
+            let byte_end = char_to_byte_idx(args, end);
+            args.replace_range(byte_start..byte_end, token);
+            start + token.chars().count()
+        }
+        None => {
+            insert_placeholder(args, token);
+            args.chars().count()
+        }
+    }
+}
+
 /// Severity of a live command preview check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewSeverity {
@@ -2164,26 +2183,6 @@ fn source_suffix(source_id: Option<usize>) -> String {
         Some(id) => format!(" from #{id}"),
         None => String::new(),
     }
-}
-
-fn unresolved_var_names(template: &str, ctx: &ToolContext) -> Vec<String> {
-    let mut missing = Vec::new();
-    let mut rest = template;
-    while let Some(at) = rest.find("{var:") {
-        let after = &rest[at + 5..];
-        let Some(end) = after.find('}') else {
-            break;
-        };
-        let key = after[..end].trim();
-        if !key.is_empty()
-            && !ctx.vars.get(key).is_some_and(|v| !v.is_empty())
-            && !missing.iter().any(|k| k == key)
-        {
-            missing.push(key.to_string());
-        }
-        rest = &after[end + 1..];
-    }
-    missing
 }
 
 fn preview_command_inner(
@@ -2290,15 +2289,6 @@ fn preview_command_inner(
         warnings.push(
             "Uses {prev_out_file}, which is only populated when run inside a pipeline.".to_string(),
         );
-    }
-    let missing_vars = unresolved_var_names(args_template, ctx);
-    if !missing_vars.is_empty() {
-        let joined = missing_vars
-            .iter()
-            .map(|k| format!("{{var:{k}}}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        warnings.push(format!("Unset variable placeholder(s): {joined}."));
     }
 
     let severity = if warnings.is_empty() {
