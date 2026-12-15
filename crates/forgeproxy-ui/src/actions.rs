@@ -1566,17 +1566,38 @@ pub fn send_message_to(app: &mut App, to: SendTo, url: &str, request: &str, resp
 /// The run is recorded like any other, so a program started from a "Send to" menu appears in
 /// the Automation tab's history with its output beside it, rather than only a line in the
 /// event log saying how it ended.
-pub fn run_external_tool(app: &App, index: usize, url: &str, request: &str, response: &str) {
-    let Some(tool) = app.settings.external_tools.get(index).filter(|t| t.is_runnable()) else {
+pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, response: &str) {
+    let Some(tool) = app
+        .settings
+        .external_tools
+        .get(index)
+        .filter(|t| t.is_runnable())
+        .cloned()
+    else {
         return;
     };
     let ctx = tool_context(url, request, response);
     if tool.interactive {
-        if let Err(err) = crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.event_log) {
-            crate::events::log_error(&app.event_log, err);
+        match crate::tooling::launch_in_system_terminal(&tool, &ctx, &app.runs, &app.event_log) {
+            Ok(id) => {
+                app.automation_run_sel = Some(id);
+                app.toast(
+                    crate::theme::NoticeKind::Success,
+                    format!("Launched {} in system terminal", tool.display_name()),
+                );
+            }
+            Err(err) => {
+                crate::events::log_error(&app.event_log, err.clone());
+                app.toast(crate::theme::NoticeKind::Error, err);
+            }
         }
     } else {
-        crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log);
+        let id = crate::tooling::run_tracked(&tool, &ctx, &app.runs, &app.event_log);
+        app.automation_run_sel = Some(id);
+        app.toast(
+            crate::theme::NoticeKind::Info,
+            format!("Running {} in Automation", tool.display_name()),
+        );
     }
 }
 

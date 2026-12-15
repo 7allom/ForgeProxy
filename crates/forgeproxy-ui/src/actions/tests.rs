@@ -1022,6 +1022,32 @@ mod tests {
     }
 
     #[test]
+    fn run_external_tool_selects_new_run_and_queues_toast() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        app.settings.external_tools = vec![crate::tooling::ExternalTool {
+            name: "QuickProbe".into(),
+            command: "forgeproxy-no-such-bin-toast-test".into(),
+            args: "{url}".into(),
+            ..Default::default()
+        }];
+        assert_eq!(app.automation_run_sel, None);
+
+        run_external_tool(&mut app, 0, "https://target.test/a", "", "");
+
+        let selected = app.automation_run_sel.expect("newly started run should be selected");
+        assert!(
+            app.runs.get(selected).is_some(),
+            "selected run id must exist in RunLog"
+        );
+        let (kind, msg) = app.pending_toasts.last().expect("status toast queued");
+        assert_eq!(*kind, crate::theme::NoticeKind::Info);
+        assert!(
+            msg.contains("QuickProbe"),
+            "toast should mention the tool name: {msg:?}"
+        );
+    }
+
+    #[test]
     fn open_docs_success_toasts_info() {
         let mut app = crate::test_utils::MockAppBuilder::new().build();
         open_docs_with(&mut app, |_url| Ok(()));

@@ -948,4 +948,53 @@ mod tests {
             app.automation_msg
         );
     }
+
+    #[test]
+    fn pipeline_preview_warns_on_interactive_step_and_console_shows_all_step_commands() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.automation_target = "https://demo.test/".into();
+        app.settings.external_tools = vec![ExternalTool {
+            name: "InteractiveStep".into(),
+            command: "less".into(),
+            args: "{req_file}".into(),
+            interactive: true,
+            ..Default::default()
+        }];
+        app.settings.automation_plans = vec![AutomationPlan {
+            name: "InteractivePipe".into(),
+            steps: vec![PipelineStep {
+                tool_name: "InteractiveStep".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        app.automation_sel = AutomationSel::Pipeline(0);
+
+        let run_ctx = crate::tooling::tool_context("https://demo.test/", "", "");
+        let id = app.runs.begin(
+            "InteractivePipe",
+            crate::tooling::RunOrigin::Pipeline("InteractivePipe".into()),
+            &run_ctx,
+        );
+        app.runs.set_command_line(id, "curl -i -s https://demo.test/");
+        app.runs.set_command_line(id, "jq . /tmp/step1");
+        app.runs.note(id, "Step 1 of 2: Fetch");
+        app.runs.append_stdout(id, "ok\n");
+        app.runs.finish(id, crate::tooling::RunStatus::Succeeded, Some(0), 12);
+        app.automation_run_sel = Some(id);
+        app.automation_console = ConsoleTab::Combined;
+
+        frame(&ctx, &mut app);
+        let seen = labels(&frame(&ctx, &mut app));
+        assert!(
+            seen.iter().any(|l| l.contains("marked interactive") && l.contains("piped")),
+            "expected interactive-in-pipeline warning in preview: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|l| l.contains("$ curl -i -s https://demo.test/") && l.contains("$ jq . /tmp/step1")),
+            "expected all pipeline step command lines in console header: {seen:?}"
+        );
+    }
 }

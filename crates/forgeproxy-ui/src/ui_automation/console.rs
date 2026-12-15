@@ -4,7 +4,7 @@
 
 use crate::state::App;
 use crate::theme::{self, Palette};
-use crate::tooling::ToolRun;
+use crate::tooling::{CombinedSegment, ConsoleStream, ToolRun};
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Stroke, TextFormat, Ui};
 
@@ -120,12 +120,12 @@ impl AnsiStyle {
         }
     }
 
-    fn to_format(self, p: &Palette, font_size: f32) -> TextFormat {
+    fn to_format(self, p: &Palette, font_size: f32, default_fg: Color32) -> TextFormat {
         let base_fg = match self.fg {
             Some(c) => c,
-            None if self.bold => p.strong,
+            None if self.bold && default_fg == p.ed_text => p.strong,
             None if self.dim => p.disabled,
-            None => p.ed_text,
+            None => default_fg,
         };
         let fg = if self.dim && self.fg.is_some() {
             theme::blend(base_fg, p.disabled, 0.45)
@@ -194,9 +194,13 @@ fn parse_escape(bytes: &[u8], esc_idx: usize) -> Option<(usize, Option<Vec<u16>>
     }
 }
 
-/// Convert ANSI-escaped console text into an `egui::text::LayoutJob` styled with `Palette`.
-pub fn ansi_to_layout_job(p: &Palette, text: &str, font_size: f32) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
+fn append_ansi_with_default(
+    job: &mut egui::text::LayoutJob,
+    p: &Palette,
+    text: &str,
+    font_size: f32,
+    default_fg: Color32,
+) {
     let bytes = text.as_bytes();
     let mut style = AnsiStyle::default();
     let mut i = 0usize;
@@ -206,7 +210,11 @@ pub fn ansi_to_layout_job(p: &Palette, text: &str, font_size: f32) -> egui::text
         if bytes[i] == 0x1B {
             if let Some((next, sgr)) = parse_escape(bytes, i) {
                 if i > seg_start {
-                    job.append(&text[seg_start..i], 0.0, style.to_format(p, font_size));
+                    job.append(
+                        &text[seg_start..i],
+                        0.0,
+                        style.to_format(p, font_size, default_fg),
+                    );
                 }
                 if let Some(params) = sgr {
                     style.apply_sgr(&params, p);
@@ -220,10 +228,57 @@ pub fn ansi_to_layout_job(p: &Palette, text: &str, font_size: f32) -> egui::text
     }
 
     if seg_start < bytes.len() {
-        job.append(&text[seg_start..], 0.0, style.to_format(p, font_size));
+        job.append(
+            &text[seg_start..],
+            0.0,
+            style.to_format(p, font_size, default_fg),
+        );
+    }
+}
+
+/// Convert ANSI-escaped console text into an `egui::text::LayoutJob` styled with `Palette`.
+pub fn ansi_to_layout_job(p: &Palette, text: &str, font_size: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    append_ansi_with_default(&mut job, p, text, font_size, p.ed_text);
+    if job.text.is_empty() {
+        job.append(
+            "",
+            0.0,
+            AnsiStyle::default().to_format(p, font_size, p.ed_text),
+        );
+    }
+    job
+}
+
+/// Default foreground tint for uncolored `stderr` text in the `Combined` console tab.
+pub fn combined_stderr_tint(p: &Palette) -> Color32 {
+    theme::blend(p.error, p.warning, 0.25)
+}
+
+/// Convert stream-tagged `Combined` console segments into a styled `LayoutJob` so uncolored
+/// `stderr` lines render with an error/warning tint and runner notes render in info blue, while
+/// explicit ANSI SGR colors are preserved.
+pub fn combined_to_layout_job(
+    p: &Palette,
+    segments: &[CombinedSegment],
+    font_size: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let stderr_fg = combined_stderr_tint(p);
+    for seg in segments {
+        let default_fg = match seg.stream {
+            ConsoleStream::Stdout => p.ed_text,
+            ConsoleStream::Stderr => stderr_fg,
+            ConsoleStream::Note => p.badge_info,
+        };
+        append_ansi_with_default(&mut job, p, &seg.text, font_size, default_fg);
     }
     if job.text.is_empty() {
-        job.append("", 0.0, style.to_format(p, font_size));
+        job.append(
+            "",
+            0.0,
+            AnsiStyle::default().to_format(p, font_size, p.ed_text),
+        );
     }
     job
 }
@@ -358,32 +413,52 @@ pub(super) fn output_pane(
             return;
         };
         let text = active_text.unwrap_or_default();
-        if !run.command_line.is_empty() {
+        let header_lines: Vec<&str> = if !run.command_lines.is_empty() {
+            run.command_lines.iter().map(String::as_str).collect()
+        } else if !run.command_line.is_empty() {
+            vec![run.command_line.as_str()]
+        } else {
+            Vec::new()
+        };
+        if !header_lines.is_empty() {
             egui::Frame::new()
                 .fill(p.deep)
                 .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let mut cmd_job = egui::text::LayoutJob::default();
-                    cmd_job.append(
-                        "$ ",
-                        0.0,
-                        TextFormat {
-                            font_id: FontId::monospace(theme::FONT_CAPTION),
-                            color: p.badge_info,
-                            ..Default::default()
-                        },
-                    );
-                    cmd_job.append(
-                        &run.command_line,
-                        0.0,
-                        TextFormat {
-                            font_id: FontId::monospace(theme::FONT_CAPTION),
-                            color: p.strong,
-                            ..Default::default()
-                        },
-                    );
-                    ui.add(egui::Label::new(cmd_job).wrap());
+                    for (idx, line) in header_lines.iter().enumerate() {
+                        if idx > 0 {
+                            cmd_job.append(
+                                "\n",
+                                0.0,
+                                TextFormat {
+                                    font_id: FontId::monospace(theme::FONT_CAPTION),
+                                    color: p.strong,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        cmd_job.append(
+                            "$ ",
+                            0.0,
+                            TextFormat {
+                                font_id: FontId::monospace(theme::FONT_CAPTION),
+                                color: p.badge_info,
+                                ..Default::default()
+                            },
+                        );
+                        cmd_job.append(
+                            line,
+                            0.0,
+                            TextFormat {
+                                font_id: FontId::monospace(theme::FONT_CAPTION),
+                                color: p.strong,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    ui.add(egui::Label::new(cmd_job).wrap().selectable(true));
                 });
             theme::chrome_divider(ui, p);
         }
@@ -396,6 +471,7 @@ pub(super) fn output_pane(
         egui::ScrollArea::vertical()
             .id_salt("automation_output_scroll")
             .auto_shrink([false, false])
+            .stick_to_bottom(true)
             .show(ui, |ui| {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::same(8))
@@ -414,11 +490,21 @@ pub(super) fn output_pane(
                                         .monospace()
                                         .color(p.ed_text),
                                 )
-                                .wrap(),
+                                .wrap()
+                                .selectable(true),
                             );
+                        } else if app.automation_console == ConsoleTab::Combined
+                            && !run.combined_segments.is_empty()
+                        {
+                            let job = combined_to_layout_job(
+                                p,
+                                &run.combined_segments,
+                                theme::FONT_CODE - 0.5,
+                            );
+                            ui.add(egui::Label::new(job).wrap().selectable(true));
                         } else {
                             let job = ansi_to_layout_job(p, &text, theme::FONT_CODE - 0.5);
-                            ui.add(egui::Label::new(job).wrap());
+                            ui.add(egui::Label::new(job).wrap().selectable(true));
                         }
                     });
             });
@@ -480,5 +566,39 @@ mod tests {
             &job.text[s.byte_range.clone()] == "256" && s.format.color == p.ansi_256_color(196)
         }));
         assert_eq!(strip_ansi(input), "rgb 256");
+    }
+
+    #[test]
+    fn combined_layout_tints_uncolored_stderr_and_notes_while_preserving_ansi() {
+        let p = &theme::DARK_WORKSTATION;
+        let segments = vec![
+            CombinedSegment {
+                stream: ConsoleStream::Note,
+                text: "Step 1 of 1\n".into(),
+            },
+            CombinedSegment {
+                stream: ConsoleStream::Stdout,
+                text: "ok-out\n".into(),
+            },
+            CombinedSegment {
+                stream: ConsoleStream::Stderr,
+                text: "plain-err \x1b[32mgreen-err\x1b[0m\n".into(),
+            },
+        ];
+        let job = combined_to_layout_job(p, &segments, 12.0);
+        assert_eq!(job.text, "Step 1 of 1\nok-out\nplain-err green-err\n");
+        assert!(job.sections.iter().any(|s| {
+            &job.text[s.byte_range.clone()] == "Step 1 of 1\n" && s.format.color == p.badge_info
+        }));
+        assert!(job.sections.iter().any(|s| {
+            &job.text[s.byte_range.clone()] == "ok-out\n" && s.format.color == p.ed_text
+        }));
+        assert!(job.sections.iter().any(|s| {
+            &job.text[s.byte_range.clone()] == "plain-err "
+                && s.format.color == combined_stderr_tint(p)
+        }));
+        assert!(job.sections.iter().any(|s| {
+            &job.text[s.byte_range.clone()] == "green-err" && s.format.color == p.success
+        }));
     }
 }
