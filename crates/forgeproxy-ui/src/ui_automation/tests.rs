@@ -813,4 +813,72 @@ mod tests {
             "expected combined ANSI-stripped output in console: {seen:?}"
         );
     }
+
+    #[test]
+    fn preview_shows_unclosed_quote_error_and_copy_stays_on_single_tab_row() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.automation_target = "https://demo.test/v1".into();
+        app.settings.external_tools = vec![ExternalTool {
+            name: "BadTool".into(),
+            command: "curl".into(),
+            args: r#"-H "Authorization: Bearer"#.into(),
+            ..Default::default()
+        }];
+        app.automation_sel = AutomationSel::Program(0);
+
+        // Render on a compact 1024x680 viewport to verify Copy never wraps below tabs.
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 680.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| automation(&mut app, ui, &theme::DARK_WORKSTATION));
+        });
+        let out = ctx.run(raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| automation(&mut app, ui, &theme::DARK_WORKSTATION));
+        });
+        let seen = labels(&out.platform_output.accesskit_update);
+        let update = out.platform_output.accesskit_update.expect("accesskit update");
+        assert!(
+            seen.iter().any(|l| l.contains("Unclosed \" quote")),
+            "expected inline unclosed quote error in Command preview: {seen:?}"
+        );
+
+        let rect_of = |wanted: &str| -> egui::Rect {
+            update
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some(wanted)).then(|| {
+                        let b = node.bounds().expect("node bounds");
+                        egui::Rect::from_min_max(
+                            egui::pos2(b.x0 as f32, b.y0 as f32),
+                            egui::pos2(b.x1 as f32, b.y1 as f32),
+                        )
+                    })
+                })
+                .unwrap_or_else(|| panic!("missing node {wanted:?}"))
+        };
+        let tab_rect = rect_of("Combined");
+        let copy_rect = rect_of("Copy");
+        let issues_rect = rect_of("Imported issues");
+        assert!(
+            (copy_rect.center().y - tab_rect.center().y).abs() <= 4.0,
+            "Copy ({copy_rect:?}) wrapped off the console tab row ({tab_rect:?})"
+        );
+        assert!(
+            copy_rect.left() >= issues_rect.right() - 1.0,
+            "Copy ({copy_rect:?}) overlapped console tabs ({issues_rect:?})"
+        );
+
+        // Clicking Run with unclosed quotes surfaces an error and does not spawn a run.
+        crate::actions::run_automation_selection(&mut app);
+        assert!(app.runs.snapshot().is_empty(), "must not spawn run with unclosed quotes");
+        assert!(
+            app.automation_msg.to_ascii_lowercase().contains("unclosed"),
+            "expected unclosed quote message, got {:?}",
+            app.automation_msg
+        );
+    }
 }

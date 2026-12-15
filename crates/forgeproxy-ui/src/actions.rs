@@ -1620,9 +1620,14 @@ pub fn run_automation_selection(app: &mut App) {
                     }
                 }
                 Some(tool) => {
-                    let id = crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log);
-                    app.automation_msg = format!("Running {}.", tool.display_name());
-                    Some(id)
+                    if let Err(e) = crate::tooling::tokenize_strict(&tool.args) {
+                        app.automation_msg = format!("Error: {e}");
+                        None
+                    } else {
+                        let id = crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log);
+                        app.automation_msg = format!("Running {}.", tool.display_name());
+                        Some(id)
+                    }
                 }
                 None => {
                     app.automation_msg = "This program needs a menu label and an executable before it can run.".into();
