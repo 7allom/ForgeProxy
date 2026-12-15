@@ -126,36 +126,110 @@ impl ExternalTool {
     }
 }
 
-/// Split an argument template into separate arguments.
-///
-/// Whitespace separates, and a run inside single or double quotes is kept together so a
-/// template can pass an argument that has a space in it. Nothing else is interpreted: no
-/// variables, no globbing, no command substitution, because nothing here is a shell.
-pub fn tokenize(template: &str) -> Vec<String> {
+/// Error returned when an argument template contains an unclosed single or double quote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenizeError {
+    pub quote: char,
+}
+
+impl std::fmt::Display for TokenizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Unclosed {} quote in arguments.", self.quote)
+    }
+}
+
+impl std::error::Error for TokenizeError {}
+
+fn tokenize_inner(template: &str) -> (Vec<String>, Option<TokenizeError>) {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut started = false;
     let mut quote: Option<char> = None;
-    for ch in template.chars() {
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
         match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => current.push(ch),
-            None if ch == '\'' || ch == '"' => {
-                quote = Some(ch);
-                // an empty quoted run is still an argument
-                started = true;
-            }
-            None if ch.is_whitespace() => {
-                if started || !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                    started = false;
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
                 }
             }
-            None => current.push(ch),
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    match chars.peek().copied() {
+                        Some(next @ ('"' | '\\')) => {
+                            chars.next();
+                            current.push(next);
+                        }
+                        _ => current.push('\\'),
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => current.push(ch),
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    // an empty quoted run is still an argument
+                    started = true;
+                } else if ch == '\\' {
+                    match chars.peek().copied() {
+                        Some(next)
+                            if next == '"'
+                                || next == '\''
+                                || next == '\\'
+                                || next.is_whitespace() =>
+                        {
+                            chars.next();
+                            current.push(next);
+                            started = true;
+                        }
+                        _ => {
+                            current.push('\\');
+                            started = true;
+                        }
+                    }
+                } else if ch.is_whitespace() {
+                    if started || !current.is_empty() {
+                        out.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                } else {
+                    current.push(ch);
+                    started = true;
+                }
+            }
         }
     }
     if started || !current.is_empty() {
         out.push(current);
     }
-    out
+    let err = quote.map(|q| TokenizeError { quote: q });
+    (out, err)
+}
+
+/// Split an argument template into separate arguments, returning an error if a single or
+/// double quote is left unclosed.
+///
+/// Whitespace separates arguments. Runs inside single quotes (`'...'`) are kept completely
+/// literal. Runs inside double quotes (`"..."`) keep spaces together and interpret `\"` and
+/// `\\`. Outside quotes, `\"`, `\'`, `\\`, and `\ ` escape the following character while
+/// preserving backslashes before other characters (such as Windows paths). Nothing else is
+/// interpreted: no variables, no globbing, no command substitution.
+pub fn tokenize_strict(template: &str) -> Result<Vec<String>, TokenizeError> {
+    let (tokens, err) = tokenize_inner(template);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(tokens),
+    }
+}
+
+/// Split an argument template into separate arguments (best-effort fallback when unclosed
+/// quotes are ignored by callers that cannot surface parse errors).
+pub fn tokenize(template: &str) -> Vec<String> {
+    tokenize_inner(template).0
 }

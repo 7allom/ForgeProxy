@@ -6,12 +6,6 @@ mod tests {
     use crate::tokenize::DEFAULT_TIMEOUT_SECS;
     use crate::test_utils::assert_table;
 
-    /// A run store and an event log, as a drawn app would hand to a worker -- without the
-    /// egui context, so nothing here asks for a repaint.
-    fn harness() -> (RunLog, crate::events::Events) {
-        (RunLog::new(None), Arc::new(Mutex::new(Default::default())))
-    }
-
     /// The interpreter the test scripts are handed to. They are *read* by it rather than
     /// executed themselves, which matters: a file this process has only just written cannot
     /// reliably be executed while sibling tests are starting programs of their own. Any one
@@ -319,7 +313,7 @@ mod tests {
                 &format!("\"{}\" {{req_file}}", out.display()),
             )
         };
-        let (runs, events) = harness();
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
         let id = runs.begin("probe", RunOrigin::Program("probe".into()), &ctx);
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
         let run = runs.get(id).expect("the run was recorded");
@@ -369,12 +363,12 @@ mod tests {
             ..Default::default()
         };
         let cases: [(&str, ExternalTool, &str, Option<i32>); 2] = [
-            ("missing", missing, "couldn't start", None),
+            ("missing", missing, "not found in PATH", None),
             ("failing", failing_tool("failing"), "status 1", Some(1)),
         ];
         assert_table!(cases, |idx, (name, tool, says, code)| {
             let ctx = ToolContext::default();
-            let (runs, events) = harness();
+            let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
             let id = runs.begin(name, RunOrigin::Program(name.into()), &ctx);
             run_tool_blocking(&tool, &ctx, &runs, id, &events);
             let run = runs.get(id).expect("the run was recorded");
@@ -612,7 +606,7 @@ mod tests {
             url: "http://h.test/a".into(),
             ..Default::default()
         };
-        let (runs, events) = harness();
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
         let id = runs.begin("reporter", RunOrigin::Program("reporter".into()), &ctx);
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
 
@@ -701,7 +695,7 @@ mod tests {
             url: "http://h.test/a".into(),
             ..Default::default()
         };
-        let (runs, events) = harness();
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
         let id = runs.begin("two steps", RunOrigin::Pipeline("two steps".into()), &ctx);
         run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
 
@@ -784,7 +778,7 @@ mod tests {
                 url: "http://h.test/a".into(),
                 ..Default::default()
             };
-            let (runs, events) = harness();
+            let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
             let id = runs.begin("p", RunOrigin::Pipeline("p".into()), &ctx);
             run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
             let run = runs.get(id).expect("recorded");
@@ -812,7 +806,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = ToolContext::default();
-        let (runs, events) = harness();
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
         let id = runs.begin("p", RunOrigin::Pipeline("p".into()), &ctx);
         run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
         let run = runs.get(id).expect("recorded");
@@ -848,7 +842,7 @@ mod tests {
             timeout_secs: 1,
             ..sleeper.clone()
         };
-        let (runs, events) = harness();
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
         let id = runs.begin("sleeper", RunOrigin::Program("sleeper".into()), &ctx);
         let started = std::time::Instant::now();
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
@@ -994,7 +988,7 @@ mod tests {
             url: "http://h.test/a".into(),
             ..Default::default()
         };
-        let (runs, events) = harness();
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
         let id = runs.begin("loud", RunOrigin::Program("loud".into()), &ctx);
         run_tool_blocking(&tool, &ctx, &runs, id, &events);
         let run = runs.get(id).expect("recorded");
@@ -2006,12 +2000,30 @@ mod bundle_tests {
             .expect("wt.exe");
         assert_eq!(inv_wt.program, "wt.exe");
         assert_eq!(inv_wt.args[0], "new-tab");
-        assert!(inv_wt.args.last().unwrap().contains("Remove-Item"));
+        assert!(inv_wt.args.contains(&"-EncodedCommand".to_string()));
+        let decoded_wt = {
+            let bytes = forgeproxy_core::codec::base64_decode(inv_wt.args.last().unwrap());
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&u16s).expect("valid UTF-16LE")
+        };
+        assert!(decoded_wt.contains("Remove-Item"), "decoded wt script: {decoded_wt}");
 
         let inv_ps = build_terminal_invocation(&spec_win, |b| b == "powershell.exe")
             .expect("powershell.exe");
         assert_eq!(inv_ps.program, "powershell.exe");
-        assert!(inv_ps.args.last().unwrap().contains("finally"));
+        assert!(inv_ps.args.contains(&"-EncodedCommand".to_string()));
+        let decoded_ps = {
+            let bytes = forgeproxy_core::codec::base64_decode(inv_ps.args.last().unwrap());
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&u16s).expect("valid UTF-16LE")
+        };
+        assert!(decoded_ps.contains("finally"), "decoded ps script: {decoded_ps}");
 
         let inv_cmd = build_terminal_invocation(&spec_win, |_| false).expect("cmd.exe fallback");
         assert_eq!(inv_cmd.program, "cmd.exe");
@@ -2062,5 +2074,215 @@ mod bundle_tests {
         let legacy = r#"{"name":"curl","command":"curl","args":"{url}"}"#;
         let tool: ExternalTool = serde_json::from_str(legacy).expect("legacy ExternalTool JSON");
         assert!(!tool.interactive);
+    }
+
+    #[test]
+    fn shell_style_tokenizer_handles_quotes_escapes_and_placeholders() {
+        let cases: [(&str, Vec<&str>); 10] = [
+            (
+                r#"-H "Authorization: Bearer token" -X POST"#,
+                vec!["-H", "Authorization: Bearer token", "-X", "POST"],
+            ),
+            (
+                r#"-d '{"key":"val"}'"#,
+                vec!["-d", r#"{"key":"val"}"#],
+            ),
+            (
+                r#"-d "{\"key\":\"val\"}""#,
+                vec!["-d", r#"{"key":"val"}"#],
+            ),
+            (
+                r#"--match hello\ world --next"#,
+                vec!["--match", "hello world", "--next"],
+            ),
+            (
+                r#"--quote \"hi\" --single \'ok\'"#,
+                vec!["--quote", "\"hi\"", "--single", "'ok'"],
+            ),
+            (
+                r#"--slash a\\b --in-dq "a\\b""#,
+                vec!["--slash", r"a\b", "--in-dq", r"a\b"],
+            ),
+            (
+                r#"-w C:\wordlists\common.txt"#,
+                vec!["-w", r"C:\wordlists\common.txt"],
+            ),
+            (
+                r#"-H "Host: {host}" -d '{"url":"{url}"}'"#,
+                vec!["-H", "Host: {host}", "-d", r#"{"url":"{url}"}"#],
+            ),
+            (
+                r#"foo"bar baz"'qux'"#,
+                vec!["foobar bazqux"],
+            ),
+            (
+                r#"--empty '' "" --end"#,
+                vec!["--empty", "", "", "--end"],
+            ),
+        ];
+        assert_table!(cases, |idx, (template, want)| {
+            assert_eq!(tokenize(template), want, "case #{idx}: {template:?}");
+        });
+    }
+
+    #[test]
+    fn unclosed_quotes_surface_error_in_preview_and_execution() {
+        let ctx = tool_context("https://shop.test/api", "", "");
+        for bad_args in [r#"-H "Authorization: Bearer"#, r#"-d '{"a":1}"#] {
+            let tool = ExternalTool {
+                name: "BadQuotes".into(),
+                command: "curl".into(),
+                args: bad_args.into(),
+                ..Default::default()
+            };
+            let prev = preview_tool_command(&tool, &ctx, None);
+            assert_eq!(
+                prev.severity,
+                PreviewSeverity::Error,
+                "unclosed quote {bad_args:?} must be PreviewSeverity::Error"
+            );
+            assert!(
+                prev.warning
+                    .as_deref()
+                    .is_some_and(|w| w.to_ascii_lowercase().contains("unclosed")),
+                "expected unclosed quote error in preview warning, got {:?}",
+                prev.warning
+            );
+
+            let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
+            let id = runs.begin(&tool.name, RunOrigin::Program(tool.name.clone()), &ctx);
+            run_tool_blocking(&tool, &ctx, &runs, id, &events);
+            let run = runs.get(id).expect("run recorded");
+            assert_eq!(run.status, RunStatus::Failed);
+            assert!(
+                run.stderr.to_ascii_lowercase().contains("unclosed"),
+                "expected unclosed quote error in stderr, got {:?}",
+                run.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn manual_url_context_defaults_method_to_get_and_path_to_root() {
+        let manual = tool_context("https://example.test", "", "");
+        assert_eq!(manual.method, "GET");
+        assert_eq!(manual.path, "/");
+
+        let curl = starter_presets()
+            .into_iter()
+            .find(|p| p.command == "curl")
+            .unwrap()
+            .to_tool();
+        let prev = preview_tool_command(&curl, &manual, None);
+        assert_eq!(prev.command_line, "curl -i -s -X GET https://example.test");
+
+        // Captured exchange still uses the real captured method and path.
+        let captured = tool_context(
+            "https://example.test/api/v1?a=1&b=2",
+            "DELETE /api/v1?a=1&b=2 HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            "",
+        );
+        assert_eq!(captured.method, "DELETE");
+        assert_eq!(captured.path, "/api/v1?a=1&b=2");
+    }
+
+    #[test]
+    fn command_preview_quotes_special_args_and_escapes_backslashes() {
+        let ctx = tool_context("https://shop.test/items?a=1&b=2", "", "");
+        let tool = ExternalTool {
+            name: "Probe".into(),
+            command: "curl".into(),
+            args: r#"-H "Host: {host}" -H "X-Quote: it's \"ok\"\\" {url}"#.into(),
+            ..Default::default()
+        };
+        let prev = preview_tool_command(&tool, &ctx, None);
+        assert_eq!(prev.severity, PreviewSeverity::Ok);
+        // Must round-trip back to the exact argv passed to Command::args
+        let expected_argv = fill(&tokenize(&tool.args), &ctx, None, None);
+        let reparsed = tokenize(&prev.command_line);
+        assert_eq!(reparsed[0], "curl");
+        assert_eq!(&reparsed[1..], expected_argv.as_slice());
+        // Query string with `&` should be quoted in display preview
+        assert!(
+            prev.command_line.contains("'https://shop.test/items?a=1&b=2'"),
+            "expected query URL with & to be quoted in preview: {}",
+            prev.command_line
+        );
+    }
+
+    #[test]
+    fn missing_executable_reports_actionable_path_message() {
+        let missing = ExternalTool {
+            name: "Nuclei".into(),
+            command: "forgeproxy-definitely-missing-bin".into(),
+            args: "-u {url}".into(),
+            ..Default::default()
+        };
+        let ctx = tool_context("https://example.test", "", "");
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
+        let id = runs.begin(&missing.name, RunOrigin::Program(missing.name.clone()), &ctx);
+        run_tool_blocking(&missing, &ctx, &runs, id, &events);
+        let run = runs.get(id).expect("run recorded");
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(
+            run.stderr.contains("forgeproxy-definitely-missing-bin")
+                && run.stderr.contains("not found in PATH")
+                && run.stderr.contains("Browse..."),
+            "expected actionable NotFound message, got {:?}",
+            run.stderr
+        );
+    }
+
+    #[test]
+    fn windows_terminal_uses_encoded_command_and_safe_cmd_quoting() {
+        let argv = vec![
+            "-H".to_string(),
+            "Authorization: Bearer a;b&c$HOME`id`\"q\"'s'".to_string(),
+            "https://shop.test/?a=1&b=2%20c".to_string(),
+        ];
+        let spec_wt = TerminalLaunchSpec {
+            program: "curl",
+            argv: &argv,
+            stdin_file: None,
+            cleanup_files: &[],
+            macos_script_path: None,
+            os: TargetOs::Windows,
+            env_terminal: None,
+        };
+        let inv_wt = build_terminal_invocation(&spec_wt, |b| b == "wt.exe" || b == "pwsh.exe")
+            .expect("wt.exe");
+        assert!(
+            inv_wt.args.contains(&"-EncodedCommand".to_string()),
+            "wt.exe should pass PowerShell -EncodedCommand to avoid semicolon splitting: {:?}",
+            inv_wt.args
+        );
+        let encoded = inv_wt.args.last().expect("encoded payload");
+        assert!(
+            !encoded.contains(';'),
+            "encoded PowerShell payload must not contain raw semicolons: {encoded}"
+        );
+
+        // cmd_quote handles %, embedded ", and trailing \
+        let q_pct = super::terminal::cmd_quote("https://x.test/?a=1&b=2%20c");
+        assert!(!q_pct.contains("%20") || q_pct.contains("^%"), "cmd_quote must escape %: {q_pct}");
+        let q_bs = super::terminal::cmd_quote(r#"C:\dir with space\"#);
+        assert!(q_bs.ends_with(r#"\\""#), "cmd_quote must double trailing backslash before closing quote: {q_bs}");
+
+        // powershell_single_quote escapes Unicode smart single quotes too
+        let ps_q = super::terminal::powershell_single_quote("it\u{2019}s");
+        assert_eq!(ps_q, "'it\u{2019}\u{2019}s'");
+    }
+
+    #[test]
+    fn sweep_stale_temp_files_also_cleans_pipeline_step_handoffs() {
+        let dir = std::env::temp_dir().join(format!("fp-sweep-step-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let step_file = dir.join("step1-123-0-0");
+        std::fs::write(&step_file, b"output").unwrap();
+        let removed = sweep_stale_temp_files_in(&dir, std::time::Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(!step_file.exists(), "pipeline step handoff should be swept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

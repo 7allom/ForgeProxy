@@ -2,10 +2,10 @@
 //! and detached temporary file lifecycle management.
 
 use super::{
-    fill, format_command_line, stdin_bytes, temp_file, wants_files, ExternalTool, RunLog,
-    RunOrigin, RunStatus, ToolContext,
+    fill, format_command_line, stdin_bytes, temp_file, unique_tag, wants_files, ExternalTool,
+    RunLog, RunOrigin, RunStatus, ToolContext,
 };
-use crate::tokenize::tokenize;
+use crate::tokenize::tokenize_strict;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -66,21 +66,88 @@ pub fn posix_shell_quote(arg: &str) -> String {
 }
 
 /// Quote an argument safely as a PowerShell single-quoted literal.
+///
+/// Doubles ASCII `'` as well as Unicode smart single quotes (`\u{2018}`..=`\u{201B}`), which
+/// PowerShell also treats as single-quote string delimiters.
 pub fn powershell_single_quote(arg: &str) -> String {
-    format!("'{}'", arg.replace('\'', "''"))
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
 }
 
-/// Quote an argument safely for Windows `cmd.exe`.
+/// Encode a PowerShell script as UTF-16LE base64 for `-EncodedCommand`, avoiding semicolon
+/// splitting in `wt.exe` and command-line quoting issues on Windows.
+pub fn encode_powershell_command(script: &str) -> String {
+    let utf16_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    forgeproxy_core::codec::base64_encode(&utf16_bytes, false, true)
+}
+
+/// Quote an argument safely for Windows `cmd.exe` (`/k` command line).
 pub fn cmd_quote(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_string();
     }
     if arg.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'\\' | b':' | b'=')
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'\\' | b':')
     }) {
         return arg.to_string();
     }
-    format!("\"{}\"", arg.replace('"', "\"\""))
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                // Double preceding backslashes and escape the embedded quote for MSVC argv parsing.
+                for _ in 0..backslashes * 2 {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push_str("\\\"");
+            }
+            '%' => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                // Break out of quotes around `%` so `cmd.exe` does not expand `%VAR%`.
+                out.push_str("\"^%\"");
+            }
+            '\r' | '\n' => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(' ');
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    // Double trailing backslashes so they do not escape the closing quote.
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// Build the POSIX `/bin/sh` wrapper script that prints the command, runs it, cleans up
@@ -232,7 +299,7 @@ pub fn build_terminal_invocation(
                 .env_terminal
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
-                .filter(|t| Path::new(t).is_absolute() || which(t))
+                .filter(|t| which(t))
                 .map(str::to_string)
                 .or_else(|| {
                     LINUX_TERMINALS
@@ -280,6 +347,7 @@ pub fn build_terminal_invocation(
                 spec.stdin_file,
                 spec.cleanup_files,
             );
+            let encoded = encode_powershell_command(&ps_script);
             if which("wt.exe") {
                 let shell = if which("pwsh.exe") {
                     "pwsh.exe"
@@ -293,8 +361,8 @@ pub fn build_terminal_invocation(
                         "--".into(),
                         shell.into(),
                         "-NoLogo".into(),
-                        "-Command".into(),
-                        ps_script,
+                        "-EncodedCommand".into(),
+                        encoded,
                     ],
                     terminal_name: "Windows Terminal".to_string(),
                     launcher_script: None,
@@ -302,14 +370,14 @@ pub fn build_terminal_invocation(
             } else if which("pwsh.exe") {
                 Ok(TerminalInvocation {
                     program: "pwsh.exe".to_string(),
-                    args: vec!["-NoLogo".into(), "-Command".into(), ps_script],
+                    args: vec!["-NoLogo".into(), "-EncodedCommand".into(), encoded],
                     terminal_name: "PowerShell".to_string(),
                     launcher_script: None,
                 })
             } else if which("powershell.exe") {
                 Ok(TerminalInvocation {
                     program: "powershell.exe".to_string(),
-                    args: vec!["-NoLogo".into(), "-Command".into(), ps_script],
+                    args: vec!["-NoLogo".into(), "-EncodedCommand".into(), encoded],
                     terminal_name: "Windows PowerShell".to_string(),
                     launcher_script: None,
                 })
@@ -475,9 +543,11 @@ pub fn launch_in_system_terminal(
     if program.is_empty() {
         return Err("Set a program executable before launching in a terminal.".to_string());
     }
+    let raw_args = tokenize_strict(&tool.args)
+        .map_err(|e| format!("{}: {e}", tool.display_name()))?;
     let (req_file, res_file, stdin_file, mut created) = prepare_detached_temp_files(tool, ctx)?;
     let argv = fill(
-        &tokenize(&tool.args),
+        &raw_args,
         ctx,
         req_file.as_deref(),
         res_file.as_deref(),
@@ -491,7 +561,11 @@ pub fn launch_in_system_terminal(
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        Some(dir.join(format!("term-{}-{stamp}.command", std::process::id())))
+        Some(dir.join(format!(
+            "term-{}-{stamp}-{}.command",
+            std::process::id(),
+            unique_tag()
+        )))
     } else {
         None
     };

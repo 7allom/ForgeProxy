@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub use crate::tokenize::{ExternalTool, TIMEOUT_RANGE, ToolStdinMode, tokenize};
+pub use crate::tokenize::{ExternalTool, TIMEOUT_RANGE, TokenizeError, ToolStdinMode, tokenize, tokenize_strict};
 
 /// What a step does when the program before it did not succeed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -200,12 +200,13 @@ pub fn tool_context(url: &str, request: &str, response: &str) -> ToolContext {
     let port = crate::http::HttpTarget::parse_or_infer(url, request.as_bytes(), None)
         .port
         .to_string();
+    let path = if path.is_empty() { "/".to_string() } else { path };
     ToolContext {
         url: url.to_string(),
         scheme,
         host,
         port,
-        method: crate::http::request_method(request).unwrap_or_default(),
+        method: crate::http::request_method(request).unwrap_or_else(|| "GET".to_string()),
         path,
         request: request.to_string(),
         response: response.to_string(),
@@ -379,6 +380,7 @@ pub fn sweep_stale_temp_files_in(dir: &std::path::Path, max_age: std::time::Dura
             || name.starts_with("response-")
             || name.starts_with("stdin-")
             || name.starts_with("term-")
+            || name.starts_with("step")
             || name.starts_with("out-")
             || name.starts_with("prev-"))
         {
@@ -885,12 +887,11 @@ fn drain_pipe(
                             }
                             Err(e) => {
                                 if e.valid_up_to() > 0 {
-                                    out.push_str(
-                                        std::str::from_utf8(
-                                            &pending[consumed..consumed + e.valid_up_to()],
-                                        )
-                                        .expect("valid_up_to is valid UTF-8"),
-                                    );
+                                    if let Ok(valid) = std::str::from_utf8(
+                                        &pending[consumed..consumed + e.valid_up_to()],
+                                    ) {
+                                        out.push_str(valid);
+                                    }
                                     consumed += e.valid_up_to();
                                 }
                                 match e.error_len() {
@@ -909,6 +910,16 @@ fn drain_pipe(
             }
         }
     });
+}
+
+fn format_spawn_error(tool_name: &str, program: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "{tool_name}: '{program}' was not found in PATH — install it or pick the binary with Browse..."
+        )
+    } else {
+        format!("{tool_name}: couldn't start '{program}': {err}")
+    }
 }
 
 /// Run one program and wait for it, enforcing its timeout and honouring `cancel`.
@@ -932,6 +943,11 @@ fn execute(
             exit_code: None,
             stdout: String::new(),
         }
+    };
+
+    let raw_args = match tokenize_strict(&tool.args) {
+        Ok(tokens) => tokens,
+        Err(e) => return failed(format!("{}: {e}", tool.display_name())),
     };
 
     let (wants_req, wants_res) = wants_files(&tool.args);
@@ -964,7 +980,7 @@ fn execute(
     };
 
     let argv = fill(
-        &tokenize(&tool.args),
+        &raw_args,
         ctx,
         req_file.as_deref(),
         res_file.as_deref(),
@@ -983,13 +999,17 @@ fn execute(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (k, v) in color_env_overrides(tool.import_findings, |key| std::env::var(key).ok()) {
-        cmd.env(k, v);
+    if tool.import_findings {
+        cmd.env_remove("FORCE_COLOR")
+            .env_remove("CLICOLOR_FORCE");
+    } else {
+        for (k, v) in color_env_overrides(false, |key| std::env::var(key).ok()) {
+            cmd.env(k, v);
+        }
     }
-    let mut child = match cmd.spawn()
-    {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) => return failed(format!("{}: couldn't start {program}: {e}", tool.name)),
+        Err(e) => return failed(format_spawn_error(&tool.display_name(), &program, &e)),
     };
 
     // written on a thread of its own: a program that does not read its input while filling
@@ -2120,11 +2140,19 @@ fn format_preview_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
     }
-    if arg.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+    let needs_quote = arg.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '\\' | '&' | ';' | '|' | '$' | '`' | '(' | ')'
+            )
+    });
+    if needs_quote {
         if !arg.contains('\'') {
             format!("'{arg}'")
         } else {
-            format!("\"{}\"", arg.replace('"', "\\\""))
+            let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
         }
     } else {
         arg.to_string()
@@ -2175,7 +2203,23 @@ fn preview_command_inner(
         };
     }
 
-    let raw_args = tokenize(args_template);
+    let raw_args = match tokenize_strict(args_template) {
+        Ok(tokens) => tokens,
+        Err(e) => {
+            let trimmed_args = args_template.trim();
+            let command_line = if trimmed_args.is_empty() {
+                format_preview_arg(cmd)
+            } else {
+                format!("{} {trimmed_args}", format_preview_arg(cmd))
+            };
+            return CommandPreview {
+                command_line,
+                stdin_summary: None,
+                warning: Some(e.to_string()),
+                severity: PreviewSeverity::Error,
+            };
+        }
+    };
     let resolved = fill(&raw_args, ctx, Some("<req_file>"), Some("<res_file>"));
     let mut parts = Vec::with_capacity(resolved.len() + 1);
     parts.push(format_preview_arg(cmd));
