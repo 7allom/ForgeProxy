@@ -2039,6 +2039,22 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                                         .wrap(),
                                     );
                                 }
+                            } else if plan
+                                .steps
+                                .get(n)
+                                .and_then(|s| s.resolve(&app.settings.external_tools))
+                                .is_some_and(|t| t.interactive)
+                            {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "   Note: marked interactive, but pipeline steps run piped (non-interactive).",
+                                        )
+                                        .size(theme::FONT_CAPTION)
+                                        .color(p.warning),
+                                    )
+                                    .wrap(),
+                                );
                             }
                         }
                     }
