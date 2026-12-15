@@ -1856,7 +1856,9 @@ fn preview_context(app: &App) -> (crate::tooling::ToolContext, Option<usize>) {
                 url
             };
             let mut ctx = crate::tooling::tool_context(&target, "", "");
-            ctx.method = row.method.clone();
+            if !row.method.trim().is_empty() {
+                ctx.method = row.method.clone();
+            }
             ctx.request = "captured".to_string();
             if !row.status.is_empty() || row.length > 0 {
                 ctx.response = "captured".to_string();
@@ -1911,6 +1913,19 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                         )
                         .wrap(),
                     );
+                    if prev.severity == PreviewSeverity::Error {
+                        if let Some(ref err) = prev.warning {
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err)
+                                        .size(theme::FONT_CAPTION)
+                                        .color(p.error),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
                 });
         }
         AutomationSel::Pipeline(i) if i < app.settings.automation_plans.len() => {
@@ -1950,6 +1965,18 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                                 )
                                 .wrap(),
                             );
+                            if sp.severity == PreviewSeverity::Error {
+                                if let Some(ref err) = sp.warning {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("   {err}"))
+                                                .size(theme::FONT_CAPTION)
+                                                .color(p.error),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
                         }
                     }
                 });

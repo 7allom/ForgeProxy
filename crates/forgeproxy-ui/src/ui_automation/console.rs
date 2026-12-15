@@ -33,6 +33,15 @@ impl ConsoleTab {
             ConsoleTab::Imported => "Imported issues",
         }
     }
+
+    pub fn compact_label(self) -> &'static str {
+        match self {
+            ConsoleTab::Combined => "Combined",
+            ConsoleTab::Stdout => "Stdout",
+            ConsoleTab::Stderr => "Stderr",
+            ConsoleTab::Imported => "Issues",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -265,29 +274,74 @@ pub(super) fn output_pane(
             }
         }
     });
-    let header_resp = ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-        let items: Vec<(ConsoleTab, &str)> =
-            ConsoleTab::ALL.iter().map(|t| (*t, t.label())).collect();
-        theme::underline_tabs(ui, p, &items, &mut app.automation_console, theme::TOOLBAR_H);
-        ui.add_space(6.0);
-        let has_text = active_text
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty());
-        if theme::compact_button(ui, p, "Copy", has_text)
-            .on_hover_text("Copy active console output to clipboard")
-            .clicked()
-        {
-            if let Some(ref t) = active_text {
-                let plain = if app.automation_console == ConsoleTab::Imported {
-                    t.clone()
-                } else {
-                    strip_ansi(t)
-                };
-                ui.ctx().copy_text(plain);
-                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied console output");
+    let header_resp = ui.horizontal(|ui| {
+        ui.set_min_height(theme::TOOLBAR_H);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let compact = ui.available_width() < 460.0;
+        let pad_x = if compact { 14.0 } else { 18.0 };
+        for tab in ConsoleTab::ALL {
+            let is_sel = app.automation_console == tab;
+            let visible = if compact { tab.compact_label() } else { tab.label() };
+            let galley = ui.painter().layout_no_wrap(
+                visible.to_string(),
+                FontId::proportional(theme::FONT_UI),
+                if is_sel { p.strong } else { p.text },
+            );
+            let w = galley.size().x + pad_x;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, theme::TOOLBAR_H), egui::Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_sel, tab.label())
+            });
+            if is_sel {
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius { nw: p.corner, ne: p.corner, sw: 0, se: 0 },
+                    p.panel,
+                );
+            } else if resp.hovered() {
+                let pill = rect.shrink2(egui::vec2(2.0, 4.0));
+                ui.painter().rect_filled(pill, egui::CornerRadius::same(p.corner), p.hover);
+            }
+            let pos = egui::pos2(
+                rect.center().x - galley.size().x / 2.0,
+                rect.center().y - galley.size().y / 2.0,
+            );
+            ui.painter().galley(pos, galley, p.text);
+            if is_sel {
+                let underline = egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.bottom() - 2.0),
+                    rect.right_bottom(),
+                );
+                ui.painter().rect_filled(underline, 0.0, p.accent);
+            }
+            let resp = if compact && visible != tab.label() {
+                resp.on_hover_text(tab.label())
+            } else {
+                resp
+            };
+            if resp.clicked() {
+                app.automation_console = tab;
             }
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let has_text = active_text
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            if theme::compact_button(ui, p, "Copy", has_text)
+                .on_hover_text("Copy active console output to clipboard")
+                .clicked()
+            {
+                if let Some(ref t) = active_text {
+                    let plain = if app.automation_console == ConsoleTab::Imported {
+                        t.clone()
+                    } else {
+                        strip_ansi(t)
+                    };
+                    ui.ctx().copy_text(plain);
+                    theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied console output");
+                }
+            }
+        });
     });
     let body_h = (height - header_resp.response.rect.height()).max(30.0);
     theme::table_well(ui, p, body_h, |ui| {
