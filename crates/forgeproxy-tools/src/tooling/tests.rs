@@ -731,15 +731,15 @@ mod tests {
             "and the handoff file was removed: {handoff}"
         );
 
-        // both steps are in the run's own account of itself, in order, with their output
+        // both steps are in the run's Combined account of itself, in order, with their output
         let (one, two) = (
-            run.stdout.find("Step 1 of 2"),
-            run.stdout.find("Step 2 of 2"),
+            run.combined.find("Step 1 of 2"),
+            run.combined.find("Step 2 of 2"),
         );
         assert!(
             one.is_some() && two.is_some() && one < two,
             "the steps are logged in order: {:?}",
-            run.stdout
+            run.combined
         );
         assert!(
             run.stdout.contains("from-step-one") && run.stdout.contains("from-step-two"),
@@ -1011,7 +1011,7 @@ mod tests {
             run.stdout.len()
         );
         assert!(
-            run.stdout.contains("[output truncated]"),
+            run.stdout.contains("[earlier output truncated]"),
             "and says it was cut"
         );
         assert!(
@@ -2313,5 +2313,129 @@ mod bundle_tests {
         assert_eq!(removed, 1);
         assert!(!step_file.exists(), "pipeline step handoff should be swept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tail_truncation_keeps_recent_output_single_banner_and_preserves_cr_overwrites() {
+        let runs = RunLog::default();
+        let ctx = tool_context("https://example.test/", "", "");
+        let id = runs.begin("Verbose", RunOrigin::Program("Verbose".into()), &ctx);
+
+        // Emit > MAX_STREAM_KEPT of early banner/noise lines followed by a final summary line.
+        let noise_line = format!("{}\n", "x".repeat(200));
+        for _ in 0..220 {
+            runs.append_stdout(id, &noise_line);
+        }
+        runs.append_stdout(id, "progress 10%\rprogress 100%\nFINAL_SUMMARY_HIT\n");
+
+        let run = runs.get(id).expect("run recorded");
+        assert!(
+            run.stdout.len() <= MAX_STREAM_KEPT,
+            "stdout must stay within MAX_STREAM_KEPT ({} > {MAX_STREAM_KEPT})",
+            run.stdout.len()
+        );
+        assert!(
+            run.stdout.contains("FINAL_SUMMARY_HIT"),
+            "tail truncation must preserve recent output/summary"
+        );
+        assert!(
+            run.stdout.contains("progress 100%") && !run.stdout.contains("progress 10%"),
+            "CR overwrite must still work after truncation"
+        );
+        assert_eq!(
+            run.stdout.matches("[earlier output truncated]\n").count(),
+            1,
+            "truncation banner must appear once, never repeated per chunk"
+        );
+    }
+
+    #[test]
+    fn ffuf_url_slash_normalization_avoids_double_slash_without_breaking_paths() {
+        let ffuf = starter_presets()
+            .into_iter()
+            .find(|p| p.command == "ffuf")
+            .expect("ffuf preset")
+            .to_tool();
+
+        let cases = [
+            ("https://shop.test/", "https://shop.test/FUZZ"),
+            ("https://shop.test", "https://shop.test/FUZZ"),
+            ("https://shop.test/api", "https://shop.test/api/FUZZ"),
+            ("https://shop.test/api/", "https://shop.test/api/FUZZ"),
+        ];
+        for (url, expected_target) in cases {
+            let ctx = tool_context(url, "", "");
+            let argv = fill(&tokenize(&ffuf.args), &ctx, None, None);
+            assert_eq!(
+                argv[1], expected_target,
+                "url {url:?} should resolve to {expected_target:?}, got {argv:?}"
+            );
+        }
+
+        // Standalone {url} without trailing `/...` stays untouched.
+        let ctx_root = tool_context("https://shop.test/", "", "");
+        let curl_argv = fill(&tokenize("-i -s {url}"), &ctx_root, None, None);
+        assert_eq!(curl_argv[2], "https://shop.test/");
+    }
+
+    #[test]
+    fn pipeline_notes_stay_out_of_stdout_and_interactive_steps_warn() {
+        let runs = RunLog::default();
+        let ctx = tool_context("https://shop.test/", "", "");
+        let id = runs.begin("Pipe", RunOrigin::Pipeline("Pipe".into()), &ctx);
+        runs.note(id, "Step 1 of 2: Fetch");
+        runs.set_command_line(id, "curl -i -s https://shop.test/");
+        runs.append_stdout(id, "body-from-step-1\n");
+        runs.note(id, "Step 2 of 2: Parse");
+        runs.set_command_line(id, "jq . /tmp/step1");
+        runs.append_stdout(id, "parsed-from-step-2\n");
+
+        let run = runs.get(id).expect("pipeline run");
+        assert_eq!(
+            run.stdout, "body-from-step-1\nparsed-from-step-2\n",
+            "RunLog::note must stay out of raw stdout"
+        );
+        assert!(
+            run.combined.contains("Step 1 of 2: Fetch")
+                && run.combined.contains("Step 2 of 2: Parse"),
+            "Combined stream must retain pipeline notes: {:?}",
+            run.combined
+        );
+        assert_eq!(
+            run.command_lines,
+            vec![
+                "curl -i -s https://shop.test/".to_string(),
+                "jq . /tmp/step1".to_string(),
+            ],
+            "all pipeline step command lines must be preserved in order"
+        );
+        assert!(
+            run.combined_segments
+                .iter()
+                .any(|s| s.stream == ConsoleStream::Note && s.text.contains("Step 1 of 2: Fetch")),
+            "Combined segments must tag pipeline notes as ConsoleStream::Note"
+        );
+
+        // Interactive tool inside a pipeline warns in preview.
+        let interactive_tool = ExternalTool {
+            name: "TUI".into(),
+            command: "less".into(),
+            args: "{req_file}".into(),
+            interactive: true,
+            ..Default::default()
+        };
+        let step = PipelineStep {
+            tool_name: "TUI".into(),
+            ..Default::default()
+        };
+        let prev = preview_pipeline_step(&step, 0, &[interactive_tool], &ctx, Some(1));
+        assert_eq!(prev.severity, PreviewSeverity::Warning);
+        assert!(
+            prev.warning
+                .as_deref()
+                .is_some_and(|w| w.to_ascii_lowercase().contains("interactive") && w.contains("piped")),
+            "expected interactive-in-pipeline warning, got {:?}",
+            prev.warning
+        );
     }
 }
