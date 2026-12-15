@@ -259,7 +259,6 @@ mod tests {
             import_findings: true,
             show_in_menu: true,
             description: "Reads the response and reports what it finds.".into(),
-            interactive: false,
         }];
         app.settings.automation_plans = vec![crate::tooling::AutomationPlan {
             name: "Collect and report".into(),
