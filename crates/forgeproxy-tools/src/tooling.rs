@@ -239,8 +239,15 @@ fn fill_one(
         out.push_str(&rest[..at]);
         rest = &rest[at..];
         if let Some((tok, val)) = static_tokens.iter().find(|(t, _)| rest.starts_with(*t)) {
-            out.push_str(val);
-            rest = &rest[tok.len()..];
+            let after = &rest[tok.len()..];
+            // Avoid double slashes like `https://example.com//FUZZ` when `{url}` ends with `/`
+            // and the template immediately follows it with `/`.
+            if *tok == "{url}" && after.starts_with('/') && val.ends_with('/') {
+                out.push_str(val.strip_suffix('/').unwrap_or(val));
+            } else {
+                out.push_str(val);
+            }
+            rest = after;
             continue;
         }
         out.push('{');
@@ -427,6 +434,22 @@ pub enum RunOrigin {
     Pipeline(String),
 }
 
+/// Origin of a segment in [`ToolRun::combined_segments`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleStream {
+    Stdout,
+    Stderr,
+    /// ForgeProxy's own runner notes (pipeline step headers, warnings, truncation banners).
+    Note,
+}
+
+/// One contiguous chunk in the chronological `Combined` console stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombinedSegment {
+    pub stream: ConsoleStream,
+    pub text: String,
+}
+
 /// One execution, as the Automation tab's run history shows it.
 #[derive(Clone, Debug)]
 pub struct ToolRun {
@@ -439,12 +462,18 @@ pub struct ToolRun {
     /// started, or that was stopped before it finished.
     pub exit_code: Option<i32>,
     pub elapsed_ms: u128,
-    /// Resolved `$ <command> <args>` line recorded when the process starts.
+    /// Resolved `$ <command> <args>` line of the most recently started process.
     pub command_line: String,
+    /// All resolved `$ <command> <args>` lines recorded for this run (one per pipeline step).
+    pub command_lines: Vec<String>,
     pub stdout: String,
     pub stderr: String,
-    /// Chronological interleaved stdout + stderr stream for the Combined console tab.
+    /// Chronological interleaved stdout + stderr + runner notes for the Combined console tab.
     pub combined: String,
+    /// Stream-tagged segments backing the Combined console tab so stderr and notes render distinctly.
+    pub combined_segments: Vec<CombinedSegment>,
+    /// Total bytes dropped from the front of `combined` by tail truncation (for headless streaming).
+    combined_dropped: usize,
     stdout_pending_cr: bool,
     stderr_pending_cr: bool,
     combined_pending_cr: bool,
@@ -573,7 +602,11 @@ pub fn color_env_overrides(
     vars
 }
 
-/// Keep at most `max` bytes of `text`, cut on a character boundary, saying so when it was cut.
+/// Banner prepended once when a console stream exceeds its bounded display cap.
+pub const TRUNCATED_BANNER: &str = "[earlier output truncated]\n";
+
+/// Keep at most `max` bytes of `text` from the head, cut on a character boundary, saying so when
+/// it was cut (used for stored request/response context snapshots).
 fn keep_within(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
@@ -585,6 +618,163 @@ fn keep_within(text: &mut String, max: usize) {
     }
     text.truncate(cut);
     text.push_str(NOTE);
+}
+
+/// Keep the tail (most recent `max` bytes) of a console stream, preserving valid UTF-8 boundaries
+/// and prepending a single [`TRUNCATED_BANNER`] without repeating it on subsequent appends.
+/// Returns the number of bytes removed from the front (excluding the banner).
+pub fn keep_tail_within(text: &mut String, max: usize) -> usize {
+    if text.len() <= max {
+        return 0;
+    }
+    if max <= TRUNCATED_BANNER.len() {
+        let mut cut = text.len().saturating_sub(max);
+        while cut < text.len() && !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text.drain(..cut);
+        return cut;
+    }
+    let already_bannered = text.starts_with(TRUNCATED_BANNER);
+    let body_start = if already_bannered {
+        TRUNCATED_BANNER.len()
+    } else {
+        0
+    };
+    let keep_budget = max - TRUNCATED_BANNER.len();
+    if text.len() - body_start <= keep_budget {
+        return 0;
+    }
+    let mut drop_to = text.len() - keep_budget;
+    while drop_to < text.len() && !text.is_char_boundary(drop_to) {
+        drop_to += 1;
+    }
+    if let Some(rel_nl) = text[drop_to..].find('\n') {
+        let candidate = drop_to + rel_nl + 1;
+        if candidate < text.len() {
+            drop_to = candidate;
+        }
+    }
+    if already_bannered {
+        let dropped = drop_to.saturating_sub(TRUNCATED_BANNER.len());
+        text.drain(TRUNCATED_BANNER.len()..drop_to);
+        dropped
+    } else {
+        text.replace_range(..drop_to, TRUNCATED_BANNER);
+        drop_to
+    }
+}
+
+/// Truncate the current (trailing) line across `combined_segments` back to the last `\n`,
+/// used when a `\r` overwrite arrives on a different stream than the previous segment.
+fn truncate_combined_segments_current_line(segments: &mut Vec<CombinedSegment>) {
+    while let Some(last) = segments.last_mut() {
+        if let Some(nl) = last.text.rfind('\n') {
+            last.text.truncate(nl + 1);
+            return;
+        }
+        segments.pop();
+    }
+}
+
+/// Append a terminal chunk to `combined_segments`, coalescing adjacent same-stream segments and
+/// respecting `\r` overwrites.
+fn append_combined_segments(
+    segments: &mut Vec<CombinedSegment>,
+    pending_cr: &mut bool,
+    stream: ConsoleStream,
+    chunk: &str,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let same_stream = segments.last().is_some_and(|s| s.stream == stream);
+    if same_stream {
+        if let Some(last) = segments.last_mut() {
+            append_terminal_text(&mut last.text, pending_cr, chunk);
+        }
+        return;
+    }
+    // Different stream: handle a pending `\r` from the prior segment cleanly.
+    let mut rest = chunk;
+    if *pending_cr {
+        *pending_cr = false;
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some('\n') => {
+                if let Some(last) = segments.last_mut() {
+                    last.text.push('\n');
+                }
+                rest = chars.as_str();
+            }
+            Some('\r') => {
+                *pending_cr = true;
+                rest = chars.as_str();
+            }
+            Some(_) => {
+                truncate_combined_segments_current_line(segments);
+            }
+            None => {}
+        }
+    }
+    if rest.is_empty() {
+        return;
+    }
+    let mut text = String::new();
+    append_terminal_text(&mut text, pending_cr, rest);
+    if !text.is_empty() {
+        segments.push(CombinedSegment { stream, text });
+    }
+}
+
+/// Keep the tail of `segments` within `max` total bytes, prepending a single `Note` banner when
+/// earlier segments are trimmed.
+fn trim_combined_segments(segments: &mut Vec<CombinedSegment>, max: usize) {
+    let total: usize = segments.iter().map(|s| s.text.len()).sum();
+    if total <= max {
+        return;
+    }
+    let has_banner = segments
+        .first()
+        .is_some_and(|s| s.stream == ConsoleStream::Note && s.text == TRUNCATED_BANNER);
+    if has_banner {
+        segments.remove(0);
+    }
+    let keep_budget = max.saturating_sub(TRUNCATED_BANNER.len());
+    let mut remaining: usize = segments.iter().map(|s| s.text.len()).sum();
+    let mut drop_count = 0usize;
+    while drop_count < segments.len() && remaining > keep_budget {
+        let len = segments[drop_count].text.len();
+        if remaining - len >= keep_budget {
+            remaining -= len;
+            drop_count += 1;
+        } else {
+            let need_drop = remaining - keep_budget;
+            let seg = &mut segments[drop_count].text;
+            let mut cut = need_drop.min(seg.len());
+            while cut < seg.len() && !seg.is_char_boundary(cut) {
+                cut += 1;
+            }
+            if let Some(rel_nl) = seg[cut..].find('\n') {
+                let candidate = cut + rel_nl + 1;
+                if candidate < seg.len() {
+                    cut = candidate;
+                }
+            }
+            seg.drain(..cut);
+            break;
+        }
+    }
+    if drop_count > 0 {
+        segments.drain(..drop_count);
+    }
+    segments.insert(
+        0,
+        CombinedSegment {
+            stream: ConsoleStream::Note,
+            text: TRUNCATED_BANNER.to_string(),
+        },
+    );
 }
 
 /// The runs of this session, shared between the drawing thread and every worker.
@@ -632,9 +822,12 @@ impl RunLog {
             exit_code: None,
             elapsed_ms: 0,
             command_line: String::new(),
+            command_lines: Vec::new(),
             stdout: String::new(),
             stderr: String::new(),
             combined: String::new(),
+            combined_segments: Vec::new(),
+            combined_dropped: 0,
             stdout_pending_cr: false,
             stderr_pending_cr: false,
             combined_pending_cr: false,
@@ -686,32 +879,60 @@ impl RunLog {
     pub fn set_command_line(&self, id: u64, line: &str) {
         self.with(id, |run| {
             run.command_line = line.to_string();
+            run.command_lines.push(line.to_string());
         });
     }
 
     pub fn append_stdout(&self, id: u64, text: &str) {
         self.with(id, |run| {
             append_terminal_text(&mut run.stdout, &mut run.stdout_pending_cr, text);
-            keep_within(&mut run.stdout, MAX_STREAM_KEPT);
+            keep_tail_within(&mut run.stdout, MAX_STREAM_KEPT);
+            let mut seg_cr = run.combined_pending_cr;
+            append_combined_segments(
+                &mut run.combined_segments,
+                &mut seg_cr,
+                ConsoleStream::Stdout,
+                text,
+            );
+            trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
             append_terminal_text(&mut run.combined, &mut run.combined_pending_cr, text);
-            keep_within(&mut run.combined, MAX_STREAM_KEPT * 2);
+            run.combined_dropped += keep_tail_within(&mut run.combined, MAX_STREAM_KEPT * 2);
         });
     }
 
     pub fn append_stderr(&self, id: u64, text: &str) {
         self.with(id, |run| {
             append_terminal_text(&mut run.stderr, &mut run.stderr_pending_cr, text);
-            keep_within(&mut run.stderr, MAX_STREAM_KEPT);
+            keep_tail_within(&mut run.stderr, MAX_STREAM_KEPT);
+            let mut seg_cr = run.combined_pending_cr;
+            append_combined_segments(
+                &mut run.combined_segments,
+                &mut seg_cr,
+                ConsoleStream::Stderr,
+                text,
+            );
+            trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
             append_terminal_text(&mut run.combined, &mut run.combined_pending_cr, text);
-            keep_within(&mut run.combined, MAX_STREAM_KEPT * 2);
+            run.combined_dropped += keep_tail_within(&mut run.combined, MAX_STREAM_KEPT * 2);
         });
     }
 
-    /// A line the run itself has to say -- a step starting or ending -- into the output the
-    /// console shows, so the console reads as an account of the whole run rather than of
-    /// whichever program happened to be talking.
+    /// A line the run itself has to say -- a step starting or ending -- into the Combined
+    /// console stream only, keeping raw `stdout` clean for copying and inspection.
     pub fn note(&self, id: u64, line: &str) {
-        self.append_stdout(id, &format!("\n{line}\n"));
+        let text = format!("\n{line}\n");
+        self.with(id, |run| {
+            let mut seg_cr = run.combined_pending_cr;
+            append_combined_segments(
+                &mut run.combined_segments,
+                &mut seg_cr,
+                ConsoleStream::Note,
+                &text,
+            );
+            trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
+            append_terminal_text(&mut run.combined, &mut run.combined_pending_cr, &text);
+            run.combined_dropped += keep_tail_within(&mut run.combined, MAX_STREAM_KEPT * 2);
+        });
     }
 
     /// Record how a run ended. A run already finished is left as it was: the first ending is
@@ -1295,6 +1516,15 @@ pub fn run_plan_blocking(
             id,
             &format!("Step {step_no} of {total}: {}", tool.display_name()),
         );
+        if tool.interactive {
+            runs.note(
+                id,
+                &format!(
+                    "Note: {} is marked interactive, but pipeline steps run piped (non-interactive).",
+                    tool.display_name()
+                ),
+            );
+        }
         let outcome = execute(&tool, &step_ctx, Some(runs), id, &cancel);
         last_code = outcome.exit_code;
         if tool.import_findings {
@@ -1802,24 +2032,25 @@ fn stream_until_done(
     worker: std::thread::JoinHandle<()>,
     out: &mut dyn std::io::Write,
 ) -> HeadlessOutcome {
-    // what has already been passed on, so each look only writes what is new
-    let (mut sent_out, mut sent_err) = (0usize, 0usize);
+    // Logical byte position already passed on from `run.combined`, accounting for tail trimming.
+    let mut sent_total = 0usize;
     let mut pass_on = |run: &ToolRun, out: &mut dyn std::io::Write| {
-        // a stream that was truncated is shorter than what went before it; start again from
-        // the end of what it holds now rather than writing it a second time
-        for (text, sent) in [(&run.stdout, &mut sent_out), (&run.stderr, &mut sent_err)] {
-            if text.len() < *sent {
-                *sent = text.len();
-            }
-            while *sent > 0 && !text.is_char_boundary(*sent) {
-                *sent -= 1;
-            }
-            if text.len() > *sent {
-                let _ = out.write_all(text[*sent..].as_bytes());
-                let _ = out.flush();
-                *sent = text.len();
-            }
+        let logical_end = run.combined_dropped.saturating_add(run.combined.len());
+        if logical_end <= sent_total {
+            return;
         }
+        let mut start = sent_total.saturating_sub(run.combined_dropped);
+        if start > run.combined.len() {
+            start = run.combined.len();
+        }
+        while start > 0 && !run.combined.is_char_boundary(start) {
+            start -= 1;
+        }
+        if run.combined.len() > start {
+            let _ = out.write_all(run.combined[start..].as_bytes());
+            let _ = out.flush();
+        }
+        sent_total = logical_end;
     };
     loop {
         let Some(run) = runs.get(id) else { break };
@@ -2288,6 +2519,12 @@ fn preview_command_inner(
     if !in_pipeline && args_template.contains("{prev_out_file}") {
         warnings.push(
             "Uses {prev_out_file}, which is only populated when run inside a pipeline.".to_string(),
+        );
+    }
+    if in_pipeline && tool.interactive {
+        warnings.push(
+            "Marked interactive (system terminal), but pipeline steps run piped (non-interactive)."
+                .to_string(),
         );
     }
 
