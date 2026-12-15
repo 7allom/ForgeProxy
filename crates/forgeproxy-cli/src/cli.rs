@@ -10,7 +10,6 @@
 use crate::tooling::{
     AutomationBundle, AutomationPlan, ConflictPolicy, ExternalTool, HeadlessOutcome, RunStatus, ToolContext,
 };
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,8 +66,6 @@ Running without a window:
   --req <path>           A file holding the raw request the run is about, for {req_file} and
                          for a program given the request on its input.
   --res <path>           The same for the raw response, and for {res_file}.
-  --var KEY=VALUE        A value the templates reach as {var:KEY}. May be given more than
-                         once, and applies to --run-plan, --run-file and --tool alike.
   --report <path>        Write the issues the run ends with to this file (.xml, .json,
                          .sarif, .md, or HTML by default).
   --fail-on-findings     Exit 2 when the run finishes having reported one issue or more.
@@ -120,8 +117,6 @@ pub struct Options {
     pub target: Option<String>,
     pub report: Option<PathBuf>,
     pub fail_on_findings: bool,
-    /// Values the templates reach as `{var:KEY}`.
-    pub vars: BTreeMap<String, String>,
     /// A bundle file to register what is in.
     pub import: Option<PathBuf>,
     /// How a name already registered is settled on import. `None` leaves it to the default.
@@ -268,17 +263,6 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
             }
             "--res" => {
                 o.res = Some(PathBuf::from(value("a file path")?));
-                step = with_value;
-            }
-            "--var" => {
-                let pair = value("KEY=VALUE")?;
-                let (key, val) = pair
-                    .split_once('=')
-                    .ok_or_else(|| format!("--var takes KEY=VALUE; {pair:?} has no equals sign in it."))?;
-                if key.trim().is_empty() {
-                    return Err(format!("--var takes KEY=VALUE; {pair:?} names no key."));
-                }
-                o.vars.insert(key.trim().to_string(), val.to_string());
                 step = with_value;
             }
             "--import" => {
@@ -548,7 +532,7 @@ struct RunSetup {
     prior: Vec<crate::scan::Finding>,
 }
 
-/// Work out what a run is pointed at, from `--target`, `--var`, `--req`, `--res` and
+/// Work out what a run is pointed at, from `--target`, `--req`, `--res` and
 /// `--project`. `Err` is the exit code to end with, the reason having been said on `err`.
 fn setup(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> Result<RunSetup, i32> {
     let target = opts.target.as_deref().unwrap_or_default().trim().to_string();
@@ -567,8 +551,7 @@ fn setup(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> Result<Run
     };
     let request = read("request", opts.req.as_ref())?;
     let response = read("response", opts.res.as_ref())?;
-    let mut ctx = crate::tooling::tool_context(&target, &request, &response);
-    ctx.vars = opts.vars.clone();
+    let ctx = crate::tooling::tool_context(&target, &request, &response);
 
     let mut project: Option<(String, crate::project::ProjectFile)> = None;
     if let Some(path) = &opts.project {
@@ -652,7 +635,7 @@ fn settle(opts: &Options, out: &mut dyn Write, err: &mut dyn Write, outcome: Hea
 }
 
 /// The line a run opens with, saying what is about to be run on what.
-fn announce(out: &mut dyn Write, what: &str, target: &str, steps: Option<usize>, vars: &BTreeMap<String, String>) {
+fn announce(out: &mut dyn Write, what: &str, target: &str, steps: Option<usize>) {
     match steps {
         Some(1) => {
             let _ = writeln!(out, "{what} on {target}: 1 step.");
@@ -663,10 +646,6 @@ fn announce(out: &mut dyn Write, what: &str, target: &str, steps: Option<usize>,
         None => {
             let _ = writeln!(out, "{what} on {target}.");
         }
-    }
-    if !vars.is_empty() {
-        let given: Vec<String> = vars.keys().map(|k| format!("{{var:{k}}}")).collect();
-        let _ = writeln!(out, "Values given for {}.", given.join(", "));
     }
 }
 
@@ -685,7 +664,7 @@ fn run_plan(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         Ok(s) => s,
         Err(code) => return code,
     };
-    announce(out, &plan.display_name(), &setup.target, Some(plan.steps.len()), &opts.vars);
+    announce(out, &plan.display_name(), &setup.target, Some(plan.steps.len()));
     let outcome = crate::tooling::run_plan_streaming(&plan, &settings.external_tools, &setup.ctx, out);
     settle(opts, out, err, outcome, setup)
 }
@@ -752,7 +731,7 @@ fn run_file(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         if bundle.tools.len() == 1 { "program" } else { "programs" },
         settings.external_tools.len()
     );
-    announce(out, &plan.display_name(), &setup.target, Some(plan.steps.len()), &opts.vars);
+    announce(out, &plan.display_name(), &setup.target, Some(plan.steps.len()));
     let outcome = crate::tooling::run_plan_streaming(&plan, &tools, &setup.ctx, out);
     settle(opts, out, err, outcome, setup)
 }
@@ -781,7 +760,7 @@ fn run_one_tool(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32
         Ok(s) => s,
         Err(code) => return code,
     };
-    announce(out, &tool.display_name(), &setup.target, None, &opts.vars);
+    announce(out, &tool.display_name(), &setup.target, None);
     let outcome = crate::tooling::run_tool_streaming(&tool, &setup.ctx, out);
     settle(opts, out, err, outcome, setup)
 }

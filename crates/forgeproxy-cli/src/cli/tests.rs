@@ -270,7 +270,7 @@ mod tests {
     fn an_unattended_run_keeps_what_it_finds_in_the_project_and_the_report() {
         let dir = work_dir("whole-run");
         let cfg = dir.join("config");
-        let note = shell_tool(&dir, "note", "echo \"looked at $1 over $2\"\n", "{url} {scheme}");
+        let note = shell_tool(&dir, "note", "echo \"looked at $1 on $2\"\n", "{url} {host}");
         let mut survey = shell_tool(&dir, "survey", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
         survey.import_findings = true;
         saved_settings(
@@ -297,7 +297,7 @@ mod tests {
         ));
         assert_eq!(code, Some(EXIT_OK), "a clean run ends well. out: {out}\nerr: {err}");
         assert!(out.contains("Nightly on http://shop.test/account: 2 steps"), "{out}");
-        assert!(out.contains("looked at http://shop.test/account over http"), "the placeholders reached step 1: {out}");
+        assert!(out.contains("looked at http://shop.test/account on shop.test"), "the placeholders reached step 1: {out}");
         assert!(out.contains("Step 1 of 2") && out.contains("Step 2 of 2"), "each step said where it was: {out}");
         assert!(out.contains("Succeeded after"), "{out}");
         assert!(out.contains("[Medium] Transport protection not enforced"), "{out}");
@@ -504,7 +504,6 @@ mod tests {
             ("--on-conflict replace", "--on-conflict=replace"),
             ("--export Nightly", "--export=Nightly"),
             ("--out /tmp/b.json", "--out=/tmp/b.json"),
-            ("--var KEY=VALUE", "--var=KEY=VALUE"),
         ] {
             assert_eq!(parsed(apart), parsed(joined), "{apart:?} and {joined:?} read the same");
         }
@@ -516,15 +515,6 @@ mod tests {
         assert!(o.export_all);
         assert_eq!(o.out.as_deref(), Some(Path::new("/tmp/o.json")));
 
-        // --var carries a value with anything in it, equals signs included, and stacks up
-        let o = parsed("--var ONE=first --var TWO=a=b --var THREE=");
-        assert_eq!(o.vars.get("ONE").map(String::as_str), Some("first"));
-        assert_eq!(o.vars.get("TWO").map(String::as_str), Some("a=b"), "only the first equals sign separates");
-        assert_eq!(o.vars.get("THREE").map(String::as_str), Some(""), "and a key may be given as nothing");
-        assert_eq!(o.vars.len(), 3);
-        // the later of two for the same key wins, as an assignment does
-        assert_eq!(parsed("--var K=one --var K=two").vars.get("K").map(String::as_str), Some("two"));
-
         // how a name already registered is settled, and its default
         assert_eq!(parsed("--on-conflict skip").conflict_policy(), crate::tooling::ConflictPolicy::Skip);
         assert_eq!(parsed("--on-conflict rename").conflict_policy(), crate::tooling::ConflictPolicy::KeepBoth);
@@ -532,9 +522,6 @@ mod tests {
 
         // and what these can get wrong
         for (text, want) in [
-            ("--var", "needs KEY=VALUE"),
-            ("--var NOEQUALS", "no equals sign"),
-            ("--var =value", "names no key"),
             ("--on-conflict sideways", "not one of rename, replace or skip"),
             ("--export-all=yes", "takes no value"),
             ("--run-file", "needs a bundle path"),
@@ -700,8 +687,8 @@ mod tests {
         let mut survey = shell_tool(
             &dir,
             "survey",
-            "echo \"token=$1\"\nhead -n 1 \"$2\"\nhead -n 1 \"$3\"\n",
-            "{var:TOKEN} {req_file} {res_file}",
+            "echo \"host=$1\"\nhead -n 1 \"$2\"\nhead -n 1 \"$3\"\n",
+            "{host} {req_file} {res_file}",
         );
         survey.stdin_mode = crate::tooling::ToolStdinMode::RawRequest;
         // and one entry too unfinished to run: a name, but no program named
@@ -713,15 +700,14 @@ mod tests {
         std::fs::write(&res, "HTTP/1.1 200 OK\r\n\r\nok").expect("a response");
 
         let (code, out, err) = headless(&format!(
-            "--config {} --tool survey --target http://shop.test/account --req {} --res {} --var TOKEN=a-b-c",
+            "--config {} --tool survey --target http://shop.test/account --req {} --res {}",
             cfg.display(),
             req.display(),
             res.display()
         ));
         assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
         assert!(out.contains("survey on http://shop.test/account."), "{out}");
-        assert!(out.contains("Values given for {var:TOKEN}."), "it says what it was given: {out}");
-        assert!(out.contains("token=a-b-c"), "the value reached the template: {out}");
+        assert!(out.contains("host=shop.test"), "the host placeholder reached the template: {out}");
         assert!(out.contains("GET /account HTTP/1.1"), "{{req_file}} held the request: {out}");
         assert!(out.contains("HTTP/1.1 200 OK"), "{{res_file}} held the response: {out}");
         assert!(out.contains("0 reported, 0 new."), "{out}");

@@ -10,10 +10,11 @@
 use crate::state::{App, Tab};
 use crate::theme::{self, bold, Palette};
 use crate::tooling::{
-    add_preset_tool, insert_placeholder, pipeline_chain_nodes, pipeline_step_uses_prev_out,
-    preview_pipeline_step, preview_tool_command, AutomationBundle, AutomationPlan, CommandPreview,
-    ConflictPolicy, ExternalTool, PipelineStep, PreviewSeverity, StepFailurePolicy, ToolPreset,
-    ToolRun, ToolStdinMode, STARTER_PRESETS,
+    add_preset_tool, insert_placeholder_at_cursor, pipeline_chain_nodes,
+    pipeline_step_uses_prev_out, preview_pipeline_step, preview_tool_command, AutomationBundle,
+    AutomationPlan, CommandPreview, ConflictPolicy, ExternalTool, PipelineStep, PreviewSeverity,
+    StepFailurePolicy, ToolPreset, ToolRun, ToolStdinMode, PLACEHOLDERS, PROGRAM_PLACEHOLDERS,
+    STARTER_PRESETS,
 };
 use eframe::egui;
 use egui::{RichText, Ui};
@@ -1442,6 +1443,73 @@ fn editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
 }
 
+/// Configuration for [`arguments_field_with_chips`].
+struct ArgsFieldConfig<'a> {
+    id: egui::Id,
+    width: f32,
+    hint: &'a str,
+    chips: &'a [(&'a str, &'a str)],
+    show_insert_label: bool,
+}
+
+/// Render an `Arguments` single-line `TextEdit` paired with an `Insert:` placeholder chip bar.
+///
+/// Tracks the `TextEdit`'s `CCursorRange` via a stable `egui::Id` so clicking a chip inserts
+/// verbatim at the cursor (or replaces the selection), restores focus to the text box, and
+/// places the cursor immediately after the inserted placeholder.
+fn arguments_field_with_chips(
+    ui: &mut Ui,
+    p: &Palette,
+    args: &mut String,
+    cfg: ArgsFieldConfig<'_>,
+) {
+    let prev_range = egui::TextEdit::load_state(ui.ctx(), cfg.id)
+        .and_then(|s| s.cursor.char_range())
+        .map(|r| (r.primary.index, r.secondary.index));
+    let output = egui::TextEdit::singleline(args)
+        .id(cfg.id)
+        .desired_width(cfg.width)
+        .hint_text(cfg.hint)
+        .show(ui);
+    let cursor_range = output
+        .state
+        .cursor
+        .char_range()
+        .map(|r| (r.primary.index, r.secondary.index))
+        .or(prev_range);
+
+    ui.add_space(if cfg.show_insert_label { 3.0 } else { 2.0 });
+    let mut clicked_token: Option<&str> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing =
+            egui::vec2(4.0, if cfg.show_insert_label { 3.0 } else { 2.0 });
+        if cfg.show_insert_label {
+            ui.label(RichText::new("Insert:").size(theme::FONT_CAPTION).color(p.disabled));
+        }
+        for &(token, meaning) in cfg.chips {
+            let btn = theme::compact_button(ui, p, token, true);
+            let btn = if meaning.is_empty() {
+                btn
+            } else {
+                btn.on_hover_text(format!("Insert {token} — {meaning}"))
+            };
+            if btn.clicked() {
+                clicked_token = Some(token);
+            }
+        }
+    });
+
+    if let Some(token) = clicked_token {
+        let new_pos = insert_placeholder_at_cursor(args, token, cursor_range);
+        let mut state = output.state;
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(new_pos),
+        )));
+        state.store(ui.ctx(), cfg.id);
+        ui.ctx().memory_mut(|m| m.request_focus(cfg.id));
+    }
+}
+
 fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
     ui.horizontal_wrapped(|ui| {
         theme::status_badge(ui, p, "PROGRAM", p.accent)
@@ -1490,24 +1558,19 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
 
             theme::grid_label(ui, p, "Arguments:");
             ui.vertical(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut tool.args)
-                        .desired_width(field_w)
-                        .hint_text("-r --url {url} {req_file}"),
+                let args_id = egui::Id::new(("automation_tool_args", index));
+                arguments_field_with_chips(
+                    ui,
+                    p,
+                    &mut tool.args,
+                    ArgsFieldConfig {
+                        id: args_id,
+                        width: field_w,
+                        hint: "-r --url {url} {req_file}",
+                        chips: &PROGRAM_PLACEHOLDERS,
+                        show_insert_label: true,
+                    },
                 );
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-                    ui.label(RichText::new("Insert:").size(theme::FONT_CAPTION).color(p.disabled));
-                    for (token, meaning) in crate::tooling::PLACEHOLDERS {
-                        if theme::compact_button(ui, p, token, true)
-                            .on_hover_text(format!("Insert {token} — {meaning}"))
-                            .clicked()
-                        {
-                            insert_placeholder(&mut tool.args, token);
-                        }
-                    }
-                });
             });
             ui.end_row();
 
@@ -1736,25 +1799,25 @@ fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                         theme::grid_label(ui, p, "Arguments:");
                         ui.vertical(|ui| {
                             let step_w = (ui.available_width() - 8.0).clamp(160.0, 360.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut step.args_override)
-                                    .desired_width(step_w)
-                                    .hint_text("blank: use the program's template"),
+                            let step_args_id =
+                                egui::Id::new(("automation_step_args", index, n));
+                            let chips: &[(&str, &str)] = if n > 0 {
+                                &PLACEHOLDERS
+                            } else {
+                                &PROGRAM_PLACEHOLDERS
+                            };
+                            arguments_field_with_chips(
+                                ui,
+                                p,
+                                &mut step.args_override,
+                                ArgsFieldConfig {
+                                    id: step_args_id,
+                                    width: step_w,
+                                    hint: "blank: use the program's template",
+                                    chips,
+                                    show_insert_label: false,
+                                },
                             );
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                                let step_tokens: &[&str] = if n > 0 {
-                                    &["{prev_out_file}", "{url}", "{req_file}", "{res_file}", "{var:KEY}"]
-                                } else {
-                                    &["{url}", "{req_file}", "{res_file}", "{var:KEY}"]
-                                };
-                                for &tok in step_tokens {
-                                    if theme::compact_button(ui, p, tok, true).clicked() {
-                                        insert_placeholder(&mut step.args_override, tok);
-                                    }
-                                }
-                            });
                         });
                         ui.end_row();
 

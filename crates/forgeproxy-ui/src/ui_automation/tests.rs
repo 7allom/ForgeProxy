@@ -91,8 +91,9 @@ mod tests {
                     "Description:",
                     "Arguments:",
                     "Timeout (seconds):",
-                    "{prev_out_file}",
-                    "{var:KEY}",
+                    "{url}",
+                    "{host}",
+                    "{req_file}",
                     "Copy sample JSON schema",
                     MENU_VISIBILITY_LABEL,
                 ],
@@ -604,6 +605,72 @@ mod tests {
         assert!(
             seen.iter().any(|l| l == "Placeholder reference"),
             "collapsible placeholder reference is available: {seen:?}"
+        );
+        // Standalone program chip bar shows only the 5 web-focused placeholders.
+        for kept in ["{url}", "{host}", "{path}", "{req_file}", "{res_file}"] {
+            assert!(seen.iter().any(|l| l == kept), "expected chip {kept:?} in {seen:?}");
+        }
+        for removed in ["{scheme}", "{port}", "{method}", "{var:KEY}", "{prev_out_file}"] {
+            assert!(!seen.iter().any(|l| l == removed), "unexpected chip {removed:?} in {seen:?}");
+        }
+
+        // Pipeline step 2 includes {prev_out_file} and excludes removed placeholders.
+        app.settings.automation_plans = vec![AutomationPlan {
+            name: "TwoStep".into(),
+            steps: vec![
+                PipelineStep { tool_name: "Probe".into(), ..Default::default() },
+                PipelineStep { tool_name: "Probe".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        }];
+        app.automation_sel = AutomationSel::Pipeline(0);
+        frame(&ctx, &mut app);
+        let pipe_seen = labels(&frame(&ctx, &mut app));
+        assert!(
+            pipe_seen.iter().any(|l| l == "{prev_out_file}"),
+            "pipeline step 2 should offer {{prev_out_file}}: {pipe_seen:?}"
+        );
+        for removed in ["{scheme}", "{port}", "{method}", "{var:KEY}"] {
+            assert!(
+                !pipe_seen.iter().any(|l| l == removed),
+                "pipeline step should not offer {removed:?}: {pipe_seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_placeholder_chip_inserts_at_cursor_and_restores_focus() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+
+        app.settings.external_tools = vec![ExternalTool {
+            name: "HeaderProbe".into(),
+            command: "curl".into(),
+            args: r#"-H "Host: ""#.into(),
+            ..Default::default()
+        }];
+        app.automation_sel = AutomationSel::Program(0);
+
+        // Prime layout, then place the cursor right before the closing quote (index 10).
+        frame(&ctx, &mut app);
+        let args_id = egui::Id::new(("automation_tool_args", 0usize));
+        let mut state = egui::TextEdit::load_state(&ctx, args_id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(10),
+        )));
+        state.store(&ctx, args_id);
+
+        // Clicking `{host}` inserts verbatim inside the quotes, moves cursor to 16, and keeps focus.
+        click(&ctx, &mut app, "{host}");
+        assert_eq!(app.settings.external_tools[0].args, r#"-H "Host: {host}""#);
+        let after = egui::TextEdit::load_state(&ctx, args_id).expect("TextEditState after insert");
+        let range = after.cursor.char_range().expect("cursor range after insert");
+        assert_eq!(range.primary.index, 16);
+        assert_eq!(range.secondary.index, 16);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(args_id),
+            "focus should return to Arguments TextEdit after clicking a chip"
         );
     }
 

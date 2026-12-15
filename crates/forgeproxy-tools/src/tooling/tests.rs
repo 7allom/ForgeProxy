@@ -173,12 +173,15 @@ mod tests {
             path: "/cart?a=1".into(),
             request: "POST /cart?a=1 HTTP/1.1\r\nHost: shop.test\r\n\r\nx=1".into(),
             response: "HTTP/1.1 200 OK\r\n\r\nok".into(),
-            // `{var:KEY}` is advertised like the rest, so a value for KEY is part of the
-            // message this is filled from
-            vars: [("KEY".to_string(), "given".to_string())]
-                .into_iter()
-                .collect(),
         };
+        assert_eq!(
+            PROGRAM_PLACEHOLDERS.map(|(t, _)| t),
+            ["{url}", "{host}", "{path}", "{req_file}", "{res_file}"]
+        );
+        assert_eq!(
+            PLACEHOLDERS.map(|(t, _)| t),
+            ["{url}", "{host}", "{path}", "{req_file}", "{res_file}", "{prev_out_file}"]
+        );
         for (token, _) in PLACEHOLDERS {
             let argv = fill(&tokenize(token), &ctx, Some("/tmp/req"), Some("/tmp/res"));
             assert_eq!(argv.len(), 1, "{token} is one argument");
@@ -189,9 +192,18 @@ mod tests {
             );
             assert!(!argv[0].is_empty(), "{token} filled in as nothing");
         }
-        // and one not on the list is left exactly as written, rather than silently blanked
-        let argv = fill(&tokenize("{not_a_placeholder}"), &ctx, None, None);
-        assert_eq!(argv[0], "{not_a_placeholder}");
+        // Removed and unknown placeholders stay literal text rather than expanding.
+        for literal in [
+            "{scheme}",
+            "{port}",
+            "{method}",
+            "{var:KEY}",
+            "{var:TOKEN}",
+            "{not_a_placeholder}",
+        ] {
+            let argv = fill(&tokenize(literal), &ctx, Some("/tmp/req"), Some("/tmp/res"));
+            assert_eq!(argv, vec![literal], "{literal} must remain literal text");
+        }
     }
 
     /// Each way of feeding a tool is named once and gives it what it says.
@@ -1513,55 +1525,26 @@ mod bundle_tests {
         );
     }
 
-    /// A value given for a run reaches the template as exactly one argument, whatever is in it.
+    /// Removed placeholders (`{scheme}`, `{port}`, `{method}`, `{var:KEY}`) are treated as
+    /// literal text and never expanded alongside active web placeholders.
     #[test]
-    fn a_value_given_for_a_run_fills_one_argument_matrix() {
-        let ctx = ToolContext {
-            vars: [
-                ("TOKEN".to_string(), "a b & c; d | e > f".to_string()),
-                ("BLANK".to_string(), String::new()),
-                ("LOOKS_LIKE_ONE".to_string(), "{var:TOKEN}".to_string()),
-            ]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-        let cases: [(&str, &[&str]); 8] = [
-            // the value becomes one argument, spaces, semicolons, pipes and all
-            ("--token {var:TOKEN}", &["--token", "a b & c; d | e > f"]),
-            // joined to text around it, still one argument
-            (
-                "prefix-{var:TOKEN}-suffix",
-                &["prefix-a b & c; d | e > f-suffix"],
-            ),
-            // twice in one argument
-            (
-                "{var:TOKEN}/{var:TOKEN}",
-                &["a b & c; d | e > f/a b & c; d | e > f"],
-            ),
-            // a key given as nothing is nothing, and the argument stays an argument
-            ("--blank={var:BLANK}", &["--blank="]),
-            // a key never given is nothing too, rather than left as a brace
-            ("--missing={var:NEVER_GIVEN}", &["--missing="]),
-            // a value that looks like a placeholder is the text it is, not filled again
-            ("{var:LOOKS_LIKE_ONE}", &["{var:TOKEN}"]),
-            // an opening with no closing brace is text
-            ("{var:TOKEN --next", &["{var:TOKEN", "--next"]),
-            // and the other placeholders still work beside it
-            ("{var:TOKEN} {url}", &["a b & c; d | e > f", ""]),
+    fn removed_placeholders_remain_literal_matrix() {
+        let ctx = tool_context(
+            "https://shop.test:8443/cart?a=1",
+            "POST /cart?a=1 HTTP/1.1\r\nHost: shop.test\r\n\r\n",
+            "",
+        );
+        let cases: [(&str, &[&str]); 5] = [
+            ("{scheme}://{host}:{port}{path}", &["{scheme}://shop.test:8443:{port}/cart?a=1"]),
+            ("-X {method} {url}", &["-X", "{method}", "https://shop.test:8443/cart?a=1"]),
+            ("--token {var:TOKEN}", &["--token", "{var:TOKEN}"]),
+            ("--plain value", &["--plain", "value"]),
+            (r#"-d '{"a":1}'"#, &["-d", r#"{"a":1}"#]),
         ];
         assert_table!(cases, |idx, (template, want)| {
             let argv = fill(&tokenize(template), &ctx, None, None);
             assert_eq!(argv, want, "case #{idx}: {template:?}");
         });
-        // the value is never split into arguments of its own, however it is written
-        let argv = fill(&tokenize("{var:TOKEN}"), &ctx, None, None);
-        assert_eq!(argv.len(), 1, "one argument: {argv:?}");
-        // and a template with no variable in it is untouched
-        assert_eq!(
-            fill(&tokenize("--plain value"), &ctx, None, None),
-            ["--plain", "value"]
-        );
     }
 
     #[test]
@@ -1650,7 +1633,7 @@ mod bundle_tests {
             .unwrap()
             .to_tool();
         let prev = preview_tool_command(&curl, &full_ctx, Some(1518));
-        assert_eq!(prev.command_line, "curl -i -s -X POST https://shop.test/cart?id=7");
+        assert_eq!(prev.command_line, "curl -i -s https://shop.test/cart?id=7");
         assert!(prev.stdin_summary.is_none());
         assert_eq!(prev.severity, PreviewSeverity::Ok);
 
@@ -1707,13 +1690,58 @@ mod bundle_tests {
             ("-u", "{url}", "-u {url}"),
             ("-u ", "{url}", "-u {url}"),
             ("--url=", "{url}", "--url={url}"),
-            ("-r {req_file}", "{var:KEY}", "-r {req_file} {var:KEY}"),
+            ("-r {req_file}", "{host}", "-r {req_file} {host}"),
         ];
         assert_table!(cases, |idx, (initial, token, expected)| {
             let mut buf = initial.to_string();
             insert_placeholder(&mut buf, token);
             assert_eq!(buf, expected, "case #{idx}: {initial:?} + {token:?}");
         });
+    }
+
+    #[test]
+    fn insert_placeholder_at_cursor_handles_mid_text_selection_quotes_and_utf8() {
+        // 1. Insert verbatim inside double quotes without extra spaces
+        let mut buf = r#"-H "Host: ""#.to_string();
+        let pos = insert_placeholder_at_cursor(&mut buf, "{host}", Some((10, 10)));
+        assert_eq!(buf, r#"-H "Host: {host}""#);
+        assert_eq!(pos, 16);
+
+        // 2. Insert verbatim right after a prefix (no unwanted space)
+        let mut buf = "FUZZ.".to_string();
+        let pos = insert_placeholder_at_cursor(&mut buf, "{host}", Some((5, 5)));
+        assert_eq!(buf, "FUZZ.{host}");
+        assert_eq!(pos, 11);
+
+        // 3. Insert in the middle of existing arguments
+        let mut buf = "-i  -s".to_string();
+        let pos = insert_placeholder_at_cursor(&mut buf, "{url}", Some((3, 3)));
+        assert_eq!(buf, "-i {url} -s");
+        assert_eq!(pos, 8);
+
+        // 4. Replace selected range (both forward and reversed selection)
+        let mut buf = "-u OLD_URL -v".to_string();
+        let pos = insert_placeholder_at_cursor(&mut buf, "{url}", Some((3, 10)));
+        assert_eq!(buf, "-u {url} -v");
+        assert_eq!(pos, 8);
+
+        let mut buf_rev = "-u OLD_URL -v".to_string();
+        let pos_rev = insert_placeholder_at_cursor(&mut buf_rev, "{url}", Some((10, 3)));
+        assert_eq!(buf_rev, "-u {url} -v");
+        assert_eq!(pos_rev, 8);
+
+        // 5. UTF-8 multi-byte character index safety
+        let mut utf8 = "-H \"X-Café: \" -v".to_string();
+        // Characters: "-H \"X-Café: " is 12 chars before the closing quote
+        let pos_utf8 = insert_placeholder_at_cursor(&mut utf8, "{host}", Some((12, 12)));
+        assert_eq!(utf8, "-H \"X-Café: {host}\" -v");
+        assert_eq!(pos_utf8, 18);
+
+        // 6. None falls back to space-separated append at the end
+        let mut fallback = "-u".to_string();
+        let pos_fb = insert_placeholder_at_cursor(&mut fallback, "{url}", None);
+        assert_eq!(fallback, "-u {url}");
+        assert_eq!(pos_fb, "-u {url}".chars().count());
     }
 
     #[test]
@@ -2173,8 +2201,9 @@ mod bundle_tests {
             .find(|p| p.command == "curl")
             .unwrap()
             .to_tool();
+        assert_eq!(curl.args, "-i -s {url}");
         let prev = preview_tool_command(&curl, &manual, None);
-        assert_eq!(prev.command_line, "curl -i -s -X GET https://example.test");
+        assert_eq!(prev.command_line, "curl -i -s https://example.test");
 
         // Captured exchange still uses the real captured method and path.
         let captured = tool_context(
