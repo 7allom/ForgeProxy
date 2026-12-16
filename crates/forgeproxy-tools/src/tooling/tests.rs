@@ -159,12 +159,13 @@ mod tests {
         });
     }
 
-    /// Every placeholder the Settings page advertises is one `fill` actually replaces, so the
+    /// Every placeholder advertised is one `fill_with_files` actually replaces, so the
     /// list shown to the user cannot drift from what works.
     #[test]
     fn every_advertised_placeholder_is_filled_in() {
         let ctx = ToolContext {
             url: "https://shop.test:8443/cart?a=1".into(),
+            origin: "https://shop.test:8443".into(),
             scheme: "https".into(),
             host: "shop.test:8443".into(),
             port: "8443".into(),
@@ -172,13 +173,36 @@ mod tests {
             path: "/cart?a=1".into(),
             request: "POST /cart?a=1 HTTP/1.1\r\nHost: shop.test\r\n\r\nx=1".into(),
             response: "HTTP/1.1 200 OK\r\n\r\nok".into(),
+            selection: "selected-token".into(),
+            proxy_url: "http://127.0.0.1:8080".into(),
+            ca_cert_path: "/tmp/ca.crt".into(),
+            urls: vec!["https://shop.test:8443/cart".into()],
+            hosts: vec!["https://shop.test:8443".into()],
         };
         assert_eq!(
             PLACEHOLDERS.map(|(t, _)| t),
-            ["{url}", "{host}", "{path}", "{req_file}", "{res_file}"]
+            [
+                "{url}",
+                "{origin}",
+                "{host}",
+                "{path}",
+                "{req_file}",
+                "{res_file}",
+                "{selection}",
+                "{proxy}",
+                "{ca_cert}",
+                "{urls_file}",
+                "{hosts_file}",
+            ]
         );
+        let files = FillFiles {
+            req_file: Some("/tmp/req"),
+            res_file: Some("/tmp/res"),
+            urls_file: Some("/tmp/urls"),
+            hosts_file: Some("/tmp/hosts"),
+        };
         for (token, _) in PLACEHOLDERS {
-            let argv = fill(&tokenize(token), &ctx, Some("/tmp/req"), Some("/tmp/res"));
+            let argv = fill_with_files(&tokenize(token), &ctx, files);
             assert_eq!(argv.len(), 1, "{token} is one argument");
             assert!(
                 !argv[0].contains('{'),
@@ -197,7 +221,7 @@ mod tests {
             "{var:TOKEN}",
             "{not_a_placeholder}",
         ] {
-            let argv = fill(&tokenize(literal), &ctx, Some("/tmp/req"), Some("/tmp/res"));
+            let argv = fill_with_files(&tokenize(literal), &ctx, files);
             assert_eq!(argv, vec![literal], "{literal} must remain literal text");
         }
     }
@@ -601,7 +625,7 @@ mod tests {
     fn a_program_that_reports_findings_has_them_taken_from_its_output() {
         let dir = work_dir("import");
         let tool = ExternalTool {
-            import_findings: true,
+            findings_format: FindingsFormat::ForgeJson,
             ..shell_tool(
                 &dir,
                 "reporter",
@@ -636,7 +660,7 @@ mod tests {
         // a program told to report findings that writes something else says so on its own
         // standard error rather than failing the run
         let tool = ExternalTool {
-            import_findings: true,
+            findings_format: FindingsFormat::ForgeJson,
             ..shell_tool(
                 &dir,
                 "chatty",
@@ -875,8 +899,9 @@ mod tests {
             DEFAULT_TIMEOUT_SECS,
             "a new entry starts in range"
         );
-        assert!(
-            !ExternalTool::default().import_findings,
+        assert_eq!(
+            ExternalTool::default().findings_format,
+            FindingsFormat::None,
             "and does not read its output as findings"
         );
     }
@@ -1031,7 +1056,7 @@ mod tool_json_tests {
         assert_eq!(jq.to_tool().stdin_mode, ToolStdinMode::JsonEnvelope);
 
         let ffuf = presets.iter().find(|p| p.command == "ffuf").expect("ffuf preset");
-        assert_eq!(ffuf.args, "-u {url}/FUZZ -w /path/to/wordlist.txt");
+        assert_eq!(ffuf.args, "-u {origin}/FUZZ -w ");
         assert!(!ffuf.args.contains("{var:"), "ffuf preset should not depend on unset {{var:...}}");
         assert!(!ffuf.description.contains("{var:"), "ffuf description should not reference {{var:...}}");
 
@@ -1053,12 +1078,14 @@ mod tool_json_tests {
 
     #[test]
     fn command_and_stdin_preview_resolves_and_warns_matrix() {
-        let full_ctx = tool_context(
+        let mut full_ctx = tool_context(
             "https://shop.test/cart?id=7",
             "POST /cart?id=7 HTTP/1.1\r\nHost: shop.test\r\n\r\nitem=1",
             "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}",
         );
-        let url_only_ctx = tool_context("https://shop.test/cart", "", "");
+        full_ctx.proxy_url = "http://127.0.0.1:8080".into();
+        let mut url_only_ctx = tool_context("https://shop.test/cart", "", "");
+        url_only_ctx.proxy_url = "http://127.0.0.1:8080".into();
         let empty_ctx = tool_context("", "", "");
 
         // 1. jq with captured exchange #1518
@@ -1073,14 +1100,17 @@ mod tool_json_tests {
         assert_eq!(prev.severity, PreviewSeverity::Ok);
         assert!(prev.warning.is_none(), "unexpected warning: {:?}", prev.warning);
 
-        // 2. curl with captured exchange
+        // 2. curl with captured exchange and active proxy
         let curl = starter_presets()
             .into_iter()
             .find(|p| p.command == "curl")
             .unwrap()
             .to_tool();
         let prev = preview_tool_command(&curl, &full_ctx, Some(1518));
-        assert_eq!(prev.command_line, "curl -i -s https://shop.test/cart?id=7");
+        assert_eq!(
+            prev.command_line,
+            "curl -i -s -x http://127.0.0.1:8080 https://shop.test/cart?id=7"
+        );
         assert!(prev.stdin_summary.is_none());
         assert_eq!(prev.severity, PreviewSeverity::Ok);
 
@@ -1109,7 +1139,10 @@ mod tool_json_tests {
             .unwrap()
             .to_tool();
         let prev = preview_tool_command(&sqlmap, &url_only_ctx, None);
-        assert_eq!(prev.command_line, "sqlmap -r <req_file> --batch");
+        assert_eq!(
+            prev.command_line,
+            "sqlmap -r <req_file> --batch --proxy http://127.0.0.1:8080"
+        );
         assert_eq!(prev.severity, PreviewSeverity::Warning);
         assert!(prev.warning.as_deref().is_some_and(|w| w.contains("{req_file}")));
 
@@ -1226,7 +1259,8 @@ mod tool_json_tests {
         assert_eq!(run.command_line, "demo --url https://example.test/");
         assert_eq!(run.stdout, "out-1\nstep 2\n");
         assert_eq!(run.stderr, "err-1\nerr-2\n");
-        assert_eq!(run.combined, "out-1\nerr-1\nstep 2\nerr-2\n");
+        assert_eq!(run.combined_text(), "out-1\nerr-1\nstep 2\nerr-2\n");
+        assert!(run.revision >= 5, "revision increments on every run mutation");
     }
 
     #[test]
@@ -1302,10 +1336,11 @@ mod tool_json_tests {
             "resolved command_line should contain target URL: {:?}",
             run.command_line
         );
+        let combined = run.combined_text();
         assert!(
-            run.combined.contains("fc=") && run.combined.contains("err-line"),
+            combined.contains("fc=") && combined.contains("err-line"),
             "combined should contain stdout and stderr: {:?}",
-            run.combined
+            combined
         );
         if std::env::var_os("NO_COLOR").is_none() && std::env::var_os("FORCE_COLOR").is_none() {
             assert!(
@@ -1315,8 +1350,8 @@ mod tool_json_tests {
             );
         }
 
-        // Findings import run (import_findings = true): must not force FORCE_COLOR
-        tool.import_findings = true;
+        // Findings import run (findings_format != None): must not force FORCE_COLOR
+        tool.findings_format = FindingsFormat::ForgeJson;
         let (runs2, events2) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
         let id2 = runs2.begin(&tool.name, RunOrigin::Program(tool.name.clone()), &ctx);
         run_tool_blocking(&tool, &ctx, &runs2, id2, &events2);
@@ -1345,6 +1380,7 @@ mod tool_json_tests {
             argv: &argv,
             stdin_file: Some(&stdin),
             cleanup_files: &cleanup,
+            env_vars: &[],
             macos_script_path: None,
             os: TargetOs::Linux,
             env_terminal: Some("gnome-terminal"),
@@ -1450,24 +1486,24 @@ mod tool_json_tests {
             "HTTP/1.1 200 OK\r\n\r\nhi",
         );
 
-        let (req_file, res_file, stdin_file, created) =
+        let detached =
             prepare_detached_temp_files(&tool, &ctx).expect("prepare detached temp files");
-        assert!(req_file.is_some());
-        assert!(res_file.is_some());
-        assert!(stdin_file.is_some());
-        assert_eq!(created.len(), 3);
-        for path in &created {
+        assert!(detached.req_file.is_some());
+        assert!(detached.res_file.is_some());
+        assert!(detached.stdin_file.is_some());
+        assert_eq!(detached.all_paths.len(), 3);
+        for path in &detached.all_paths {
             assert!(path.exists(), "temp file must stay on disk after prepare: {path:?}");
         }
 
-        register_detached_temp_files(created.clone());
-        for path in &created {
+        register_detached_temp_files(detached.all_paths.clone());
+        for path in &detached.all_paths {
             assert!(path.exists(), "temp file must remain until exit cleanup: {path:?}");
         }
 
         let removed = cleanup_detached_temp_files();
         assert!(removed >= 3, "expected at least 3 detached files removed, got {removed}");
-        for path in &created {
+        for path in &detached.all_paths {
             assert!(!path.exists(), "temp file should be removed on app exit: {path:?}");
         }
     }
@@ -1568,18 +1604,23 @@ mod tool_json_tests {
 
     #[test]
     fn manual_url_context_defaults_method_to_get_and_path_to_root() {
-        let manual = tool_context("https://example.test", "", "");
+        let mut manual = tool_context("https://example.test", "", "");
+        manual.proxy_url = "http://127.0.0.1:8080".into();
         assert_eq!(manual.method, "GET");
         assert_eq!(manual.path, "/");
+        assert_eq!(manual.origin, "https://example.test");
 
         let curl = starter_presets()
             .into_iter()
             .find(|p| p.command == "curl")
             .unwrap()
             .to_tool();
-        assert_eq!(curl.args, "-i -s {url}");
+        assert_eq!(curl.args, "-i -s -x {proxy} {url}");
         let prev = preview_tool_command(&curl, &manual, None);
-        assert_eq!(prev.command_line, "curl -i -s https://example.test");
+        assert_eq!(
+            prev.command_line,
+            "curl -i -s -x http://127.0.0.1:8080 https://example.test"
+        );
 
         // Captured exchange still uses the real captured method and path.
         let captured = tool_context(
@@ -1650,6 +1691,7 @@ mod tool_json_tests {
             argv: &argv,
             stdin_file: None,
             cleanup_files: &[],
+            env_vars: &[],
             macos_script_path: None,
             os: TargetOs::Windows,
             env_terminal: None,
@@ -1741,10 +1783,15 @@ mod tool_json_tests {
         ];
         for (url, expected_target) in cases {
             let ctx = tool_context(url, "", "");
-            let argv = fill(&tokenize(&ffuf.args), &ctx, None, None);
+            let url_argv = fill(&tokenize("-u {url}/FUZZ"), &ctx, None, None);
             assert_eq!(
-                argv[1], expected_target,
-                "url {url:?} should resolve to {expected_target:?}, got {argv:?}"
+                url_argv[1], expected_target,
+                "url {url:?} should resolve to {expected_target:?}, got {url_argv:?}"
+            );
+            let ffuf_argv = fill(&tokenize(&ffuf.args), &ctx, None, None);
+            assert_eq!(
+                ffuf_argv[1], "https://shop.test/FUZZ",
+                "ffuf preset targets origin/FUZZ for {url:?}, got {ffuf_argv:?}"
             );
         }
 
@@ -1769,11 +1816,12 @@ mod tool_json_tests {
             run.stdout, "body-from-fetch\n",
             "RunLog::note must stay out of raw stdout"
         );
+        let combined = run.combined_text();
         assert!(
-            run.combined.contains("Starting fetch")
-                && run.combined.contains("Finished fetch"),
+            combined.contains("Starting fetch")
+                && combined.contains("Finished fetch"),
             "Combined stream must retain runner notes: {:?}",
-            run.combined
+            combined
         );
         assert_eq!(
             run.command_lines,
@@ -1786,5 +1834,359 @@ mod tool_json_tests {
                 .any(|s| s.stream == ConsoleStream::Note && s.text.contains("Starting fetch")),
             "Combined segments must tag runner notes as ConsoleStream::Note"
         );
+    }
+
+    #[test]
+    fn all_eleven_placeholders_table_including_origin_slash_selection_and_shell_safety() {
+        let mut ctx = tool_context(
+            "https://app.test:8443/v1/items?q=a;id$(whoami)`uname`",
+            "GET /v1/items HTTP/1.1\r\nHost: app.test:8443\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nbody",
+        );
+        ctx.proxy_url = "http://127.0.0.1:8080".into();
+        ctx.ca_cert_path = "/etc/forge/ca.crt".into();
+        ctx.selection = String::new(); // empty selection case
+
+        let files = FillFiles {
+            req_file: Some("/tmp/req-1"),
+            res_file: Some("/tmp/res-1"),
+            urls_file: Some("/tmp/urls-1"),
+            hosts_file: Some("/tmp/hosts-1"),
+        };
+
+        let cases: [(&str, &str, &str); 13] = [
+            ("url", "{url}", "https://app.test:8443/v1/items?q=a;id$(whoami)`uname`"),
+            ("origin", "{origin}", "https://app.test:8443"),
+            ("origin slash join", "{origin}/FUZZ", "https://app.test:8443/FUZZ"),
+            ("host", "{host}", "app.test:8443"),
+            ("path", "{path}", "/v1/items?q=a;id$(whoami)`uname`"),
+            ("req_file", "{req_file}", "/tmp/req-1"),
+            ("res_file", "{res_file}", "/tmp/res-1"),
+            ("empty selection", "{selection}", ""),
+            ("proxy", "{proxy}", "http://127.0.0.1:8080"),
+            ("ca_cert", "{ca_cert}", "/etc/forge/ca.crt"),
+            ("urls_file", "{urls_file}", "/tmp/urls-1"),
+            ("hosts_file", "{hosts_file}", "/tmp/hosts-1"),
+            ("no double expansion", "{origin}/{host}", "https://app.test:8443/app.test:8443"),
+        ];
+        assert_table!(cases, |idx, (name, template, want)| {
+            let argv = fill_with_files(&[template.to_string()], &ctx, files);
+            assert_eq!(argv, vec![want.to_string()], "case #{idx} ({name})");
+        });
+
+        // Explicit trailing slash on origin still avoids `//FUZZ`
+        let mut slash_ctx = ctx.clone();
+        slash_ctx.origin = "https://app.test:8443/".into();
+        assert_eq!(
+            fill_with_files(&["{origin}/FUZZ".into()], &slash_ctx, files),
+            vec!["https://app.test:8443/FUZZ"]
+        );
+
+        // Default ports are stripped from normalized origin
+        assert_eq!(tool_context("https://app.test:443/x", "", "").origin, "https://app.test");
+        assert_eq!(tool_context("http://app.test:80/x", "", "").origin, "http://app.test");
+
+        // Non-empty selection with metacharacters stays inside a single argv element
+        let mut sel_ctx = ctx.clone();
+        sel_ctx.selection = "token; rm -rf / && $(id)".into();
+        let argv = fill_with_files(&["--val".into(), "{selection}".into()], &sel_ctx, files);
+        assert_eq!(argv, vec!["--val", "token; rm -rf / && $(id)"]);
+    }
+
+    #[test]
+    fn urls_and_hosts_files_are_created_deduplicated_and_cleaned_up_via_raii() {
+        let dir = std::env::temp_dir().join(format!("fp-batch-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        #[cfg(unix)]
+        let tool = {
+            let script = dir.join("dump_batch.sh");
+            std::fs::write(
+                &script,
+                "printf 'URLS_PATH=%s\\nHOSTS_PATH=%s\\n---URLS---\\n' \"$1\" \"$2\"\ncat \"$1\"\nprintf -- '---HOSTS---\\n'\ncat \"$2\"\n",
+            )
+            .unwrap();
+            ExternalTool {
+                name: "dump_batch".into(),
+                command: "/bin/sh".into(),
+                args: format!("\"{}\" {{urls_file}} {{hosts_file}}", script.display()),
+                ..Default::default()
+            }
+        };
+        #[cfg(windows)]
+        let tool = {
+            let script = dir.join("dump_batch.ps1");
+            std::fs::write(
+                &script,
+                "Write-Output \"URLS_PATH=$($args[0])\"\nWrite-Output \"HOSTS_PATH=$($args[1])\"\nWrite-Output '---URLS---'\nGet-Content -Raw $args[0]\nWrite-Output '---HOSTS---'\nGet-Content -Raw $args[1]\n",
+            )
+            .unwrap();
+            ExternalTool {
+                name: "dump_batch".into(),
+                command: "powershell".into(),
+                args: format!(
+                    "-NoProfile -ExecutionPolicy Bypass -File \"{}\" {{urls_file}} {{hosts_file}}",
+                    script.display()
+                ),
+                ..Default::default()
+            }
+        };
+
+        let mut ctx = tool_context("https://a.test/one", "", "");
+        ctx.urls = vec![
+            "https://a.test/one".into(),
+            "https://a.test/two".into(),
+            "https://a.test/one".into(),
+            "  ".into(),
+        ];
+        ctx.hosts = vec![
+            "https://a.test".into(),
+            "https://b.test".into(),
+            "https://a.test".into(),
+        ];
+
+        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
+        let id = runs.begin("dump_batch", RunOrigin::Program("dump_batch".into()), &ctx);
+        run_tool_blocking(&tool, &ctx, &runs, id, &events);
+        let run = runs.get(id).expect("run recorded");
+        assert_eq!(run.status, RunStatus::Succeeded, "stderr: {}", run.stderr);
+
+        let urls_path = run
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("URLS_PATH="))
+            .expect("URLS_PATH in stdout");
+        let hosts_path = run
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("HOSTS_PATH="))
+            .expect("HOSTS_PATH in stdout");
+
+        // Deduplicated content was readable by the child process
+        assert_eq!(run.stdout.matches("https://a.test/one").count(), 1);
+        assert_eq!(run.stdout.matches("https://a.test/two").count(), 1);
+        assert_eq!(run.stdout.matches("https://b.test").count(), 1);
+
+        // StepFiles RAII drop removed both temporary files once execution ended
+        assert!(
+            !std::path::Path::new(urls_path.trim()).exists(),
+            "urls_file must be cleaned up after run: {urls_path}"
+        );
+        assert!(
+            !std::path::Path::new(hosts_path.trim()).exists(),
+            "hosts_file must be cleaned up after run: {hosts_path}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sarif_findings_parser_table() {
+        let ctx = tool_context(
+            "https://shop.test/login",
+            "GET /login HTTP/1.1\r\nHost: shop.test\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\n",
+        );
+        let valid_sarif = r#"{
+          "version": "2.1.0",
+          "runs": [{
+            "tool": {
+              "driver": {
+                "name": "Semgrep",
+                "rules": [
+                  {
+                    "id": "xss-rule",
+                    "shortDescription": { "text": "Reflected XSS" },
+                    "defaultConfiguration": { "level": "error" },
+                    "help": { "text": "Encode HTML output." },
+                    "properties": { "tags": ["security", "external/cwe/cwe-79"] }
+                  },
+                  {
+                    "id": "info-rule",
+                    "name": "Verbose Banner",
+                    "properties": { "cwe": "CWE-200", "security-severity": "4.5" }
+                  }
+                ]
+              }
+            },
+            "results": [
+              {
+                "ruleId": "xss-rule",
+                "message": { "text": "Unsanitized input reflected" },
+                "locations": [{
+                  "physicalLocation": {
+                    "artifactLocation": { "uri": "https://shop.test/search?q=1" }
+                  }
+                }]
+              },
+              {
+                "ruleId": "info-rule",
+                "level": "note",
+                "message": { "text": "Server banner exposed" },
+                "locations": [{
+                  "physicalLocation": {
+                    "artifactLocation": { "uri": "src/server.rs" }
+                  }
+                }]
+              }
+            ]
+          }]
+        }"#;
+
+        let parsed = parse_findings_with_format(FindingsFormat::Sarif, valid_sarif, &ctx)
+            .expect("valid SARIF parses");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "Reflected XSS");
+        assert_eq!(parsed[0].severity, Severity::High);
+        assert_eq!(parsed[0].cwe, 79);
+        assert_eq!(parsed[0].host, "shop.test");
+        assert_eq!(parsed[0].path, "/search?q=1");
+        assert_eq!(parsed[0].remediation, "Encode HTML output.");
+
+        assert_eq!(parsed[1].name, "Verbose Banner");
+        assert_eq!(parsed[1].severity, Severity::Medium);
+        assert_eq!(parsed[1].cwe, 200);
+        assert_eq!(parsed[1].host, "shop.test");
+        assert_eq!(parsed[1].path, "/login");
+        assert_eq!(parsed[1].point, "src/server.rs");
+
+        // Error & empty cases
+        let bad_cases: [(&str, &str, bool); 4] = [
+            ("empty output", "   ", true),
+            ("not json", "plain text", true),
+            ("missing runs", r#"{"version":"2.1.0"}"#, true),
+            ("empty results", r#"{"version":"2.1.0","runs":[{"results":[]}]}"#, false),
+        ];
+        assert_table!(bad_cases, |idx, (name, input, expect_err)| {
+            let res = parse_sarif_findings(input, &ctx);
+            assert_eq!(res.is_err(), expect_err, "case #{idx} ({name}): {res:?}");
+        });
+    }
+
+    #[test]
+    fn nuclei_jsonl_findings_parser_table() {
+        let ctx = tool_context("https://api.test/v1", "GET /v1 HTTP/1.1\r\n\r\n", "");
+        let mixed_jsonl = r#"
+[INF] Using Nuclei Engine 3.0
+{"template-id":"cve-2024-0001","matched-at":"https://api.test/admin","info":{"name":"Admin Panel Exposure","severity":"critical","description":"Admin panel reachable without auth.","remediation":"Restrict access.","classification":{"cwe-id":["cwe-284"]}},"request":"GET /admin HTTP/1.1\r\nHost: api.test\r\n\r\n","response":"HTTP/1.1 200 OK\r\n\r\nadmin"}
+not-json-banner-line
+{"template-id":"missing-hsts","matched-at":"https://api.test/v1","info":{"name":"Missing HSTS","severity":"low","classification":{"cwe-id":"CWE-319"}}}
+{"template-id":"missing-hsts","matched-at":"https://api.test/v1","info":{"name":"Missing HSTS","severity":"low","classification":{"cwe-id":"CWE-319"}}}
+"#;
+
+        let parsed = parse_findings_with_format(FindingsFormat::NucleiJsonl, mixed_jsonl, &ctx)
+            .expect("mixed nuclei jsonl parses");
+        assert_eq!(parsed.len(), 3, "parses all valid JSONL lines while skipping non-JSON lines");
+        assert_eq!(parsed[0].name, "Admin Panel Exposure");
+        assert_eq!(parsed[0].severity, Severity::High, "critical maps to High");
+        assert_eq!(parsed[0].cwe, 284);
+        assert_eq!(parsed[0].host, "api.test");
+        assert_eq!(parsed[0].path, "/admin");
+        assert_eq!(parsed[0].remediation, "Restrict access.");
+        assert!(parsed[0].request.starts_with("GET /admin"));
+
+        assert_eq!(parsed[1].name, "Missing HSTS");
+        assert_eq!(parsed[1].severity, Severity::Low);
+        assert_eq!(parsed[1].cwe, 319);
+
+        // Consolidation deduplicates identical Nuclei findings cleanly
+        let consolidated = forgeproxy_core::findings::merge_findings(&[], parsed);
+        assert_eq!(consolidated.len(), 2, "duplicate HSTS lines merge into one finding");
+
+        // Error cases
+        assert!(parse_nuclei_jsonl_findings("", &ctx).is_err());
+        assert!(parse_nuclei_jsonl_findings("only plain text\nno json here\n", &ctx).is_err());
+    }
+
+    #[test]
+    fn route_via_proxy_env_overrides_and_terminal_wrappers() {
+        let mut ctx = tool_context("https://target.test/", "", "");
+        ctx.proxy_url = "http://127.0.0.1:8080".into();
+        ctx.ca_cert_path = "/home/user/.config/forgeproxy/ca.crt".into();
+
+        // Disabled -> empty
+        assert!(proxy_env_overrides(false, &ctx, |_| None).is_empty());
+
+        // Enabled with empty env -> all 4 vars injected
+        let vars = proxy_env_overrides(true, &ctx, |_| None);
+        assert_eq!(
+            vars,
+            vec![
+                ("HTTP_PROXY", "http://127.0.0.1:8080".to_string()),
+                ("HTTPS_PROXY", "http://127.0.0.1:8080".to_string()),
+                (
+                    "SSL_CERT_FILE",
+                    "/home/user/.config/forgeproxy/ca.crt".to_string()
+                ),
+                (
+                    "REQUESTS_CA_BUNDLE",
+                    "/home/user/.config/forgeproxy/ca.crt".to_string()
+                ),
+            ]
+        );
+
+        // Explicit user env vars are never overridden
+        let vars_partial =
+            proxy_env_overrides(true, &ctx, |k| (k == "HTTP_PROXY").then(|| "http://custom:9000".into()));
+        assert!(!vars_partial.iter().any(|(k, _)| *k == "HTTP_PROXY"));
+        assert!(vars_partial.iter().any(|(k, _)| *k == "HTTPS_PROXY"));
+
+        // Terminal wrappers include exported proxy vars across POSIX, PowerShell, and cmd.exe
+        let posix = super::terminal::build_posix_wrapper_script("nuclei", &[], None, &[], &vars);
+        assert!(posix.contains("export HTTP_PROXY=http://127.0.0.1:8080"));
+        assert!(posix.contains("export SSL_CERT_FILE=/home/user/.config/forgeproxy/ca.crt"));
+
+        let ps = super::terminal::build_powershell_wrapper_script("nuclei", &[], None, &[], &vars);
+        assert!(ps.contains("$env:HTTP_PROXY = 'http://127.0.0.1:8080'"));
+        assert!(ps.contains("$env:REQUESTS_CA_BUNDLE = '/home/user/.config/forgeproxy/ca.crt'"));
+
+        let cmd = super::terminal::build_cmd_wrapper_command("nuclei", &[], None, &[], &vars);
+        assert!(cmd.contains("set \"HTTP_PROXY=http://127.0.0.1:8080\""));
+    }
+
+    #[test]
+    fn detached_status_is_finished_and_formats_without_exit_code() {
+        let runs = RunLog::default();
+        let ctx = tool_context("https://shop.test/", "", "");
+        let id = runs.begin("ffuf", RunOrigin::Program("ffuf".into()), &ctx);
+        runs.finish(id, RunStatus::Detached, None, 0);
+        let run = runs.get(id).expect("run recorded");
+        assert_eq!(run.status, RunStatus::Detached);
+        assert!(run.status.finished());
+        assert_eq!(run.exit_code, None);
+        assert_eq!(run.status_text(), "Detached");
+        assert_eq!(runs.running(), 0);
+    }
+
+    #[test]
+    fn starter_presets_match_expected_engine_defaults() {
+        let by_id = |id: &str| {
+            STARTER_PRESETS
+                .iter()
+                .find(|p| p.id == id)
+                .expect("preset exists")
+                .to_tool()
+        };
+        let nuclei = by_id("nuclei");
+        assert_eq!(nuclei.findings_format, FindingsFormat::NucleiJsonl);
+        assert!(nuclei.route_via_proxy);
+        assert_eq!(nuclei.args, "-u {url} -jsonl -silent");
+
+        let ffuf = by_id("ffuf");
+        assert_eq!(ffuf.launch_mode, ToolLaunchMode::Terminal);
+        assert!(ffuf.edit_before_run);
+        assert!(ffuf.route_via_proxy);
+        assert_eq!(ffuf.args, "-u {origin}/FUZZ -w ");
+
+        let sqlmap = by_id("sqlmap");
+        assert!(sqlmap.edit_before_run);
+        assert_eq!(sqlmap.args, "-r {req_file} --batch --proxy {proxy}");
+
+        let jq = by_id("jq");
+        assert_eq!(jq.stdin_mode, ToolStdinMode::JsonEnvelope);
+        assert_eq!(jq.args, ".");
+
+        let curl = by_id("curl");
+        assert_eq!(curl.args, "-i -s -x {proxy} {url}");
     }
 }

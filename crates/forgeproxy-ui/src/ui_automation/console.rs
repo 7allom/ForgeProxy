@@ -318,7 +318,7 @@ pub(super) fn output_pane(
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let active_text = run.map(|r| match app.automation_console {
-        ConsoleTab::Combined => r.combined.clone(),
+        ConsoleTab::Combined => r.combined_text(),
         ConsoleTab::Stdout => r.stdout.clone(),
         ConsoleTab::Stderr => r.stderr.clone(),
         ConsoleTab::Imported => {

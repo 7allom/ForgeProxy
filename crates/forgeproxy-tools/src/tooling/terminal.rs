@@ -2,8 +2,9 @@
 //! and detached temporary file lifecycle management.
 
 use super::{
-    fill, format_command_line, stdin_bytes, temp_file, unique_tag, wants_files, ExternalTool,
-    RunLog, RunOrigin, RunStatus, ToolContext,
+    fill_with_files, format_command_line, hosts_file_contents, proxy_env_overrides, stdin_bytes,
+    temp_file, unique_tag, urls_file_contents, wanted_files, ExternalTool, FillFiles, RunLog,
+    RunOrigin, RunStatus, ToolContext,
 };
 use crate::tokenize::tokenize_strict;
 use std::path::{Path, PathBuf};
@@ -158,6 +159,7 @@ pub fn build_posix_wrapper_script(
     argv: &[String],
     stdin_file: Option<&Path>,
     cleanup_files: &[PathBuf],
+    env_vars: &[(&str, String)],
 ) -> String {
     let mut script = String::new();
     if !cleanup_files.is_empty() {
@@ -169,6 +171,9 @@ pub fn build_posix_wrapper_script(
             "cleanup() {{ rm -f -- {}; }}\ntrap cleanup EXIT HUP INT TERM\n",
             rm_targets.join(" ")
         ));
+    }
+    for (k, v) in env_vars {
+        script.push_str(&format!("export {k}={}\n", posix_shell_quote(v)));
     }
     let display_cmd = format_command_line(program, argv);
     script.push_str(&format!(
@@ -197,8 +202,13 @@ pub fn build_powershell_wrapper_script(
     argv: &[String],
     stdin_file: Option<&Path>,
     cleanup_files: &[PathBuf],
+    env_vars: &[(&str, String)],
 ) -> String {
     let display_cmd = format_command_line(program, argv);
+    let mut env_prefix = String::new();
+    for (k, v) in env_vars {
+        env_prefix.push_str(&format!("$env:{k} = {}; ", powershell_single_quote(v)));
+    }
     let mut call_parts = Vec::with_capacity(argv.len() + 1);
     call_parts.push(format!("& {}", powershell_single_quote(program)));
     for arg in argv {
@@ -226,7 +236,7 @@ pub fn build_powershell_wrapper_script(
         )
     };
     format!(
-        "Write-Host {}; try {{ {} }} finally {{ {} }}; Read-Host 'Press Enter to close'",
+        "{env_prefix}Write-Host {}; try {{ {} }} finally {{ {} }}; Read-Host 'Press Enter to close'",
         powershell_single_quote(&format!("$ {display_cmd}")),
         invocation,
         cleanup
@@ -239,13 +249,19 @@ pub fn build_cmd_wrapper_command(
     argv: &[String],
     stdin_file: Option<&Path>,
     cleanup_files: &[PathBuf],
+    env_vars: &[(&str, String)],
 ) -> String {
+    let mut prefix = String::new();
+    for (k, v) in env_vars {
+        let safe_val = v.replace('"', "").replace(['\r', '\n'], " ");
+        prefix.push_str(&format!("set \"{k}={safe_val}\" & "));
+    }
     let mut parts = Vec::with_capacity(argv.len() + 1);
     parts.push(cmd_quote(program));
     for arg in argv {
         parts.push(cmd_quote(arg));
     }
-    let mut line = parts.join(" ");
+    let mut line = format!("{prefix}{}", parts.join(" "));
     if let Some(stdin) = stdin_file {
         line.push_str(" < ");
         line.push_str(&cmd_quote(&stdin.to_string_lossy()));
@@ -277,6 +293,7 @@ pub struct TerminalLaunchSpec<'a> {
     pub argv: &'a [String],
     pub stdin_file: Option<&'a Path>,
     pub cleanup_files: &'a [PathBuf],
+    pub env_vars: &'a [(&'static str, String)],
     pub macos_script_path: Option<&'a Path>,
     pub os: TargetOs,
     pub env_terminal: Option<&'a str>,
@@ -293,8 +310,13 @@ pub fn build_terminal_invocation(
     }
     match spec.os {
         TargetOs::Linux => {
-            let script =
-                build_posix_wrapper_script(prog, spec.argv, spec.stdin_file, spec.cleanup_files);
+            let script = build_posix_wrapper_script(
+                prog,
+                spec.argv,
+                spec.stdin_file,
+                spec.cleanup_files,
+                spec.env_vars,
+            );
             let chosen = spec
                 .env_terminal
                 .map(str::trim)
@@ -327,7 +349,13 @@ pub fn build_terminal_invocation(
             all_cleanup.push(script_path.clone());
             let body = format!(
                 "#!/bin/sh\n{}",
-                build_posix_wrapper_script(prog, spec.argv, spec.stdin_file, &all_cleanup)
+                build_posix_wrapper_script(
+                    prog,
+                    spec.argv,
+                    spec.stdin_file,
+                    &all_cleanup,
+                    spec.env_vars,
+                )
             );
             Ok(TerminalInvocation {
                 program: "open".to_string(),
@@ -346,6 +374,7 @@ pub fn build_terminal_invocation(
                 spec.argv,
                 spec.stdin_file,
                 spec.cleanup_files,
+                spec.env_vars,
             );
             let encoded = encode_powershell_command(&ps_script);
             if which("wt.exe") {
@@ -382,8 +411,13 @@ pub fn build_terminal_invocation(
                     launcher_script: None,
                 })
             } else {
-                let cmd_line =
-                    build_cmd_wrapper_command(prog, spec.argv, spec.stdin_file, spec.cleanup_files);
+                let cmd_line = build_cmd_wrapper_command(
+                    prog,
+                    spec.argv,
+                    spec.stdin_file,
+                    spec.cleanup_files,
+                    spec.env_vars,
+                );
                 Ok(TerminalInvocation {
                     program: "cmd.exe".to_string(),
                     args: vec!["/k".into(), cmd_line],
@@ -454,13 +488,24 @@ pub fn cleanup_detached_temp_files() -> usize {
     removed
 }
 
-/// Prepare temporary handoff files for a detached terminal run, returning `(req_file, res_file,
-/// stdin_file, all_paths)` without wrapping them in `StepFiles` so they outlive the spawn call.
+/// Detached handoff file paths created for a native system terminal run.
+#[derive(Clone, Debug, Default)]
+pub struct DetachedTempFiles {
+    pub req_file: Option<String>,
+    pub res_file: Option<String>,
+    pub urls_file: Option<String>,
+    pub hosts_file: Option<String>,
+    pub stdin_file: Option<PathBuf>,
+    pub all_paths: Vec<PathBuf>,
+}
+
+/// Prepare temporary handoff files for a detached terminal run without wrapping them in
+/// `StepFiles` so they outlive the spawn call.
 pub fn prepare_detached_temp_files(
     tool: &ExternalTool,
     ctx: &ToolContext,
-) -> Result<(Option<String>, Option<String>, Option<PathBuf>, Vec<PathBuf>), String> {
-    let (wants_req, wants_res) = wants_files(&tool.args);
+) -> Result<DetachedTempFiles, String> {
+    let wanted = wanted_files(&tool.args);
     let mut created: Vec<PathBuf> = Vec::new();
     let cleanup_on_err = |paths: &[PathBuf]| {
         for p in paths {
@@ -468,7 +513,7 @@ pub fn prepare_detached_temp_files(
         }
     };
 
-    let req_file = if wants_req {
+    let req_file = if wanted.req {
         match temp_file("request", &ctx.request) {
             Ok(path) => {
                 let s = path.to_string_lossy().into_owned();
@@ -487,7 +532,7 @@ pub fn prepare_detached_temp_files(
         None
     };
 
-    let res_file = if wants_res {
+    let res_file = if wanted.res {
         match temp_file("response", &ctx.response) {
             Ok(path) => {
                 let s = path.to_string_lossy().into_owned();
@@ -498,6 +543,44 @@ pub fn prepare_detached_temp_files(
                 cleanup_on_err(&created);
                 return Err(format!(
                     "{}: couldn't write the response to a file: {e}",
+                    tool.display_name()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let urls_file = if wanted.urls {
+        match temp_file("urls", &urls_file_contents(ctx)) {
+            Ok(path) => {
+                let s = path.to_string_lossy().into_owned();
+                created.push(path);
+                Some(s)
+            }
+            Err(e) => {
+                cleanup_on_err(&created);
+                return Err(format!(
+                    "{}: couldn't write the URLs list to a file: {e}",
+                    tool.display_name()
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let hosts_file = if wanted.hosts {
+        match temp_file("hosts", &hosts_file_contents(ctx)) {
+            Ok(path) => {
+                let s = path.to_string_lossy().into_owned();
+                created.push(path);
+                Some(s)
+            }
+            Err(e) => {
+                cleanup_on_err(&created);
+                return Err(format!(
+                    "{}: couldn't write the hosts list to a file: {e}",
                     tool.display_name()
                 ));
             }
@@ -525,14 +608,21 @@ pub fn prepare_detached_temp_files(
         None
     };
 
-    Ok((req_file, res_file, stdin_file, created))
+    Ok(DetachedTempFiles {
+        req_file,
+        res_file,
+        urls_file,
+        hosts_file,
+        stdin_file,
+        all_paths: created,
+    })
 }
 
 /// Launch a registered external tool in the user's native system terminal.
 ///
-/// Temporary placeholder files (`{req_file}`, `{res_file}`, optional stdin file) are kept
-/// alive after spawning, deleted by the wrapper script when the command exits, and also
-/// registered for cleanup on application exit.
+/// Temporary placeholder files (`{req_file}`, `{res_file}`, `{urls_file}`, `{hosts_file}`,
+/// optional stdin file) are kept alive after spawning, deleted by the wrapper script when the
+/// command exits, and also registered for cleanup on application exit.
 pub fn launch_in_system_terminal(
     tool: &ExternalTool,
     ctx: &ToolContext,
@@ -545,13 +635,18 @@ pub fn launch_in_system_terminal(
     }
     let raw_args = tokenize_strict(&tool.args)
         .map_err(|e| format!("{}: {e}", tool.display_name()))?;
-    let (req_file, res_file, stdin_file, mut created) = prepare_detached_temp_files(tool, ctx)?;
-    let argv = fill(
+    let mut detached = prepare_detached_temp_files(tool, ctx)?;
+    let argv = fill_with_files(
         &raw_args,
         ctx,
-        req_file.as_deref(),
-        res_file.as_deref(),
+        FillFiles {
+            req_file: detached.req_file.as_deref(),
+            res_file: detached.res_file.as_deref(),
+            urls_file: detached.urls_file.as_deref(),
+            hosts_file: detached.hosts_file.as_deref(),
+        },
     );
+    let env_vars = proxy_env_overrides(tool.route_via_proxy, ctx, |k| std::env::var(k).ok());
 
     let os = TargetOs::current();
     let macos_script_path = if os == TargetOs::MacOs {
@@ -574,8 +669,9 @@ pub fn launch_in_system_terminal(
     let spec = TerminalLaunchSpec {
         program,
         argv: &argv,
-        stdin_file: stdin_file.as_deref(),
-        cleanup_files: &created,
+        stdin_file: detached.stdin_file.as_deref(),
+        cleanup_files: &detached.all_paths,
+        env_vars: &env_vars,
         macos_script_path: macos_script_path.as_deref(),
         os,
         env_terminal: env_terminal.as_deref(),
@@ -583,7 +679,7 @@ pub fn launch_in_system_terminal(
     let invocation = match build_terminal_invocation(&spec, command_on_path) {
         Ok(inv) => inv,
         Err(e) => {
-            for p in &created {
+            for p in &detached.all_paths {
                 let _ = std::fs::remove_file(p);
             }
             return Err(e);
@@ -592,7 +688,7 @@ pub fn launch_in_system_terminal(
 
     if let Some((ref script_path, ref body)) = invocation.launcher_script {
         if let Err(e) = crate::paths::write_private(script_path, body.as_bytes()) {
-            for p in &created {
+            for p in &detached.all_paths {
                 let _ = std::fs::remove_file(p);
             }
             return Err(format!("couldn't write terminal launcher script: {e}"));
@@ -602,7 +698,7 @@ pub fn launch_in_system_terminal(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o700));
         }
-        created.push(script_path.clone());
+        detached.all_paths.push(script_path.clone());
     }
 
     let spawn_res = Command::new(&invocation.program)
@@ -614,7 +710,7 @@ pub fn launch_in_system_terminal(
 
     match spawn_res {
         Ok(_child) => {
-            register_detached_temp_files(created);
+            register_detached_temp_files(detached.all_paths);
             let id = runs.begin(
                 &tool.display_name(),
                 RunOrigin::Program(tool.name.trim().to_string()),
@@ -628,7 +724,7 @@ pub fn launch_in_system_terminal(
                     invocation.terminal_name
                 ),
             );
-            runs.finish(id, RunStatus::Succeeded, Some(0), 0);
+            runs.finish(id, RunStatus::Detached, None, 0);
             crate::events::log(
                 events,
                 format!(
@@ -640,7 +736,7 @@ pub fn launch_in_system_terminal(
             Ok(id)
         }
         Err(e) => {
-            for p in &created {
+            for p in &detached.all_paths {
                 let _ = std::fs::remove_file(p);
             }
             Err(format!(
