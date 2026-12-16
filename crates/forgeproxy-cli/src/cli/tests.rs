@@ -267,7 +267,7 @@ mod tests {
             &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"),
             "{url} {host}",
         );
-        survey.import_findings = true;
+        survey.findings_format = crate::tooling::FindingsFormat::ForgeJson;
         saved_settings(&cfg, vec![survey]);
 
         let project = dir.join("triage.forge");
@@ -314,7 +314,7 @@ mod tests {
         let dir = work_dir("xml-report");
         let cfg = dir.join("config");
         let mut survey = shell_tool(&dir, "survey", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
-        survey.import_findings = true;
+        survey.findings_format = crate::tooling::FindingsFormat::ForgeJson;
         saved_settings(&cfg, vec![survey]);
         let report = dir.join("report.xml");
         let (code, out, err) = headless(&format!(
@@ -338,9 +338,9 @@ mod tests {
         let dir = work_dir("fail-on-findings");
         let cfg = dir.join("config");
         let mut quiet = shell_tool(&dir, "Quiet", "echo '{\"findings\":[]}'\n", "");
-        quiet.import_findings = true;
+        quiet.findings_format = crate::tooling::FindingsFormat::ForgeJson;
         let mut noisy = shell_tool(&dir, "Noisy", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
-        noisy.import_findings = true;
+        noisy.findings_format = crate::tooling::FindingsFormat::ForgeJson;
         saved_settings(&cfg, vec![quiet, noisy]);
         let cases: [(&str, bool, Option<i32>); 4] = [
             ("Quiet", false, Some(EXIT_OK)),

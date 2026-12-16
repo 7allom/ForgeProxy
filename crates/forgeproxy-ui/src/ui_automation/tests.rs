@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn live_preview_shows_resolved_command_and_stdin_without_warning_banner() {
+    fn live_preview_shows_resolved_command_stdin_and_warning_when_target_missing() {
         let entry = crate::test_utils::HttpFixture::get("shop.test", "/cart")
             .with_response("200 OK", r#"{"ok":true}"#)
             .into_history_entry(1, "Proxy");
@@ -447,7 +447,11 @@ mod tests {
             .build_with_ctx();
         ctx.enable_accesskit();
 
-        let jq = crate::tooling::STARTER_PRESETS[0].to_tool();
+        let jq = crate::tooling::STARTER_PRESETS
+            .iter()
+            .find(|p| p.id == "jq")
+            .expect("jq preset")
+            .to_tool();
         app.settings.external_tools = vec![jq];
         app.automation_sel = AutomationSel::Program(0);
         app.automation_source = Some(1);
@@ -460,7 +464,7 @@ mod tests {
             "live preview shows resolved command and stdin source: {seen:?}"
         );
 
-        // Clearing target updates the preview line cleanly without rendering a warning banner.
+        // Clearing target updates the preview line and surfaces the inline PreviewSeverity::Warning.
         app.automation_source = None;
         app.automation_target.clear();
         frame(&ctx, &mut app);
@@ -470,8 +474,8 @@ mod tests {
             "live preview updates stdin summary when target is empty: {seen:?}"
         );
         assert!(
-            !seen.iter().any(|l| l.contains("Enter a target URL")),
-            "preview card should not render warning text: {seen:?}"
+            seen.iter().any(|l| l.contains("Enter a target URL")),
+            "preview card must render PreviewSeverity::Warning inline: {seen:?}"
         );
     }
 
@@ -497,8 +501,20 @@ mod tests {
             seen.iter().any(|l| l == "Placeholder reference"),
             "collapsible placeholder reference is available: {seen:?}"
         );
-        // Standalone program chip bar shows only the 5 web-focused placeholders.
-        for kept in ["{url}", "{host}", "{path}", "{req_file}", "{res_file}"] {
+        // Standalone program chip bar shows the complete closed set of 11 placeholders.
+        for kept in [
+            "{url}",
+            "{origin}",
+            "{host}",
+            "{path}",
+            "{req_file}",
+            "{res_file}",
+            "{selection}",
+            "{proxy}",
+            "{ca_cert}",
+            "{urls_file}",
+            "{hosts_file}",
+        ] {
             assert!(seen.iter().any(|l| l == kept), "expected chip {kept:?} in {seen:?}");
         }
         for removed in ["{scheme}", "{port}", "{method}", "{var:KEY}", "{prev_out_file}"] {

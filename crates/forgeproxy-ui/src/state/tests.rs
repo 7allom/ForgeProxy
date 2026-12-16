@@ -444,12 +444,15 @@ mod settings_tests {
         s.browser_start_url = "http://shop.test/".into();
         s.external_tools = vec![crate::tooling::ExternalTool {
             name: "Inspect in script".into(),
+            description: "Reads the response and reports what it finds.".into(),
             command: "python3".into(),
             args: "-u check.py {url} {req_file}".into(),
             stdin_mode: crate::tooling::ToolStdinMode::JsonEnvelope,
+            launch_mode: crate::tooling::ToolLaunchMode::Console,
+            edit_before_run: false,
+            route_via_proxy: true,
+            findings_format: crate::tooling::FindingsFormat::ForgeJson,
             timeout_secs: 120,
-            import_findings: true,
-            description: "Reads the response and reports what it finds.".into(),
         }];
         s.save(&dir).unwrap();
         assert_eq!(UserSettings::load(&dir).unwrap(), s, "everything came back as written");
@@ -487,7 +490,10 @@ mod settings_tests {
             crate::tokenize::DEFAULT_TIMEOUT_SECS,
             "and it is given the usual amount of time, not none at all"
         );
-        assert!(!partial.external_tools[0].import_findings);
+        assert_eq!(
+            partial.external_tools[0].findings_format,
+            crate::tooling::FindingsFormat::None
+        );
 
         // legacy show_in_menu field is ignored on load and runnable tools stay runnable
         std::fs::write(

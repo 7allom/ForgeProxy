@@ -32,6 +32,65 @@ impl ToolStdinMode {
     }
 }
 
+/// Where an external tool should be launched by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolLaunchMode {
+    /// Run inside ForgeProxy's integrated streaming console.
+    #[default]
+    Console,
+    /// Launch in the user's native system terminal emulator.
+    Terminal,
+}
+
+impl ToolLaunchMode {
+    pub const ALL: [ToolLaunchMode; 2] = [ToolLaunchMode::Console, ToolLaunchMode::Terminal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ToolLaunchMode::Console => "Console",
+            ToolLaunchMode::Terminal => "Terminal",
+        }
+    }
+}
+
+/// How a tool's standard output should be parsed into scanner findings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingsFormat {
+    /// Do not parse stdout as findings.
+    #[default]
+    None,
+    /// ForgeProxy's native JSON findings schema (`{"findings": [...]}` or `[...]`).
+    ForgeJson,
+    /// SARIF 2.1.0 (`runs[].results[]` + `tool.driver.rules[]`).
+    Sarif,
+    /// Nuclei line-delimited JSON (`-jsonl`).
+    NucleiJsonl,
+}
+
+impl FindingsFormat {
+    pub const ALL: [FindingsFormat; 4] = [
+        FindingsFormat::None,
+        FindingsFormat::ForgeJson,
+        FindingsFormat::Sarif,
+        FindingsFormat::NucleiJsonl,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FindingsFormat::None => "None",
+            FindingsFormat::ForgeJson => "ForgeProxy JSON",
+            FindingsFormat::Sarif => "SARIF 2.1.0",
+            FindingsFormat::NucleiJsonl => "Nuclei JSONL",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != FindingsFormat::None
+    }
+}
+
 /// How long a program is given before it is stopped, unless the entry says otherwise.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// What a timeout may be set to. A second is the shortest worth offering; an hour is longer
@@ -45,31 +104,38 @@ pub const TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
 pub struct ExternalTool {
     /// What the menu item says.
     pub name: String,
+    /// What this program is for, in the author's own words.
+    pub description: String,
     /// The program to run. Looked up on the path, or an absolute path to a script.
     pub command: String,
     /// The arguments, as a template. Split on whitespace, with quoted runs kept together.
     pub args: String,
     pub stdin_mode: ToolStdinMode,
+    /// Whether this program runs in ForgeProxy's console or the native system terminal.
+    pub launch_mode: ToolLaunchMode,
+    /// Prompt to edit arguments in the Quick-Launch modal before running.
+    pub edit_before_run: bool,
+    /// Inject ForgeProxy's active proxy URL and CA certificate environment variables.
+    pub route_via_proxy: bool,
+    /// Standard output format parsed into ForgeProxy's issue store.
+    pub findings_format: FindingsFormat,
     /// How long it is given before it is stopped, in seconds.
     pub timeout_secs: u64,
-    /// Read its standard output as a findings document and take what it reports into the
-    /// issue store.
-    pub import_findings: bool,
-    /// What this program is for, in the author's own words.
-    #[serde(default)]
-    pub description: String,
 }
 
 impl Default for ExternalTool {
     fn default() -> Self {
         ExternalTool {
             name: String::new(),
+            description: String::new(),
             command: String::new(),
             args: String::new(),
             stdin_mode: ToolStdinMode::None,
+            launch_mode: ToolLaunchMode::Console,
+            edit_before_run: false,
+            route_via_proxy: false,
+            findings_format: FindingsFormat::None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
-            import_findings: false,
-            description: String::new(),
         }
     }
 }

@@ -1126,4 +1126,86 @@ mod tests {
             "duplicate SPA fallback mutated path filtered"
         );
     }
+
+    #[test]
+    fn drain_tool_findings_tags_new_vs_merged_and_matches_imported_count() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        let existing = crate::scan::Finding {
+            cwe: 79,
+            name: "Reflected XSS".into(),
+            severity: crate::scan::Severity::High,
+            confidence: crate::scan::Confidence::Firm,
+            host: "shop.test".into(),
+            path: "/search".into(),
+            detail: "prior".into(),
+            ..Default::default()
+        };
+        app.findings.push(existing.clone());
+
+        let fresh = crate::scan::Finding {
+            cwe: 1004,
+            name: "Missing HttpOnly".into(),
+            severity: crate::scan::Severity::Medium,
+            confidence: crate::scan::Confidence::Certain,
+            host: "shop.test".into(),
+            path: "/login".into(),
+            detail: "cookie".into(),
+            ..Default::default()
+        };
+        let dup_fresh = fresh.clone();
+
+        let ctx = crate::tooling::tool_context("https://shop.test/login", "", "");
+        let id = app.runs.begin(
+            "nuclei",
+            crate::tooling::RunOrigin::Program("nuclei".into()),
+            &ctx,
+        );
+        app.runs.offer_findings(id, vec![fresh, dup_fresh, existing]);
+
+        drain_tool_findings(&mut app);
+
+        let run = app.runs.get(id).expect("run present");
+        assert_eq!(run.imported_count, 1, "only one net-new finding added to store");
+        assert_eq!(run.imported.len(), 3, "every reported finding has a tagged line");
+        assert!(
+            run.imported[0].starts_with("[new] [Medium] Missing HttpOnly"),
+            "first unique finding tagged [new]: {:?}",
+            run.imported
+        );
+        assert!(
+            run.imported[1].starts_with("[merged] [Medium] Missing HttpOnly"),
+            "in-batch duplicate tagged [merged]: {:?}",
+            run.imported
+        );
+        assert!(
+            run.imported[2].starts_with("[merged] [High] Reflected XSS"),
+            "already-known finding tagged [merged]: {:?}",
+            run.imported
+        );
+        let new_lines = run.imported.iter().filter(|l| l.starts_with("[new] ")).count();
+        assert_eq!(
+            new_lines, run.imported_count,
+            "count of [new] lines must match run.imported_count"
+        );
+    }
+
+    #[test]
+    fn automation_context_populates_proxy_url_when_listener_is_running() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        app.automation_target = "https://shop.test:8443/api".into();
+        app.proxy_host = "0.0.0.0".into();
+        app.proxy_port = "8085".into();
+
+        app.proxy.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        let stopped = automation_context(&app);
+        assert_eq!(stopped.proxy_url, "", "stopped listener leaves proxy_url empty");
+        assert_eq!(stopped.origin, "https://shop.test:8443");
+
+        app.proxy.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let running = automation_context(&app);
+        assert_eq!(
+            running.proxy_url, "http://127.0.0.1:8085",
+            "wildcard bind normalizes to loopback for tool proxy routing"
+        );
+    }
 }

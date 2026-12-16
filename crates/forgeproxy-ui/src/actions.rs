@@ -1560,6 +1560,42 @@ pub fn send_message_to(app: &mut App, to: SendTo, url: &str, request: &str, resp
     }
 }
 
+/// Active ForgeProxy HTTP listener URL (e.g. `http://127.0.0.1:8080`) when running.
+pub fn active_proxy_url(app: &App) -> Option<String> {
+    if !app.proxy.running.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let raw_host = app.proxy_host.trim();
+    let host = match raw_host {
+        "" | "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "[::1]".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    let port: u16 = app
+        .proxy_port
+        .trim()
+        .parse()
+        .unwrap_or(crate::rules::PROXY_PORT);
+    Some(format!("http://{host}:{port}"))
+}
+
+/// Path to ForgeProxy's CA certificate PEM when available.
+pub fn ca_cert_path(app: &App) -> Option<String> {
+    let cert_path = crate::ca::config_dir().join(crate::ca::CERT_FILE);
+    if app.ca.is_some() || cert_path.is_file() {
+        Some(cert_path.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+/// Populate global workbench fields (`proxy_url`, `ca_cert_path`) on `ctx`.
+pub fn enrich_tool_context(app: &App, ctx: &mut crate::tooling::ToolContext) {
+    ctx.proxy_url = active_proxy_url(app).unwrap_or_default();
+    ctx.ca_cert_path = ca_cert_path(app).unwrap_or_default();
+}
+
 /// Hand one message to a registered program, off the drawing thread.
 ///
 /// The run is recorded like any other, so a program started from a "Send to" menu appears in
@@ -1575,7 +1611,8 @@ pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, 
     else {
         return;
     };
-    let ctx = tool_context(url, request, response);
+    let mut ctx = tool_context(url, request, response);
+    enrich_tool_context(app, &mut ctx);
     let id = crate::tooling::run_tracked(&tool, &ctx, &app.runs, &app.event_log);
     app.automation_run_sel = Some(id);
     app.toast(
@@ -1592,13 +1629,15 @@ pub fn automation_context(app: &App) -> crate::tooling::ToolContext {
     let id = picked.or_else(|| {
         (!url.is_empty()).then(|| app.history.rows().iter().rev().find(|e| entry_url(e) == url).map(|e| e.id)).flatten()
     });
-    match id.and_then(|id| app.history.load(id)) {
+    let mut ctx = match id.and_then(|id| app.history.load(id)) {
         Some(e) => {
             let target = if url.is_empty() { entry_url(&e) } else { url };
             tool_context(&target, &raw_request(&e), &e.response.text())
         }
         None => tool_context(&url, "", ""),
-    }
+    };
+    enrich_tool_context(app, &mut ctx);
+    ctx
 }
 
 /// Start whatever the Automation tab has selected, on the address in its target bar.
@@ -1702,9 +1741,24 @@ pub fn take_in_findings(app: &mut App, incoming: Vec<crate::scan::Finding>) -> u
 /// this takes it from there -- which is also where the imported count on the run comes from.
 pub fn drain_tool_findings(app: &mut App) {
     for (id, findings) in app.runs.take_findings() {
+        let mut seen: std::collections::HashSet<_> =
+            app.findings.iter().map(|f| f.dedup_key()).collect();
         let lines: Vec<String> = findings
             .iter()
-            .map(|f| format!("[{}] {} — {}{}", f.severity.label(), f.name, f.host, f.path))
+            .map(|f| {
+                let tag = if seen.insert(f.dedup_key()) {
+                    "new"
+                } else {
+                    "merged"
+                };
+                format!(
+                    "[{tag}] [{}] {} — {}{}",
+                    f.severity.label(),
+                    f.name,
+                    f.host,
+                    f.path
+                )
+            })
             .collect();
         let added = take_in_findings(app, findings);
         app.runs.record_imported(id, added, lines);

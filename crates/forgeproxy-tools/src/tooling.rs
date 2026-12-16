@@ -18,23 +18,34 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub use crate::tokenize::{ExternalTool, TIMEOUT_RANGE, TokenizeError, ToolStdinMode, tokenize, tokenize_strict};
+pub use crate::tokenize::{
+    ExternalTool, FindingsFormat, TIMEOUT_RANGE, TokenizeError, ToolLaunchMode, ToolStdinMode,
+    tokenize, tokenize_strict,
+};
 
 /// Every placeholder an argument template may carry, with what each one stands for.
 ///
-/// Shown in the Automation tab's reference, and held by a test to matching what [`fill`] replaces.
-pub const PLACEHOLDERS: [(&str, &str); 5] = [
-    ("{url}", "the whole address"),
-    ("{host}", "host name, with the port when there is one"),
+/// Shown in the Automation tab's reference, and held by a test to matching what [`fill_with_files`]
+/// replaces.
+pub const PLACEHOLDERS: [(&str, &str); 11] = [
+    ("{url}", "full request URL"),
+    ("{origin}", "scheme and host (+ non-default port)"),
+    ("{host}", "host name (+ port if present)"),
     ("{path}", "path and query"),
-    ("{req_file}", "a temporary file holding the raw request"),
-    ("{res_file}", "a temporary file holding the raw response"),
+    ("{req_file}", "temporary file holding the raw request"),
+    ("{res_file}", "temporary file holding the raw response"),
+    ("{selection}", "selected text in the message editor"),
+    ("{proxy}", "active ForgeProxy listener URL"),
+    ("{ca_cert}", "path to ForgeProxy's CA certificate PEM"),
+    ("{urls_file}", "temporary file with deduplicated target URLs"),
+    ("{hosts_file}", "temporary file with deduplicated target hosts"),
 ];
 
-/// What one message is, for filling a template in.
+/// What one message (or batch selection) is, for filling a template in.
 #[derive(Clone, Debug, Default)]
 pub struct ToolContext {
     pub url: String,
+    pub origin: String,
     pub scheme: String,
     pub host: String,
     pub port: String,
@@ -42,6 +53,33 @@ pub struct ToolContext {
     pub path: String,
     pub request: String,
     pub response: String,
+    pub selection: String,
+    pub proxy_url: String,
+    pub ca_cert_path: String,
+    pub urls: Vec<String>,
+    pub hosts: Vec<String>,
+}
+
+fn normalized_origin(url: &str) -> String {
+    if let Some((scheme, host, port)) = crate::http::origin_of_url(url) {
+        let default_port = match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => 0,
+        };
+        let host_disp = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host
+        };
+        if port == default_port {
+            format!("{scheme}://{host_disp}")
+        } else {
+            format!("{scheme}://{host_disp}:{port}")
+        }
+    } else {
+        crate::http::origin_of(url)
+    }
 }
 
 /// What one message is, for filling a program's argument template in.
@@ -51,8 +89,10 @@ pub fn tool_context(url: &str, request: &str, response: &str) -> ToolContext {
         .port
         .to_string();
     let path = if path.is_empty() { "/".to_string() } else { path };
+    let origin = normalized_origin(url);
     ToolContext {
         url: url.to_string(),
+        origin,
         scheme,
         host,
         port,
@@ -60,26 +100,41 @@ pub fn tool_context(url: &str, request: &str, response: &str) -> ToolContext {
         path,
         request: request.to_string(),
         response: response.to_string(),
+        selection: String::new(),
+        proxy_url: String::new(),
+        ca_cert_path: String::new(),
+        urls: Vec::new(),
+        hosts: Vec::new(),
     }
+}
+
+/// Optional temporary handoff file paths substituted into file placeholders.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FillFiles<'a> {
+    pub req_file: Option<&'a str>,
+    pub res_file: Option<&'a str>,
+    pub urls_file: Option<&'a str>,
+    pub hosts_file: Option<&'a str>,
 }
 
 /// Fill all placeholders in a single left-to-right pass so substituted values (such as a URL
 /// containing `{req_file}` or `{path}`) are never re-expanded by later passes.
-fn fill_one(
-    arg: &str,
-    ctx: &ToolContext,
-    req_file: Option<&str>,
-    res_file: Option<&str>,
-) -> String {
+fn fill_one(arg: &str, ctx: &ToolContext, files: FillFiles<'_>) -> String {
     if !arg.contains('{') {
         return arg.to_string();
     }
     let static_tokens = [
         ("{url}", ctx.url.as_str()),
+        ("{origin}", ctx.origin.as_str()),
         ("{host}", ctx.host.as_str()),
         ("{path}", ctx.path.as_str()),
-        ("{req_file}", req_file.unwrap_or("")),
-        ("{res_file}", res_file.unwrap_or("")),
+        ("{req_file}", files.req_file.unwrap_or("")),
+        ("{res_file}", files.res_file.unwrap_or("")),
+        ("{selection}", ctx.selection.as_str()),
+        ("{proxy}", ctx.proxy_url.as_str()),
+        ("{ca_cert}", ctx.ca_cert_path.as_str()),
+        ("{urls_file}", files.urls_file.unwrap_or("")),
+        ("{hosts_file}", files.hosts_file.unwrap_or("")),
     ];
     let mut out = String::with_capacity(arg.len());
     let mut rest = arg;
@@ -88,9 +143,10 @@ fn fill_one(
         rest = &rest[at..];
         if let Some((tok, val)) = static_tokens.iter().find(|(t, _)| rest.starts_with(*t)) {
             let after = &rest[tok.len()..];
-            // Avoid double slashes like `https://example.com//FUZZ` when `{url}` ends with `/`
-            // and the template immediately follows it with `/`.
-            if *tok == "{url}" && after.starts_with('/') && val.ends_with('/') {
+            // Avoid double slashes like `https://example.com//FUZZ` when `{url}` or `{origin}`
+            // ends with `/` and the template immediately follows it with `/`.
+            if matches!(*tok, "{url}" | "{origin}") && after.starts_with('/') && val.ends_with('/')
+            {
                 out.push_str(val.strip_suffix('/').unwrap_or(val));
             } else {
                 out.push_str(val);
@@ -105,24 +161,86 @@ fn fill_one(
     out
 }
 
-/// Fill the placeholders in each argument, leaving the arguments themselves as they were.
+/// Fill all placeholders in each argument, including batch handoff file placeholders.
 ///
 /// Substitution is per argument, never across them: whatever a placeholder stands for becomes
 /// part of one argument however many spaces or metacharacters it contains.
+pub fn fill_with_files(args: &[String], ctx: &ToolContext, files: FillFiles<'_>) -> Vec<String> {
+    args.iter().map(|arg| fill_one(arg, ctx, files)).collect()
+}
+
+/// Fill the placeholders in each argument, leaving the arguments themselves as they were.
 pub fn fill(
     args: &[String],
     ctx: &ToolContext,
     req_file: Option<&str>,
     res_file: Option<&str>,
 ) -> Vec<String> {
-    args.iter()
-        .map(|arg| fill_one(arg, ctx, req_file, res_file))
-        .collect()
+    fill_with_files(
+        args,
+        ctx,
+        FillFiles {
+            req_file,
+            res_file,
+            ..Default::default()
+        },
+    )
+}
+
+/// Which temporary handoff files an argument template references.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WantedFiles {
+    pub req: bool,
+    pub res: bool,
+    pub urls: bool,
+    pub hosts: bool,
+}
+
+/// Check which temporary handoff files this template references.
+pub fn wanted_files(args: &str) -> WantedFiles {
+    WantedFiles {
+        req: args.contains("{req_file}"),
+        res: args.contains("{res_file}"),
+        urls: args.contains("{urls_file}"),
+        hosts: args.contains("{hosts_file}"),
+    }
 }
 
 /// Does this template ask for the request or the response as a file?
 pub fn wants_files(args: &str) -> (bool, bool) {
-    (args.contains("{req_file}"), args.contains("{res_file}"))
+    let w = wanted_files(args);
+    (w.req, w.res)
+}
+
+fn dedup_lines<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::new();
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub(crate) fn urls_file_contents(ctx: &ToolContext) -> String {
+    if !ctx.urls.is_empty() {
+        dedup_lines(ctx.urls.iter().map(String::as_str))
+    } else {
+        dedup_lines(std::iter::once(ctx.url.as_str()))
+    }
+}
+
+pub(crate) fn hosts_file_contents(ctx: &ToolContext) -> String {
+    if !ctx.hosts.is_empty() {
+        dedup_lines(ctx.hosts.iter().map(String::as_str))
+    } else if !ctx.origin.trim().is_empty() {
+        dedup_lines(std::iter::once(ctx.origin.as_str()))
+    } else {
+        dedup_lines(std::iter::once(ctx.host.as_str()))
+    }
 }
 
 /// The head and body of a raw message, split at the earliest blank line between them.
@@ -215,6 +333,8 @@ pub fn sweep_stale_temp_files_in(dir: &std::path::Path, max_age: std::time::Dura
             || name.starts_with("res-")
             || name.starts_with("request-")
             || name.starts_with("response-")
+            || name.starts_with("urls-")
+            || name.starts_with("hosts-")
             || name.starts_with("stdin-")
             || name.starts_with("term-")
             || name.starts_with("step")
@@ -249,6 +369,8 @@ pub enum RunStatus {
     #[default]
     Running,
     Succeeded,
+    /// Launched in an external system terminal emulator (exit code is not tracked).
+    Detached,
     /// The program started and finished with something other than success, or could not be
     /// started at all.
     Failed,
@@ -263,6 +385,7 @@ impl RunStatus {
         match self {
             RunStatus::Running => "Running",
             RunStatus::Succeeded => "Succeeded",
+            RunStatus::Detached => "Detached",
             RunStatus::Failed => "Failed",
             RunStatus::TimedOut => "Timed out",
             RunStatus::Cancelled => "Cancelled",
@@ -315,11 +438,11 @@ pub struct ToolRun {
     pub command_lines: Vec<String>,
     pub stdout: String,
     pub stderr: String,
-    /// Chronological interleaved stdout + stderr + runner notes for the Combined console tab.
-    pub combined: String,
-    /// Stream-tagged segments backing the Combined console tab so stderr and notes render distinctly.
+    /// Stream-tagged segments backing the Combined console tab (single source of truth).
     pub combined_segments: Vec<CombinedSegment>,
-    /// Total bytes dropped from the front of `combined` by tail truncation (for headless streaming).
+    /// Monotonic counter incremented whenever this run's output, status, or findings change.
+    pub revision: u64,
+    /// Logical byte offset dropped from the front of `combined_segments` by tail truncation.
     combined_dropped: usize,
     stdout_pending_cr: bool,
     stderr_pending_cr: bool,
@@ -340,6 +463,16 @@ pub struct ToolRun {
 }
 
 impl ToolRun {
+    /// Derive plain combined output text on demand from [`Self::combined_segments`].
+    pub fn combined_text(&self) -> String {
+        let total_len: usize = self.combined_segments.iter().map(|s| s.text.len()).sum();
+        let mut out = String::with_capacity(total_len);
+        for seg in &self.combined_segments {
+            out.push_str(&seg.text);
+        }
+        out
+    }
+
     /// How long this run took, or has been going.
     pub fn elapsed_text(&self) -> String {
         let ms = self.elapsed_ms;
@@ -354,6 +487,7 @@ impl ToolRun {
     pub fn status_text(&self) -> String {
         match (self.status, self.exit_code) {
             (RunStatus::Succeeded, _) => RunStatus::Succeeded.label().to_string(),
+            (RunStatus::Detached, _) => RunStatus::Detached.label().to_string(),
             (s, Some(code)) if s.finished() => format!("{} ({code})", s.label()),
             (s, _) => s.label().to_string(),
         }
@@ -444,6 +578,36 @@ pub fn color_env_overrides(
     for key in ["FORCE_COLOR", "CLICOLOR_FORCE"] {
         if env_lookup(key).is_none() {
             vars.push((key, "1"));
+        }
+    }
+    vars
+}
+
+/// Environment variable overrides to route a tool through ForgeProxy's active listener and
+/// trust its root CA certificate, without overriding explicit user environment variables.
+pub fn proxy_env_overrides(
+    route_via_proxy: bool,
+    ctx: &ToolContext,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    if !route_via_proxy {
+        return Vec::new();
+    }
+    let mut vars = Vec::with_capacity(4);
+    let proxy = ctx.proxy_url.trim();
+    if !proxy.is_empty() {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY"] {
+            if env_lookup(key).is_none() {
+                vars.push((key, proxy.to_string()));
+            }
+        }
+    }
+    let ca_cert = ctx.ca_cert_path.trim();
+    if !ca_cert.is_empty() {
+        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"] {
+            if env_lookup(key).is_none() {
+                vars.push((key, ca_cert.to_string()));
+            }
         }
     }
     vars
@@ -575,11 +739,12 @@ fn append_combined_segments(
 }
 
 /// Keep the tail of `segments` within `max` total bytes, prepending a single `Note` banner when
-/// earlier segments are trimmed.
-fn trim_combined_segments(segments: &mut Vec<CombinedSegment>, max: usize) {
+/// earlier segments are trimmed. Returns the net logical byte offset shift so headless streaming
+/// can track how many bytes were dropped from the front.
+fn trim_combined_segments(segments: &mut Vec<CombinedSegment>, max: usize) -> usize {
     let total: usize = segments.iter().map(|s| s.text.len()).sum();
     if total <= max {
-        return;
+        return 0;
     }
     let has_banner = segments
         .first()
@@ -590,10 +755,12 @@ fn trim_combined_segments(segments: &mut Vec<CombinedSegment>, max: usize) {
     let keep_budget = max.saturating_sub(TRUNCATED_BANNER.len());
     let mut remaining: usize = segments.iter().map(|s| s.text.len()).sum();
     let mut drop_count = 0usize;
+    let mut dropped_bytes = 0usize;
     while drop_count < segments.len() && remaining > keep_budget {
         let len = segments[drop_count].text.len();
         if remaining - len >= keep_budget {
             remaining -= len;
+            dropped_bytes += len;
             drop_count += 1;
         } else {
             let need_drop = remaining - keep_budget;
@@ -609,6 +776,7 @@ fn trim_combined_segments(segments: &mut Vec<CombinedSegment>, max: usize) {
                 }
             }
             seg.drain(..cut);
+            dropped_bytes += cut;
             break;
         }
     }
@@ -622,6 +790,11 @@ fn trim_combined_segments(segments: &mut Vec<CombinedSegment>, max: usize) {
             text: TRUNCATED_BANNER.to_string(),
         },
     );
+    if has_banner {
+        dropped_bytes
+    } else {
+        dropped_bytes.saturating_sub(TRUNCATED_BANNER.len())
+    }
 }
 
 /// The runs of this session, shared between the drawing thread and every worker.
@@ -671,8 +844,8 @@ impl RunLog {
             command_lines: Vec::new(),
             stdout: String::new(),
             stderr: String::new(),
-            combined: String::new(),
             combined_segments: Vec::new(),
+            revision: 0,
             combined_dropped: 0,
             stdout_pending_cr: false,
             stderr_pending_cr: false,
@@ -726,6 +899,7 @@ impl RunLog {
         self.with(id, |run| {
             run.command_line = line.to_string();
             run.command_lines.push(line.to_string());
+            run.revision = run.revision.wrapping_add(1);
         });
     }
 
@@ -733,16 +907,15 @@ impl RunLog {
         self.with(id, |run| {
             append_terminal_text(&mut run.stdout, &mut run.stdout_pending_cr, text);
             keep_tail_within(&mut run.stdout, MAX_STREAM_KEPT);
-            let mut seg_cr = run.combined_pending_cr;
             append_combined_segments(
                 &mut run.combined_segments,
-                &mut seg_cr,
+                &mut run.combined_pending_cr,
                 ConsoleStream::Stdout,
                 text,
             );
-            trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
-            append_terminal_text(&mut run.combined, &mut run.combined_pending_cr, text);
-            run.combined_dropped += keep_tail_within(&mut run.combined, MAX_STREAM_KEPT * 2);
+            run.combined_dropped +=
+                trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
+            run.revision = run.revision.wrapping_add(1);
         });
     }
 
@@ -750,16 +923,15 @@ impl RunLog {
         self.with(id, |run| {
             append_terminal_text(&mut run.stderr, &mut run.stderr_pending_cr, text);
             keep_tail_within(&mut run.stderr, MAX_STREAM_KEPT);
-            let mut seg_cr = run.combined_pending_cr;
             append_combined_segments(
                 &mut run.combined_segments,
-                &mut seg_cr,
+                &mut run.combined_pending_cr,
                 ConsoleStream::Stderr,
                 text,
             );
-            trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
-            append_terminal_text(&mut run.combined, &mut run.combined_pending_cr, text);
-            run.combined_dropped += keep_tail_within(&mut run.combined, MAX_STREAM_KEPT * 2);
+            run.combined_dropped +=
+                trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
+            run.revision = run.revision.wrapping_add(1);
         });
     }
 
@@ -768,16 +940,15 @@ impl RunLog {
     pub fn note(&self, id: u64, line: &str) {
         let text = format!("\n{line}\n");
         self.with(id, |run| {
-            let mut seg_cr = run.combined_pending_cr;
             append_combined_segments(
                 &mut run.combined_segments,
-                &mut seg_cr,
+                &mut run.combined_pending_cr,
                 ConsoleStream::Note,
                 &text,
             );
-            trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
-            append_terminal_text(&mut run.combined, &mut run.combined_pending_cr, &text);
-            run.combined_dropped += keep_tail_within(&mut run.combined, MAX_STREAM_KEPT * 2);
+            run.combined_dropped +=
+                trim_combined_segments(&mut run.combined_segments, MAX_STREAM_KEPT * 2);
+            run.revision = run.revision.wrapping_add(1);
         });
     }
 
@@ -791,6 +962,7 @@ impl RunLog {
             run.status = status;
             run.exit_code = exit_code;
             run.elapsed_ms = elapsed_ms;
+            run.revision = run.revision.wrapping_add(1);
         });
     }
 
@@ -824,6 +996,7 @@ impl RunLog {
         self.with(id, |run| {
             run.imported_count += added;
             run.imported.extend(lines);
+            run.revision = run.revision.wrapping_add(1);
         });
     }
 
@@ -999,7 +1172,7 @@ fn execute(
         Err(e) => return failed(format!("{}: {e}", tool.display_name())),
     };
 
-    let (wants_req, wants_res) = wants_files(&tool.args);
+    let wanted = wanted_files(&tool.args);
     let mut temps = StepFiles(Vec::new());
     let mut path_of = |tag: &str, body: &str| -> Result<String, String> {
         let path = temp_file(tag, body).map_err(|e| e.to_string())?;
@@ -1007,7 +1180,7 @@ fn execute(
         temps.0.push(path);
         Ok(text)
     };
-    let req_file = match wants_req.then(|| path_of("request", &ctx.request)) {
+    let req_file = match wanted.req.then(|| path_of("request", &ctx.request)) {
         Some(Ok(path)) => Some(path),
         Some(Err(e)) => {
             return failed(format!(
@@ -1017,7 +1190,7 @@ fn execute(
         }
         None => None,
     };
-    let res_file = match wants_res.then(|| path_of("response", &ctx.response)) {
+    let res_file = match wanted.res.then(|| path_of("response", &ctx.response)) {
         Some(Ok(path)) => Some(path),
         Some(Err(e)) => {
             return failed(format!(
@@ -1027,12 +1200,42 @@ fn execute(
         }
         None => None,
     };
+    let urls_file = match wanted
+        .urls
+        .then(|| path_of("urls", &urls_file_contents(ctx)))
+    {
+        Some(Ok(path)) => Some(path),
+        Some(Err(e)) => {
+            return failed(format!(
+                "{}: couldn't write the URLs list to a file: {e}",
+                tool.name
+            ))
+        }
+        None => None,
+    };
+    let hosts_file = match wanted
+        .hosts
+        .then(|| path_of("hosts", &hosts_file_contents(ctx)))
+    {
+        Some(Ok(path)) => Some(path),
+        Some(Err(e)) => {
+            return failed(format!(
+                "{}: couldn't write the hosts list to a file: {e}",
+                tool.name
+            ))
+        }
+        None => None,
+    };
 
-    let argv = fill(
+    let argv = fill_with_files(
         &raw_args,
         ctx,
-        req_file.as_deref(),
-        res_file.as_deref(),
+        FillFiles {
+            req_file: req_file.as_deref(),
+            res_file: res_file.as_deref(),
+            urls_file: urls_file.as_deref(),
+            hosts_file: hosts_file.as_deref(),
+        },
     );
     let feed = stdin_bytes(tool, ctx);
     let program = tool.command.trim().to_string();
@@ -1048,13 +1251,16 @@ fn execute(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if tool.import_findings {
+    if tool.findings_format.is_enabled() {
         cmd.env_remove("FORCE_COLOR")
             .env_remove("CLICOLOR_FORCE");
     } else {
         for (k, v) in color_env_overrides(false, |key| std::env::var(key).ok()) {
             cmd.env(k, v);
         }
+    }
+    for (k, v) in proxy_env_overrides(tool.route_via_proxy, ctx, |key| std::env::var(key).ok()) {
+        cmd.env(k, v);
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -1172,8 +1378,14 @@ fn execute(
 }
 
 /// Read a step's output as a findings document and leave what it reports for the issue store.
-fn import_step_findings(outcome: &StepOutcome, ctx: &ToolContext, runs: &RunLog, id: u64) {
-    match parse_findings(&outcome.stdout, ctx) {
+fn import_step_findings(
+    format: FindingsFormat,
+    outcome: &StepOutcome,
+    ctx: &ToolContext,
+    runs: &RunLog,
+    id: u64,
+) {
+    match parse_findings_with_format(format, &outcome.stdout, ctx) {
         Ok(findings) if findings.is_empty() => {
             runs.append_stderr(id, "Findings import: the output named no findings.\n");
         }
@@ -1254,8 +1466,8 @@ pub fn run_tool_blocking(
     let mut guard = RunFinishGuard::new(runs, id, started);
     let cancel = runs.cancel_flag(id);
     let outcome = execute(tool, ctx, Some(runs), id, &cancel);
-    if tool.import_findings {
-        import_step_findings(&outcome, ctx, runs, id);
+    if tool.findings_format.is_enabled() {
+        import_step_findings(tool.findings_format, &outcome, ctx, runs, id);
     }
     guard.disarm();
     runs.finish(
@@ -1414,22 +1626,23 @@ fn stream_until_done(
     worker: std::thread::JoinHandle<()>,
     out: &mut dyn std::io::Write,
 ) -> HeadlessOutcome {
-    // Logical byte position already passed on from `run.combined`, accounting for tail trimming.
+    // Logical byte position already passed on from `run.combined_text()`, accounting for tail trimming.
     let mut sent_total = 0usize;
     let mut pass_on = |run: &ToolRun, out: &mut dyn std::io::Write| {
-        let logical_end = run.combined_dropped.saturating_add(run.combined.len());
+        let combined = run.combined_text();
+        let logical_end = run.combined_dropped.saturating_add(combined.len());
         if logical_end <= sent_total {
             return;
         }
         let mut start = sent_total.saturating_sub(run.combined_dropped);
-        if start > run.combined.len() {
-            start = run.combined.len();
+        if start > combined.len() {
+            start = combined.len();
         }
-        while start > 0 && !run.combined.is_char_boundary(start) {
+        while start > 0 && !combined.is_char_boundary(start) {
             start -= 1;
         }
-        if run.combined.len() > start {
-            let _ = out.write_all(run.combined[start..].as_bytes());
+        if combined.len() > start {
+            let _ = out.write_all(combined[start..].as_bytes());
             let _ = out.flush();
         }
         sent_total = logical_end;
@@ -1475,13 +1688,14 @@ fn stream_until_done(
 fn report(events: &crate::events::Events, label: &str, status: RunStatus, exit_code: Option<i32>) {
     let note = match (status, exit_code) {
         (RunStatus::Succeeded, _) => format!("{label} finished"),
+        (RunStatus::Detached, _) => format!("{label} launched in system terminal"),
         (RunStatus::TimedOut, _) => format!("{label} was stopped: it ran out of time"),
         (RunStatus::Cancelled, _) => format!("{label} was stopped"),
         (_, Some(code)) => format!("{label} exited with status {code}"),
         (_, None) => format!("{label} did not run"),
     };
     match status {
-        RunStatus::Succeeded => crate::events::log(events, note),
+        RunStatus::Succeeded | RunStatus::Detached => crate::events::log(events, note),
         RunStatus::Cancelled => crate::events::log_warning(events, note),
         _ => crate::events::log_error(events, note),
     }
@@ -1605,6 +1819,365 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
 }
 
 
+/// Dispatch findings parsing according to [`FindingsFormat`].
+pub fn parse_findings_with_format(
+    format: FindingsFormat,
+    text: &str,
+    ctx: &ToolContext,
+) -> Result<Vec<Finding>, String> {
+    match format {
+        FindingsFormat::None => Ok(Vec::new()),
+        FindingsFormat::ForgeJson => parse_findings(text, ctx),
+        FindingsFormat::Sarif => parse_sarif_findings(text, ctx),
+        FindingsFormat::NucleiJsonl => parse_nuclei_jsonl_findings(text, ctx),
+    }
+}
+
+/// Extract a CWE numeric ID from any string containing `CWE-<digits>` (case-insensitive),
+/// such as `"CWE-79"`, `"external/cwe/cwe-89"`, or `"cwe-200"`.
+fn cwe_from_text(s: &str) -> Option<u32> {
+    let lower = s.to_ascii_lowercase();
+    let idx = lower.find("cwe-")?;
+    let rest = &lower[idx + 4..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn cwe_from_value_or_array(v: &serde_json::Value) -> Option<u32> {
+    match v {
+        serde_json::Value::Number(_) => cwe_of(v),
+        serde_json::Value::String(s) => cwe_of(v).or_else(|| cwe_from_text(s)),
+        serde_json::Value::Array(items) => items.iter().find_map(cwe_from_value_or_array),
+        _ => None,
+    }
+}
+
+fn sarif_severity(
+    result: &serde_json::Map<String, serde_json::Value>,
+    rule: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Severity {
+    let sec_score = result
+        .get("properties")
+        .and_then(|p| p.get("security-severity"))
+        .or_else(|| {
+            rule.and_then(|r| r.get("properties"))
+                .and_then(|p| p.get("security-severity"))
+        })
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        });
+    if let Some(score) = sec_score {
+        return if score >= 7.0 {
+            Severity::High
+        } else if score >= 4.0 {
+            Severity::Medium
+        } else if score > 0.0 {
+            Severity::Low
+        } else {
+            Severity::Info
+        };
+    }
+    let level = result
+        .get("level")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            rule.and_then(|r| r.get("defaultConfiguration"))
+                .and_then(|c| c.get("level"))
+                .and_then(|v| v.as_str())
+        })
+        .map(|s| s.trim().to_ascii_lowercase());
+    match level.as_deref() {
+        Some("error") => Severity::High,
+        Some("warning") => Severity::Medium,
+        Some("note") => Severity::Low,
+        _ => Severity::Info,
+    }
+}
+
+fn sarif_cwe(
+    result: &serde_json::Map<String, serde_json::Value>,
+    rule: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> u32 {
+    let from_props = |obj: &serde_json::Map<String, serde_json::Value>| -> Option<u32> {
+        let props = obj.get("properties")?.as_object()?;
+        props
+            .get("cwe")
+            .and_then(cwe_from_value_or_array)
+            .or_else(|| props.get("tags").and_then(cwe_from_value_or_array))
+    };
+    let from_taxa = |obj: &serde_json::Map<String, serde_json::Value>| -> Option<u32> {
+        obj.get("taxa")?.as_array()?.iter().find_map(|t| {
+            t.get("id")
+                .and_then(cwe_from_value_or_array)
+                .or_else(|| t.get("name").and_then(cwe_from_value_or_array))
+        })
+    };
+    let from_relationships = |obj: &serde_json::Map<String, serde_json::Value>| -> Option<u32> {
+        obj.get("relationships")?.as_array()?.iter().find_map(|rel| {
+            rel.get("target")
+                .and_then(|t| t.get("id"))
+                .and_then(cwe_from_value_or_array)
+        })
+    };
+    from_taxa(result)
+        .or_else(|| from_props(result))
+        .or_else(|| rule.and_then(from_relationships))
+        .or_else(|| rule.and_then(from_props))
+        .unwrap_or(crate::findings::NO_CWE)
+}
+
+/// Parse a SARIF 2.1.0 document (`runs[].results[]` + `tool.driver.rules[]`) into ForgeProxy findings.
+pub fn parse_sarif_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("the program wrote nothing on its standard output".to_string());
+    }
+    let doc: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("the output is not valid SARIF JSON ({e})"))?;
+    let runs = doc
+        .get("runs")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "the SARIF document has no \"runs\" array".to_string())?;
+
+    let fallback_url = ctx.url.trim();
+    let mut out = Vec::new();
+    for run in runs {
+        let mut rules: std::collections::HashMap<&str, &serde_json::Map<String, serde_json::Value>> =
+            std::collections::HashMap::new();
+        if let Some(driver_rules) = run
+            .get("tool")
+            .and_then(|t| t.get("driver"))
+            .and_then(|d| d.get("rules"))
+            .and_then(|r| r.as_array())
+        {
+            for r in driver_rules {
+                if let Some(obj) = r.as_object() {
+                    if let Some(id) = obj.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        rules.insert(id, obj);
+                    }
+                }
+            }
+        }
+        let Some(results) = run.get("results").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in results {
+            let Some(res) = item.as_object() else {
+                continue;
+            };
+            let rule_id = res
+                .get("ruleId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let rule = rule_id.and_then(|id| rules.get(id).copied());
+
+            let msg_text = res
+                .get("message")
+                .and_then(|m| {
+                    m.get("text")
+                        .or_else(|| m.get("markdown"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let rule_short = rule.and_then(|r| {
+                r.get("shortDescription")
+                    .and_then(|d| d.get("text"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| r.get("name").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+
+            let Some(title) = rule_short.or(msg_text).or(rule_id) else {
+                continue;
+            };
+
+            let detail = msg_text
+                .or_else(|| {
+                    rule.and_then(|r| {
+                        r.get("fullDescription")
+                            .and_then(|d| d.get("text"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                })
+                .unwrap_or_default()
+                .to_string();
+
+            let remediation = rule
+                .and_then(|r| {
+                    r.get("help")
+                        .and_then(|h| h.get("text").or_else(|| h.get("markdown")))
+                        .or_else(|| r.get("helpUri"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default()
+                .to_string();
+
+            let loc_uri = res
+                .get("locations")
+                .and_then(|v| v.as_array())
+                .and_then(|locs| locs.first())
+                .and_then(|loc| loc.get("physicalLocation"))
+                .and_then(|pl| pl.get("artifactLocation"))
+                .and_then(|al| al.get("uri"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let url = match loc_uri {
+                Some(u) if u.starts_with("http://") || u.starts_with("https://") => u,
+                _ => fallback_url,
+            };
+            let (host, path) = crate::http::split_url(url);
+            let point = match loc_uri {
+                Some(u) if !u.starts_with("http://") && !u.starts_with("https://") => u.to_string(),
+                _ => String::new(),
+            };
+
+            out.push(Finding {
+                cwe: sarif_cwe(res, rule),
+                name: title.to_string(),
+                severity: sarif_severity(res, rule),
+                confidence: Confidence::Firm,
+                host,
+                path,
+                detail,
+                remediation,
+                request: ctx.request.clone(),
+                response: ctx.response.clone(),
+                point,
+                ..Default::default()
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Parse Nuclei line-delimited JSON (`-jsonl`) output into ForgeProxy findings.
+///
+/// Tolerates stray non-JSON banner/log lines as long as at least one valid JSON object line
+/// is present; returns an error if the output is empty or contains no valid JSON lines.
+pub fn parse_nuclei_jsonl_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("the program wrote nothing on its standard output".to_string());
+    }
+    let fallback_url = ctx.url.trim();
+    let mut out = Vec::new();
+    let mut parsed_any_json = false;
+
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        parsed_any_json = true;
+
+        let info = obj.get("info").and_then(|v| v.as_object());
+        fn str_field<'a>(
+            map: &'a serde_json::Map<String, serde_json::Value>,
+            key: &str,
+        ) -> Option<&'a str> {
+            map.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }
+
+        let Some(title) = info
+            .and_then(|i| str_field(i, "name"))
+            .or_else(|| str_field(obj, "template-id"))
+            .or_else(|| str_field(obj, "name"))
+        else {
+            continue;
+        };
+
+        let severity = info
+            .and_then(|i| str_field(i, "severity"))
+            .map(|s| {
+                if s.eq_ignore_ascii_case("critical") {
+                    Severity::High
+                } else {
+                    Severity::from_name(s)
+                }
+            })
+            .unwrap_or(Severity::Info);
+
+        let url = str_field(obj, "matched-at")
+            .or_else(|| str_field(obj, "url"))
+            .or_else(|| str_field(obj, "host"))
+            .unwrap_or(fallback_url);
+        let (host, path) = crate::http::split_url(url);
+
+        let cwe = info
+            .and_then(|i| i.get("classification"))
+            .and_then(|c| c.get("cwe-id"))
+            .and_then(cwe_from_value_or_array)
+            .unwrap_or(crate::findings::NO_CWE);
+
+        let mut detail_parts: Vec<String> = Vec::new();
+        if let Some(desc) = info.and_then(|i| str_field(i, "description")) {
+            detail_parts.push(desc.to_string());
+        }
+        if let Some(tid) = str_field(obj, "template-id") {
+            detail_parts.push(format!("Template: {tid}"));
+        }
+        if let Some(matcher) = str_field(obj, "matcher-name") {
+            detail_parts.push(format!("Matcher: {matcher}"));
+        }
+        let detail = detail_parts.join("\n");
+
+        let remediation = info
+            .and_then(|i| str_field(i, "remediation"))
+            .unwrap_or_default()
+            .to_string();
+
+        let request = str_field(obj, "request")
+            .unwrap_or(ctx.request.as_str())
+            .to_string();
+        let response = str_field(obj, "response")
+            .unwrap_or(ctx.response.as_str())
+            .to_string();
+
+        out.push(Finding {
+            cwe,
+            name: title.to_string(),
+            severity,
+            confidence: Confidence::Firm,
+            host,
+            path,
+            detail,
+            remediation,
+            request,
+            response,
+            ..Default::default()
+        });
+    }
+
+    if !parsed_any_json {
+        return Err("the output contains no valid Nuclei JSONL objects".to_string());
+    }
+    Ok(out)
+}
+
 /// A curated one-click starter preset for the Automation > External tools sub-tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToolPreset {
@@ -1614,8 +2187,11 @@ pub struct ToolPreset {
     pub command: &'static str,
     pub args: &'static str,
     pub stdin_mode: ToolStdinMode,
+    pub launch_mode: ToolLaunchMode,
+    pub edit_before_run: bool,
+    pub route_via_proxy: bool,
+    pub findings_format: FindingsFormat,
     pub timeout_secs: u64,
-    pub import_findings: bool,
 }
 
 impl ToolPreset {
@@ -1623,19 +2199,61 @@ impl ToolPreset {
     pub fn to_tool(&self) -> ExternalTool {
         ExternalTool {
             name: self.name.to_string(),
+            description: self.description.to_string(),
             command: self.command.to_string(),
             args: self.args.to_string(),
             stdin_mode: self.stdin_mode,
+            launch_mode: self.launch_mode,
+            edit_before_run: self.edit_before_run,
+            route_via_proxy: self.route_via_proxy,
+            findings_format: self.findings_format,
             timeout_secs: self.timeout_secs,
-            import_findings: self.import_findings,
-            description: self.description.to_string(),
         }
     }
 }
 
-/// Curated starter presets so new users immediately see how Program, Arguments, and stdin work
-/// together without starting from an empty form.
+/// Curated starter presets so new users immediately see how Program, Arguments, proxy routing,
+/// and findings ingestion work together without starting from an empty form.
 pub const STARTER_PRESETS: [ToolPreset; 5] = [
+    ToolPreset {
+        id: "nuclei",
+        name: "nuclei: Template scan",
+        description: "Run nuclei template checks against the target URL and import JSONL findings.",
+        command: "nuclei",
+        args: "-u {url} -jsonl -silent",
+        stdin_mode: ToolStdinMode::None,
+        launch_mode: ToolLaunchMode::Console,
+        edit_before_run: false,
+        route_via_proxy: true,
+        findings_format: FindingsFormat::NucleiJsonl,
+        timeout_secs: 120,
+    },
+    ToolPreset {
+        id: "ffuf",
+        name: "ffuf: Path discovery",
+        description: "Run ffuf path discovery against the target origin in a system terminal.",
+        command: "ffuf",
+        args: "-u {origin}/FUZZ -w ",
+        stdin_mode: ToolStdinMode::None,
+        launch_mode: ToolLaunchMode::Terminal,
+        edit_before_run: true,
+        route_via_proxy: true,
+        findings_format: FindingsFormat::None,
+        timeout_secs: 120,
+    },
+    ToolPreset {
+        id: "sqlmap",
+        name: "sqlmap: Request check",
+        description: "Run sqlmap in batch mode against the captured raw request file via ForgeProxy.",
+        command: "sqlmap",
+        args: "-r {req_file} --batch --proxy {proxy}",
+        stdin_mode: ToolStdinMode::None,
+        launch_mode: ToolLaunchMode::Console,
+        edit_before_run: true,
+        route_via_proxy: false,
+        findings_format: FindingsFormat::None,
+        timeout_secs: 180,
+    },
     ToolPreset {
         id: "jq",
         name: "jq: Pretty-print exchange",
@@ -1643,48 +2261,24 @@ pub const STARTER_PRESETS: [ToolPreset; 5] = [
         command: "jq",
         args: ".",
         stdin_mode: ToolStdinMode::JsonEnvelope,
+        launch_mode: ToolLaunchMode::Console,
+        edit_before_run: false,
+        route_via_proxy: false,
+        findings_format: FindingsFormat::None,
         timeout_secs: 30,
-        import_findings: false,
     },
     ToolPreset {
         id: "curl",
         name: "curl: Replay request",
-        description: "Replay the target URL with response headers using curl.",
+        description: "Replay the target URL with response headers through ForgeProxy using curl.",
         command: "curl",
-        args: "-i -s {url}",
+        args: "-i -s -x {proxy} {url}",
         stdin_mode: ToolStdinMode::None,
+        launch_mode: ToolLaunchMode::Console,
+        edit_before_run: false,
+        route_via_proxy: false,
+        findings_format: FindingsFormat::None,
         timeout_secs: 30,
-        import_findings: false,
-    },
-    ToolPreset {
-        id: "ffuf",
-        name: "ffuf: Path discovery",
-        description: "Run ffuf path discovery against the target URL with a wordlist file.",
-        command: "ffuf",
-        args: "-u {url}/FUZZ -w /path/to/wordlist.txt",
-        stdin_mode: ToolStdinMode::None,
-        timeout_secs: 120,
-        import_findings: false,
-    },
-    ToolPreset {
-        id: "nuclei",
-        name: "nuclei: Template scan",
-        description: "Run nuclei template checks against the target URL.",
-        command: "nuclei",
-        args: "-u {url} -silent",
-        stdin_mode: ToolStdinMode::None,
-        timeout_secs: 120,
-        import_findings: false,
-    },
-    ToolPreset {
-        id: "sqlmap",
-        name: "sqlmap: Request check",
-        description: "Run sqlmap in batch mode against the captured raw request file.",
-        command: "sqlmap",
-        args: "-r {req_file} --batch",
-        stdin_mode: ToolStdinMode::None,
-        timeout_secs: 180,
-        import_findings: false,
     },
 ];
 
@@ -1829,7 +2423,16 @@ fn preview_command_inner(
             };
         }
     };
-    let resolved = fill(&raw_args, ctx, Some("<req_file>"), Some("<res_file>"));
+    let resolved = fill_with_files(
+        &raw_args,
+        ctx,
+        FillFiles {
+            req_file: Some("<req_file>"),
+            res_file: Some("<res_file>"),
+            urls_file: Some("<urls_file>"),
+            hosts_file: Some("<hosts_file>"),
+        },
+    );
     let mut parts = Vec::with_capacity(resolved.len() + 1);
     parts.push(format_preview_arg(cmd));
     for arg in &resolved {
@@ -1882,17 +2485,32 @@ fn preview_command_inner(
         }
     };
 
-    let (wants_req, wants_res) = wants_files(args_template);
-    if wants_req && ctx.request.is_empty() {
+    let wanted = wanted_files(args_template);
+    if wanted.req && ctx.request.is_empty() {
         warnings.push(
             "{req_file} will be empty; pick a recent exchange to supply a captured request."
                 .to_string(),
         );
     }
-    if wants_res && ctx.response.is_empty() {
+    if wanted.res && ctx.response.is_empty() {
         warnings.push(
             "{res_file} will be empty; pick a recent exchange to supply a captured response."
                 .to_string(),
+        );
+    }
+    if wanted.urls && ctx.urls.is_empty() && ctx.url.trim().is_empty() {
+        warnings.push("{urls_file} will be empty; select a target or batch first.".to_string());
+    }
+    if wanted.hosts
+        && ctx.hosts.is_empty()
+        && ctx.origin.trim().is_empty()
+        && ctx.host.trim().is_empty()
+    {
+        warnings.push("{hosts_file} will be empty; select a target or batch first.".to_string());
+    }
+    if args_template.contains("{proxy}") && ctx.proxy_url.trim().is_empty() {
+        warnings.push(
+            "{proxy} is empty because the ForgeProxy listener is currently stopped.".to_string(),
         );
     }
 
@@ -1926,8 +2544,8 @@ pub fn preview_tool_command(
 pub mod terminal;
 pub use terminal::{
     build_terminal_invocation, cleanup_detached_temp_files, launch_in_system_terminal,
-    prepare_detached_temp_files, register_detached_temp_files, TargetOs, TerminalInvocation,
-    TerminalLaunchSpec,
+    prepare_detached_temp_files, register_detached_temp_files, DetachedTempFiles, TargetOs,
+    TerminalInvocation, TerminalLaunchSpec,
 };
 
 #[cfg(test)]

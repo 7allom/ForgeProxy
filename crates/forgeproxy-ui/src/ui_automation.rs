@@ -11,8 +11,8 @@ use crate::state::{App, Tab};
 use crate::theme::{self, bold, Palette};
 use crate::tooling::{
     add_preset_tool, insert_placeholder_at_cursor, preview_tool_command, CommandPreview,
-    ExternalTool, PreviewSeverity, ToolPreset, ToolRun, ToolStdinMode, PLACEHOLDERS,
-    STARTER_PRESETS,
+    ExternalTool, FindingsFormat, PreviewSeverity, ToolLaunchMode, ToolPreset, ToolRun,
+    ToolStdinMode, PLACEHOLDERS, STARTER_PRESETS,
 };
 use eframe::egui;
 use egui::{RichText, Ui};
@@ -22,6 +22,7 @@ fn run_status_colour(status: crate::tooling::RunStatus, p: &Palette) -> egui::Co
     match status {
         crate::tooling::RunStatus::Running => p.badge_info,
         crate::tooling::RunStatus::Succeeded => p.success,
+        crate::tooling::RunStatus::Detached => p.badge_info,
         crate::tooling::RunStatus::Failed => p.error,
         crate::tooling::RunStatus::TimedOut => p.warning,
         crate::tooling::RunStatus::Cancelled => p.disabled,
@@ -1328,14 +1329,41 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                 });
             ui.end_row();
 
+            theme::grid_label(ui, p, "Launch in:");
+            let mut launch_idx = match tool.launch_mode {
+                ToolLaunchMode::Console => 0u8,
+                ToolLaunchMode::Terminal => 1u8,
+            };
+            theme::segmented(ui, p, &["Console", "Terminal"], &mut launch_idx);
+            tool.launch_mode = if launch_idx == 1 {
+                ToolLaunchMode::Terminal
+            } else {
+                ToolLaunchMode::Console
+            };
+            ui.end_row();
+
+            theme::grid_label(ui, p, "Options:");
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut tool.edit_before_run, "Edit args before running")
+                    .on_hover_text("Open the Quick-Launch dialog to tweak arguments before launching.");
+                ui.checkbox(&mut tool.route_via_proxy, "Route via ForgeProxy")
+                    .on_hover_text("Inject HTTP_PROXY, HTTPS_PROXY, SSL_CERT_FILE, and REQUESTS_CA_BUNDLE when the proxy listener is active.");
+            });
+            ui.end_row();
+
             theme::grid_label(ui, p, "Timeout (seconds):");
             ui.add(egui::DragValue::new(&mut tool.timeout_secs).range(crate::tooling::TIMEOUT_RANGE).speed(1.0))
                 .on_hover_text("How long it runs before being stopped.");
             ui.end_row();
 
-            theme::grid_label(ui, p, "Findings:");
-            ui.checkbox(&mut tool.import_findings, "Import JSON findings from standard output")
-                .on_hover_text("Parse stdout as a findings document and add reported issues.");
+            theme::grid_label(ui, p, "Findings format:");
+            egui::ComboBox::from_id_salt("automation_tool_findings_format")
+                .selected_text(tool.findings_format.label())
+                .show_ui(ui, |ui| {
+                    for fmt in FindingsFormat::ALL {
+                        ui.selectable_value(&mut tool.findings_format, fmt, fmt.label());
+                    }
+                });
             ui.end_row();
         });
     }
@@ -1408,10 +1436,13 @@ fn preview_context(app: &App) -> (crate::tooling::ToolContext, Option<usize>) {
             if !row.status.is_empty() || row.length > 0 {
                 ctx.response = "captured".to_string();
             }
+            crate::actions::enrich_tool_context(app, &mut ctx);
             return (ctx, Some(entry_id));
         }
     }
-    (crate::tooling::tool_context(&url, "", ""), None)
+    let mut ctx = crate::tooling::tool_context(&url, "", "");
+    crate::actions::enrich_tool_context(app, &mut ctx);
+    (ctx, None)
 }
 
 fn format_preview_line(preview: &CommandPreview) -> String {
@@ -1443,7 +1474,10 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                             );
                         });
                     });
-                    let cmd_col = if prev.severity == PreviewSeverity::Error { p.error } else { p.ed_text };
+                    let cmd_col = match prev.severity {
+                        PreviewSeverity::Error => p.error,
+                        PreviewSeverity::Warning | PreviewSeverity::Ok => p.ed_text,
+                    };
                     ui.add(
                         egui::Label::new(
                             RichText::new(format_preview_line(&prev))
@@ -1453,14 +1487,19 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                         )
                         .wrap(),
                     );
-                    if prev.severity == PreviewSeverity::Error {
-                        if let Some(ref err) = prev.warning {
+                    if let Some(ref msg) = prev.warning {
+                        let msg_col = match prev.severity {
+                            PreviewSeverity::Error => Some(p.error),
+                            PreviewSeverity::Warning => Some(p.warning),
+                            PreviewSeverity::Ok => None,
+                        };
+                        if let Some(col) = msg_col {
                             ui.add_space(2.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(err)
+                                    RichText::new(msg)
                                         .size(theme::FONT_CAPTION)
-                                        .color(p.error),
+                                        .color(col),
                                 )
                                 .wrap(),
                             );
