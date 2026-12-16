@@ -746,3 +746,415 @@ pub fn launch_in_system_terminal(
         }
     }
 }
+
+/// Inputs for building a zero-config interactive terminal invocation.
+pub struct InteractiveTerminalSpec<'a> {
+    pub target_summary: &'a str,
+    pub env_vars: &'a [(&'static str, String)],
+    pub cleanup_files: &'a [PathBuf],
+    pub macos_script_path: Option<&'a Path>,
+    pub os: TargetOs,
+    pub env_terminal: Option<&'a str>,
+}
+
+/// Build the POSIX `/bin/sh` wrapper script for `Open in Terminal`: exports context variables,
+/// prints a 2-line summary banner, spawns `"${SHELL:-/bin/sh}" -i` as a child (never `exec`),
+/// and cleans up private temp files on exit or terminal close via `trap`.
+pub fn build_interactive_posix_script(
+    target_summary: &str,
+    env_vars: &[(&str, String)],
+    cleanup_files: &[PathBuf],
+) -> String {
+    let mut script = String::new();
+    if !cleanup_files.is_empty() {
+        let rm_targets: Vec<String> = cleanup_files
+            .iter()
+            .map(|p| posix_shell_quote(&p.to_string_lossy()))
+            .collect();
+        script.push_str(&format!(
+            "cleanup() {{ rm -f -- {}; }}\ntrap cleanup EXIT HUP INT TERM\n",
+            rm_targets.join(" ")
+        ));
+    }
+    for (k, v) in env_vars {
+        script.push_str(&format!("export {k}={}\n", posix_shell_quote(v)));
+    }
+    let exported: Vec<String> = env_vars.iter().map(|(k, _)| format!("${k}")).collect();
+    script.push_str(&format!(
+        "printf '[ForgeProxy] Target: %s\\n' {}\n",
+        posix_shell_quote(target_summary)
+    ));
+    script.push_str(&format!(
+        "printf '[ForgeProxy] Exported: %s\\n' {}\n",
+        posix_shell_quote(&exported.join(" "))
+    ));
+    script.push_str("\"${SHELL:-/bin/sh}\" -i\n");
+    script
+}
+
+/// Build the PowerShell wrapper script for `Open in Terminal` on Windows, running an interactive
+/// shell inside `try { ... } finally { Remove-Item ... }`.
+pub fn build_interactive_powershell_script(
+    shell: &str,
+    target_summary: &str,
+    env_vars: &[(&str, String)],
+    cleanup_files: &[PathBuf],
+) -> String {
+    let mut env_prefix = String::new();
+    for (k, v) in env_vars {
+        env_prefix.push_str(&format!("$env:{k} = {}; ", powershell_single_quote(v)));
+    }
+    let exported: Vec<String> = env_vars.iter().map(|(k, _)| format!("$env:{k}")).collect();
+    let line1 = powershell_single_quote(&format!("[ForgeProxy] Target: {target_summary}"));
+    let line2 = powershell_single_quote(&format!(
+        "[ForgeProxy] Exported: {}",
+        exported.join(" ")
+    ));
+    let cleanup = if cleanup_files.is_empty() {
+        String::new()
+    } else {
+        let paths: Vec<String> = cleanup_files
+            .iter()
+            .map(|p| powershell_single_quote(&p.to_string_lossy()))
+            .collect();
+        format!(
+            "Remove-Item -Force -ErrorAction SilentlyContinue -- {}",
+            paths.join(", ")
+        )
+    };
+    format!(
+        "{env_prefix}Write-Host {line1}; Write-Host {line2}; try {{ & {} -NoLogo }} finally {{ {cleanup} }}",
+        powershell_single_quote(shell)
+    )
+}
+
+/// Build the `cmd.exe` fallback wrapper command for `Open in Terminal` on Windows.
+pub fn build_interactive_cmd_command(
+    target_summary: &str,
+    env_vars: &[(&str, String)],
+    cleanup_files: &[PathBuf],
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (k, v) in env_vars {
+        let safe_val = v.replace('"', "").replace(['\r', '\n'], " ");
+        parts.push(format!("set \"{k}={safe_val}\""));
+    }
+    let exported: Vec<String> = env_vars.iter().map(|(k, _)| format!("%{k}%")).collect();
+    let safe_target = target_summary.replace(['&', '|', '<', '>', '\r', '\n'], " ");
+    parts.push(format!("echo [ForgeProxy] Target: {safe_target}"));
+    parts.push(format!("echo [ForgeProxy] Exported: {}", exported.join(" ")));
+    parts.push("cmd.exe".to_string());
+    for path in cleanup_files {
+        parts.push(format!(
+            "del /f /q {} 2>nul",
+            cmd_quote(&path.to_string_lossy())
+        ));
+    }
+    parts.join(" & ")
+}
+
+/// Build a cross-platform `Open in Terminal` invocation without executing anything.
+pub fn build_interactive_terminal_invocation(
+    spec: &InteractiveTerminalSpec<'_>,
+    which: impl Fn(&str) -> bool,
+) -> Result<TerminalInvocation, String> {
+    match spec.os {
+        TargetOs::Linux => {
+            let script = build_interactive_posix_script(
+                spec.target_summary,
+                spec.env_vars,
+                spec.cleanup_files,
+            );
+            let chosen = spec
+                .env_terminal
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .filter(|t| which(t))
+                .map(str::to_string)
+                .or_else(|| {
+                    LINUX_TERMINALS
+                        .iter()
+                        .find(|t| which(t))
+                        .map(|t| (*t).to_string())
+                })
+                .ok_or_else(|| {
+                    "No supported system terminal emulator found (tried $TERMINAL, kitty, alacritty, wezterm, konsole, gnome-terminal, xfce4-terminal, xterm). Set $TERMINAL to your preferred terminal.".to_string()
+                })?;
+            let args = linux_terminal_args(&chosen, script);
+            Ok(TerminalInvocation {
+                terminal_name: chosen.clone(),
+                program: chosen,
+                args,
+                launcher_script: None,
+            })
+        }
+        TargetOs::MacOs => {
+            let script_path = spec
+                .macos_script_path
+                .ok_or_else(|| "Missing macOS launcher script path.".to_string())?
+                .to_path_buf();
+            let mut all_cleanup = spec.cleanup_files.to_vec();
+            all_cleanup.push(script_path.clone());
+            let body = format!(
+                "#!/bin/sh\n{}",
+                build_interactive_posix_script(spec.target_summary, spec.env_vars, &all_cleanup)
+            );
+            Ok(TerminalInvocation {
+                program: "open".to_string(),
+                args: vec![
+                    "-a".to_string(),
+                    "Terminal".to_string(),
+                    script_path.to_string_lossy().into_owned(),
+                ],
+                terminal_name: "Terminal.app".to_string(),
+                launcher_script: Some((script_path, body)),
+            })
+        }
+        TargetOs::Windows => {
+            if which("wt.exe") {
+                let shell = if which("pwsh.exe") {
+                    "pwsh.exe"
+                } else {
+                    "powershell.exe"
+                };
+                let ps_script = build_interactive_powershell_script(
+                    shell,
+                    spec.target_summary,
+                    spec.env_vars,
+                    spec.cleanup_files,
+                );
+                let encoded = encode_powershell_command(&ps_script);
+                Ok(TerminalInvocation {
+                    program: "wt.exe".to_string(),
+                    args: vec![
+                        "new-tab".into(),
+                        "--".into(),
+                        shell.into(),
+                        "-NoLogo".into(),
+                        "-EncodedCommand".into(),
+                        encoded,
+                    ],
+                    terminal_name: "Windows Terminal".to_string(),
+                    launcher_script: None,
+                })
+            } else if which("pwsh.exe") {
+                let ps_script = build_interactive_powershell_script(
+                    "pwsh.exe",
+                    spec.target_summary,
+                    spec.env_vars,
+                    spec.cleanup_files,
+                );
+                let encoded = encode_powershell_command(&ps_script);
+                Ok(TerminalInvocation {
+                    program: "pwsh.exe".to_string(),
+                    args: vec!["-NoLogo".into(), "-EncodedCommand".into(), encoded],
+                    terminal_name: "PowerShell".to_string(),
+                    launcher_script: None,
+                })
+            } else if which("powershell.exe") {
+                let ps_script = build_interactive_powershell_script(
+                    "powershell.exe",
+                    spec.target_summary,
+                    spec.env_vars,
+                    spec.cleanup_files,
+                );
+                let encoded = encode_powershell_command(&ps_script);
+                Ok(TerminalInvocation {
+                    program: "powershell.exe".to_string(),
+                    args: vec!["-NoLogo".into(), "-EncodedCommand".into(), encoded],
+                    terminal_name: "Windows PowerShell".to_string(),
+                    launcher_script: None,
+                })
+            } else {
+                let cmd_line = build_interactive_cmd_command(
+                    spec.target_summary,
+                    spec.env_vars,
+                    spec.cleanup_files,
+                );
+                Ok(TerminalInvocation {
+                    program: "cmd.exe".to_string(),
+                    args: vec!["/c".into(), cmd_line],
+                    terminal_name: "Command Prompt".to_string(),
+                    launcher_script: None,
+                })
+            }
+        }
+    }
+}
+
+/// Prepare private handoff files and environment variables for `open_interactive_terminal`.
+pub fn prepare_interactive_terminal_env(
+    ctx: &ToolContext,
+) -> Result<(String, Vec<(&'static str, String)>, Vec<PathBuf>), String> {
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut env_vars: Vec<(&'static str, String)> = Vec::new();
+    let cleanup_on_err = |paths: &[PathBuf]| {
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+
+    let is_batch = !ctx.urls.is_empty() || !ctx.hosts.is_empty();
+    let target_summary = if is_batch {
+        let urls_body = urls_file_contents(ctx);
+        let hosts_body = hosts_file_contents(ctx);
+        let urls_path = match temp_file("urls", &urls_body) {
+            Ok(p) => p,
+            Err(e) => return Err(format!("couldn't write the URLs list to a file: {e}")),
+        };
+        let urls_str = urls_path.to_string_lossy().into_owned();
+        created.push(urls_path);
+
+        let hosts_path = match temp_file("hosts", &hosts_body) {
+            Ok(p) => p,
+            Err(e) => {
+                cleanup_on_err(&created);
+                return Err(format!("couldn't write the hosts list to a file: {e}"));
+            }
+        };
+        let hosts_str = hosts_path.to_string_lossy().into_owned();
+        created.push(hosts_path);
+
+        env_vars.push(("URLS", urls_str));
+        env_vars.push(("HOSTS", hosts_str));
+
+        let url_count = urls_body.lines().filter(|l| !l.trim().is_empty()).count();
+        let host_count = hosts_body.lines().filter(|l| !l.trim().is_empty()).count();
+        format!("{url_count} URL(s), {host_count} host(s)")
+    } else {
+        if !ctx.url.trim().is_empty() {
+            env_vars.push(("URL", ctx.url.trim().to_string()));
+        }
+        if !ctx.host.trim().is_empty() {
+            env_vars.push(("HOST", ctx.host.trim().to_string()));
+        }
+        let req_path = match temp_file("request", &ctx.request) {
+            Ok(p) => p,
+            Err(e) => return Err(format!("couldn't write the request to a file: {e}")),
+        };
+        let req_str = req_path.to_string_lossy().into_owned();
+        created.push(req_path);
+        env_vars.push(("REQ", req_str));
+
+        if !ctx.response.is_empty() {
+            let res_path = match temp_file("response", &ctx.response) {
+                Ok(p) => p,
+                Err(e) => {
+                    cleanup_on_err(&created);
+                    return Err(format!("couldn't write the response to a file: {e}"));
+                }
+            };
+            let res_str = res_path.to_string_lossy().into_owned();
+            created.push(res_path);
+            env_vars.push(("RES", res_str));
+        }
+
+        if !ctx.url.trim().is_empty() {
+            ctx.url.trim().to_string()
+        } else if !ctx.host.trim().is_empty() {
+            ctx.host.trim().to_string()
+        } else {
+            "ForgeProxy exchange".to_string()
+        }
+    };
+
+    if !ctx.proxy_url.trim().is_empty() {
+        env_vars.push(("PROXY", ctx.proxy_url.trim().to_string()));
+    }
+    if !ctx.ca_cert_path.trim().is_empty() {
+        env_vars.push(("CA_CERT", ctx.ca_cert_path.trim().to_string()));
+    }
+
+    Ok((target_summary, env_vars, created))
+}
+
+/// Open a zero-config interactive native terminal pre-populated with exported ForgeProxy
+/// context variables (`$URL`, `$HOST`, `$REQ`, optional `$RES`, or batch `$URLS`/`$HOSTS`,
+/// plus `$PROXY` and `$CA_CERT`) and automatic cleanup of private temp files on exit.
+pub fn open_interactive_terminal(
+    ctx: &ToolContext,
+    events: &crate::events::Events,
+) -> Result<String, String> {
+    let (target_summary, env_vars, mut cleanup_files) = prepare_interactive_terminal_env(ctx)?;
+
+    let os = TargetOs::current();
+    let macos_script_path = if os == TargetOs::MacOs {
+        let dir = crate::paths::data_dir().join("tmp");
+        crate::paths::create_private_dir(&dir)
+            .map_err(|e| format!("couldn't prepare launcher directory: {e}"))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Some(dir.join(format!(
+            "shell-{}-{stamp}-{}.command",
+            std::process::id(),
+            unique_tag()
+        )))
+    } else {
+        None
+    };
+
+    let env_terminal = std::env::var("TERMINAL").ok();
+    let spec = InteractiveTerminalSpec {
+        target_summary: &target_summary,
+        env_vars: &env_vars,
+        cleanup_files: &cleanup_files,
+        macos_script_path: macos_script_path.as_deref(),
+        os,
+        env_terminal: env_terminal.as_deref(),
+    };
+    let invocation = match build_interactive_terminal_invocation(&spec, command_on_path) {
+        Ok(inv) => inv,
+        Err(e) => {
+            for p in &cleanup_files {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some((ref script_path, ref body)) = invocation.launcher_script {
+        if let Err(e) = crate::paths::write_private(script_path, body.as_bytes()) {
+            for p in &cleanup_files {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(format!("couldn't write terminal launcher script: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o700));
+        }
+        cleanup_files.push(script_path.clone());
+    }
+
+    let spawn_res = Command::new(&invocation.program)
+        .args(&invocation.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    match spawn_res {
+        Ok(_child) => {
+            register_detached_temp_files(cleanup_files);
+            crate::events::log(
+                events,
+                format!(
+                    "Opened interactive terminal ({}) for {target_summary}",
+                    invocation.terminal_name
+                ),
+            );
+            Ok(invocation.terminal_name)
+        }
+        Err(e) => {
+            for p in &cleanup_files {
+                let _ = std::fs::remove_file(p);
+            }
+            Err(format!(
+                "Couldn't launch {} ({}): {e}",
+                invocation.terminal_name, invocation.program
+            ))
+        }
+    }
+}
