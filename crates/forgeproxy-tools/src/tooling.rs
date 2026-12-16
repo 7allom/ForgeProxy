@@ -1833,6 +1833,65 @@ pub fn parse_findings_with_format(
     }
 }
 
+/// Auto-detect the findings format (SARIF 2.1.0, ForgeJSON, or Nuclei JSONL) and parse it
+/// using the existing format-specific parsers.
+pub fn parse_findings_auto(
+    text: &str,
+    ctx: &ToolContext,
+) -> Result<(FindingsFormat, Vec<Finding>), String> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err("the file is empty".to_string());
+    }
+    let looks_like_nuclei = |obj: &serde_json::Map<String, serde_json::Value>| -> bool {
+        obj.contains_key("template-id")
+            || obj.contains_key("matched-at")
+            || obj.get("info").is_some_and(|v| v.is_object())
+    };
+    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = doc.as_object() {
+            if obj.get("runs").and_then(|v| v.as_array()).is_some() {
+                return parse_sarif_findings(trimmed, ctx).map(|f| (FindingsFormat::Sarif, f));
+            }
+            if obj.get("findings").and_then(|v| v.as_array()).is_some() {
+                return parse_findings(trimmed, ctx).map(|f| (FindingsFormat::ForgeJson, f));
+            }
+            if looks_like_nuclei(obj) {
+                return parse_nuclei_jsonl_findings(trimmed, ctx)
+                    .map(|f| (FindingsFormat::NucleiJsonl, f));
+            }
+            return Err(
+                "unrecognized JSON findings format (expected SARIF 2.1.0, ForgeJSON, or Nuclei JSONL)"
+                    .to_string(),
+            );
+        }
+        if doc.is_array() {
+            return parse_findings(trimmed, ctx).map(|f| (FindingsFormat::ForgeJson, f));
+        }
+        return Err(
+            "unrecognized JSON findings format (expected SARIF 2.1.0, ForgeJSON, or Nuclei JSONL)"
+                .to_string(),
+        );
+    }
+
+    let has_nuclei_line = trimmed.lines().any(|line| {
+        let line = line.trim();
+        !line.is_empty()
+            && serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .is_some_and(|obj| looks_like_nuclei(&obj))
+    });
+    if has_nuclei_line {
+        return parse_nuclei_jsonl_findings(trimmed, ctx).map(|f| (FindingsFormat::NucleiJsonl, f));
+    }
+
+    Err(
+        "unrecognized findings format (expected SARIF 2.1.0, ForgeJSON, or Nuclei JSONL)"
+            .to_string(),
+    )
+}
+
 /// Extract a CWE numeric ID from any string containing `CWE-<digits>` (case-insensitive),
 /// such as `"CWE-79"`, `"external/cwe/cwe-89"`, or `"cwe-200"`.
 fn cwe_from_text(s: &str) -> Option<u32> {
@@ -2561,8 +2620,9 @@ pub fn preview_tool_command(
 
 pub mod terminal;
 pub use terminal::{
-    build_terminal_invocation, cleanup_detached_temp_files, launch_in_system_terminal,
-    prepare_detached_temp_files, register_detached_temp_files, DetachedTempFiles, TargetOs,
+    build_interactive_terminal_invocation, build_terminal_invocation, cleanup_detached_temp_files,
+    launch_in_system_terminal, open_interactive_terminal, prepare_detached_temp_files,
+    register_detached_temp_files, DetachedTempFiles, InteractiveTerminalSpec, TargetOs,
     TerminalInvocation, TerminalLaunchSpec,
 };
 

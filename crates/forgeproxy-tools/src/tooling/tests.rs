@@ -2208,4 +2208,181 @@ not-json-banner-line
         let curl = by_id("curl");
         assert_eq!(curl.args, "-i -s -x {proxy} {url}");
     }
+
+    #[test]
+    fn parse_findings_auto_detects_sarif_forgejson_nuclei_and_rejects_invalid() {
+        let ctx = tool_context("https://shop.test/api", "", "");
+
+        let sarif = r#"{
+            "version": "2.1.0",
+            "runs": [{
+                "tool": { "driver": { "name": "semgrep", "rules": [{ "id": "xss-1", "shortDescription": { "text": "Reflected XSS" }, "properties": { "tags": ["CWE-79"] } }] } },
+                "results": [{ "ruleId": "xss-1", "level": "error", "message": { "text": "Untrusted input" }, "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "https://shop.test/search?q=1" } } }] }]
+            }]
+        }"#;
+        let (fmt, findings) = parse_findings_auto(sarif, &ctx).expect("SARIF auto-detect");
+        assert_eq!(fmt, FindingsFormat::Sarif);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, "Reflected XSS");
+        assert_eq!(findings[0].cwe, 79);
+
+        let forge_obj = r#"{"findings":[{"title":"Cookie missing HttpOnly","severity":"medium","url":"https://shop.test/login"}]}"#;
+        let (fmt, findings) = parse_findings_auto(forge_obj, &ctx).expect("ForgeJSON object");
+        assert_eq!(fmt, FindingsFormat::ForgeJson);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, "Cookie missing HttpOnly");
+
+        let forge_arr = "\u{feff}[{\"title\":\"Bare array finding\",\"severity\":\"low\"}]";
+        let (fmt, findings) = parse_findings_auto(forge_arr, &ctx).expect("ForgeJSON array + BOM");
+        assert_eq!(fmt, FindingsFormat::ForgeJson);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, "Bare array finding");
+
+        let nuclei_single = r#"{"template-id":"git-config","info":{"name":"Git Config Exposure","severity":"medium"},"matched-at":"https://shop.test/.git/config"}"#;
+        let (fmt, findings) = parse_findings_auto(nuclei_single, &ctx).expect("Nuclei single-line");
+        assert_eq!(fmt, FindingsFormat::NucleiJsonl);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, "Git Config Exposure");
+
+        let nuclei_multi = "[INF] Starting scan\n{\"template-id\":\"a\",\"info\":{\"name\":\"First\",\"severity\":\"high\"},\"matched-at\":\"https://shop.test/a\"}\n{\"template-id\":\"b\",\"info\":{\"name\":\"Second\",\"severity\":\"info\"},\"matched-at\":\"https://shop.test/b\"}\n";
+        let (fmt, findings) = parse_findings_auto(nuclei_multi, &ctx).expect("Nuclei multi-line");
+        assert_eq!(fmt, FindingsFormat::NucleiJsonl);
+        assert_eq!(findings.len(), 2);
+
+        assert!(parse_findings_auto("   ", &ctx).is_err(), "empty input rejected");
+        assert!(parse_findings_auto("not json at all", &ctx).is_err(), "plain text rejected");
+        assert!(parse_findings_auto(r#"{"hello":"world"}"#, &ctx).is_err(), "arbitrary JSON object rejected");
+    }
+
+    #[test]
+    fn open_interactive_terminal_wrappers_cover_single_batch_and_all_platforms() {
+        use std::path::PathBuf;
+
+        // 1. Single exchange without response -> $RES must be omitted, $REQ/$URL/$HOST/$PROXY/$CA_CERT exported
+        let mut single_ctx = tool_context(
+            "https://shop.test/login",
+            "GET /login HTTP/1.1\r\nHost: shop.test\r\n\r\n",
+            "",
+        );
+        single_ctx.proxy_url = "http://127.0.0.1:8080".into();
+        single_ctx.ca_cert_path = "/tmp/ca.crt".into();
+        let (summary, env_vars, cleanup) =
+            super::terminal::prepare_interactive_terminal_env(&single_ctx).expect("single env");
+        assert_eq!(summary, "https://shop.test/login");
+        assert!(env_vars.iter().any(|(k, v)| *k == "URL" && v == "https://shop.test/login"));
+        assert!(env_vars.iter().any(|(k, v)| *k == "HOST" && v == "shop.test"));
+        assert!(env_vars.iter().any(|(k, _)| *k == "REQ"));
+        assert!(!env_vars.iter().any(|(k, _)| *k == "RES"), "$RES must be omitted when response is empty");
+        assert!(env_vars.iter().any(|(k, v)| *k == "PROXY" && v == "http://127.0.0.1:8080"));
+        assert!(env_vars.iter().any(|(k, v)| *k == "CA_CERT" && v == "/tmp/ca.crt"));
+        assert_eq!(cleanup.len(), 1);
+        for p in &cleanup {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // 2. Single exchange with response -> $RES is written and exported
+        let with_res_ctx = tool_context(
+            "https://shop.test/login",
+            "GET /login HTTP/1.1\r\nHost: shop.test\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nok",
+        );
+        let (_, res_env, res_cleanup) =
+            super::terminal::prepare_interactive_terminal_env(&with_res_ctx).expect("with res env");
+        assert!(res_env.iter().any(|(k, _)| *k == "REQ"));
+        assert!(res_env.iter().any(|(k, _)| *k == "RES"));
+        assert_eq!(res_cleanup.len(), 2);
+        for p in &res_cleanup {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // 3. Batch context -> $URLS and $HOSTS exported
+        let mut batch_ctx = tool_context("https://shop.test/", "", "");
+        batch_ctx.urls = vec!["https://shop.test/a".into(), "https://shop.test/b".into()];
+        batch_ctx.hosts = vec!["https://shop.test".into()];
+        batch_ctx.proxy_url = "http://127.0.0.1:8080".into();
+        let (batch_summary, batch_env, batch_cleanup) =
+            super::terminal::prepare_interactive_terminal_env(&batch_ctx).expect("batch env");
+        assert!(batch_summary.contains("2 URL(s)"));
+        assert!(batch_env.iter().any(|(k, _)| *k == "URLS"));
+        assert!(batch_env.iter().any(|(k, _)| *k == "HOSTS"));
+        assert!(!batch_env.iter().any(|(k, _)| *k == "REQ"));
+        for p in &batch_cleanup {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // 4. Cross-platform wrapper assertions (Linux, macOS, Windows PowerShell + cmd.exe)
+        let fake_cleanup = vec![PathBuf::from("/tmp/fp-req.txt")];
+        let fake_env = vec![
+            ("URL", "https://shop.test/a".to_string()),
+            ("REQ", "/tmp/fp-req.txt".to_string()),
+        ];
+
+        // Linux: child "${SHELL:-/bin/sh}" -i (NO exec), trap cleanup, 2-line banner
+        let linux_inv = build_interactive_terminal_invocation(
+            &InteractiveTerminalSpec {
+                target_summary: "https://shop.test/a",
+                env_vars: &fake_env,
+                cleanup_files: &fake_cleanup,
+                macos_script_path: None,
+                os: TargetOs::Linux,
+                env_terminal: Some("kitty"),
+            },
+            |bin| bin == "kitty",
+        )
+        .expect("linux invocation");
+        assert_eq!(linux_inv.program, "kitty");
+        let linux_script = linux_inv.args.last().expect("script arg");
+        assert!(linux_script.contains("trap cleanup EXIT HUP INT TERM"));
+        assert!(linux_script.contains("export URL=https://shop.test/a"));
+        assert!(linux_script.contains("[ForgeProxy] Target:"));
+        assert!(linux_script.contains("[ForgeProxy] Exported:"));
+        assert!(linux_script.contains("\"${SHELL:-/bin/sh}\" -i"));
+        assert!(!linux_script.contains("exec "), "wrapper must NOT exec shell so trap runs");
+
+        // macOS: .command launcher script cleans up itself + temp files
+        let mac_path = PathBuf::from("/tmp/shell-1.command");
+        let mac_inv = build_interactive_terminal_invocation(
+            &InteractiveTerminalSpec {
+                target_summary: "https://shop.test/a",
+                env_vars: &fake_env,
+                cleanup_files: &fake_cleanup,
+                macos_script_path: Some(&mac_path),
+                os: TargetOs::MacOs,
+                env_terminal: None,
+            },
+            |_| true,
+        )
+        .expect("macos invocation");
+        assert_eq!(mac_inv.program, "open");
+        let (_, mac_body) = mac_inv.launcher_script.expect("macos launcher script");
+        assert!(mac_body.starts_with("#!/bin/sh\n"));
+        assert!(mac_body.contains("/tmp/shell-1.command"));
+        assert!(mac_body.contains("\"${SHELL:-/bin/sh}\" -i"));
+        assert!(!mac_body.contains("exec "));
+
+        // Windows PowerShell: try { ... } finally { Remove-Item ... }
+        let ps = super::terminal::build_interactive_powershell_script(
+            "pwsh.exe",
+            "https://shop.test/a",
+            &fake_env,
+            &fake_cleanup,
+        );
+        assert!(ps.contains("$env:URL = 'https://shop.test/a'"));
+        assert!(ps.contains("try { & 'pwsh.exe' -NoLogo } finally { Remove-Item -Force -ErrorAction SilentlyContinue -- '/tmp/fp-req.txt' }"));
+
+        let win_inv = build_interactive_terminal_invocation(
+            &InteractiveTerminalSpec {
+                target_summary: "https://shop.test/a",
+                env_vars: &fake_env,
+                cleanup_files: &fake_cleanup,
+                macos_script_path: None,
+                os: TargetOs::Windows,
+                env_terminal: None,
+            },
+            |bin| bin == "wt.exe" || bin == "pwsh.exe",
+        )
+        .expect("windows wt invocation");
+        assert_eq!(win_inv.program, "wt.exe");
+        assert!(win_inv.args.iter().any(|a| a == "-EncodedCommand"));
+    }
 }
