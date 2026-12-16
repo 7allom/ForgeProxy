@@ -66,9 +66,6 @@ const PAGES: &[PageInfo] = &[
         card("Default relay server", "The relay a new project starts on. A project that names its own relay keeps it.", Home::User),
         card("Polling", "How often the Interactor tab asks its relay what has come in, while its timer is on.", Home::User),
     ]},
-    PageInfo { page: SettingsPage::ExternalTools, group: Some("Tools"), name: "External tools", cards: &[
-        card("Registered programs", "Programs offered on the \"Send to\" menus, and the pipelines built from them. Each one is run directly with its arguments; no shell is involved. The Automation tab is where they are set up and run.", Home::User),
-    ]},
     PageInfo { page: SettingsPage::NetworkConnections, group: Some("Network"), name: "Connections", cards: &[
         card("Upstream proxy", "Send outgoing traffic through another proxy: the Proxy's connections to targets (including HTTPS and pass-through tunnels) and requests from Repeater, Intruder, Scanner and Sequencer.", Home::Override),
     ]},
@@ -741,7 +738,6 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         }
         (SettingsPage::Proxy, "Storage and limits") => storage_limits(app, ui, p),
         (SettingsPage::Proxy, "Browser") => browser_profile(app, ui, p),
-        (SettingsPage::ExternalTools, _) => external_tools(app, ui, p),
         (SettingsPage::Interactor, "Default relay server") => {
             ui.horizontal_wrapped(|ui| {
                 theme::grid_label(ui, p, "Relay:");
@@ -802,7 +798,7 @@ mod app_pages;
 mod auth_pages;
 mod network_pages;
 
-use app_pages::{browser_profile, ca_controls, external_tools, hotkeys_editor, storage_limits};
+use app_pages::{browser_profile, ca_controls, hotkeys_editor, storage_limits};
 use auth_pages::{
     login_macros, platform_auth, scanner_form_login, session_handling, user_identities,
 };

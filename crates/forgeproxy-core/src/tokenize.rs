@@ -38,12 +38,6 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// than any single program on one message has business taking.
 pub const TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
 
-/// The default for a flag that is on unless a settings file says otherwise. A field-level
-/// `serde(default = ...)` needs a function to call, so this is one.
-fn default_true() -> bool {
-    true
-}
-
 /// A program the user has registered, as it appears in the Automation tab and on the
 /// "Send to" menus.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -61,14 +55,7 @@ pub struct ExternalTool {
     /// Read its standard output as a findings document and take what it reports into the
     /// issue store.
     pub import_findings: bool,
-    /// Offer this program on the right-click menus. A helper only ever meant to run as a
-    /// pipeline step can be kept off them without being unregistered. Settings files written
-    /// before this existed have no such field, and every program in them was on the menus, so
-    /// a missing one reads as on.
-    #[serde(default = "default_true")]
-    pub show_in_menu: bool,
-    /// What this program is for, in the author's own words. Carried in a bundle so whoever
-    /// receives one can see what they are being offered before they register it.
+    /// What this program is for, in the author's own words.
     #[serde(default)]
     pub description: String,
 }
@@ -82,7 +69,6 @@ impl Default for ExternalTool {
             stdin_mode: ToolStdinMode::None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             import_findings: false,
-            show_in_menu: true,
             description: String::new(),
         }
     }
@@ -93,12 +79,6 @@ impl ExternalTool {
     /// unfinished row in the registry should not appear on a menu.
     pub fn is_runnable(&self) -> bool {
         !self.name.trim().is_empty() && !self.command.trim().is_empty()
-    }
-
-    /// Is this entry offered on the right-click menus? It has to be runnable, and not one the
-    /// user has kept off them.
-    pub fn on_menus(&self) -> bool {
-        self.is_runnable() && self.show_in_menu
     }
 
     /// The timeout in force. A settings file is hand-editable and can hold anything, so the

@@ -50,11 +50,10 @@ pub(super) fn sub_repeat(argv: &[String], out: &mut dyn Write, err: &mut dyn Wri
         },
         None => None,
     };
-    // External command rules run only programs registered in this machine's settings
-    let rules = crate::rewrite::resolve(
-        &project.as_ref().map(|(_, f)| f.match_replace.clone()).unwrap_or_default(),
-        &settings.external_tools,
-    );
+    let rules = project
+        .as_ref()
+        .map(|(_, f)| f.match_replace.clone())
+        .unwrap_or_default();
 
     // the request as it is sent, after any rewrite rules act on it
     let sent = crate::rewrite::apply_first_line_of(&rules, &raw);

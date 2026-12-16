@@ -1395,7 +1395,7 @@ mod chrome_tests {
     fn interaction_gated_surfaces_render_cleanly_in_both_themes() {
         use crate::state::{ProjectDialog, SettingsPage};
         use crate::theme::ThemeMode;
-        use crate::tooling::{AutomationBundle, ConflictPolicy, ExternalTool};
+        use crate::tooling::ExternalTool;
 
         for look in [ThemeMode::DarkWorkstation, ThemeMode::LightWorkstation] {
             // 1. All modals & floating windows
@@ -1438,7 +1438,6 @@ mod chrome_tests {
                 SettingsPage::Repeater,
                 SettingsPage::Sequencer,
                 SettingsPage::Interactor,
-                SettingsPage::ExternalTools,
                 SettingsPage::NetworkConnections,
                 SettingsPage::NetworkTls,
                 SettingsPage::Display,
@@ -1483,16 +1482,8 @@ mod chrome_tests {
             // Automation import preview modal + console empty state non-overlap with tabs
             app.tab = Tab::Automation;
             app.automation_import = Some(crate::ui_automation::ImportPreview {
-                path: "/tmp/bundle.json".into(),
-                bundle: AutomationBundle {
-                    format_version: crate::tooling::BUNDLE_FORMAT_VERSION,
-                    name: "Bundle".into(),
-                    description: "Check".into(),
-                    author: "Tester".into(),
-                    tools: vec![ExternalTool { name: "T1".into(), command: "echo".into(), ..Default::default() }],
-                    plans: vec![],
-                },
-                policy: ConflictPolicy::default(),
+                path: "/tmp/tools.json".into(),
+                tools: vec![ExternalTool { name: "T1".into(), command: "echo".into(), ..Default::default() }],
             });
             frame(&ctx, &mut app);
             app.automation_import = None;
@@ -2296,20 +2287,12 @@ mod kittest_ui_tests {
             harness.run();
             assert_eq!(harness.state().automation_console, crate::ui_automation::ConsoleTab::Stderr);
             harness.state_mut().automation_import = Some(crate::ui_automation::ImportPreview {
-                path: "/tmp/example-bundle.json".into(),
-                bundle: crate::tooling::AutomationBundle {
-                    format_version: crate::tooling::BUNDLE_FORMAT_VERSION,
-                    name: "Test bundle".into(),
-                    description: "Geometry test".into(),
-                    author: "Tester".into(),
-                    tools: vec![crate::tooling::ExternalTool {
-                        name: "Probe".into(),
-                        command: "echo".into(),
-                        ..Default::default()
-                    }],
-                    plans: vec![],
-                },
-                policy: crate::tooling::ConflictPolicy::default(),
+                path: "/tmp/example-tools.json".into(),
+                tools: vec![crate::tooling::ExternalTool {
+                    name: "Probe".into(),
+                    command: "echo".into(),
+                    ..Default::default()
+                }],
             });
             harness.run();
             assert_active_nodes_valid_geometry(&harness, size, &format!("{vp_name} automation_import_preview"));

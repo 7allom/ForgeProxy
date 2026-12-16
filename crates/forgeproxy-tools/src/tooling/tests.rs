@@ -164,7 +164,6 @@ mod tests {
     #[test]
     fn every_advertised_placeholder_is_filled_in() {
         let ctx = ToolContext {
-            prev_out_file: "/tmp/prev".into(),
             url: "https://shop.test:8443/cart?a=1".into(),
             scheme: "https".into(),
             host: "shop.test:8443".into(),
@@ -175,12 +174,8 @@ mod tests {
             response: "HTTP/1.1 200 OK\r\n\r\nok".into(),
         };
         assert_eq!(
-            PROGRAM_PLACEHOLDERS.map(|(t, _)| t),
-            ["{url}", "{host}", "{path}", "{req_file}", "{res_file}"]
-        );
-        assert_eq!(
             PLACEHOLDERS.map(|(t, _)| t),
-            ["{url}", "{host}", "{path}", "{req_file}", "{res_file}", "{prev_out_file}"]
+            ["{url}", "{host}", "{path}", "{req_file}", "{res_file}"]
         );
         for (token, _) in PLACEHOLDERS {
             let argv = fill(&tokenize(token), &ctx, Some("/tmp/req"), Some("/tmp/res"));
@@ -197,6 +192,7 @@ mod tests {
             "{scheme}",
             "{port}",
             "{method}",
+            "{prev_out_file}",
             "{var:KEY}",
             "{var:TOKEN}",
             "{not_a_placeholder}",
@@ -665,172 +661,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A pipeline runs its steps in order, hands each step's output to the next through
-    /// `{prev_out_file}`, and removes every one of those files when it ends.
-    #[test]
-    fn a_pipeline_runs_in_order_and_hands_its_output_on() {
-        let dir = work_dir("pipeline");
-        let trace = dir.join("trace.txt");
-        // step one says who it is; step two copies what step one wrote, and the file's own
-        // path, so the test can see both the handoff and that the file was there
-        let tools = vec![
-            shell_tool(
-                &dir,
-                "first",
-                "echo from-step-one\n",
-                "[Console]::Out.WriteLine('from-step-one')\r\n",
-                "",
-            ),
-            shell_tool(
-                &dir,
-                "second",
-                "printf 'saw:%s\\n' \"$(cat \"$1\")\" >> \"$2\"\nprintf 'path:%s\\n' \"$1\" >> \"$2\"\necho from-step-two\n",
-                "$prev = (Get-Content -LiteralPath $args[0] -Raw).Trim()\r\nAdd-Content -LiteralPath $args[1] -Value \"saw:$prev\"\r\nAdd-Content -LiteralPath $args[1] -Value \"path:$($args[0])\"\r\n[Console]::Out.WriteLine('from-step-two')\r\n",
-                &format!("{{prev_out_file}} \"{}\"", trace.display()),
-            ),
-        ];
-        let plan = AutomationPlan {
-            name: "two steps".into(),
-            steps: vec![
-                PipelineStep {
-                    tool_index: 0,
-                    ..Default::default()
-                },
-                PipelineStep {
-                    tool_index: 1,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let ctx = ToolContext {
-            url: "http://h.test/a".into(),
-            ..Default::default()
-        };
-        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
-        let id = runs.begin("two steps", RunOrigin::Pipeline("two steps".into()), &ctx);
-        run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
-
-        let run = runs.get(id).expect("recorded");
-        assert_eq!(run.status, RunStatus::Succeeded, "{}", run.stderr);
-        let seen = std::fs::read_to_string(&trace).expect("step two wrote its trace");
-        assert!(
-            seen.contains("saw:from-step-one"),
-            "step two was given step one's output: {seen:?}"
-        );
-        let handoff = seen
-            .lines()
-            .find_map(|l| l.strip_prefix("path:"))
-            .expect("step two was told the file's path");
-        assert!(
-            !handoff.is_empty(),
-            "the placeholder was filled in, not left blank"
-        );
-        assert!(
-            !std::path::Path::new(handoff).exists(),
-            "and the handoff file was removed: {handoff}"
-        );
-
-        // both steps are in the run's Combined account of itself, in order, with their output
-        let (one, two) = (
-            run.combined.find("Step 1 of 2"),
-            run.combined.find("Step 2 of 2"),
-        );
-        assert!(
-            one.is_some() && two.is_some() && one < two,
-            "the steps are logged in order: {:?}",
-            run.combined
-        );
-        assert!(
-            run.stdout.contains("from-step-one") && run.stdout.contains("from-step-two"),
-            "{:?}",
-            run.stdout
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// What a failing step does to the steps after it is the step's own business: Stop gives
-    /// up, Continue carries on, and either way the run says it did not succeed.
-    #[test]
-    fn a_failing_step_stops_or_continues_as_told_matrix() {
-        let dir = work_dir("policy");
-        let marker = dir.join("reached.txt");
-        let tools = vec![
-            failing_tool("fails"),
-            shell_tool(
-                &dir,
-                "marks",
-                "echo reached >> \"$1\"\n",
-                "Add-Content -LiteralPath $args[0] -Value 'reached'\r\n",
-                &format!("\"{}\"", marker.display()),
-            ),
-        ];
-        let cases: [(&str, StepFailurePolicy, bool); 2] = [
-            ("Stop", StepFailurePolicy::Stop, false),
-            ("Continue", StepFailurePolicy::Continue, true),
-        ];
-        assert_table!(cases, |idx, (what, policy, reached)| {
-            let _ = std::fs::remove_file(&marker);
-            let plan = AutomationPlan {
-                name: "p".into(),
-                steps: vec![
-                    PipelineStep {
-                        tool_index: 0,
-                        on_failure: policy,
-                        ..Default::default()
-                    },
-                    PipelineStep {
-                        tool_index: 1,
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            };
-            let ctx = ToolContext {
-                url: "http://h.test/a".into(),
-                ..Default::default()
-            };
-            let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
-            let id = runs.begin("p", RunOrigin::Pipeline("p".into()), &ctx);
-            run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
-            let run = runs.get(id).expect("recorded");
-            assert_eq!(
-                run.status,
-                RunStatus::Failed,
-                "case #{idx} ({what}): the run did not succeed"
-            );
-            assert_eq!(
-                marker.exists(),
-                reached,
-                "case #{idx} ({what}): the step after the failure {}",
-                if reached { "ran" } else { "did not run" }
-            );
-        });
-
-        // a step pointing at a registry slot with nothing in it is a failure of that step,
-        // and the policy applies to it as it would to any other
-        let plan = AutomationPlan {
-            name: "p".into(),
-            steps: vec![PipelineStep {
-                tool_index: 9,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let ctx = ToolContext::default();
-        let (runs, events) = (RunLog::new(None), Arc::new(Mutex::new(Default::default())));
-        let id = runs.begin("p", RunOrigin::Pipeline("p".into()), &ctx);
-        run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
-        let run = runs.get(id).expect("recorded");
-        assert_eq!(run.status, RunStatus::Failed);
-        assert!(
-            run.stderr.contains("slot 10"),
-            "it says which slot: {:?}",
-            run.stderr
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A program that will not finish is stopped when its time is up, and one that is
     /// cancelled is stopped there and then. Neither leaves the run saying it is still going.
     #[test]
@@ -1051,79 +881,10 @@ mod tests {
         );
     }
 
-    /// A pipeline and its steps round-trip through the settings file, and a step written by a
-    /// build that knew fewer of its fields reads back with the defaults for the rest.
-    #[test]
-    fn a_pipeline_survives_being_written_and_read() {
-        let plan = AutomationPlan {
-            name: "Collect and report".into(),
-            steps: vec![
-                PipelineStep {
-                    tool_index: 0,
-                    tool_name: String::new(),
-                    args_override: "--first {url}".into(),
-                    on_failure: StepFailurePolicy::Continue,
-                    import_findings: false,
-                },
-                PipelineStep {
-                    tool_index: 1,
-                    tool_name: String::new(),
-                    args_override: String::new(),
-                    on_failure: StepFailurePolicy::Stop,
-                    import_findings: true,
-                },
-            ],
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&plan).expect("it writes");
-        assert_eq!(
-            serde_json::from_str::<AutomationPlan>(&json).expect("it reads"),
-            plan
-        );
-
-        // a step that says only which program to run
-        let partial: AutomationPlan =
-            serde_json::from_str(r#"{"name":"p","steps":[{"tool_index":2}]}"#)
-                .expect("a partial step still reads");
-        assert_eq!(partial.steps[0].tool_index, 2);
-        assert_eq!(
-            partial.steps[0].on_failure,
-            StepFailurePolicy::Stop,
-            "giving up is the safer default"
-        );
-        assert!(!partial.steps[0].import_findings);
-        assert!(partial.steps[0].args_override.is_empty());
-
-        // and what is worth running
-        assert!(plan.is_runnable());
-        assert!(
-            !AutomationPlan {
-                name: "named".into(),
-                steps: Vec::new(),
-                ..Default::default()
-            }
-            .is_runnable(),
-            "no steps, nothing to do"
-        );
-        assert!(
-            !AutomationPlan {
-                name: "  ".into(),
-                steps: plan.steps.clone(),
-                ..Default::default()
-            }
-            .is_runnable(),
-            "and it needs a name"
-        );
-    }
 }
 #[cfg(test)]
-mod bundle_tests {
+mod tool_json_tests {
     use super::*;
-    #[derive(Default)]
-    struct UserSettings {
-        external_tools: Vec<ExternalTool>,
-        automation_plans: Vec<AutomationPlan>,
-    }
     use crate::test_utils::assert_table;
 
     fn tool(name: &str, command: &str) -> ExternalTool {
@@ -1134,395 +895,81 @@ mod bundle_tests {
         }
     }
 
-    /// A pipeline whose steps name their programs, as one built in the app does.
-    fn plan(name: &str, runs: &[&str]) -> AutomationPlan {
-        AutomationPlan {
-            name: name.into(),
-            steps: runs
-                .iter()
-                .map(|n| PipelineStep {
-                    tool_name: (*n).to_string(),
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        }
-    }
-
-    fn registry(tools: &[ExternalTool], plans: &[AutomationPlan]) -> UserSettings {
-        let mut settings = UserSettings {
-            external_tools: tools.to_vec(),
-            automation_plans: plans.to_vec(),
-            ..Default::default()
-        };
-        let known = settings.external_tools.clone();
-        bind_steps(&known, &mut settings.automation_plans);
-        settings
-    }
-
-    /// What each step of each plan in `settings` actually runs, by name.
-    fn runs_of(settings: &UserSettings) -> Vec<(String, Vec<String>)> {
-        settings
-            .automation_plans
-            .iter()
-            .map(|p| {
-                let steps = p
-                    .steps
-                    .iter()
-                    .map(|s| match s.resolve(&settings.external_tools) {
-                        Some(t) => t.name.trim().to_string(),
-                        None => format!("<nothing: {}>", s.display_target()),
-                    })
-                    .collect();
-                (p.name.clone(), steps)
-            })
-            .collect()
-    }
-
-    /// Exporting a pipeline carries every program its steps run, so the file stands on its
-    /// own, and carries them once however many steps share one.
     #[test]
-    fn exporting_a_pipeline_carries_the_programs_its_steps_run() {
-        let tools = [
+    fn lean_tools_json_round_trips_arrays_and_single_objects() {
+        let tools = vec![
             tool("Collect", "/bin/collect"),
-            tool("Report", "/bin/report"),
-            tool("Unrelated", "/bin/other"),
-        ];
-        let settings = registry(
-            &tools,
-            &[plan("Nightly", &["Collect", "Report", "Collect"])],
-        );
-        let bundle = AutomationBundle::from_plan(
-            &settings.automation_plans[0],
-            &settings.external_tools,
-            "a colleague",
-        );
-
-        assert_eq!(bundle.format_version, BUNDLE_FORMAT_VERSION);
-        assert_eq!(bundle.author, "a colleague");
-        let carried: Vec<&str> = bundle.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(
-            carried,
-            ["Collect", "Report"],
-            "each one once, and nothing the steps do not run"
-        );
-        assert_eq!(bundle.plans.len(), 1);
-        // the places in the bundle's own list, and the names that bind wherever it lands
-        let steps = &bundle.plans[0].steps;
-        assert_eq!(
-            steps
-                .iter()
-                .map(|s| s.tool_name.as_str())
-                .collect::<Vec<_>>(),
-            ["Collect", "Report", "Collect"]
-        );
-        assert_eq!(
-            steps.iter().map(|s| s.tool_index).collect::<Vec<_>>(),
-            [0, 1, 0]
-        );
-        // and it survives being written and read back
-        let json = bundle.to_json().expect("the bundle as JSON");
-        assert_eq!(
-            AutomationBundle::from_json(&json).expect("read back"),
-            bundle
-        );
-        assert!(
-            json.contains("\n  \"format_version\""),
-            "laid out to be read: {json}"
-        );
-    }
-
-    /// A pipeline imported into a registry that already has programs of its own runs the
-    /// programs it came with, not whatever happens to sit at the places its steps once held.
-    #[test]
-    fn a_pipeline_imported_into_a_full_registry_still_runs_its_own_programs() {
-        let theirs = registry(
-            &[
-                tool("Collect", "/bin/collect"),
-                tool("Report", "/bin/report"),
-            ],
-            &[plan("Nightly", &["Collect", "Report"])],
-        );
-        let bundle =
-            AutomationBundle::from_plan(&theirs.automation_plans[0], &theirs.external_tools, "");
-
-        // a registry of our own, with three programs already in it and none of them theirs
-        let mut mine = registry(
-            &[
-                tool("Mine one", "/bin/one"),
-                tool("Mine two", "/bin/two"),
-                tool("Mine three", "/bin/three"),
-            ],
-            &[plan("Ours", &["Mine two"])],
-        );
-        let report = bundle.merge_into(&mut mine.external_tools, &mut mine.automation_plans, ConflictPolicy::KeepBoth);
-
-        assert_eq!(
-            report.taken(),
-            3,
-            "two programs and the pipeline: {:?}",
-            report.lines()
-        );
-        let names: Vec<&str> = mine
-            .external_tools
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            ["Mine one", "Mine two", "Mine three", "Collect", "Report"]
-        );
-        assert_eq!(
-            runs_of(&mine),
-            vec![
-                ("Ours".to_string(), vec!["Mine two".to_string()]),
-                (
-                    "Nightly".to_string(),
-                    vec!["Collect".to_string(), "Report".to_string()]
-                ),
-            ],
-            "every step runs what it names, ours and theirs alike"
-        );
-        // the places were worked out again for where the programs actually landed
-        let arrived = mine
-            .automation_plans
-            .iter()
-            .find(|p| p.name == "Nightly")
-            .expect("the pipeline");
-        assert_eq!(
-            arrived
-                .steps
-                .iter()
-                .map(|s| s.tool_index)
-                .collect::<Vec<_>>(),
-            [3, 4]
-        );
-    }
-
-    /// The three ways a name already registered can be settled.
-    #[test]
-    fn the_conflict_policies_settle_a_name_already_taken_matrix() {
-        struct Case {
-            policy: ConflictPolicy,
-            /// The programs registered afterwards, in order.
-            tools: &'static [&'static str],
-            /// What the program called "Collect" runs afterwards.
-            collect_runs: &'static str,
-            /// What the arriving pipeline's one step runs.
-            step_runs: &'static str,
-            outcome: fn(&MergeOutcome) -> bool,
-        }
-        let cases = [
-            Case {
-                policy: ConflictPolicy::Replace,
-                tools: &["Collect"],
-                collect_runs: "/bin/theirs",
-                step_runs: "Collect",
-                outcome: |o| *o == MergeOutcome::Replaced,
-            },
-            Case {
-                policy: ConflictPolicy::Skip,
-                tools: &["Collect"],
-                collect_runs: "/bin/mine",
-                step_runs: "Collect",
-                outcome: |o| *o == MergeOutcome::Skipped,
-            },
-            Case {
-                policy: ConflictPolicy::KeepBoth,
-                tools: &["Collect", "Collect (2)"],
-                collect_runs: "/bin/mine",
-                step_runs: "Collect (2)",
-                outcome: |o| matches!(o, MergeOutcome::Renamed(to) if to == "Collect (2)"),
-            },
-        ];
-        assert_table!(cases, |idx, case| {
-            let theirs = registry(
-                &[tool("Collect", "/bin/theirs")],
-                &[plan("Nightly", &["Collect"])],
-            );
-            let bundle = AutomationBundle::from_plan(
-                &theirs.automation_plans[0],
-                &theirs.external_tools,
-                "",
-            );
-            let mut mine = registry(&[tool("Collect", "/bin/mine")], &[]);
-            let report = bundle.merge_into(&mut mine.external_tools, &mut mine.automation_plans, case.policy);
-
-            let names: Vec<&str> = mine
-                .external_tools
-                .iter()
-                .map(|t| t.name.as_str())
-                .collect();
-            assert_eq!(
-                names,
-                case.tools,
-                "case #{idx} ({}): the registry afterwards",
-                case.policy.label()
-            );
-            let collect = mine
-                .external_tools
-                .iter()
-                .find(|t| t.name == "Collect")
-                .expect("the one named");
-            assert_eq!(
-                collect.command,
-                case.collect_runs,
-                "case #{idx} ({})",
-                case.policy.label()
-            );
-            assert_eq!(
-                runs_of(&mine),
-                vec![("Nightly".to_string(), vec![case.step_runs.to_string()])],
-                "case #{idx} ({}): the arriving step runs the program it arrived with",
-                case.policy.label()
-            );
-            assert!(
-                (case.outcome)(&report.tools[0].1),
-                "case #{idx} ({}): {:?}",
-                case.policy.label(),
-                report.lines()
-            );
-            // the policy words a command line uses are the same three, and read back
-            assert_eq!(
-                ConflictPolicy::from_word(case.policy.word()),
-                Some(case.policy)
-            );
-        });
-        assert_eq!(
-            ConflictPolicy::from_word("  REPLACE "),
-            Some(ConflictPolicy::Replace),
-            "and ignore capitals"
-        );
-        assert_eq!(ConflictPolicy::from_word("something else"), None);
-        // a pipeline whose name is taken is settled the same way
-        let theirs = registry(
-            &[tool("Collect", "/bin/theirs")],
-            &[plan("Nightly", &["Collect"])],
-        );
-        let bundle =
-            AutomationBundle::from_plan(&theirs.automation_plans[0], &theirs.external_tools, "");
-        let mut mine = registry(&[], &[plan("Nightly", &[])]);
-        bundle.merge_into(&mut mine.external_tools, &mut mine.automation_plans, ConflictPolicy::KeepBoth);
-        let plans: Vec<&str> = mine
-            .automation_plans
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect();
-        assert_eq!(plans, ["Nightly", "Nightly (2)"]);
-    }
-
-    /// A single program or a single pipeline, pasted out of a settings file, is read as a
-    /// bundle of its own rather than refused on a technicality.
-    #[test]
-    fn a_bare_program_or_pipeline_is_read_as_a_bundle_of_its_own() {
-        let one = tool("Collect", "/bin/collect");
-        let json = serde_json::to_string(&one).expect("a program as JSON");
-        let bundle = AutomationBundle::from_json(&json).expect("a program alone reads");
-        assert_eq!(bundle.tools, [one]);
-        assert!(bundle.plans.is_empty());
-        assert_eq!(bundle.name, "Collect", "named after what it holds");
-
-        let p = plan("Nightly", &["Collect"]);
-        let json = serde_json::to_string(&p).expect("a pipeline as JSON");
-        let bundle = AutomationBundle::from_json(&json).expect("a pipeline alone reads");
-        assert_eq!(bundle.plans, [p]);
-        assert!(
-            bundle.tools.is_empty(),
-            "it carries no programs, so its steps bind to registered ones"
-        );
-
-        // and what is not a bundle at all says so
-        let cases: [(&str, &str); 5] = [
-            ("not json at all", "not JSON"),
-            ("[1, 2, 3]", "a JSON object"),
-            ("{}", "no programs and no pipelines"),
-            (r#"{"tools":[],"plans":[]}"#, "no programs and no pipelines"),
-            (
-                r#"{"format_version":99,"tools":[{"name":"a","command":"b"}]}"#,
-                "does not read",
-            ),
-        ];
-        assert_table!(cases, |idx, (text, says)| {
-            let e = AutomationBundle::from_json(text)
-                .expect_err(&format!("case #{idx}: {text:?} is no bundle"));
-            assert!(
-                e.contains(says),
-                "case #{idx}: {text:?} said {e:?}, wanted {says:?}"
-            );
-        });
-    }
-
-    /// A step holds the name of the program it runs, so it survives the registry being
-    /// reordered and follows that program when it is renamed.
-    #[test]
-    fn a_step_follows_the_program_it_names() {
-        let mut settings = registry(
-            &[
-                tool("Collect", "/bin/collect"),
-                tool("Report", "/bin/report"),
-            ],
-            &[plan("Nightly", &["Report"])],
-        );
-        assert_eq!(
-            settings.automation_plans[0].steps[0].tool_index, 1,
-            "bound to where it sits now"
-        );
-
-        // the registry is reordered: the step still runs what it named
-        settings.external_tools.swap(0, 1);
-        let tools = settings.external_tools.clone();
-        bind_steps(&tools, &mut settings.automation_plans);
-        assert_eq!(
-            settings.automation_plans[0].steps[0].tool_index, 0,
-            "pointed at where it moved to"
-        );
-        assert_eq!(
-            runs_of(&settings),
-            vec![("Nightly".to_string(), vec!["Report".to_string()])]
-        );
-
-        // the program is renamed: the step is carried with it
-        rename_in_steps(&mut settings.automation_plans, "Report", "Write the report");
-        settings.external_tools[0].name = "Write the report".into();
-        let tools = settings.external_tools.clone();
-        bind_steps(&tools, &mut settings.automation_plans);
-        assert_eq!(
-            runs_of(&settings),
-            vec![("Nightly".to_string(), vec!["Write the report".to_string()])]
-        );
-        // renaming to the same thing, or from nothing, changes nothing
-        let before = settings.automation_plans.clone();
-        rename_in_steps(
-            &mut settings.automation_plans,
-            "Write the report",
-            "Write the report",
-        );
-        rename_in_steps(&mut settings.automation_plans, "", "Something");
-        assert_eq!(settings.automation_plans, before);
-
-        // a step that names nothing -- a plan saved before names were kept -- is read by its
-        // place, and gains the name from it
-        let mut old = UserSettings {
-            external_tools: vec![
-                tool("Collect", "/bin/collect"),
-                tool("Report", "/bin/report"),
-            ],
-            automation_plans: vec![AutomationPlan {
-                name: "Older".into(),
-                steps: vec![PipelineStep {
-                    tool_index: 1,
-                    ..Default::default()
-                }],
+            ExternalTool {
+                name: "Report".into(),
+                command: "/bin/report".into(),
+                args: "-u {url}".into(),
+                description: "Generate report".into(),
                 ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let tools = old.external_tools.clone();
-        bind_steps(&tools, &mut old.automation_plans);
+            },
+        ];
+        let json = format_tools_json(&tools).expect("serialize array");
+        assert_eq!(parse_tools_json(&json).expect("parse array"), tools);
+
+        // Single bare tool object convenience
+        let single_json = serde_json::to_string(&tools[0]).expect("serialize single");
         assert_eq!(
-            old.automation_plans[0].steps[0].tool_name, "Report",
-            "named from where it pointed"
+            parse_tools_json(&single_json).expect("parse single"),
+            vec![tools[0].clone()]
         );
+
+        // File I/O round-trip
+        let dir = std::env::temp_dir().join(format!("fp-tools-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("tools.json");
+        write_tools_json(&tools, &path).expect("write tools json");
+        assert_eq!(read_tools_json(&path).expect("read tools json"), tools);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lean_tools_json_rejects_empty_and_malformed_inputs_matrix() {
+        let cases: [(&str, &str); 6] = [
+            ("not json", "Invalid JSON"),
+            ("[]", "no external tools"),
+            ("{}", "does not look like"),
+            (r#"{"foo":"bar"}"#, "does not look like"),
+            (r#"[1, 2, 3]"#, "must be an external tool"),
+            ("42", "Expected a JSON array"),
+        ];
+        assert_table!(cases, |idx, (input, expected_err)| {
+            let err = parse_tools_json(input)
+                .expect_err(&format!("case #{idx}: {input:?} should fail"));
+            assert!(
+                err.contains(expected_err),
+                "case #{idx}: got {err:?}, wanted substring {expected_err:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn import_tools_numbers_colliding_names_without_overwriting() {
+        let mut existing = vec![tool("Collect", "/bin/mine")];
+        let incoming = vec![
+            tool("Collect", "/bin/theirs"),
+            tool("Collect", "/bin/third"),
+            tool("Fresh", "/bin/fresh"),
+        ];
+        let registered = import_tools(&mut existing, &incoming);
+        assert_eq!(registered, vec!["Collect (2)", "Collect (3)", "Fresh"]);
+        assert_eq!(existing.len(), 4);
+        assert_eq!(existing[0].command, "/bin/mine");
+        assert_eq!(existing[1].name, "Collect (2)");
+        assert_eq!(existing[1].command, "/bin/theirs");
+        assert_eq!(existing[2].name, "Collect (3)");
+        assert_eq!(existing[3].name, "Fresh");
+    }
+
+    #[test]
+    fn external_tool_ignores_legacy_show_in_menu_field() {
+        let json = r#"{"name":"curl","command":"curl","args":"{url}","show_in_menu":false}"#;
+        let parsed = parse_tools_json(json).expect("legacy show_in_menu ignored");
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].is_runnable());
     }
 
     /// Removed placeholders (`{scheme}`, `{port}`, `{method}`, `{var:KEY}`) are treated as
@@ -1666,18 +1113,7 @@ mod bundle_tests {
         assert_eq!(prev.severity, PreviewSeverity::Warning);
         assert!(prev.warning.as_deref().is_some_and(|w| w.contains("{req_file}")));
 
-        // 6. Standalone tool using {prev_out_file} warns
-        let prev_out_tool = ExternalTool {
-            name: "Consumer".into(),
-            command: "grep".into(),
-            args: "token {prev_out_file}".into(),
-            ..Default::default()
-        };
-        let prev = preview_tool_command(&prev_out_tool, &full_ctx, Some(1));
-        assert_eq!(prev.severity, PreviewSeverity::Warning);
-        assert!(prev.warning.as_deref().is_some_and(|w| w.contains("{prev_out_file}")));
-
-        // 7. Missing executable is an error
+        // 6. Missing executable is an error
         let blank_tool = ExternalTool { name: "Broken".into(), ..Default::default() };
         let prev = preview_tool_command(&blank_tool, &full_ctx, Some(1));
         assert_eq!(prev.severity, PreviewSeverity::Error);
@@ -1742,66 +1178,6 @@ mod bundle_tests {
         let pos_fb = insert_placeholder_at_cursor(&mut fallback, "{url}", None);
         assert_eq!(fallback, "-u {url}");
         assert_eq!(pos_fb, "-u {url}".chars().count());
-    }
-
-    #[test]
-    fn pipeline_flow_and_step_preview_track_prev_out_file() {
-        let tools = vec![
-            ExternalTool {
-                name: "Fetch".into(),
-                command: "curl".into(),
-                args: "-s {url}".into(),
-                ..Default::default()
-            },
-            ExternalTool {
-                name: "Parse".into(),
-                command: "jq".into(),
-                args: ". {prev_out_file}".into(),
-                ..Default::default()
-            },
-            ExternalTool {
-                name: "Report".into(),
-                command: "python3".into(),
-                args: "report.py".into(),
-                ..Default::default()
-            },
-        ];
-        let plan = AutomationPlan {
-            name: "Fetch and parse".into(),
-            description: String::new(),
-            steps: vec![
-                PipelineStep { tool_name: "Fetch".into(), ..Default::default() },
-                PipelineStep { tool_name: "Parse".into(), ..Default::default() },
-                PipelineStep {
-                    tool_name: "Report".into(),
-                    args_override: "report.py --in {prev_out_file}".into(),
-                    ..Default::default()
-                },
-            ],
-        };
-
-        assert!(!pipeline_step_uses_prev_out(&plan.steps[0], &tools));
-        assert!(pipeline_step_uses_prev_out(&plan.steps[1], &tools), "from tool default args");
-        assert!(pipeline_step_uses_prev_out(&plan.steps[2], &tools), "from step args_override");
-
-        let chain = pipeline_chain_nodes(&plan, &tools);
-        assert_eq!(chain.len(), 3);
-        assert_eq!(chain[0].label, "Fetch");
-        assert!(!chain[0].reads_prev_out);
-        assert_eq!(chain[1].label, "Parse");
-        assert!(chain[1].reads_prev_out);
-        assert_eq!(chain[2].label, "Report");
-        assert!(chain[2].reads_prev_out);
-
-        let ctx = tool_context("https://shop.test/api", "GET /api HTTP/1.1\r\n\r\n", "");
-        let step2_preview = preview_pipeline_step(&plan.steps[1], 1, &tools, &ctx, Some(9));
-        assert_eq!(step2_preview.command_line, "jq . <step_1_stdout>");
-        assert_eq!(step2_preview.severity, PreviewSeverity::Ok);
-
-        // Missing tool in pipeline step produces Error preview
-        let missing = PipelineStep { tool_name: "Ghost".into(), ..Default::default() };
-        let missing_preview = preview_pipeline_step(&missing, 0, &tools, &ctx, None);
-        assert_eq!(missing_preview.severity, PreviewSeverity::Error);
     }
 
     #[test]
@@ -2101,7 +1477,7 @@ mod bundle_tests {
         let legacy = r#"{"name":"curl","command":"curl","args":"{url}","interactive":true}"#;
         let tool: ExternalTool = serde_json::from_str(legacy).expect("legacy ExternalTool JSON");
         assert_eq!(tool.name, "curl");
-        assert!(tool.show_in_menu);
+        assert!(tool.is_runnable());
     }
 
     #[test]
@@ -2379,41 +1755,36 @@ mod bundle_tests {
     }
 
     #[test]
-    fn pipeline_notes_stay_out_of_stdout_and_preserve_all_step_commands() {
+    fn runner_notes_stay_out_of_stdout_and_preserve_command_lines() {
         let runs = RunLog::default();
         let ctx = tool_context("https://shop.test/", "", "");
-        let id = runs.begin("Pipe", RunOrigin::Pipeline("Pipe".into()), &ctx);
-        runs.note(id, "Step 1 of 2: Fetch");
+        let id = runs.begin("Fetch", RunOrigin::Program("Fetch".into()), &ctx);
+        runs.note(id, "Starting fetch");
         runs.set_command_line(id, "curl -i -s https://shop.test/");
-        runs.append_stdout(id, "body-from-step-1\n");
-        runs.note(id, "Step 2 of 2: Parse");
-        runs.set_command_line(id, "jq . /tmp/step1");
-        runs.append_stdout(id, "parsed-from-step-2\n");
+        runs.append_stdout(id, "body-from-fetch\n");
+        runs.note(id, "Finished fetch");
 
-        let run = runs.get(id).expect("pipeline run");
+        let run = runs.get(id).expect("tool run");
         assert_eq!(
-            run.stdout, "body-from-step-1\nparsed-from-step-2\n",
+            run.stdout, "body-from-fetch\n",
             "RunLog::note must stay out of raw stdout"
         );
         assert!(
-            run.combined.contains("Step 1 of 2: Fetch")
-                && run.combined.contains("Step 2 of 2: Parse"),
-            "Combined stream must retain pipeline notes: {:?}",
+            run.combined.contains("Starting fetch")
+                && run.combined.contains("Finished fetch"),
+            "Combined stream must retain runner notes: {:?}",
             run.combined
         );
         assert_eq!(
             run.command_lines,
-            vec![
-                "curl -i -s https://shop.test/".to_string(),
-                "jq . /tmp/step1".to_string(),
-            ],
-            "all pipeline step command lines must be preserved in order"
+            vec!["curl -i -s https://shop.test/".to_string()],
+            "command lines must be preserved in order"
         );
         assert!(
             run.combined_segments
                 .iter()
-                .any(|s| s.stream == ConsoleStream::Note && s.text.contains("Step 1 of 2: Fetch")),
-            "Combined segments must tag pipeline notes as ConsoleStream::Note"
+                .any(|s| s.stream == ConsoleStream::Note && s.text.contains("Starting fetch")),
+            "Combined segments must tag runner notes as ConsoleStream::Note"
         );
     }
 }

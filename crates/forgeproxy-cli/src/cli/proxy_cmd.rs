@@ -118,8 +118,6 @@ pub(super) fn sub_proxy_until(
     let next_ws_id = file.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
     let next_id = std::sync::Arc::new(std::sync::Mutex::new(next_hist_id));
     let rules = if file.match_replace.is_empty() { crate::rewrite::defaults() } else { file.match_replace.clone() };
-    // External command rules run only programs registered in this machine's settings
-    let rules = crate::rewrite::resolve(&rules, &settings.external_tools);
     let tls = load_ca_cache(&config_dir_of(&parsed));
     // the captured WebSocket messages go into the project beside the requests
     let ws_messages: crate::websocket::MessageLog = std::sync::Arc::new(std::sync::Mutex::new(

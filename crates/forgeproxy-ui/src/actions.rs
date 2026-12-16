@@ -43,8 +43,7 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
     let http_version = tab.http_version;
     let (rep_host, _) = http::split_url(&tab_url);
     let rep_in_scope = app.proxy.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(&tab_url);
-    let resolved_rules = rewrite::resolve(&app.mr_rules, &app.settings.external_tools);
-    let scoped_rules = rewrite::filter_for_target(&resolved_rules, &rep_host, rep_in_scope);
+    let scoped_rules = rewrite::filter_for_target(&app.mr_rules, &rep_host, rep_in_scope);
     Some(RepeaterSendSpec {
         tab_id,
         gen,
@@ -1628,21 +1627,8 @@ pub fn run_automation_selection(app: &mut App) {
                 }
             }
         }
-        crate::ui_automation::AutomationSel::Pipeline(i) => {
-            match app.settings.automation_plans.get(i).filter(|pl| pl.is_runnable()) {
-                Some(plan) => {
-                    let id = crate::tooling::run_plan(plan, &app.settings.external_tools, &ctx, &app.runs, &app.event_log);
-                    app.automation_msg = format!("Running {}.", plan.display_name());
-                    Some(id)
-                }
-                None => {
-                    app.automation_msg = "This pipeline needs a name and at least one step before it can run.".into();
-                    None
-                }
-            }
-        }
         crate::ui_automation::AutomationSel::None => {
-            app.automation_msg = "Choose a program or a pipeline on the left.".into();
+            app.automation_msg = "Choose a program on the left.".into();
             None
         }
     };
@@ -1676,9 +1662,6 @@ pub fn run_automation_in_terminal(app: &mut App) {
                 }
             }
         }
-        crate::ui_automation::AutomationSel::Pipeline(_) => {
-            app.automation_msg = "Select an individual program to launch in the system terminal.".into();
-        }
         crate::ui_automation::AutomationSel::None => {
             app.automation_msg = "Choose a program on the left first.".into();
         }
@@ -1695,17 +1678,6 @@ pub fn rerun_automation(app: &mut App, id: u64) {
                 Some(tool) => Some(crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log)),
                 None => {
                     app.automation_msg = format!("There is no registered program called \"{name}\" any more.");
-                    None
-                }
-            }
-        }
-        crate::tooling::RunOrigin::Pipeline(name) => {
-            match app.settings.automation_plans.iter().find(|pl| pl.name.trim() == name && pl.is_runnable()) {
-                Some(plan) => {
-                    Some(crate::tooling::run_plan(plan, &app.settings.external_tools, &ctx, &app.runs, &app.event_log))
-                }
-                None => {
-                    app.automation_msg = format!("There is no pipeline called \"{name}\" any more.");
                     None
                 }
             }

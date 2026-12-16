@@ -12,45 +12,6 @@
 //!   text alike.
 
 use regex::Regex;
-use std::time::{Duration, Instant};
-
-/// What a matching rule does to the text it matched.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum RuleAction {
-    /// Literal or regular-expression replacement, the long-standing behaviour.
-    #[default]
-    Replace,
-    /// Pipe the matched header block or body through an external command and take its output
-    /// in their place. The command is named by [`Rule::command`] and stopped after
-    /// [`Rule::timeout_ms`].
-    TransformCommand,
-}
-
-impl RuleAction {
-    pub const ALL: [RuleAction; 2] = [RuleAction::Replace, RuleAction::TransformCommand];
-    pub fn label(&self) -> &'static str {
-        match self {
-            RuleAction::Replace => "Replace",
-            RuleAction::TransformCommand => "External command",
-        }
-    }
-}
-
-/// How long an External Command transform may run before it is stopped, when a rule names no
-/// timeout of its own.
-pub const DEFAULT_TRANSFORM_TIMEOUT_MS: u64 = 1000;
-
-/// The most output one External Command transform may return. A process that writes more than
-/// this is stopped and its output discarded, so a runaway filter cannot exhaust memory.
-pub const MAX_TRANSFORM_OUTPUT: usize = 4 * 1024 * 1024;
-
-/// Upper bound for a transform timeout (60 s) so a hand-edited project file cannot
-/// disable timeout protection with `u64::MAX`.
-const MAX_TRANSFORM_TIMEOUT_MS: u64 = 60_000;
-
-/// Grace period for pipe-draining threads after a child is killed (prevents indefinite hangs
-/// if a grandchild inherited stdout/stdin).
-const TRANSFORM_PIPE_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RuleType {
@@ -103,92 +64,16 @@ pub struct Rule {
     /// case sensitive, which is how they behaved when they were saved.
     #[serde(default = "case_sensitive_default")]
     pub case_sensitive: bool,
-    /// What the rule does when it matches: a replacement, or an external command transform.
-    /// Rules saved before this setting existed read back as [`RuleAction::Replace`].
-    #[serde(default)]
-    pub action: RuleAction,
-    /// The registered program an [`RuleAction::TransformCommand`] rule runs, by its name in
-    /// Settings > External tools. Empty for a replacement rule.
-    ///
-    /// This name is all a rule ever stores. The command line it stands for lives in the user's
-    /// own settings, so a project file handed over by someone else can name a program but never
-    /// supply one: a name that is not registered on this machine runs nothing.
-    #[serde(default)]
-    pub program: String,
-    /// How long that command may run, in milliseconds, before it is stopped and the original
-    /// bytes are kept. Rules saved before this setting existed read back at the default.
-    #[serde(default = "transform_timeout_default")]
-    pub timeout_ms: u64,
     /// When true, apply this rule only to targets matching the project's Target Scope.
     #[serde(default)]
     pub in_scope_only: bool,
     /// Optional destination host filter (`api.example.com`, `*.example.com`, or empty for any host).
     #[serde(default)]
     pub host_pattern: String,
-    /// What [`program`](Rule::program) resolves to among the user's registered programs, filled
-    /// in by [`resolve`] when rules are handed to whatever applies them. Never read from or
-    /// written to a file, so nothing loaded from disk can set it.
-    #[serde(skip)]
-    pub transform: Option<Transform>,
-}
-
-/// The program and arguments an External command rule runs, taken from the user's registered
-/// program of the same name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Transform {
-    pub command: String,
-    pub args: Vec<String>,
-}
-
-/// The registered program called `name`, as a [`Transform`], or `None` when no runnable program
-/// of that name is registered.
-pub fn registered(tools: &[crate::tokenize::ExternalTool], name: &str) -> Option<Transform> {
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    tools
-        .iter()
-        .find(|t| t.name.trim() == name && t.is_runnable())
-        .map(|t| Transform { command: t.command.trim().to_string(), args: crate::tokenize::tokenize(&t.args) })
-}
-
-/// `rules`, ready to apply: each External command rule has its program looked up among `tools`,
-/// the user's registered programs, and every other rule carries no transform at all.
-///
-/// This is the only way a rule gets something to run. Rules read from a project, a settings
-/// file or anywhere else arrive with none, and a rule whose program is not registered keeps
-/// none, so it leaves the traffic exactly as it found it.
-pub fn resolve(rules: &[Rule], tools: &[crate::tokenize::ExternalTool]) -> Vec<Rule> {
-    rules
-        .iter()
-        .map(|r| {
-            let mut r = r.clone();
-            r.transform = if r.action == RuleAction::TransformCommand { registered(tools, &r.program) } else { None };
-            r
-        })
-        .collect()
-}
-
-/// The program names enabled External command rules ask for that are not registered among
-/// `tools`, each once, in rule order: what to tell the user after opening a project.
-pub fn unregistered_programs(rules: &[Rule], tools: &[crate::tokenize::ExternalTool]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for r in rules.iter().filter(|r| r.enabled && r.action == RuleAction::TransformCommand) {
-        let name = r.program.trim().to_string();
-        if registered(tools, &name).is_none() && !out.contains(&name) {
-            out.push(name);
-        }
-    }
-    out
 }
 
 fn case_sensitive_default() -> bool {
     true
-}
-
-fn transform_timeout_default() -> u64 {
-    DEFAULT_TRANSFORM_TIMEOUT_MS
 }
 
 impl Default for Rule {
@@ -208,12 +93,8 @@ impl Rule {
             replace_text: String::new(),
             comment: String::new(),
             case_sensitive: kind.starts_case_sensitive(),
-            action: RuleAction::Replace,
-            program: String::new(),
-            timeout_ms: DEFAULT_TRANSFORM_TIMEOUT_MS,
             in_scope_only: false,
             host_pattern: String::new(),
-            transform: None,
         }
     }
 
@@ -237,21 +118,6 @@ impl Rule {
             h == p
         }
     }
-
-    /// The transform timeout as a [`Duration`], clamped to 1 ms..=60 s.
-    fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms.clamp(1, MAX_TRANSFORM_TIMEOUT_MS))
-    }
-
-    /// Does this rule's match gate let its command run against `slice`? An empty match always
-    /// does; otherwise the pattern must be found somewhere in the slice. An invalid pattern
-    /// matches nothing, so the command is skipped rather than run on everything.
-    fn command_gate_open(&self, slice: &str) -> bool {
-        if self.match_text.is_empty() {
-            return true;
-        }
-        matcher(self).is_some_and(|re| re.is_match(slice))
-    }
 }
 
 /// Subset of `rules` whose scope and host filter match `(host, in_scope)`.
@@ -259,110 +125,9 @@ pub fn filter_for_target(rules: &[Rule], host: &str, in_scope: bool) -> Vec<Rule
     rules.iter().filter(|r| r.applies_to(host, in_scope)).cloned().collect()
 }
 
-/// Run `t` as a child process, write `input` to its stdin, and return what it writes to
-/// stdout. Stdin and stdout are each drained on their own thread so a filter that writes a lot
-/// before reading all of its input cannot deadlock against a full pipe.
-///
-/// The guardrails are strict: the child is killed if it outlives `timeout`, its output is
-/// capped at [`MAX_TRANSFORM_OUTPUT`], and a failure to spawn, an over-cap, a timeout or a
-/// non-zero exit all return `Err` so the caller can keep the original bytes.
-fn run_transform(t: &Transform, timeout: Duration, input: &[u8]) -> Result<Vec<u8>, String> {
-    use std::process::{Command, Stdio};
-    let program = t.command.as_str();
-    if program.is_empty() {
-        return Err("the program has no command".to_string());
-    }
-    let mut child = Command::new(program)
-        .args(&t.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("could not start {program:?}: {e}"))?;
-
-    let mut stdin = child.stdin.take().ok_or_else(|| "the command took no input".to_string())?;
-    let input_owned = input.to_vec();
-    let (write_tx, write_rx) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        use std::io::Write;
-        let _ = stdin.write_all(&input_owned);
-        drop(stdin);
-        let _ = write_tx.send(());
-    });
-
-    let mut stdout = child.stdout.take().ok_or_else(|| "the command gave no output".to_string())?;
-    let (read_tx, read_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        // one byte past the cap, so going over it can be told apart from landing exactly on it
-        let _ = stdout.by_ref().take((MAX_TRANSFORM_OUTPUT as u64) + 1).read_to_end(&mut buf);
-        let _ = read_tx.send(buf);
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = write_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
-                let _ = read_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
-                return Err(format!("{program:?} could not be waited on: {e}"));
-            }
-        }
-    };
-    let Some(status) = status else {
-        // over its time: stop it and wait briefly for pipes without blocking forever on grandchildren
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = write_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
-        let _ = read_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
-        return Err(format!("{program:?} ran longer than {} ms and was stopped", timeout.as_millis()));
-    };
-    let _ = write_rx.recv_timeout(TRANSFORM_PIPE_GRACE);
-    let out = read_rx
-        .recv_timeout(timeout.max(TRANSFORM_PIPE_GRACE))
-        .map_err(|_| "the command output did not close in time".to_string())?;
-    if out.len() > MAX_TRANSFORM_OUTPUT {
-        return Err(format!("{program:?} wrote more than {} MiB", MAX_TRANSFORM_OUTPUT >> 20));
-    }
-    if !status.success() {
-        let how = status.code().map(|c| format!("code {c}")).unwrap_or_else(|| "a signal".into());
-        return Err(format!("{program:?} exited with {how}"));
-    }
-    Ok(out)
-}
-
 fn matcher(rule: &Rule) -> Option<Regex> {
     let pattern = if rule.regex { rule.match_text.clone() } else { regex::escape(&rule.match_text) };
     crate::regex_cache::get_with(&pattern, !rule.case_sensitive)
-}
-
-/// Run a header or body slice through a [`RuleAction::TransformCommand`] rule's program,
-/// returning the transformed text. A rule with no resolved program (see [`resolve`]) leaves
-/// the slice alone. When the gate is closed the slice is returned unchanged;
-/// when the command fails, times out or over-runs its cap, the slice is kept and a concise
-/// warning is pushed for the caller to log, so a bad command never drops the exchange.
-fn apply_command(rule: &Rule, slice: &str, warnings: &mut Vec<String>) -> String {
-    let Some(t) = rule.transform.as_ref() else { return slice.to_string() };
-    if !rule.command_gate_open(slice) {
-        return slice.to_string();
-    }
-    match run_transform(t, rule.timeout(), slice.as_bytes()) {
-        Ok(out) => String::from_utf8_lossy(&out).into_owned(),
-        Err(why) => {
-            warnings.push(format!("the {} command was kept out ({why})", rule.kind.label().to_lowercase()));
-            slice.to_string()
-        }
-    }
 }
 
 fn header_line_matches(existing: &str, candidate: &str) -> bool {
@@ -376,17 +141,7 @@ fn header_line_matches(existing: &str, candidate: &str) -> bool {
     }
 }
 
-fn apply_headers(rule: &Rule, headers: &str, warnings: &mut Vec<String>) -> String {
-    if rule.action == RuleAction::TransformCommand {
-        let out = apply_command(rule, headers, warnings);
-        // Strip empty lines so a header command cannot smuggle a header/body separator.
-        return out
-            .lines()
-            .map(|l| l.trim_end_matches('\r'))
-            .filter(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
+fn apply_headers(rule: &Rule, headers: &str) -> String {
     if rule.match_text.is_empty() {
         if rule.replace_text.is_empty() {
             return headers.to_string();
@@ -420,10 +175,7 @@ fn apply_headers(rule: &Rule, headers: &str, warnings: &mut Vec<String>) -> Stri
     out.join("\n")
 }
 
-fn apply_body(rule: &Rule, body: &str, warnings: &mut Vec<String>) -> String {
-    if rule.action == RuleAction::TransformCommand {
-        return apply_command(rule, body, warnings);
-    }
+fn apply_body(rule: &Rule, body: &str) -> String {
     if rule.match_text.is_empty() {
         return body.to_string();
     }
@@ -484,39 +236,33 @@ pub fn apply(rules: &[Rule], request: bool, headers: &str, body: &str) -> (Strin
     (h, b)
 }
 
-/// As [`apply`], but also returning a concise warning for each external-command transform that
-/// could not run, so a caller that forwards live traffic can log them rather than lose them.
+/// As [`apply`], returning any warnings alongside the rewritten headers and body.
 ///
-/// When a body command transform changes the body's byte length, the returned header block is
+/// When a body rule changes the body's byte length, the returned header block is
 /// reconciled so its `Content-Length` frames the body the function returns.
 pub fn apply_collecting(rules: &[Rule], request: bool, headers: &str, body: &str) -> (String, String, Vec<String>) {
     let mut h = headers.to_string();
     let mut b = body.to_string();
-    let mut warnings = Vec::new();
     for r in rules.iter().filter(|r| r.enabled && r.kind.is_request() == request && !r.kind.is_first_line()) {
         if r.kind.is_header() {
-            h = apply_headers(r, &h, &mut warnings);
+            h = apply_headers(r, &h);
         } else {
-            b = apply_body(r, &b, &mut warnings);
+            b = apply_body(r, &b);
         }
     }
-    // a body rule (a command especially) may have changed the body's length; keep the headers
-    // it is framed by honest
     if b.len() != body.len() {
         h = reconcile_content_length(&h, b.len());
     }
-    (h, b, warnings)
+    (h, b, Vec::new())
 }
 
 /// Apply the enabled "Request first line" rules to a request line ("GET /a?b=1 HTTP/1.1").
 /// Only that line is offered to them, so a path can be rewritten without a rule reaching the
-/// same text in a header or in the body. External-command rules never run on the request line;
-/// a command transforms a header block or a body, never the one line a method and path live on.
+/// same text in a header or in the body.
 pub fn apply_first_line(rules: &[Rule], line: &str) -> String {
-    let mut sink = Vec::new();
     let mut out = line.to_string();
-    for r in rules.iter().filter(|r| r.enabled && r.kind.is_first_line() && r.action == RuleAction::Replace) {
-        out = apply_body(r, &out, &mut sink);
+    for r in rules.iter().filter(|r| r.enabled && r.kind.is_first_line()) {
+        out = apply_body(r, &out);
     }
     out.replace(['\r', '\n'], "")
 }
@@ -971,160 +717,16 @@ mod tests {
         }
     }
 
-    /// A registered program called `name` that runs `command` (the first word the program,
-    /// the rest its arguments).
-    fn tool(name: &str, command: &str) -> crate::tokenize::ExternalTool {
-        let (program, args) = command.split_once(' ').unwrap_or((command, ""));
-        crate::tokenize::ExternalTool { name: name.into(), command: program.into(), args: args.into(), ..Default::default() }
-    }
-
-    /// Build an enabled External Command rule of `kind` running `command`, resolved through a
-    /// registered program the way every caller resolves rules. The tests that run one use Unix
-    /// tools (`tr`, `sleep`), so it is built there only.
-    #[cfg(unix)]
-    fn cmd(kind: RuleType, command: &str, timeout_ms: u64) -> Rule {
-        let rule = Rule { action: RuleAction::TransformCommand, program: "filter".into(), timeout_ms, ..Rule::new(kind) };
-        resolve(&[rule], &[tool("filter", command)]).remove(0)
-    }
-
-    /// A rule saved before the action model existed reads back as a plain replacement with an
-    /// empty command and the default timeout, so old projects behave exactly as they did.
+    /// Legacy rules saved with removed `action`/`program`/`timeout_ms` fields still
+    /// deserialize cleanly as plain replacement rules.
     #[test]
-    fn a_rule_saved_before_external_commands_reads_as_a_replacement() {
-        let json = r#"{"enabled":true,"kind":"RequestBody","regex":false,"match_text":"a","replace_text":"b","comment":"","case_sensitive":true}"#;
-        let old: Rule = serde_json::from_str(json).unwrap();
-        assert_eq!(old.action, RuleAction::Replace);
-        assert!(old.program.is_empty());
-        assert!(old.transform.is_none());
-        assert_eq!(old.timeout_ms, DEFAULT_TRANSFORM_TIMEOUT_MS);
-        // and the default timeout on a fresh rule is the documented 1000 ms
-        assert_eq!(Rule::new(RuleType::RequestBody).timeout_ms, 1000);
-    }
-
-    /// A fast local filter transforms the body and the returned headers are reframed: the
-    /// Content-Length follows the new byte length, for a request and a response alike.
-    #[cfg(unix)]
-    #[test]
-    fn a_command_transform_updates_the_body_and_content_length() {
-        // `tr -d x` removes every 'x', so the body shrinks and its length must follow
-        for request in [true, false] {
-            let kind = if request { RuleType::RequestBody } else { RuleType::ResponseBody };
-            let rule = cmd(kind, "tr -d x", 2000);
-            let headers = "Content-Type: text/plain\nContent-Length: 7";
-            let (h, b, warns) = apply_collecting(&[rule], request, headers, "xaxbxcx");
-            assert_eq!(b, "abc", "the filter's output replaces the body (request={request})");
-            assert!(h.contains("Content-Length: 3"), "the length was reframed: {h}");
-            assert!(!h.contains("Content-Length: 7"), "the stale length is gone: {h}");
-            assert!(warns.is_empty(), "a clean run warns about nothing: {warns:?}");
-        }
-    }
-
-    /// A chunked response body transformed whole is reframed by length, the stale chunked
-    /// Transfer-Encoding removed, when the command changes the byte count.
-    #[cfg(unix)]
-    #[test]
-    fn a_command_transform_strips_chunked_encoding_when_it_reframes() {
-        let rule = cmd(RuleType::ResponseBody, "tr -d x", 2000);
-        let headers = "Content-Type: text/plain\nTransfer-Encoding: chunked";
-        let (h, b, _) = apply_collecting(&[rule], false, headers, "xxhixx");
-        assert_eq!(b, "hi");
-        assert!(!h.to_ascii_lowercase().contains("transfer-encoding"), "chunked framing is gone: {h}");
-        assert!(h.contains("Content-Length: 2"), "a length frames it instead: {h}");
-    }
-
-    /// A command that outruns its timeout is stopped promptly, the original body is kept, and a
-    /// warning is recorded rather than the exchange being dropped.
-    #[cfg(unix)]
-    #[test]
-    fn a_slow_command_times_out_and_keeps_the_original() {
-        let rule = cmd(RuleType::RequestBody, "sleep 5", 120);
-        let started = std::time::Instant::now();
-        let (h, b, warns) = apply_collecting(&[rule], true, "Content-Length: 8", "original");
-        assert!(started.elapsed() < Duration::from_secs(2), "the slow command was stopped near its timeout, not waited out");
-        assert_eq!(b, "original", "the body is untouched when the command is stopped");
-        assert!(h.contains("Content-Length: 8"), "and so the length header stands: {h}");
-        assert_eq!(warns.len(), 1, "one warning explains the fallback");
-        assert!(warns[0].contains("stopped") || warns[0].to_lowercase().contains("longer"), "{:?}", warns);
-    }
-
-    /// A command that exits non-zero, and one whose program does not exist, both fall back to
-    /// the original bytes without breaking the message, each with a warning.
-    #[cfg(unix)]
-    #[test]
-    fn a_failing_or_missing_command_falls_back_cleanly() {
-        let cases: [(&str, &str); 2] = [
-            ("non-zero exit", "false"),
-            ("missing program", "forgeproxy_no_such_program_42"),
-        ];
-        assert_table!(cases, |idx, (name, command)| {
-            let rule = cmd(RuleType::ResponseBody, command, 1000);
-            let (h, b, warns) = apply_collecting(&[rule], false, "Content-Length: 4", "keep");
-            assert_eq!(b, "keep", "case #{idx} ({name}): the body survives");
-            assert!(h.contains("Content-Length: 4"), "case #{idx} ({name}): the headers survive: {h}");
-            assert_eq!(warns.len(), 1, "case #{idx} ({name}): the fallback is noted, not silent");
-        });
-    }
-
-    /// The match text gates a command: a non-matching gate leaves the slice alone and never
-    /// starts the process, while a matching or blank gate lets it run. A header block is piped
-    /// and replaced whole.
-    #[cfg(unix)]
-    #[test]
-    fn a_command_gate_decides_whether_the_process_runs() {
-        // gate matches: the whole header block is upper-cased by `tr`
-        let run = cmd(RuleType::RequestHeader, "tr a-z A-Z", 2000);
-        let run = Rule { match_text: "accept".into(), ..run };
-        let (h, _, warns) = apply_collecting(&[run], true, "Accept: text/html\nHost: a.test", "");
-        assert_eq!(h, "ACCEPT: TEXT/HTML\nHOST: A.TEST", "a matched gate runs the command on the block");
-        assert!(warns.is_empty());
-
-        // gate does not match: the command never runs, the block is untouched
-        let skip = Rule { match_text: "x-absent".into(), ..cmd(RuleType::RequestHeader, "tr a-z A-Z", 2000) };
-        let (h, _, _) = apply_collecting(&[skip], true, "Accept: text/html", "");
-        assert_eq!(h, "Accept: text/html", "a closed gate leaves the block as it was");
-    }
-
-    /// A rule read from a file cannot carry a command line. A project written by a build that
-    /// stored one in the rule (`"command"`) reads back with nothing to run, and even a rule that
-    /// names a program runs nothing until that name is registered on this machine.
-    #[cfg(unix)]
-    #[test]
-    fn a_rule_from_a_file_runs_only_a_program_registered_here() {
-        let json = r#"{"enabled":true,"kind":"RequestHeader","regex":false,"match_text":"","replace_text":"","comment":"",
-            "case_sensitive":false,"action":"TransformCommand","command":"tr a-z A-Z","program":"upper","timeout_ms":2000}"#;
+    fn legacy_rule_json_with_removed_fields_deserializes_cleanly() {
+        let json = r#"{"enabled":true,"kind":"RequestBody","regex":false,"match_text":"a","replace_text":"b","comment":"","case_sensitive":true,"action":"TransformCommand","program":"filter","timeout_ms":2000}"#;
         let loaded: Rule = serde_json::from_str(json).unwrap();
-        assert!(loaded.transform.is_none(), "nothing loaded from disk has anything to run");
-        // and the command line in the file is not kept anywhere
-        let back = serde_json::to_string(&loaded).unwrap();
-        assert!(!back.contains("tr a-z"), "a saved rule carries no command line: {back}");
-
-        let headers = "Accept: text/html";
-        let unresolved = apply_collecting(std::slice::from_ref(&loaded), true, headers, "");
-        assert_eq!(unresolved.0, headers, "an unresolved rule leaves the traffic alone");
-
-        // nothing registered under that name: still nothing runs
-        let other = [tool("lower", "tr A-Z a-z")];
-        let rules = resolve(std::slice::from_ref(&loaded), &other);
-        assert!(rules[0].transform.is_none());
-        assert_eq!(apply_collecting(&rules, true, headers, "").0, headers);
-        assert_eq!(unregistered_programs(&rules, &other), vec!["upper".to_string()]);
-
-        // registered here: the user's own command line runs, not the file's
-        let mine = [tool("upper", "tr a-z A-Z")];
-        let rules = resolve(std::slice::from_ref(&loaded), &mine);
-        assert_eq!(apply_collecting(&rules, true, headers, "").0, "ACCEPT: TEXT/HTML");
-        assert!(unregistered_programs(&rules, &mine).is_empty());
-    }
-
-    /// Only an External command rule is given a transform; a replacement rule naming a program
-    /// (left over from being switched back) is not.
-    #[test]
-    fn only_command_rules_resolve_to_a_program() {
-        let tools = [tool("upper", "tr a-z A-Z")];
-        let replace = Rule { program: "upper".into(), ..Rule::new(RuleType::RequestBody) };
-        assert!(resolve(&[replace], &tools)[0].transform.is_none());
-        assert!(registered(&tools, "  ").is_none(), "a blank name is never a program");
-        assert!(registered(&[tool("upper", "")], "upper").is_none(), "a program with no command is not runnable");
+        assert_eq!(loaded.match_text, "a");
+        assert_eq!(loaded.replace_text, "b");
+        let (_, body) = apply(&[loaded], true, "", "a");
+        assert_eq!(body, "b");
     }
 
     #[test]

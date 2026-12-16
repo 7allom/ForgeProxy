@@ -449,21 +449,7 @@ mod settings_tests {
             stdin_mode: crate::tooling::ToolStdinMode::JsonEnvelope,
             timeout_secs: 120,
             import_findings: true,
-            // off, so the round trip proves the flag is written and read back rather than
-            // landing on its default either way
-            show_in_menu: false,
             description: "Reads the response and reports what it finds.".into(),
-        }];
-        s.automation_plans = vec![crate::tooling::AutomationPlan {
-            name: "Collect and report".into(),
-            description: "One step, for the round trip.".into(),
-            steps: vec![crate::tooling::PipelineStep {
-                tool_index: 0,
-                tool_name: "Inspect in script".into(),
-                args_override: "--from {prev_out_file}".into(),
-                on_failure: crate::tooling::StepFailurePolicy::Continue,
-                import_findings: true,
-            }],
         }];
         s.save(&dir).unwrap();
         assert_eq!(UserSettings::load(&dir).unwrap(), s, "everything came back as written");
@@ -487,7 +473,6 @@ mod settings_tests {
         assert_eq!(older.display_limit_kib, crate::rules::DEFAULT_DISPLAY_LIMIT_KIB);
         assert!(!older.pause_when_full, "the oldest entries give way, as they always did");
         assert!(older.external_tools.is_empty(), "no program is offered that was not set up");
-        assert!(older.automation_plans.is_empty(), "and no pipeline that was not built");
         assert!(older.browser_binary.is_empty() && older.browser_profile_dir.is_empty());
         assert_eq!(older.browser_start_url, crate::browser::DEFAULT_START_URL);
 
@@ -503,21 +488,16 @@ mod settings_tests {
             "and it is given the usual amount of time, not none at all"
         );
         assert!(!partial.external_tools[0].import_findings);
-        assert!(
-            partial.external_tools[0].show_in_menu,
-            "a file written before the menus could be turned off had every program on them"
-        );
 
-        // and the flag is honoured when the file does carry it, either way round
+        // legacy show_in_menu field is ignored on load and runnable tools stay runnable
         std::fs::write(
             dir.join(SETTINGS_FILE),
             r#"{"external_tools":[{"name":"a","command":"b","show_in_menu":false},{"name":"c","command":"d","show_in_menu":true}]}"#,
         )
         .unwrap();
-        let hidden = UserSettings::load(&dir).expect("it still loads");
-        assert!(!hidden.external_tools[0].show_in_menu);
-        assert!(!hidden.external_tools[0].on_menus(), "runnable, but kept off the menus");
-        assert!(hidden.external_tools[1].on_menus(), "while the one beside it is offered");
+        let loaded = UserSettings::load(&dir).expect("it still loads");
+        assert!(loaded.external_tools[0].is_runnable());
+        assert!(loaded.external_tools[1].is_runnable());
 
         // a timeout nobody wants, from a file edited by hand, is brought into range on load
         std::fs::write(

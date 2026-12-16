@@ -15,7 +15,6 @@ mod tests {
             SettingsPage::Repeater,
             SettingsPage::Sequencer,
             SettingsPage::Interactor,
-            SettingsPage::ExternalTools,
             SettingsPage::NetworkConnections,
             SettingsPage::NetworkTls,
             SettingsPage::Display,
@@ -207,85 +206,6 @@ mod tests {
     }
 
     /// The External tools page is in the sidebar, findable by what it is for, says what is
-    /// registered, and goes to the one place that edits it -- with no second set of editing
-    /// controls of its own to drift out of step with the Automation tab.
-    #[test]
-    fn the_external_tools_page_summarises_the_registry_and_opens_the_automation_tab() {
-        use crate::state::Tab;
-        use crate::test_utils::MockAppBuilder;
-        use eframe::egui;
-        assert_eq!(PAGES.iter().filter(|i| i.page == SettingsPage::ExternalTools).count(), 1);
-        let page = info(SettingsPage::ExternalTools);
-        assert!(page_visible(page, "external"), "found by name");
-        assert!(page_visible(page, "send to"), "and by what its card is about");
-        assert!(page_visible(page, "automation"), "and by where the editing happens");
-
-        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Dashboard).build_with_ctx();
-        ctx.enable_accesskit();
-        app.show_settings = true;
-        app.settings_page = SettingsPage::ExternalTools;
-        let draw = |ctx: &egui::Context, app: &mut App| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 950.0))),
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| crate::ui_core::frame(app, ctx)).platform_output.accesskit_update
-        };
-        let labels = |u: &Option<egui::accesskit::TreeUpdate>| -> Vec<String> {
-            u.as_ref()
-                .expect("accesskit output")
-                .nodes
-                .iter()
-                .filter_map(|(_, n)| n.label().or_else(|| n.value()).map(|s| s.to_string()))
-                .collect()
-        };
-        // an empty registry still draws, and says what the page is for
-        draw(&ctx, &mut app);
-        let seen = labels(&draw(&ctx, &mut app));
-        assert!(seen.iter().any(|l| l == "Open Automation tab"), "the way to the editor is there: {seen:?}");
-        assert!(seen.iter().any(|l| l.starts_with("0 programs registered")), "the count is shown: {seen:?}");
-        // and none of the editing controls that used to live here
-        for gone in ["Add", "Menu label:", "Arguments:", "Give it on input:"] {
-            assert!(!seen.iter().any(|l| l == gone), "{gone:?} belongs to the Automation tab now: {seen:?}");
-        }
-
-        // with a program and a pipeline registered, both are listed with what they are
-        app.settings.external_tools = vec![crate::tooling::ExternalTool {
-            name: "Inspect in script".into(),
-            command: "python3".into(),
-            args: "-u check.py {url}".into(),
-            stdin_mode: crate::tooling::ToolStdinMode::JsonEnvelope,
-            timeout_secs: 90,
-            import_findings: true,
-            show_in_menu: true,
-            description: "Reads the response and reports what it finds.".into(),
-        }];
-        app.settings.automation_plans = vec![crate::tooling::AutomationPlan {
-            name: "Collect and report".into(),
-            steps: vec![crate::tooling::PipelineStep::default()],
-            ..Default::default()
-        }];
-        draw(&ctx, &mut app);
-        let seen = labels(&draw(&ctx, &mut app));
-        assert!(
-            seen.iter().any(|l| l == "Inspect in script, python3, JSON envelope, 90s"),
-            "the program is listed with its program, input and timeout: {seen:?}"
-        );
-        assert!(
-            seen.iter().any(|l| l == "Collect and report, 1 step, Pipeline"),
-            "and the pipeline with how many steps it has: {seen:?}"
-        );
-        assert!(
-            seen.iter().any(|l| l == "1 program registered, 1 of them ready to run; 1 pipeline."),
-            "the counts read as a sentence: {seen:?}"
-        );
-
-        // the button goes to the Automation tab and closes the window behind it
-        crate::ui_automation::open(&mut app);
-        assert_eq!(app.tab, Tab::Automation);
-        assert!(!app.show_settings, "and the Settings window is out of the way");
-    }
-
     #[test]
     fn decrypt_https_and_interactor_default_server_sync_with_user_settings() {
         let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();

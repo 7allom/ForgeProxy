@@ -154,7 +154,6 @@ pub enum SettingsPage {
     NetworkConnections,
     NetworkTls,
     Interactor,
-    ExternalTools,
     Display,
     Hotkeys,
 }
@@ -661,7 +660,7 @@ pub struct App {
     pub cli_proxy_host: Option<String>,
     pub cli_proxy_port: Option<String>,
     pub cli_theme: Option<ThemeMode>,
-    pub last_resolved_rules_key: Option<(Vec<crate::rewrite::Rule>, Vec<crate::tooling::ExternalTool>)>,
+    pub last_resolved_rules_key: Option<Vec<crate::rewrite::Rule>>,
 
     // screenshot driver
     pub shot_path: Option<String>,
@@ -1704,15 +1703,14 @@ impl eframe::App for App {
         }
 
         // keep the proxy's copies of the match-and-replace rules, the scope and the
-        // "Only in scope" switch current (only re-resolving rules when inputs change)
+        // "Only in scope" switch current
         let rules_changed = match &self.last_resolved_rules_key {
-            Some((r, t)) => r != &self.mr_rules || t != &self.settings.external_tools,
+            Some(r) => r != &self.mr_rules,
             None => true,
         };
         if rules_changed {
-            *self.proxy.rules.lock().unwrap_or_else(|e| e.into_inner()) =
-                crate::rewrite::resolve(&self.mr_rules, &self.settings.external_tools);
-            self.last_resolved_rules_key = Some((self.mr_rules.clone(), self.settings.external_tools.clone()));
+            *self.proxy.rules.lock().unwrap_or_else(|e| e.into_inner()) = self.mr_rules.clone();
+            self.last_resolved_rules_key = Some(self.mr_rules.clone());
         }
         {
             let mut scope = self.proxy.scope.lock().unwrap_or_else(|e| e.into_inner());

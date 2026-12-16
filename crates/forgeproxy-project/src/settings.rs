@@ -174,7 +174,6 @@ pub struct UserSettings {
     pub display_limit_kib: usize,
     pub pause_when_full: bool,
     pub external_tools: Vec<crate::tokenize::ExternalTool>,
-    pub automation_plans: Vec<crate::tooling::AutomationPlan>,
     #[serde(default)]
     pub scripts: Vec<crate::script::UserScript>,
     pub browser_binary: String,
@@ -247,7 +246,6 @@ impl Default for UserSettings {
             display_limit_kib: crate::rules::DEFAULT_DISPLAY_LIMIT_KIB,
             pause_when_full: false,
             external_tools: Vec::new(),
-            automation_plans: Vec::new(),
             scripts: Vec::new(),
             browser_binary: String::new(),
             browser_profile_dir: String::new(),
@@ -317,8 +315,6 @@ impl UserSettings {
         for tool in &mut self.external_tools {
             tool.timeout_secs = tool.timeout_secs.clamp(*t.start(), *t.end());
         }
-        let tools = self.external_tools.clone();
-        crate::tooling::bind_steps(&tools, &mut self.automation_plans);
         self
     }
 
@@ -483,5 +479,25 @@ mod tests {
             make_task(TaskKind::Scan { crawl: false }, "Passive audit of 1525 captured responses").title(),
             "Passive audit of 1525 captured responses"
         );
+    }
+
+    #[test]
+    fn settings_json_with_legacy_automation_plans_and_show_in_menu_loads_cleanly() {
+        let json = r#"{
+            "proxy_port": "8085",
+            "external_tools": [
+                {"name": "curl", "command": "curl", "args": "{url}", "show_in_menu": false}
+            ],
+            "automation_plans": [
+                {"name": "Legacy", "steps": [{"tool_index": 0, "tool_name": "curl"}]}
+            ]
+        }"#;
+        let loaded: UserSettings = serde_json::from_str::<UserSettings>(json)
+            .expect("legacy settings.json must deserialize without shims")
+            .clamped();
+        assert_eq!(loaded.proxy_port, "8085");
+        assert_eq!(loaded.external_tools.len(), 1);
+        assert_eq!(loaded.external_tools[0].name, "curl");
+        assert!(loaded.external_tools[0].is_runnable());
     }
 }
