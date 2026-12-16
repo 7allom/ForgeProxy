@@ -33,8 +33,7 @@ pub mod console;
 pub use console::{ConsoleState, ConsoleTab};
 
 /// Inline caption shown next to the disabled Findings format selector when `launch_mode == Terminal`.
-pub const TERMINAL_FINDINGS_GUARD_CAPTION: &str =
-    "Console mode only — use Issues > Import… for terminal output files";
+pub const TERMINAL_FINDINGS_GUARD_CAPTION: &str = "Available in Console mode only";
 
 /// Ephemeral state for the Quick-Launch modal (never mutates the saved `ExternalTool`).
 #[derive(Clone, Debug)]
