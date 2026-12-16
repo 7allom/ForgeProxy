@@ -30,7 +30,72 @@ fn run_status_colour(status: crate::tooling::RunStatus, p: &Palette) -> egui::Co
 }
 
 pub mod console;
-pub use console::ConsoleTab;
+pub use console::{ConsoleState, ConsoleTab};
+
+/// Inline caption shown next to the disabled Findings format selector when `launch_mode == Terminal`.
+pub const TERMINAL_FINDINGS_GUARD_CAPTION: &str =
+    "Console mode only — use Issues > Import… for terminal output files";
+
+/// Ephemeral state for the Quick-Launch modal (never mutates the saved `ExternalTool`).
+#[derive(Clone, Debug)]
+pub struct QuickLaunchState {
+    pub tool_index: usize,
+    pub tool_name: String,
+    pub command: String,
+    pub args: String,
+    pub route_via_proxy: bool,
+    pub stdin_mode: ToolStdinMode,
+    pub findings_format: FindingsFormat,
+    pub timeout_secs: u64,
+    pub ctx: crate::tooling::ToolContext,
+}
+
+impl QuickLaunchState {
+    pub fn from_tool(tool_index: usize, tool: &ExternalTool, ctx: crate::tooling::ToolContext) -> Self {
+        Self {
+            tool_index,
+            tool_name: tool.display_name(),
+            command: tool.command.clone(),
+            args: tool.args.clone(),
+            route_via_proxy: tool.route_via_proxy,
+            stdin_mode: tool.stdin_mode,
+            findings_format: tool.findings_format,
+            timeout_secs: tool.timeout_secs,
+            ctx,
+        }
+    }
+
+    pub fn as_temp_tool(&self, launch_mode: ToolLaunchMode) -> ExternalTool {
+        ExternalTool {
+            name: self.tool_name.clone(),
+            description: String::new(),
+            command: self.command.clone(),
+            args: self.args.clone(),
+            stdin_mode: self.stdin_mode,
+            launch_mode,
+            edit_before_run: false,
+            route_via_proxy: self.route_via_proxy,
+            findings_format: self.findings_format,
+            timeout_secs: self.timeout_secs,
+        }
+    }
+}
+
+/// Insert a file path at the cursor in an arguments string, quoting it if it contains
+/// whitespace or quotes so `tokenize_strict` keeps it as a single argument.
+pub fn insert_file_path_at_cursor(
+    args: &mut String,
+    path: &std::path::Path,
+    cursor: Option<(usize, usize)>,
+) -> usize {
+    let raw = path.to_string_lossy();
+    let token = if raw.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'') {
+        format!("\"{}\"", raw.replace('"', "\\\""))
+    } else {
+        raw.into_owned()
+    };
+    insert_placeholder_at_cursor(args, &token, cursor)
+}
 
 /// What the editor is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1357,13 +1422,25 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
             ui.end_row();
 
             theme::grid_label(ui, p, "Findings format:");
-            egui::ComboBox::from_id_salt("automation_tool_findings_format")
-                .selected_text(tool.findings_format.label())
-                .show_ui(ui, |ui| {
-                    for fmt in FindingsFormat::ALL {
-                        ui.selectable_value(&mut tool.findings_format, fmt, fmt.label());
-                    }
+            let is_terminal = tool.launch_mode == ToolLaunchMode::Terminal;
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!is_terminal, |ui| {
+                    egui::ComboBox::from_id_salt("automation_tool_findings_format")
+                        .selected_text(tool.findings_format.label())
+                        .show_ui(ui, |ui| {
+                            for fmt in FindingsFormat::ALL {
+                                ui.selectable_value(&mut tool.findings_format, fmt, fmt.label());
+                            }
+                        });
                 });
+                if is_terminal {
+                    ui.label(
+                        RichText::new(TERMINAL_FINDINGS_GUARD_CAPTION)
+                            .size(theme::FONT_CAPTION)
+                            .color(p.disabled),
+                    );
+                }
+            });
             ui.end_row();
         });
     }
@@ -1611,6 +1688,15 @@ fn target_url_of(app: &App, id: usize) -> Option<String> {
 // ---------------------------------------------------------------- console
 
 fn console(app: &mut App, ui: &mut Ui, p: &Palette) {
+    console_inner(app, ui, p, "automation");
+}
+
+/// Reusable Runs console for the global bottom drawer.
+pub(crate) fn console_drawer(app: &mut App, ui: &mut Ui, p: &Palette) {
+    console_inner(app, ui, p, "drawer_runs");
+}
+
+fn console_inner(app: &mut App, ui: &mut Ui, p: &Palette, id_salt_prefix: &str) {
     let runs = app.runs.snapshot();
     // the newest run is the one being watched, so the history reads top-down from it
     let rows: Vec<ToolRun> = runs.into_iter().rev().collect();
@@ -1643,8 +1729,16 @@ fn console(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the two halves of the console: what has been run, and what the selected run said
     let pane_h = (ui.available_height() - 4.0).max(40.0);
     theme::columns(ui, 2, |cols| {
-        run_history(&mut cols[0], p, &rows, selected.as_ref().map(|r| r.id), pane_h, &mut pick);
-        console::output_pane(app, &mut cols[1], p, selected.as_ref(), pane_h);
+        run_history(
+            &mut cols[0],
+            p,
+            &rows,
+            selected.as_ref().map(|r| r.id),
+            pane_h,
+            &mut pick,
+            id_salt_prefix,
+        );
+        console::output_pane(app, &mut cols[1], p, selected.as_ref(), pane_h, id_salt_prefix);
     });
 
     if let Some(id) = pick {
@@ -1656,6 +1750,187 @@ fn console(app: &mut App, ui: &mut Ui, p: &Palette) {
     if clear {
         app.runs.clear_finished();
         app.automation_run_sel = None;
+    }
+}
+
+/// Global Quick-Launch modal for one-off argument edits before running an external tool.
+pub(crate) fn quick_launch_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
+    if app.quick_launch.is_none() {
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        app.quick_launch = None;
+        return;
+    }
+
+    let mut action: Option<ToolLaunchMode> = None;
+    let mut close = false;
+    let mut insert_file = false;
+    let args_id = egui::Id::new("quick_launch_args_input");
+
+    if let Some(ql) = app.quick_launch.as_mut() {
+        let title = format!("Run {} — Quick-Launch", ql.tool_name);
+        egui::Window::new(title)
+            .id(egui::Id::new("quick_launch_modal"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(560.0)
+            .max_width(560.0)
+            .show(ctx, |ui| {
+                // Target summary
+                let target_summary = if !ql.ctx.urls.is_empty() || !ql.ctx.hosts.is_empty() {
+                    format!(
+                        "Batch: {} URL(s), {} host(s)",
+                        ql.ctx.urls.len(),
+                        ql.ctx.hosts.len()
+                    )
+                } else if !ql.ctx.url.trim().is_empty() {
+                    ql.ctx.url.trim().to_string()
+                } else {
+                    "(no target URL)".to_string()
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold("Target:", theme::FONT_CAPTION).color(p.strong));
+                    ui.label(
+                        RichText::new(target_summary)
+                            .size(theme::FONT_CAPTION)
+                            .monospace()
+                            .color(p.ed_text),
+                    );
+                    if !ql.ctx.selection.is_empty() {
+                        ui.label(
+                            RichText::new(format!("({} B selection)", ql.ctx.selection.len()))
+                                .size(theme::FONT_CAPTION)
+                                .color(p.badge_info),
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(bold("Arguments:", theme::FONT_CAPTION).color(p.strong));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::compact_button(ui, p, "Insert file…", true)
+                            .on_hover_text("Pick a file (e.g., wordlist) and insert its path at the cursor")
+                            .clicked()
+                        {
+                            insert_file = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                arguments_field_with_chips(
+                    ui,
+                    p,
+                    &mut ql.args,
+                    ArgsFieldConfig {
+                        id: args_id,
+                        width: 536.0,
+                        hint: "-u {url} -w /path/to/wordlist.txt",
+                        chips: &PLACEHOLDERS,
+                        show_insert_label: true,
+                    },
+                );
+
+                ui.add_space(6.0);
+                ui.checkbox(&mut ql.route_via_proxy, "Route via ForgeProxy")
+                    .on_hover_text("Inject HTTP_PROXY, HTTPS_PROXY, SSL_CERT_FILE, and REQUESTS_CA_BUNDLE when the proxy listener is active.");
+
+                ui.add_space(6.0);
+                let preview_tool = ql.as_temp_tool(ToolLaunchMode::Console);
+                let prev = preview_tool_command(&preview_tool, &ql.ctx, None);
+                egui::Frame::new()
+                    .fill(p.deep)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                    .corner_radius(p.corner)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(bold("Command preview", theme::FONT_CAPTION).color(p.strong));
+                        let cmd_col = match prev.severity {
+                            PreviewSeverity::Error => p.error,
+                            PreviewSeverity::Warning | PreviewSeverity::Ok => p.ed_text,
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format_preview_line(&prev))
+                                    .size(theme::FONT_CAPTION)
+                                    .monospace()
+                                    .color(cmd_col),
+                            )
+                            .wrap(),
+                        );
+                        if let Some(ref msg) = prev.warning {
+                            let col = match prev.severity {
+                                PreviewSeverity::Error => Some(p.error),
+                                PreviewSeverity::Warning => Some(p.warning),
+                                PreviewSeverity::Ok => None,
+                            };
+                            if let Some(col) = col {
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg).size(theme::FONT_CAPTION).color(col),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    });
+
+                ui.add_space(10.0);
+                let can_run = prev.severity != PreviewSeverity::Error;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::action_button(ui, p, "Run", can_run, egui::vec2(64.0, theme::CONTROL_H))
+                        .on_hover_text("Run in the integrated console")
+                        .clicked()
+                    {
+                        action = Some(ToolLaunchMode::Console);
+                    }
+                    ui.add_space(4.0);
+                    if theme::plain_button(ui, p, "Run in Terminal", can_run)
+                        .on_hover_text("Launch in your native system terminal")
+                        .clicked()
+                    {
+                        action = Some(ToolLaunchMode::Terminal);
+                    }
+                    ui.add_space(4.0);
+                    if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                        close = true;
+                    }
+                });
+            });
+    }
+
+    if insert_file {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a file to insert")
+            .pick_file()
+        {
+            if let Some(ql) = app.quick_launch.as_mut() {
+                let cursor = egui::TextEdit::load_state(ctx, args_id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|r| (r.primary.index, r.secondary.index));
+                let new_pos = insert_file_path_at_cursor(&mut ql.args, &path, cursor);
+                if let Some(mut state) = egui::TextEdit::load_state(ctx, args_id) {
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(new_pos),
+                    )));
+                    state.store(ctx, args_id);
+                }
+                ctx.memory_mut(|m| m.request_focus(args_id));
+            }
+        }
+    }
+
+    if let Some(mode) = action {
+        if let Some(ql) = app.quick_launch.take() {
+            let temp_tool = ql.as_temp_tool(mode);
+            crate::actions::dispatch_tool_with_context(app, &temp_tool, &ql.ctx);
+        }
+    } else if close {
+        app.quick_launch = None;
     }
 }
 
@@ -1675,9 +1950,10 @@ fn run_history(
     selected: Option<u64>,
     height: f32,
     pick: &mut Option<u64>,
+    id_salt_prefix: &str,
 ) {
     let cols: [(f32, f32); 5] = RUN_HISTORY_COLUMNS.map(|(_, min_w, weight)| (min_w, weight));
-    theme::fitted_table(ui, p, "automation_runs", height, &cols, |ui, w| {
+    theme::fitted_table(ui, p, (id_salt_prefix, "automation_runs"), height, &cols, |ui, w| {
         let headers: [(&str, f32); 5] = std::array::from_fn(|i| (RUN_HISTORY_COLUMNS[i].0, w[i]));
         theme::table_header(ui, p, &headers);
         if rows.is_empty() {
@@ -1686,7 +1962,7 @@ fn run_history(
             });
             return;
         }
-        egui::ScrollArea::vertical().id_salt("automation_runs_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt((id_salt_prefix, "automation_runs_scroll")).auto_shrink([false, false]).show(ui, |ui| {
             for (k, run) in rows.iter().enumerate() {
                 let open = selected == Some(run.id);
                 let muted = if open { None } else { Some(p.disabled) };

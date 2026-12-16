@@ -121,6 +121,7 @@ pub fn default_commands() -> Vec<PaletteCommand> {
         cmd("Open documentation", "Open", Some("F1"), Some(Action::OpenDocs), "globe", crate::actions::open_docs, always),
         cmd("Open Event log panel", "Open", None, None, "log", |a| a.drawer = Some(crate::state::DrawerTab::EventLog), always),
         cmd("Open All issues panel", "Open", None, None, "warn", |a| a.drawer = Some(crate::state::DrawerTab::AllIssues), always),
+        cmd("Open Runs panel", "Open", None, None, "run", |a| a.drawer = Some(crate::state::DrawerTab::Runs), always),
         cmd("Toggle Inspector panel", "View", Some("Ctrl+Shift+N"), Some(Action::ToggleInspector), "bars",
             |a| a.inspector.show_inspector = !a.inspector.show_inspector, always),
         cmd("Toggle navigation rail", "View", Some("Ctrl+B"), Some(Action::ToggleRail), "bars",

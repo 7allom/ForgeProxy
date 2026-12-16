@@ -1631,6 +1631,21 @@ pub fn scope_menu_pick_for(
         }
         ui.close_menu();
     }
+    if ui
+        .add_enabled(full.is_some(), egui::Button::new("Open in Terminal"))
+        .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
+        .clicked()
+    {
+        if let Some(full) = &full {
+            let ctx = crate::tooling::tool_context(
+                &crate::actions::entry_url(e),
+                &crate::actions::raw_request(full),
+                &full.response.text(),
+            );
+            crate::actions::open_in_terminal(app, ctx);
+        }
+        ui.close_menu();
+    }
     // the same programs the editors and viewers offer, so a row's menu is not the poorer for
     // being a row's menu
     if let Some(full) = &full {
