@@ -24,27 +24,7 @@ Flags that take a value accept either `--flag value` or `--flag=value`.
 - `--config <dir>`: Read and write `settings.json` and CA files in `<dir>` instead of the default config directory.
 - `--bind <host>`: Override the proxy listener bind address.
 - `--port <1-65535>`: Override the proxy listener port.
-- `--target <url>`: Target URL for a headless run (or prefilled into the Automation tab).
-
-### Running Without a Window
-
-- `--list-plans`: Print each saved automation pipeline and its step count, then exit.
-- `--run-plan <name>`: Run a saved pipeline headlessly and exit.
-- `--run-file <path>`: Run a pipeline from an exported bundle file without importing it first.
-- `--tool <name>`: Run one registered external program headlessly and exit.
-- `--req <path>`: File holding a raw HTTP request for `{req_file}` / program stdin.
-- `--res <path>`: File holding a raw HTTP response for `{res_file}`.
-- `--var KEY=VALUE`: Supply a template variable `{var:KEY}` (repeatable).
-- `--report <path>`: Write findings to `<path>` (`.xml`, `.json`, `.sarif`, `.md`, or HTML by default).
-- `--fail-on-findings`: Exit `2` if one or more issues are reported.
-
-### Sharing Programs & Pipelines
-
-- `--import <path>`: Register programs and pipelines from a bundle file and exit.
-- `--on-conflict <word>`: Conflict resolution on import: `rename` (default), `replace`, or `skip`.
-- `--export <name>`: Export a named pipeline or program as a standalone bundle.
-- `--export-all`: Export every registered program and pipeline as one bundle.
-- `--out <path>`: Destination path for `--export` / `--export-all`.
+- `--target <url>`: Pre-fill the Automation tab's target bar on startup.
 
 ### Other Top-Level Flags
 
@@ -251,6 +231,32 @@ forgeproxy discover <base-url> (--wordlist <file> | --numbers <range> | --charse
 | `--project <path>` | Use site-map names and session rules from this `.forge` file. |
 | `--json` | Print discovered routes as JSON. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
+
+---
+
+## tool {#cli-tool}
+
+List, run, import, or export registered external tools headlessly.
+
+```bash
+forgeproxy tool list [--config <dir>]
+forgeproxy tool run <name> --target <url> [options]
+forgeproxy tool import <file.json> [--config <dir>]
+forgeproxy tool export [<name>] --out <file.json> [--config <dir>]
+```
+
+| Flag | Description |
+| --- | --- |
+| `--target <url>` | Target URL for `tool run` (required). |
+| `--req <file>` | Raw HTTP request file for `{req_file}` and request stdin modes. |
+| `--res <file>` | Raw HTTP response file for `{res_file}` and response stdin modes. |
+| `--args <override>` | One-off argument template override for `tool run` (does not modify `settings.json`). |
+| `--proxy <url>` | Proxy URL for `{proxy}` and `route_via_proxy` environment variables. |
+| `--project <path>` | Save consolidated findings and the completed run record into this `.forge` project. |
+| `--report <path>` | Write findings to `<path>` (`.html`, `.md`, `.sarif`, `.json`, or `.xml`). |
+| `--fail-on-findings` | Exit `2` when `tool run` finishes having reported one or more findings. |
+| `--out <file.json>` | Destination JSON file path for `tool export` (required). |
+| `--config <dir>` | Read and write `settings.json` in `<dir>` instead of the default config directory. |
 
 ---
 

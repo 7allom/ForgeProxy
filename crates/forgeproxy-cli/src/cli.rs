@@ -1,7 +1,7 @@
 //! The command line: the flags, the usage text, and everything the app can be asked to do
 //! without opening a window.
 
-use crate::tooling::{ExternalTool, HeadlessOutcome, RunStatus, ToolContext};
+use crate::tooling::ExternalTool;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,35 +31,19 @@ Subcommands (each takes --help of its own):
   sequence   Measure the randomness of a set of tokens.
   decode     Run text through a chain of decoder transforms.
   discover   Enumerate routes under a base URL with soft-404 filtering.
+  tool       List, run, import, or export external tools.
   docs       Open the bundled offline user manual in the default browser.
 
-With no subcommand, the flags below open the app or run an automation, as before:
+With no subcommand, the flags below open the desktop app:
 
 Opening:
   <project.forge>        Open this project (the same as --project).
-  --project <path>       Open this project. With --tool it is written back when the run
-                         ends, and created if it is not there yet.
+  --project <path>       Open this project at startup.
   --config <dir>         Read and write settings.json in this folder instead of the usual
                          one. For an isolated run on a build agent or in a container.
   --bind <host>          Listen for proxy traffic on this address instead of the saved one.
   --port <1-65535>       Listen on this port instead of the saved one.
-  --target <url>         The address a run is made against. Without a run it is filled into
-                         the Automation tab's target bar.
-
-Running without a window:
-  --tool <name>          Run one registered program and exit.
-  --req <path>           A file holding the raw request the run is about, for {req_file} and
-                         for a program given the request on its input.
-  --res <path>           The same for the raw response, and for {res_file}.
-  --report <path>        Write the issues the run ends with to this file (.xml, .json,
-                         .sarif, .md, or HTML by default).
-  --fail-on-findings     Exit 2 when the run finishes having reported one issue or more.
-
-Sharing programs:
-  --import <path>        Register external tools from a JSON file, and exit.
-  --export <name>        Write the external tool of this name out as JSON, and exit.
-  --export-all           Write every registered external tool out as JSON, and exit.
-  --out <path>           Where --export and --export-all write to.
+  --target <url>         Pre-fill the Automation tab's target bar on startup.
 
 Other:
   --tab <name>           Open on this tab.
@@ -86,21 +70,7 @@ pub struct Options {
     pub project: Option<String>,
     pub bind: Option<String>,
     pub port: Option<u16>,
-    /// One registered program to run on its own.
-    pub tool: Option<String>,
-    /// Files holding the raw request and response a run is about.
-    pub req: Option<PathBuf>,
-    pub res: Option<PathBuf>,
     pub target: Option<String>,
-    pub report: Option<PathBuf>,
-    pub fail_on_findings: bool,
-    /// A JSON file of external tools to register.
-    pub import: Option<PathBuf>,
-    /// The external tool to write out as JSON.
-    pub export: Option<String>,
-    pub export_all: bool,
-    /// Where exported tools JSON is written.
-    pub out: Option<PathBuf>,
     pub screenshot: Option<String>,
     pub tab: Option<String>,
     pub light: bool,
@@ -210,45 +180,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 o.port = Some(port);
                 step = with_value;
             }
-            "--tool" => {
-                o.tool = Some(value("a program name")?);
-                step = with_value;
-            }
-            "--req" => {
-                o.req = Some(PathBuf::from(value("a file path")?));
-                step = with_value;
-            }
-            "--res" => {
-                o.res = Some(PathBuf::from(value("a file path")?));
-                step = with_value;
-            }
-            "--import" => {
-                o.import = Some(PathBuf::from(value("a JSON file path")?));
-                step = with_value;
-            }
-            "--export" => {
-                o.export = Some(value("a program name")?);
-                step = with_value;
-            }
-            "--export-all" => {
-                no_value()?;
-                o.export_all = true;
-            }
-            "--out" => {
-                o.out = Some(PathBuf::from(value("a file path")?));
-                step = with_value;
-            }
             "--target" => {
                 o.target = Some(value("an address")?);
                 step = with_value;
-            }
-            "--report" => {
-                o.report = Some(PathBuf::from(value("a file path")?));
-                step = with_value;
-            }
-            "--fail-on-findings" => {
-                no_value()?;
-                o.fail_on_findings = true;
             }
             "--screenshot" => {
                 o.screenshot = Some(value("a file path")?);
@@ -302,21 +236,9 @@ fn tool_list(tools: &[ExternalTool]) -> String {
     format!("\nThe programs registered are:\n{}", names.join("\n"))
 }
 
-/// The settings for this run, saying on `err` when the file could not be read (the defaults
-/// stand in that case, exactly as they do for the app).
-fn settings_of(opts: &Options, err: &mut dyn Write) -> crate::settings::UserSettings {
-    match crate::settings::UserSettings::load(&opts.config_dir()) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = writeln!(err, "{e}");
-            crate::settings::UserSettings::default()
-        }
-    }
-}
-
 /// Carry out whatever the command line asked for that opens no window, and give back the exit
 /// code for it. `None` means there is nothing to do out here and the app should open as usual.
-pub fn run(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> Option<i32> {
+pub fn run(opts: &Options, out: &mut dyn Write, _err: &mut dyn Write) -> Option<i32> {
     if opts.help {
         let _ = write!(out, "{USAGE}");
         return Some(EXIT_OK);
@@ -325,240 +247,20 @@ pub fn run(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> Option<i
         let _ = writeln!(out, "{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return Some(EXIT_OK);
     }
-    if opts.import.is_some() {
-        return Some(import_tools_file(opts, out, err));
-    }
-    if opts.export.is_some() || opts.export_all {
-        return Some(export_tools_file(opts, out, err));
-    }
-    if opts.tool.is_some() {
-        return Some(run_one_tool(opts, out, err));
-    }
     None
-}
-
-/// `--import`: register external tools from a JSON file, numbering any colliding names.
-fn import_tools_file(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let Some(path) = &opts.import else { return EXIT_FAILED };
-    let incoming = match crate::tooling::read_tools_json(path) {
-        Ok(tools) => tools,
-        Err(e) => {
-            let _ = writeln!(err, "{e}");
-            return EXIT_FAILED;
-        }
-    };
-    let mut settings = settings_of(opts, err);
-    let registered = crate::tooling::import_tools(&mut settings.external_tools, &incoming);
-    let dir = opts.config_dir();
-    if let Err(e) = settings.save(&dir) {
-        let _ = writeln!(err, "Couldn't save the settings in {}: {e}", dir.display());
-        return EXIT_FAILED;
-    }
-    for name in &registered {
-        let _ = writeln!(out, "Program {name:?}: registered");
-    }
-    let _ = writeln!(
-        out,
-        "{} {} registered in {}.",
-        registered.len(),
-        if registered.len() == 1 { "program" } else { "programs" },
-        dir.join(crate::settings::SETTINGS_FILE).display()
-    );
-    EXIT_OK
-}
-
-/// `--export` and `--export-all`: write external tools as JSON to `--out`.
-fn export_tools_file(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let Some(path) = &opts.out else {
-        let _ = writeln!(err, "--export needs --out <path.json>: there is nowhere to write it otherwise.");
-        return EXIT_FAILED;
-    };
-    let settings = settings_of(opts, err);
-    let tools: Vec<ExternalTool> = match &opts.export {
-        None => settings.external_tools.clone(),
-        Some(name) => match find_tool(&settings.external_tools, name) {
-            Ok(tool) => vec![tool.clone()],
-            Err(e) => {
-                let _ = writeln!(err, "{e}");
-                return EXIT_FAILED;
-            }
-        },
-    };
-    if let Err(e) = crate::tooling::write_tools_json(&tools, path) {
-        let _ = writeln!(err, "{e}");
-        return EXIT_FAILED;
-    }
-    let _ = writeln!(
-        out,
-        "Wrote {} {} to {}.",
-        tools.len(),
-        if tools.len() == 1 { "program" } else { "programs" },
-        path.display()
-    );
-    EXIT_OK
-}
-
-/// One finding as a line of the run's account of itself.
-fn finding_line(f: &crate::scan::Finding) -> String {
-    format!("[{}] {} — {}{}", f.severity.label(), f.name, f.host, f.path)
-}
-
-/// What the three ways of running something unattended all need: where it is pointed, the
-/// message it is about, and the project that is to carry what it finds.
-struct RunSetup {
-    target: String,
-    ctx: ToolContext,
-    /// The project to write back, when one was named, and what it already held.
-    project: Option<(String, crate::project::ProjectFile)>,
-    prior: Vec<crate::scan::Finding>,
-}
-
-/// Work out what a run is pointed at, from `--target`, `--req`, `--res` and
-/// `--project`. `Err` is the exit code to end with, the reason having been said on `err`.
-fn setup(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> Result<RunSetup, i32> {
-    let target = opts.target.as_deref().unwrap_or_default().trim().to_string();
-    if target.is_empty() {
-        let _ = writeln!(err, "A run needs --target <url>: something is run against an address.");
-        return Err(EXIT_FAILED);
-    }
-    // the raw request and response, when files for them were given: a program is handed these
-    // on its input and through {req_file} and {res_file}
-    let mut read = |what: &str, path: Option<&PathBuf>| -> Result<String, i32> {
-        let Some(path) = path else { return Ok(String::new()) };
-        std::fs::read_to_string(path).map_err(|e| {
-            let _ = writeln!(err, "Couldn't read the {what} from {}: {e}", path.display());
-            EXIT_FAILED
-        })
-    };
-    let request = read("request", opts.req.as_ref())?;
-    let response = read("response", opts.res.as_ref())?;
-    let ctx = crate::tooling::tool_context(&target, &request, &response);
-
-    let mut project: Option<(String, crate::project::ProjectFile)> = None;
-    if let Some(path) = &opts.project {
-        if Path::new(path).exists() {
-            match crate::project::read(path) {
-                Ok(f) => project = Some((path.clone(), f)),
-                Err(e) => {
-                    let _ = writeln!(err, "{e}");
-                    return Err(EXIT_FAILED);
-                }
-            }
-        } else {
-            let _ = writeln!(out, "{path} is not there yet; it will be written when the run ends.");
-            project = Some((path.clone(), crate::project::ProjectFile::fresh(&target)));
-        }
-    }
-    let prior = project.as_ref().map(|(_, f)| f.imported_findings.clone()).unwrap_or_default();
-    Ok(RunSetup { target, ctx, project, prior })
-}
-
-/// Say how a run ended, keep what it found, and give back the exit code for it.
-///
-/// The findings go through the same consolidation the app uses, against what the project
-/// already held, so a run repeated on the same project does not list everything twice.
-fn settle(opts: &Options, out: &mut dyn Write, err: &mut dyn Write, outcome: HeadlessOutcome, setup: RunSetup) -> i32 {
-    // with the exit status when the run did not succeed, which is worth knowing without
-    // reading back through the output; a run that did succeed says only that, as the run
-    // history in the app does
-    let ended = match (outcome.status, outcome.exit_code) {
-        (RunStatus::Succeeded, _) => RunStatus::Succeeded.label().to_string(),
-        (status, Some(code)) => format!("{} (exit status {code})", status.label()),
-        (status, None) => status.label().to_string(),
-    };
-    let _ = writeln!(out, "\n{ended} after {} ms.", outcome.elapsed_ms);
-
-    let reported = outcome.findings.len();
-    let before = setup.prior.len();
-    let mut all = setup.prior;
-    all.extend(outcome.findings.iter().cloned());
-    let kept = crate::scan::consolidate(all);
-    let added = kept.len().saturating_sub(before);
-    for f in &outcome.findings {
-        let _ = writeln!(out, "{}", finding_line(f));
-    }
-    let _ = writeln!(out, "{reported} reported, {added} new.");
-
-    if let Some((path, mut file)) = setup.project {
-        file.imported_findings = kept.clone();
-        match crate::project::write(&file, &path) {
-            Ok(()) => {
-                let _ = writeln!(out, "Saved {path}.");
-            }
-            Err(e) => {
-                let _ = writeln!(err, "Couldn't save {path}: {e}");
-                return EXIT_FAILED;
-            }
-        }
-    }
-    if let Some(path) = &opts.report {
-        match crate::export::write_report(&kept, path) {
-            Ok(fmt) => {
-                let _ = writeln!(
-                    out,
-                    "Wrote the {} report to {}.",
-                    fmt.extension().to_ascii_uppercase(),
-                    path.display()
-                );
-            }
-            Err(e) => {
-                let _ = writeln!(err, "Couldn't write {}: {e}", path.display());
-                return EXIT_FAILED;
-            }
-        }
-    }
-
-    match outcome.status {
-        RunStatus::Failed | RunStatus::TimedOut => EXIT_FAILED,
-        _ if opts.fail_on_findings && reported >= 1 => EXIT_FINDINGS,
-        _ => EXIT_OK,
-    }
-}
-
-/// The line a run opens with, saying what is about to be run on what.
-fn announce(out: &mut dyn Write, what: &str, target: &str) {
-    let _ = writeln!(out, "{what} on {target}.");
-}
-
-/// `--tool`: run one registered program on its own.
-fn run_one_tool(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let wanted = opts.tool.clone().unwrap_or_default();
-    let settings = settings_of(opts, err);
-    let tool = match find_tool(&settings.external_tools, &wanted) {
-        Ok(t) if t.is_runnable() => t.clone(),
-        Ok(t) => {
-            let _ = writeln!(
-                err,
-                "{:?} is registered but cannot be run: it names {}.",
-                t.display_name(),
-                if t.command.trim().is_empty() { "no program" } else { "no menu label" }
-            );
-            return EXIT_FAILED;
-        }
-        Err(e) => {
-            let _ = writeln!(err, "{e}");
-            return EXIT_FAILED;
-        }
-    };
-    let setup = match setup(opts, out, err) {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-    announce(out, &tool.display_name(), &setup.target);
-    let outcome = crate::tooling::run_tool_streaming(&tool, &setup.ctx, out);
-    settle(opts, out, err, outcome, setup)
 }
 
 // ======================================================================
 // Subcommands: the core engines, each runnable with no window.
 //
 // A subcommand is the first argument when it names one of the engines below; everything after
-// it is that engine's own flags. With no subcommand the flat flags above still do exactly what
-// they did, so nothing that worked before this stops working.
+// it is that engine's own flags. With no subcommand the flat flags above open the desktop app.
 // ======================================================================
 
 /// The subcommand names this build knows.
-pub const SUBCOMMANDS: [&str; 8] = ["scan", "intruder", "repeat", "proxy", "sequence", "decode", "discover", "docs"];
+pub const SUBCOMMANDS: [&str; 9] = [
+    "scan", "intruder", "repeat", "proxy", "sequence", "decode", "discover", "tool", "docs",
+];
 
 /// The subcommand `args` names, if its first argument is one. The caller runs it with
 /// [`run_subcommand`]; a first argument that is a flag or a bare path is not a subcommand, so
@@ -585,6 +287,7 @@ pub fn run_subcommand(args: &[String], out: &mut dyn Write, err: &mut dyn Write)
         "sequence" => sub_sequence(rest, out, err),
         "decode" => sub_decode(rest, out, err),
         "discover" => sub_discover(rest, out, err),
+        "tool" => sub_tool(rest, out, err),
         "docs" => sub_docs(rest, out, err),
         _ => unreachable!("subcommand_of only returns a known name"),
     };
@@ -799,6 +502,7 @@ mod proxy_cmd;
 mod repeat_cmd;
 mod scan_cmd;
 mod sequence_cmd;
+mod tool_cmd;
 
 use decode_cmd::sub_decode;
 #[cfg(test)]
@@ -815,6 +519,7 @@ use scan_cmd::{pool_options, sub_scan};
 #[cfg(test)]
 use scan_cmd::parse_cli_proxy;
 use sequence_cmd::sub_sequence;
+use tool_cmd::sub_tool;
 
 /// Settings for a subcommand, from `--config` (already set into the environment) or the usual
 /// place, warning on `err` if the file could not be read.
