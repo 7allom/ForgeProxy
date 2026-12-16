@@ -1596,24 +1596,13 @@ pub fn enrich_tool_context(app: &App, ctx: &mut crate::tooling::ToolContext) {
     ctx.ca_cert_path = ca_cert_path(app).unwrap_or_default();
 }
 
-/// Hand one message to a registered program, dispatching to the integrated console or the
-/// user's native system terminal according to `tool.launch_mode`.
-///
-/// The run is recorded like any other, so a program started from a "Send to" menu appears in
-/// the Automation tab's history with its output beside it, rather than only a line in the
-/// event log saying how it ended.
-pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, response: &str) {
-    let Some(tool) = app
-        .settings
-        .external_tools
-        .get(index)
-        .filter(|t| t.is_runnable())
-        .cloned()
-    else {
-        return;
-    };
-    let mut ctx = tool_context(url, request, response);
-    enrich_tool_context(app, &mut ctx);
+/// Dispatch an `ExternalTool` (saved or temporary Quick-Launch copy) with an already-enriched
+/// `ToolContext` to either the integrated console or the native system terminal.
+pub fn dispatch_tool_with_context(
+    app: &mut App,
+    tool: &crate::tooling::ExternalTool,
+    ctx: &crate::tooling::ToolContext,
+) {
     match tool.launch_mode {
         crate::tooling::ToolLaunchMode::Console => {
             if let Err(e) = crate::tooling::tokenize_strict(&tool.args) {
@@ -1622,7 +1611,7 @@ pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, 
                 app.toast(crate::theme::NoticeKind::Warning, msg);
                 return;
             }
-            let id = crate::tooling::run_tracked(&tool, &ctx, &app.runs, &app.event_log);
+            let id = crate::tooling::run_tracked(tool, ctx, &app.runs, &app.event_log);
             app.automation_run_sel = Some(id);
             app.toast(
                 crate::theme::NoticeKind::Info,
@@ -1630,7 +1619,7 @@ pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, 
             );
         }
         crate::tooling::ToolLaunchMode::Terminal => {
-            match crate::tooling::launch_in_system_terminal(&tool, &ctx, &app.runs, &app.event_log) {
+            match crate::tooling::launch_in_system_terminal(tool, ctx, &app.runs, &app.event_log) {
                 Ok(id) => {
                     app.automation_run_sel = Some(id);
                     app.toast(
@@ -1645,6 +1634,68 @@ pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, 
             }
         }
     }
+}
+
+/// Launch a registered external tool with a prepared `ToolContext`.
+/// Opens the Quick-Launch modal when `force_modal || tool.edit_before_run`; otherwise
+/// dispatches immediately honoring `tool.launch_mode`.
+pub fn launch_external_tool(
+    app: &mut App,
+    index: usize,
+    mut ctx: crate::tooling::ToolContext,
+    force_modal: bool,
+) {
+    let Some(tool) = app
+        .settings
+        .external_tools
+        .get(index)
+        .filter(|t| t.is_runnable())
+        .cloned()
+    else {
+        return;
+    };
+    enrich_tool_context(app, &mut ctx);
+    if force_modal || tool.edit_before_run {
+        app.quick_launch = Some(crate::ui_automation::QuickLaunchState::from_tool(
+            index, &tool, ctx,
+        ));
+    } else {
+        dispatch_tool_with_context(app, &tool, &ctx);
+    }
+}
+
+/// Open a zero-config interactive native terminal pre-populated with ForgeProxy context variables.
+pub fn open_in_terminal(app: &mut App, mut ctx: crate::tooling::ToolContext) {
+    enrich_tool_context(app, &mut ctx);
+    match crate::tooling::open_interactive_terminal(&ctx, &app.event_log) {
+        Ok(term) => {
+            app.toast(
+                crate::theme::NoticeKind::Info,
+                format!("Opened interactive terminal ({term})"),
+            );
+        }
+        Err(err) => {
+            app.toast(crate::theme::NoticeKind::Warning, err);
+        }
+    }
+}
+
+/// Build a minimal synthetic `GET` HTTP/1.1 request for a URL (e.g. from console selection).
+pub fn synthetic_get_request(url: &str) -> String {
+    let (host, path) = crate::http::split_url(url);
+    let path = if path.is_empty() { "/" } else { path.as_str() };
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ForgeProxy\r\nAccept: */*\r\n\r\n")
+}
+
+/// Hand one message to a registered program, dispatching to the integrated console or the
+/// user's native system terminal according to `tool.launch_mode`.
+///
+/// The run is recorded like any other, so a program started from a "Send to" menu appears in
+/// the Automation tab's history with its output beside it, rather than only a line in the
+/// event log saying how it ended.
+pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, response: &str) {
+    let ctx = tool_context(url, request, response);
+    launch_external_tool(app, index, ctx, false);
 }
 
 /// The message the Automation tab's target address stands for: the exchange it was picked

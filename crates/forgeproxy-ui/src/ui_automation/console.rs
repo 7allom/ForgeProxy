@@ -2,11 +2,34 @@
 //! issues), resolved `$ <command> <args>` header, and ANSI SGR color rendering via
 //! `egui::text::LayoutJob`.
 
-use crate::state::App;
+use crate::state::{App, DrawerTab};
 use crate::theme::{self, Palette};
 use crate::tooling::{CombinedSegment, ConsoleStream, ToolRun};
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Stroke, TextFormat, Ui};
+
+/// Cache key for the rendered ANSI `LayoutJob` so scrolling/hovering never re-parses ANSI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleCacheKey {
+    pub run_id: u64,
+    pub tab: ConsoleTab,
+    pub revision: u64,
+    pub dark_mode: bool,
+    pub search_query: String,
+}
+
+/// Per-session UI state and cached layout for the execution console.
+#[derive(Clone, Debug, Default)]
+pub struct ConsoleState {
+    pub search_open: bool,
+    pub search_query: String,
+    pub focus_search: bool,
+    pub cache_key: Option<ConsoleCacheKey>,
+    pub cached_job: Option<egui::text::LayoutJob>,
+    pub match_count: usize,
+    /// Monotonic counter incremented whenever the cached `LayoutJob` is rebuilt.
+    pub rebuild_count: u64,
+}
 
 /// Which of the console's tabs is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,12 +332,225 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Filter a `LayoutJob` to lines matching `query` (case-insensitive) and highlight all match spans.
+/// Returns `(filtered_job, match_count)`. When `query` is empty, returns the original job unchanged.
+pub fn filter_and_highlight_job(
+    job: &egui::text::LayoutJob,
+    query: &str,
+    p: &Palette,
+) -> (egui::text::LayoutJob, usize) {
+    let q = query.trim();
+    if q.is_empty() {
+        return (job.clone(), 0);
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let mut out = egui::text::LayoutJob::default();
+    let mut total_matches = 0usize;
+    let hl_bg = theme::blend(p.deep, p.warning, 0.45);
+
+    let full = job.text.as_str();
+    let mut line_start = 0usize;
+    let mut first_line = true;
+
+    while line_start <= full.len() {
+        let line_end = full[line_start..]
+            .find('\n')
+            .map(|rel| line_start + rel)
+            .unwrap_or(full.len());
+        let line = &full[line_start..line_end];
+        let line_lower = line.to_ascii_lowercase();
+
+        if line_lower.contains(&q_lower) {
+            if !first_line {
+                let newline_fmt = job
+                    .sections
+                    .first()
+                    .map(|s| s.format.clone())
+                    .unwrap_or_else(|| {
+                        AnsiStyle::default().to_format(p, theme::FONT_CODE - 0.5, p.ed_text)
+                    });
+                out.append("\n", 0.0, newline_fmt);
+            }
+            first_line = false;
+
+            // Collect match byte ranges relative to `line` (using ASCII case-insensitive search
+            // so byte offsets align when ASCII, and falling back cleanly on non-ASCII).
+            let mut match_spans: Vec<(usize, usize)> = Vec::new();
+            if line.len() == line_lower.len() {
+                let mut pos = 0usize;
+                while let Some(rel) = line_lower[pos..].find(&q_lower) {
+                    let s = pos + rel;
+                    let e = s + q_lower.len();
+                    match_spans.push((s, e));
+                    total_matches += 1;
+                    pos = e.max(pos + 1);
+                }
+            } else {
+                total_matches += 1;
+            }
+
+            // Re-emit sections intersecting `[line_start..line_end]`, splitting on match spans.
+            for sec in &job.sections {
+                let s0 = sec.byte_range.start.max(line_start);
+                let s1 = sec.byte_range.end.min(line_end);
+                if s0 >= s1 {
+                    continue;
+                }
+                let rel_start = s0 - line_start;
+                let rel_end = s1 - line_start;
+                let mut cursor = rel_start;
+                for &(ms, me) in &match_spans {
+                    if me <= cursor {
+                        continue;
+                    }
+                    if ms >= rel_end {
+                        break;
+                    }
+                    if ms > cursor {
+                        out.append(&line[cursor..ms], 0.0, sec.format.clone());
+                    }
+                    let hs = ms.max(cursor);
+                    let he = me.min(rel_end);
+                    if he > hs {
+                        let mut hl_fmt = sec.format.clone();
+                        hl_fmt.background = hl_bg;
+                        hl_fmt.color = p.strong;
+                        out.append(&line[hs..he], 0.0, hl_fmt);
+                    }
+                    cursor = he;
+                }
+                if cursor < rel_end {
+                    out.append(&line[cursor..rel_end], 0.0, sec.format.clone());
+                }
+            }
+        }
+
+        if line_end == full.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+
+    if out.text.is_empty() {
+        out.append(
+            "",
+            0.0,
+            AnsiStyle::default().to_format(p, theme::FONT_CODE - 0.5, p.ed_text),
+        );
+    }
+    (out, total_matches)
+}
+
+/// Return a cached `LayoutJob` for `(run.id, tab, run.revision, dark_mode, search_query)`,
+/// rebuilding only when one of the key components changes.
+pub fn cached_layout_job<'a>(
+    state: &'a mut ConsoleState,
+    p: &Palette,
+    run: &ToolRun,
+    tab: ConsoleTab,
+    dark_mode: bool,
+    font_size: f32,
+) -> (&'a egui::text::LayoutJob, usize) {
+    let active_query = if state.search_open {
+        state.search_query.trim().to_string()
+    } else {
+        String::new()
+    };
+    let key = ConsoleCacheKey {
+        run_id: run.id,
+        tab,
+        revision: run.revision,
+        dark_mode,
+        search_query: active_query.clone(),
+    };
+    if state.cache_key.as_ref() != Some(&key) || state.cached_job.is_none() {
+        let base_job = match tab {
+            ConsoleTab::Combined if !run.combined_segments.is_empty() => {
+                combined_to_layout_job(p, &run.combined_segments, font_size)
+            }
+            ConsoleTab::Combined => ansi_to_layout_job(p, &run.combined_text(), font_size),
+            ConsoleTab::Stdout => ansi_to_layout_job(p, &run.stdout, font_size),
+            ConsoleTab::Stderr => ansi_to_layout_job(p, &run.stderr, font_size),
+            ConsoleTab::Imported => ansi_to_layout_job(p, &run.imported.join("\n"), font_size),
+        };
+        let (final_job, matches) = filter_and_highlight_job(&base_job, &active_query, p);
+        state.cache_key = Some(key);
+        state.cached_job = Some(final_job);
+        state.match_count = matches;
+        state.rebuild_count = state.rebuild_count.saturating_add(1);
+    }
+    let job = state
+        .cached_job
+        .as_ref()
+        .unwrap_or_else(|| unreachable!("cached_job was just populated"));
+    (job, state.match_count)
+}
+
+/// Extract the first `http://` or `https://` URL from a snippet of selected console text.
+pub fn extract_first_url(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for token in trimmed.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';')
+        });
+        if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+/// Extract a scope prefix (`https://host/` or `http://host/`) from selected console text.
+pub fn extract_scope_prefix(text: &str) -> Option<String> {
+    if let Some(url) = extract_first_url(text) {
+        let origin = crate::actions::origin_of(&url);
+        if !origin.is_empty() {
+            return Some(format!("{origin}/"));
+        }
+    }
+    let token = text
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';'));
+    if token.contains('.') && !token.contains('/') && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) {
+        return Some(format!("https://{token}/"));
+    }
+    None
+}
+
+/// Jump to the imported finding described by `line` in the All issues drawer.
+pub fn jump_to_imported_finding(app: &mut App, line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // `drain_tool_findings` formats lines as `[new|merged] [<Severity>] <name> — <host><path>`.
+    let idx = app.findings.iter().position(|f| {
+        let suffix = format!("[{}] {} — {}{}", f.severity.label(), f.name, f.host, f.path);
+        trimmed.ends_with(&suffix)
+            || (!f.name.is_empty() && trimmed.contains(&f.name) && trimmed.contains(&f.host))
+    });
+    if let Some(i) = idx {
+        // Count how many task findings precede imported findings in `issues_view(task = None)`.
+        let task_findings: usize = app.tasks.iter().map(|t| t.findings.len()).sum();
+        app.finding_sel = task_findings + i;
+        app.drawer = Some(DrawerTab::AllIssues);
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn output_pane(
     app: &mut App,
     ui: &mut Ui,
     p: &Palette,
     run: Option<&ToolRun>,
     height: f32,
+    id_salt_prefix: &str,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let active_text = run.map(|r| match app.automation_console {
@@ -332,7 +568,7 @@ pub(super) fn output_pane(
     let header_resp = ui.horizontal(|ui| {
         ui.set_min_height(theme::TOOLBAR_H);
         ui.spacing_mut().item_spacing.x = 0.0;
-        let compact = ui.available_width() < 460.0;
+        let compact = ui.available_width() < 540.0;
         let pad_x = if compact { 14.0 } else { 18.0 };
         for tab in ConsoleTab::ALL {
             let is_sel = app.automation_console == tab;
@@ -396,10 +632,37 @@ pub(super) fn output_pane(
                     theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied console output");
                 }
             }
+            if app.automation_console != ConsoleTab::Imported && ui.available_width() >= 48.0 {
+                ui.add_space(4.0);
+                if theme::pill(ui, p, "Find", app.automation_console_state.search_open)
+                    .on_hover_text("Filter console output (Ctrl/Cmd+F)")
+                    .clicked()
+                {
+                    app.automation_console_state.search_open =
+                        !app.automation_console_state.search_open;
+                    if app.automation_console_state.search_open {
+                        app.automation_console_state.focus_search = true;
+                    }
+                }
+            }
         });
     });
     let body_h = (height - header_resp.response.rect.height()).max(30.0);
+    let mut jump_line: Option<String> = None;
+    let mut send_url: Option<String> = None;
+    let mut add_scope: Option<String> = None;
+
     theme::table_well(ui, p, body_h, |ui| {
+        let well_rect = ui.max_rect();
+        if app.automation_console != ConsoleTab::Imported
+            && !app.has_modal_or_overlay()
+            && ui.rect_contains_pointer(well_rect)
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
+            app.automation_console_state.search_open = true;
+            app.automation_console_state.focus_search = true;
+        }
+
         let Some(run) = run else {
             ui.centered_and_justified(|ui| {
                 ui.label(
@@ -412,6 +675,47 @@ pub(super) fn output_pane(
             });
             return;
         };
+
+        if app.automation_console != ConsoleTab::Imported && app.automation_console_state.search_open {
+            egui::Frame::new()
+                .fill(p.panel)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let search_id = ui.id().with((id_salt_prefix, "console_find"));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut app.automation_console_state.search_query)
+                                .id(search_id)
+                                .desired_width((ui.available_width() - 120.0).clamp(120.0, 280.0))
+                                .hint_text("Filter console lines…"),
+                        );
+                        if app.automation_console_state.focus_search {
+                            resp.request_focus();
+                            app.automation_console_state.focus_search = false;
+                        }
+                        if resp.has_focus()
+                            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                        {
+                            app.automation_console_state.search_open = false;
+                        }
+                        if !app.automation_console_state.search_query.trim().is_empty() {
+                            ui.label(
+                                RichText::new(format!("{} match(es)", app.automation_console_state.match_count))
+                                    .size(theme::FONT_CAPTION)
+                                    .color(p.disabled),
+                            );
+                        }
+                        if theme::compact_button(ui, p, "×", true)
+                            .on_hover_text("Close search")
+                            .clicked()
+                        {
+                            app.automation_console_state.search_open = false;
+                        }
+                    });
+                });
+            theme::chrome_divider(ui, p);
+        }
+
         let text = active_text.unwrap_or_default();
         let header_lines: Vec<&str> = if !run.command_lines.is_empty() {
             run.command_lines.iter().map(String::as_str).collect()
@@ -468,8 +772,9 @@ pub(super) fn output_pane(
             ConsoleTab::Stderr => "Nothing on standard error.",
             ConsoleTab::Imported => "No issues were imported by this run.",
         };
+        let dark_mode = ui.visuals().dark_mode;
         egui::ScrollArea::vertical()
-            .id_salt("automation_output_scroll")
+            .id_salt((id_salt_prefix, "automation_output_scroll"))
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
@@ -483,32 +788,112 @@ pub(super) fn output_pane(
                                     .color(p.disabled),
                             );
                         } else if app.automation_console == ConsoleTab::Imported {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&text)
-                                        .size(theme::FONT_CODE - 0.5)
-                                        .monospace()
-                                        .color(p.ed_text),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        } else if app.automation_console == ConsoleTab::Combined
-                            && !run.combined_segments.is_empty()
-                        {
-                            let job = combined_to_layout_job(
+                            for line in &run.imported {
+                                let resp = ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new(line)
+                                            .size(theme::FONT_CODE - 0.5)
+                                            .monospace()
+                                            .color(p.ed_text),
+                                    )
+                                    .on_hover_text("Click to inspect this finding in All issues");
+                                if resp.clicked() {
+                                    jump_line = Some(line.clone());
+                                }
+                            }
+                        } else {
+                            let filtering = app.automation_console_state.search_open
+                                && !app.automation_console_state.search_query.trim().is_empty();
+                            let (job, _) = cached_layout_job(
+                                &mut app.automation_console_state,
                                 p,
-                                &run.combined_segments,
+                                run,
+                                app.automation_console,
+                                dark_mode,
                                 theme::FONT_CODE - 0.5,
                             );
-                            ui.add(egui::Label::new(job).wrap().selectable(true));
-                        } else {
-                            let job = ansi_to_layout_job(p, &text, theme::FONT_CODE - 0.5);
-                            ui.add(egui::Label::new(job).wrap().selectable(true));
+                            if job.text.trim().is_empty() && filtering {
+                                ui.label(
+                                    RichText::new("No lines match the current filter.")
+                                        .size(theme::FONT_CAPTION)
+                                        .color(p.disabled),
+                                );
+                            } else {
+                                let job_clone = job.clone();
+                                let plain = job_clone.text.clone();
+                                let mut read_only_ref: &str = plain.as_str();
+                                let mut layouter = |ui: &Ui, _buf: &str, wrap_width: f32| {
+                                    let mut j = job_clone.clone();
+                                    j.wrap.max_width = wrap_width;
+                                    ui.fonts(|f| f.layout_job(j))
+                                };
+                                let out = egui::TextEdit::multiline(&mut read_only_ref)
+                                    .id_source((id_salt_prefix, "console_text", run.id, app.automation_console as u8))
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY)
+                                    .layouter(&mut layouter)
+                                    .show(ui);
+                                let selected = crate::editor::prepare_context_menu(&out, &plain);
+                                out.response.context_menu(|ui| {
+                                    let sel_text = selected.as_deref().unwrap_or("");
+                                    let url_candidate = extract_first_url(sel_text);
+                                    let scope_candidate = extract_scope_prefix(sel_text);
+                                    if ui
+                                        .add_enabled(!sel_text.is_empty(), egui::Button::new("Copy selection"))
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(sel_text.to_string());
+                                        theme::push_toast(
+                                            ui.ctx(),
+                                            theme::NoticeKind::Success,
+                                            "Copied selection",
+                                        );
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            url_candidate.is_some(),
+                                            egui::Button::new("Send URL to Repeater"),
+                                        )
+                                        .on_disabled_hover_text("Select an http:// or https:// URL first")
+                                        .clicked()
+                                    {
+                                        send_url = url_candidate;
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            scope_candidate.is_some(),
+                                            egui::Button::new("Add host to Scope"),
+                                        )
+                                        .on_disabled_hover_text("Select a URL or hostname first")
+                                        .clicked()
+                                    {
+                                        add_scope = scope_candidate;
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
                         }
                     });
             });
     });
+
+    if let Some(line) = jump_line {
+        jump_to_imported_finding(app, &line);
+    }
+    if let Some(url) = send_url {
+        let req = crate::actions::synthetic_get_request(&url);
+        crate::actions::send_to_repeater(app, "GET", &url, &req);
+    }
+    if let Some(prefix) = add_scope {
+        app.target_scope.add(&prefix);
+        app.toast(
+            theme::NoticeKind::Success,
+            format!("Added {prefix} to Target scope"),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -600,5 +985,60 @@ mod tests {
         assert!(job.sections.iter().any(|s| {
             &job.text[s.byte_range.clone()] == "green-err" && s.format.color == p.success
         }));
+    }
+
+    #[test]
+    fn cached_layout_job_reuses_cache_until_revision_or_query_changes() {
+        let p = &theme::DARK_WORKSTATION;
+        let runs = crate::tooling::RunLog::default();
+        let tctx = crate::tooling::tool_context("https://shop.test/", "", "");
+        let id = runs.begin("test", crate::tooling::RunOrigin::Program("test".into()), &tctx);
+        runs.append_stdout(id, "line one\nalpha match\nline three\n");
+        let mut run = runs.get(id).expect("run exists");
+        let mut state = ConsoleState::default();
+
+        // First call builds the job
+        let (job1, m1) = cached_layout_job(&mut state, p, &run, ConsoleTab::Combined, true, 12.0);
+        assert_eq!(m1, 0);
+        assert!(job1.text.contains("alpha match"));
+        assert_eq!(state.rebuild_count, 1);
+
+        // Repeated call with identical key does NOT rebuild
+        let _ = cached_layout_job(&mut state, p, &run, ConsoleTab::Combined, true, 12.0);
+        assert_eq!(state.rebuild_count, 1, "cache hit must not rebuild LayoutJob");
+
+        // Revision change invalidates cache
+        run.revision += 1;
+        let _ = cached_layout_job(&mut state, p, &run, ConsoleTab::Combined, true, 12.0);
+        assert_eq!(state.rebuild_count, 2, "revision bump must invalidate cache");
+
+        // Enabling search query filters lines and highlights matches
+        state.search_open = true;
+        state.search_query = "ALPHA".into();
+        let (filtered, matches) =
+            cached_layout_job(&mut state, p, &run, ConsoleTab::Combined, true, 12.0);
+        assert_eq!(matches, 1);
+        assert_eq!(filtered.text, "alpha match");
+        assert!(filtered.sections.iter().any(|s| {
+            &filtered.text[s.byte_range.clone()] == "alpha" && s.format.background != Color32::TRANSPARENT
+        }));
+        assert_eq!(state.rebuild_count, 3, "search query change must invalidate cache");
+    }
+
+    #[test]
+    fn console_selection_extracts_url_and_scope_prefix() {
+        assert_eq!(
+            extract_first_url("found https://app.test:8443/admin?x=1 in output"),
+            Some("https://app.test:8443/admin?x=1".to_string())
+        );
+        assert_eq!(
+            extract_scope_prefix("found https://app.test:8443/admin?x=1 in output"),
+            Some("https://app.test:8443/".to_string())
+        );
+        assert_eq!(
+            extract_scope_prefix("api.shop.test"),
+            Some("https://api.shop.test/".to_string())
+        );
+        assert_eq!(extract_first_url("no url here"), None);
     }
 }

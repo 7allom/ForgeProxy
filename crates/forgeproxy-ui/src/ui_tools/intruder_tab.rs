@@ -703,6 +703,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
     let done = app.int_results.len();
     let total = app.int_total.max(done);
     let mut attack_pick: Option<(usize, actions::SendTo)> = None;
+    let mut attack_ext_pick: Option<(usize, crate::ui_tools::ExternalToolPick)> = None;
     let menu_tools = menu_external_tools(&app.settings);
     let order = app.int_sort.filtered_order(&app.int_results, &app.int_filter);
     let extract_names = app.int_result_extract_names.clone();
@@ -974,8 +975,8 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                                     ui.close_menu();
                                 }
                             }
-                            if let Some(t) = external_tools_menu_pick(ui, &menu_tools) {
-                                attack_pick = Some((id, actions::SendTo::External(t)));
+                            if let Some(tp) = external_tools_menu_pick_with_options(ui, &menu_tools) {
+                                attack_ext_pick = Some((id, tp));
                             }
                         });
                     }
@@ -994,6 +995,16 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
     if let Some((id, to)) = attack_pick {
         if let Some(e) = app.history.load(id) {
             actions::send_to(app, &e, to);
+        }
+    }
+    if let Some((id, tp)) = attack_ext_pick {
+        if let Some(e) = app.history.load(id) {
+            let ctx = crate::tooling::tool_context(
+                &actions::entry_url(&e),
+                &actions::raw_request(&e),
+                &e.response.text(),
+            );
+            actions::launch_external_tool(app, tp.index, ctx, tp.with_options);
         }
     }
 }

@@ -556,7 +556,29 @@ pub fn show_traffic_context_menu(
         ui.ctx().copy_text(crate::export::to_curl(request, &actions::origin_of(&full_url)));
         ui.close_menu();
     }
-    append_external_tools_menu(ui, app, url, request, response.unwrap_or(""));
+    if (has_req || !url.is_empty())
+        && ui
+            .button("Open in Terminal")
+            .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
+            .clicked()
+    {
+        let full_url = if has_req {
+            actions::repeater_target(request, url)
+        } else {
+            url.to_string()
+        };
+        let mut ctx = crate::tooling::tool_context(&full_url, request, response.unwrap_or(""));
+        if let Some(s) = sel {
+            ctx.selection = s.to_string();
+        }
+        actions::open_in_terminal(app, ctx);
+        ui.close_menu();
+    }
+    let mut tool_ctx = crate::tooling::tool_context(url, request, response.unwrap_or(""));
+    if let Some(s) = sel {
+        tool_ctx.selection = s.to_string();
+    }
+    append_external_tools_menu_with_ctx(ui, app, tool_ctx);
 }
 
 pub const MENU_TOOLS_INLINE_MAX: usize = 5;
@@ -578,67 +600,120 @@ pub fn menu_external_tools(settings: &crate::state::UserSettings) -> Vec<(usize,
         .collect()
 }
 
+/// Selection returned by [`external_tools_menu_pick_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExternalToolPick {
+    pub index: usize,
+    pub with_options: bool,
+}
+
 /// Draw `tools` at the end of an open context menu, under a line of their own, and report
-/// which one was picked. Nothing at all is drawn (not even the separator) for an empty list.
-///
-/// Up to [`MENU_TOOLS_INLINE_MAX`] of them are listed directly; beyond that they are grouped
-/// under a [`MENU_TOOLS_SUBMENU`] submenu holding a scrolling list, so a large registry cannot
-/// push a row's menu off the screen.
-///
-/// The answer is reported rather than acted on, so this can also be called from the tables
-/// that hold a borrow of the app while their row menu is up (the Intruder's results, the site
-/// map's tree); [`append_external_tools_menu`] is the same thing for callers that can act at
-/// once.
-pub fn external_tools_menu_pick(ui: &mut Ui, tools: &[(usize, String)]) -> Option<usize> {
+/// which one was picked along with whether the user requested Quick-Launch options (via
+/// `Shift+Click` or the `"Run with options…"` submenu). Nothing at all is drawn for an empty list.
+pub fn external_tools_menu_pick_with_options(
+    ui: &mut Ui,
+    tools: &[(usize, String)],
+) -> Option<ExternalToolPick> {
     if tools.is_empty() {
         return None;
     }
+    let shift = ui.input(|i| i.modifiers.shift);
     let mut pick = None;
     ui.separator();
     if tools.len() <= MENU_TOOLS_INLINE_MAX {
         for (i, name) in tools {
-            if ui.button(name).on_hover_text(MENU_TOOLS_HINT).clicked() {
-                pick = Some(*i);
+            if ui
+                .button(name)
+                .on_hover_text(format!("{MENU_TOOLS_HINT} (Shift+click for Quick-Launch)"))
+                .clicked()
+            {
+                pick = Some(ExternalToolPick {
+                    index: *i,
+                    with_options: shift,
+                });
                 ui.close_menu();
             }
         }
-        return pick;
+    } else {
+        ui.menu_button(MENU_TOOLS_SUBMENU, |ui| {
+            // bounded, and scrolling past the bound: the submenu stays on the screen however many
+            // programs are registered
+            egui::ScrollArea::vertical()
+                .id_salt("external_tools_submenu")
+                .max_height(MENU_TOOLS_SUBMENU_HEIGHT)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (i, name) in tools {
+                        if ui
+                            .button(name)
+                            .on_hover_text(format!("{MENU_TOOLS_HINT} (Shift+click for Quick-Launch)"))
+                            .clicked()
+                        {
+                            pick = Some(ExternalToolPick {
+                                index: *i,
+                                with_options: shift,
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                });
+        })
+        .response
+        .on_hover_text(format!("{} registered tools (Automation)", tools.len()));
     }
-    ui.menu_button(MENU_TOOLS_SUBMENU, |ui| {
-        // bounded, and scrolling past the bound: the submenu stays on the screen however many
-        // programs are registered
+    ui.menu_button("Run with options…", |ui| {
         egui::ScrollArea::vertical()
-            .id_salt("external_tools_submenu")
+            .id_salt("external_tools_options_submenu")
             .max_height(MENU_TOOLS_SUBMENU_HEIGHT)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for (i, name) in tools {
-                    if ui.button(name).on_hover_text(MENU_TOOLS_HINT).clicked() {
-                        pick = Some(*i);
+                    if ui
+                        .button(name)
+                        .on_hover_text("Open Quick-Launch to edit arguments before running")
+                        .clicked()
+                    {
+                        pick = Some(ExternalToolPick {
+                            index: *i,
+                            with_options: true,
+                        });
                         ui.close_menu();
                     }
                 }
             });
     })
     .response
-    .on_hover_text(format!("{} registered tools (Automation)", tools.len()));
+    .on_hover_text("Open Quick-Launch modal to edit arguments before running");
     pick
+}
+
+/// Draw `tools` at the end of an open context menu, under a line of their own, and report
+/// which one was picked. Nothing at all is drawn (not even the separator) for an empty list.
+pub fn external_tools_menu_pick(ui: &mut Ui, tools: &[(usize, String)]) -> Option<usize> {
+    external_tools_menu_pick_with_options(ui, tools).map(|p| p.index)
+}
+
+/// Append the programs the user registered to an open traffic context menu with a prepared
+/// [`crate::tooling::ToolContext`] (carrying optional editor selection or batch targets).
+pub fn append_external_tools_menu_with_ctx(
+    ui: &mut Ui,
+    app: &mut App,
+    ctx: crate::tooling::ToolContext,
+) {
+    let tools = menu_external_tools(&app.settings);
+    if let Some(pick) = external_tools_menu_pick_with_options(ui, &tools) {
+        actions::launch_external_tool(app, pick.index, ctx, pick.with_options);
+    }
 }
 
 /// Append the programs the user registered to an open traffic context menu, under a line of
 /// their own, and start the one that is picked.
-///
-/// Called from every traffic menu -- the editors and viewers through
-/// [`show_traffic_context_menu`], and each table's rows: HTTP history, Logger, site map,
-/// Organizer, the Dashboard's live items and the Interactor. A program set up once is then
-/// offered wherever a message is, without each table having to know what is registered.
 pub fn append_external_tools_menu(ui: &mut Ui, app: &mut App, url: &str, request: &str, response: &str) {
-    let tools = menu_external_tools(&app.settings);
-    if let Some(i) = external_tools_menu_pick(ui, &tools) {
-        // routed as a destination like any other, so a registered program goes through the
-        // same dispatch the built-in tools do
-        actions::send_message_to(app, actions::SendTo::External(i), url, request, response);
-    }
+    append_external_tools_menu_with_ctx(
+        ui,
+        app,
+        crate::tooling::tool_context(url, request, response),
+    );
 }
 
 /// Attach [`show_traffic_context_menu`] to an [`editor::message_editor`] output while preserving

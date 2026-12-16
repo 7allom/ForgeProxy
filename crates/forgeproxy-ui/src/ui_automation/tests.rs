@@ -841,4 +841,185 @@ mod tests {
             app.automation_msg
         );
     }
+
+    #[test]
+    fn terminal_editor_guard_disables_findings_format_and_shows_caption() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.settings.external_tools = vec![ExternalTool {
+            name: "ffuf".into(),
+            command: "ffuf".into(),
+            args: "-u {origin}/FUZZ -w ".into(),
+            launch_mode: ToolLaunchMode::Console,
+            findings_format: FindingsFormat::Sarif,
+            ..Default::default()
+        }];
+        app.automation_sel = AutomationSel::Program(0);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| automation(&mut app, ui, &theme::DARK_WORKSTATION));
+        });
+        let out_console = ctx.run(raw.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| automation(&mut app, ui, &theme::DARK_WORKSTATION));
+        });
+        let console_labels = labels(&out_console.platform_output.accesskit_update);
+        assert!(
+            !console_labels.iter().any(|l| l == TERMINAL_FINDINGS_GUARD_CAPTION),
+            "guard caption must not appear in Console mode: {console_labels:?}"
+        );
+
+        let console_update = out_console.platform_output.accesskit_update.expect("accesskit update");
+        let disabled_combos_console = console_update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::ComboBox && n.is_disabled())
+            .count();
+        assert_eq!(
+            disabled_combos_console, 0,
+            "Findings format combo must be enabled in Console mode"
+        );
+
+        // Switch to Terminal mode -> caption appears and Findings format combo is disabled
+        app.settings.external_tools[0].launch_mode = ToolLaunchMode::Terminal;
+        let _ = ctx.run(raw.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| automation(&mut app, ui, &theme::DARK_WORKSTATION));
+        });
+        let out_term = ctx.run(raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| automation(&mut app, ui, &theme::DARK_WORKSTATION));
+        });
+        let term_labels = labels(&out_term.platform_output.accesskit_update);
+        assert!(
+            term_labels.iter().any(|l| l == TERMINAL_FINDINGS_GUARD_CAPTION),
+            "guard caption must appear in Terminal mode: {term_labels:?}"
+        );
+        let update = out_term.platform_output.accesskit_update.expect("accesskit update");
+        let disabled_combos_term = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::ComboBox && n.is_disabled())
+            .count();
+        assert_eq!(
+            disabled_combos_term, 1,
+            "Findings format combo must be disabled in Terminal mode"
+        );
+    }
+
+    #[test]
+    fn quick_launch_modal_routing_cursor_insert_and_immutability() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.settings.external_tools = vec![
+            ExternalTool {
+                name: "quick".into(),
+                command: "/bin/echo".into(),
+                args: "-u {url}".into(),
+                edit_before_run: false,
+                ..Default::default()
+            },
+            ExternalTool {
+                name: "editable".into(),
+                command: "/bin/echo".into(),
+                args: "-u {origin}/FUZZ -w ".into(),
+                edit_before_run: true,
+                route_via_proxy: false,
+                ..Default::default()
+            },
+        ];
+
+        // 1. edit_before_run = true opens Quick-Launch modal instead of running immediately
+        let tctx = crate::tooling::tool_context("https://shop.test/a", "", "");
+        crate::actions::launch_external_tool(&mut app, 1, tctx.clone(), false);
+        assert!(app.quick_launch.is_some(), "edit_before_run tool should open Quick-Launch modal");
+        assert!(app.has_modal_or_overlay(), "Quick-Launch modal must count as active modal");
+
+        // 2. Insert file path at cursor quotes paths containing spaces
+        let ql = app.quick_launch.as_mut().expect("quick launch state");
+        let end = ql.args.chars().count();
+        let new_pos = insert_file_path_at_cursor(
+            &mut ql.args,
+            std::path::Path::new("/wordlists/my list.txt"),
+            Some((end, end)),
+        );
+        assert_eq!(ql.args, "-u {origin}/FUZZ -w \"/wordlists/my list.txt\"");
+        assert_eq!(new_pos, ql.args.chars().count());
+        ql.route_via_proxy = true;
+
+        // Render modal frame cleanly
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |c| quick_launch_modal(&mut app, c, &theme::DARK_WORKSTATION));
+
+        // 3. Saved ExternalTool must remain untouched by one-off modal edits
+        assert_eq!(app.settings.external_tools[1].args, "-u {origin}/FUZZ -w ");
+        assert!(!app.settings.external_tools[1].route_via_proxy);
+
+        // 4. force_modal = true (Shift+Click / "Run with options…") opens modal even for edit_before_run = false
+        app.quick_launch = None;
+        crate::actions::launch_external_tool(&mut app, 0, tctx, true);
+        assert_eq!(
+            app.quick_launch.as_ref().map(|q| q.tool_index),
+            Some(0),
+            "force_modal must open Quick-Launch for non-edit_before_run tools"
+        );
+    }
+
+    #[test]
+    fn runs_status_bar_pill_toggles_global_runs_drawer() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
+        ctx.enable_accesskit();
+        app.drawer = None;
+        let run_frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |c| crate::ui_core::frame(app, c))
+                .platform_output
+                .accesskit_update
+        };
+        run_frame(&ctx, &mut app, vec![]);
+        let update = run_frame(&ctx, &mut app, vec![]).expect("accesskit update");
+        let runs_rect = update
+            .nodes
+            .iter()
+            .find_map(|(_, n)| {
+                let lbl = n.label()?;
+                (lbl == "Runs" || lbl.starts_with("Runs ")).then(|| {
+                    let b = n.bounds().expect("bounds");
+                    egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+                })
+            })
+            .expect("Runs status-bar pill should be present");
+
+        let click = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+
+        run_frame(&ctx, &mut app, click(runs_rect));
+        assert_eq!(app.drawer, Some(crate::state::DrawerTab::Runs));
+
+        run_frame(&ctx, &mut app, click(runs_rect));
+        assert_eq!(app.drawer, None);
+    }
 }

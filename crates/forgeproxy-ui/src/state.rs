@@ -140,6 +140,7 @@ pub enum Job {
 pub enum DrawerTab {
     EventLog,
     AllIssues,
+    Runs,
 }
 
 /// Pages of the Settings window.
@@ -501,9 +502,12 @@ pub struct App {
     /// when it was typed by hand).
     pub automation_target: String,
     pub automation_source: Option<usize>,
-    /// Which of the console's three tabs is showing, and which run it is showing.
+    /// Which of the console's tabs is showing, and which run it is showing.
     pub automation_console: crate::ui_automation::ConsoleTab,
+    pub automation_console_state: crate::ui_automation::ConsoleState,
     pub automation_run_sel: Option<u64>,
+    /// Quick-Launch modal state for one-off argument editing before launching a tool.
+    pub quick_launch: Option<crate::ui_automation::QuickLaunchState>,
     /// The line under the run bar: what was started, or why nothing was.
     pub automation_msg: String,
     /// Active Automation sub-view (`0` = External tools, `1` = Scripts).
@@ -940,7 +944,9 @@ impl App {
             automation_target: String::new(),
             automation_source: None,
             automation_console: crate::ui_automation::ConsoleTab::Combined,
+            automation_console_state: crate::ui_automation::ConsoleState::default(),
             automation_run_sel: None,
+            quick_launch: None,
             automation_msg: String::new(),
             automation_subtab: 0,
             script_sel: None,
@@ -1245,6 +1251,7 @@ impl App {
             || self.rail_overlay
             || self.show_new_scan
             || self.automation_import.is_some()
+            || self.quick_launch.is_some()
             || self.project_dialog.is_some()
             || self.show_exit_save_dialog
             || self.show_new_project_dialog

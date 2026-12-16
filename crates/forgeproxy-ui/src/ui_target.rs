@@ -26,11 +26,58 @@ enum NodeAction {
     Highlight(usize, Option<usize>),
     /// Copy the node's URL to the clipboard.
     CopyUrl(String),
+    /// Open an interactive terminal for a Site Map branch (with `$URLS` and `$HOSTS`).
+    OpenBranchInTerminal(Vec<usize>, String),
+    /// Launch an external tool on a Site Map branch (with batch `urls` and `hosts`).
+    LaunchBranchExternal {
+        ids: Vec<usize>,
+        branch_url: String,
+        tool_index: usize,
+        force_modal: bool,
+    },
 }
 
 /// A representative history id for a node: its own first, else the first found in a descendant.
 fn first_id(node: &SiteMapNode) -> Option<usize> {
     node.history_ids.first().copied().or_else(|| node.children.values().find_map(first_id))
+}
+
+/// Collect all history IDs under a Site Map branch.
+fn collect_branch_ids(node: &SiteMapNode, out: &mut Vec<usize>) {
+    out.extend(node.history_ids.iter().copied());
+    for child in node.children.values() {
+        collect_branch_ids(child, out);
+    }
+}
+
+/// Build a batch `ToolContext` from a Site Map branch's history IDs.
+fn build_branch_context(app: &App, ids: &[usize], branch_url: &str) -> crate::tooling::ToolContext {
+    let mut urls = Vec::new();
+    let mut hosts = Vec::new();
+    for &id in ids {
+        if let Some(row) = app.history.row(id) {
+            let u = actions::entry_url(&row);
+            if !u.is_empty() {
+                let origin = actions::origin_of(&u);
+                if !origin.is_empty() {
+                    hosts.push(origin);
+                }
+                urls.push(u);
+            }
+        }
+    }
+    let mut ctx = if let Some(first) = ids.first().and_then(|id| app.history.load(*id)) {
+        crate::tooling::tool_context(
+            &actions::entry_url(&first),
+            &actions::raw_request(&first),
+            &first.response.text(),
+        )
+    } else {
+        crate::tooling::tool_context(branch_url, "", "")
+    };
+    ctx.urls = urls;
+    ctx.hosts = hosts;
+    ctx
 }
 
 /// The node's right-click menu. Returns the choice; `apply_node_action` carries it out.
@@ -69,12 +116,26 @@ fn node_menu(ui: &mut Ui, p: &Palette, node: &SiteMapNode, tools: &[(usize, Stri
     if ui.button("Copy URL").clicked() {
         pick = Some(NodeAction::CopyUrl(node.full_url.clone()));
     }
-    if let Some(id) = first_id(node) {
-        if !tools.is_empty() {
-            ui.separator();
+    let mut branch_ids = Vec::new();
+    collect_branch_ids(node, &mut branch_ids);
+    if !branch_ids.is_empty() {
+        if ui
+            .button("Open in Terminal")
+            .on_hover_text("Open an interactive terminal with branch $URLS and $HOSTS exported")
+            .clicked()
+        {
+            pick = Some(NodeAction::OpenBranchInTerminal(
+                branch_ids.clone(),
+                node.full_url.clone(),
+            ));
         }
-        if let Some(t) = crate::ui_tools::external_tools_menu_pick(ui, tools) {
-            pick = Some(NodeAction::Send(id, actions::SendTo::External(t)));
+        if let Some(tp) = crate::ui_tools::external_tools_menu_pick_with_options(ui, tools) {
+            pick = Some(NodeAction::LaunchBranchExternal {
+                ids: branch_ids,
+                branch_url: node.full_url.clone(),
+                tool_index: tp.index,
+                force_modal: tp.with_options,
+            });
         }
     }
     if pick.is_some() {
@@ -105,6 +166,19 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
             app.history.set_highlight(id, h);
         }
         NodeAction::CopyUrl(url) => ctx.copy_text(url),
+        NodeAction::OpenBranchInTerminal(ids, branch_url) => {
+            let tctx = build_branch_context(app, &ids, &branch_url);
+            actions::open_in_terminal(app, tctx);
+        }
+        NodeAction::LaunchBranchExternal {
+            ids,
+            branch_url,
+            tool_index,
+            force_modal,
+        } => {
+            let tctx = build_branch_context(app, &ids, &branch_url);
+            actions::launch_external_tool(app, tool_index, tctx, force_modal);
+        }
     }
 }
 
@@ -749,6 +823,21 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                             if ui.add_enabled(full.is_some(), egui::Button::new("Copy as cURL")).clicked() {
                                 if let Some(full) = &full {
                                     ui.ctx().copy_text(actions::entry_as_curl(full));
+                                }
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(full.is_some(), egui::Button::new("Open in Terminal"))
+                                .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
+                                .clicked()
+                            {
+                                if let Some(full) = &full {
+                                    let ctx = crate::tooling::tool_context(
+                                        &actions::entry_url(e),
+                                        &actions::raw_request(full),
+                                        &full.response.text(),
+                                    );
+                                    actions::open_in_terminal(app, ctx);
                                 }
                                 ui.close_menu();
                             }

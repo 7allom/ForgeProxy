@@ -71,6 +71,7 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
     crate::ui_dash::windows(app, ctx, &p);
     crate::windows::show(app, ctx, &p);
     crate::ui_tools::attack_window(app, ctx, &p);
+    crate::ui_automation::quick_launch_modal(app, ctx, &p);
     project_dialog(app, ctx, &p);
     new_project_dialog(app, ctx, &p);
     exit_dialog(app, ctx, &p);
@@ -486,6 +487,39 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         app.drawer = if open { None } else { Some(tab) };
                     }
                 }
+                {
+                    let running = app.runs.running();
+                    let total_runs = app.runs.snapshot().len();
+                    let open = app.drawer == Some(DrawerTab::Runs);
+                    let hint = if open {
+                        "Hide Runs"
+                    } else {
+                        "Show external tool runs"
+                    };
+                    let clicked = if running > 0 {
+                        let label = if running == 1 {
+                            "1 tool running".to_string()
+                        } else {
+                            format!("{running} tools running")
+                        };
+                        let col = if open { p.accent } else { p.badge_info };
+                        theme::status_pill(ui, p, &label, col).on_hover_text(hint).clicked()
+                    } else {
+                        let col = if open {
+                            p.accent
+                        } else if total_runs > 0 {
+                            p.badge_info
+                        } else {
+                            p.disabled
+                        };
+                        theme::status_pill_count(ui, p, "Runs", total_runs, col)
+                            .on_hover_text(hint)
+                            .clicked()
+                    };
+                    if clicked {
+                        app.drawer = if open { None } else { Some(DrawerTab::Runs) };
+                    }
+                }
                 theme::chrome_divider(ui, p);
 
                 // the listener, which is the one thing worth seeing at a glance from anywhere
@@ -574,7 +608,17 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
             ui.set_min_height(ui.max_rect().height());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                theme::underline_tabs(ui, p, &[(DrawerTab::EventLog, "Event log"), (DrawerTab::AllIssues, "All issues")], &mut tab, theme::TOOLBAR_H);
+                theme::underline_tabs(
+                    ui,
+                    p,
+                    &[
+                        (DrawerTab::EventLog, "Event log"),
+                        (DrawerTab::AllIssues, "All issues"),
+                        (DrawerTab::Runs, "Runs"),
+                    ],
+                    &mut tab,
+                    theme::TOOLBAR_H,
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (xr, xs) = ui.allocate_exact_size(egui::vec2(theme::TOOLBAR_H, theme::TOOLBAR_H), egui::Sense::click());
                     xs.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
@@ -598,6 +642,7 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
             match tab {
                 DrawerTab::EventLog => event_log(app, ui, p),
                 DrawerTab::AllIssues => crate::ui_dash::issues_view(app, ui, p, None),
+                DrawerTab::Runs => crate::ui_automation::console_drawer(app, ui, p),
             }
         });
     app.drawer = if close { None } else { Some(tab) };

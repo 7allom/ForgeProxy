@@ -511,6 +511,19 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
     let filtered: Vec<(IssueHome, usize, Finding)> = list.iter().filter(|x| table_filter.matches(&x.2)).cloned().collect();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        if theme::plain_button(ui, p, "Import…", true)
+            .on_hover_text("Import findings from a SARIF 2.1.0, ForgeJSON, or Nuclei JSONL file")
+            .clicked()
+        {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Import findings")
+                .add_filter("Findings (SARIF, JSON, JSONL)", &["sarif", "json", "jsonl", "ndjson"])
+                .pick_file()
+            {
+                app.report_msg = import_findings_from_path(app, &path);
+            }
+        }
+        theme::chrome_divider(ui, p);
         ui.label(RichText::new("Export:").size(theme::FONT_CAPTION).color(p.disabled));
         for fmt in [
             crate::export::ReportFormat::Html,
@@ -1109,6 +1122,46 @@ fn export_report_to_with_options(
 
 /// The Dashboard's "Export report" buttons: ask where the report goes, then write it there.
 /// `None` when the dialog is dismissed, which leaves the status line as it was.
+/// Import findings from raw file text (auto-detecting SARIF 2.1.0, ForgeJSON, or Nuclei JSONL),
+/// merging via [`crate::actions::take_in_findings`] and returning the status message.
+pub(crate) fn import_findings_from_text(app: &mut App, filename: &str, text: &str) -> String {
+    let ctx = crate::tooling::ToolContext::default();
+    match crate::tooling::parse_findings_auto(text, &ctx) {
+        Ok((fmt, findings)) => {
+            let total = findings.len();
+            let added = crate::actions::take_in_findings(app, findings);
+            let merged = total.saturating_sub(added);
+            format!(
+                "Imported {added} new finding(s) ({merged} merged) from {filename} ({})",
+                fmt.label()
+            )
+        }
+        Err(err) => format!("Couldn't import findings from {filename}: {err}"),
+    }
+}
+
+/// Read up to [`crate::tooling::MAX_OUTPUT_READ`] bytes from `path` and import its findings.
+pub(crate) fn import_findings_from_path(app: &mut App, path: &std::path::Path) -> String {
+    use std::io::Read;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("findings");
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return format!("Couldn't read {filename}: {e}"),
+    };
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take(crate::tooling::MAX_OUTPUT_READ as u64)
+        .read_to_end(&mut buf)
+    {
+        return format!("Couldn't read {filename}: {e}");
+    }
+    let text = String::from_utf8_lossy(&buf);
+    import_findings_from_text(app, filename, &text)
+}
+
 fn export_report(
     findings: &[Finding],
     fmt: crate::export::ReportFormat,
@@ -1491,5 +1544,48 @@ mod tests {
         assert_eq!(row0[1].0, "JSON value email");
         assert_eq!(row1[1].0, "JSON value password");
         assert_ne!(row0[1].0, row1[1].0, "table rows must distinguish duplicate findings by insertion point");
+    }
+
+    #[test]
+    fn issues_import_button_is_enabled_when_empty_and_merges_findings() {
+        let (ctx, mut app) = dash_app();
+        // Open All issues drawer when there are 0 findings
+        app.drawer = Some(crate::state::DrawerTab::AllIssues);
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let import_node = update
+            .as_ref()
+            .expect("accesskit output")
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Import…"))
+            .map(|(_, n)| n);
+        let node = import_node.expect("Import… button must render even when issues list is empty");
+        assert!(!node.is_disabled(), "Import… button must stay enabled when list is empty");
+
+        // Import SARIF findings via helper and verify count + report_msg + dedup merge on re-import
+        let sarif = r#"{
+            "version": "2.1.0",
+            "runs": [{
+                "tool": { "driver": { "name": "test", "rules": [{ "id": "r1", "shortDescription": { "text": "Open Redirect" } }] } },
+                "results": [{ "ruleId": "r1", "level": "warning", "message": { "text": "Redirect" }, "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "https://shop.test/go" } } }] }]
+            }]
+        }"#;
+        let msg1 = import_findings_from_text(&mut app, "scan.sarif", sarif);
+        assert_eq!(
+            msg1,
+            "Imported 1 new finding(s) (0 merged) from scan.sarif (SARIF 2.1.0)"
+        );
+        assert_eq!(app.findings.len(), 1);
+
+        let msg2 = import_findings_from_text(&mut app, "scan.sarif", sarif);
+        assert_eq!(
+            msg2,
+            "Imported 0 new finding(s) (1 merged) from scan.sarif (SARIF 2.1.0)"
+        );
+        assert_eq!(app.findings.len(), 1);
+
+        let err_msg = import_findings_from_text(&mut app, "bad.json", "not json");
+        assert!(err_msg.contains("Couldn't import findings from bad.json"));
     }
 }
