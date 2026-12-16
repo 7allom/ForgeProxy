@@ -2096,6 +2096,25 @@ not-json-banner-line
         // Error cases
         assert!(parse_nuclei_jsonl_findings("", &ctx).is_err());
         assert!(parse_nuclei_jsonl_findings("only plain text\nno json here\n", &ctx).is_err());
+
+        // Bare-host DNS/network Nuclei finding (no URL scheme in `matched-at`)
+        let empty_ctx = tool_context("", "", "");
+        let dns_jsonl = r#"
+{"template-id":"dns-txt-fingerprint","type":"dns","matched-at":"example.com","info":{"name":"DNS TXT Record Detected","severity":"info","description":"Found TXT record."}}
+{"template-id":"network-banner","type":"network","matched-at":"ns1.example.com:53","info":{"name":"DNS Service Banner","severity":"low"}}
+"#;
+        let dns_parsed = parse_findings_with_format(FindingsFormat::NucleiJsonl, dns_jsonl, &empty_ctx)
+            .expect("bare-host DNS/network nuclei jsonl parses");
+        assert_eq!(dns_parsed.len(), 2);
+        assert_eq!(dns_parsed[0].name, "DNS TXT Record Detected");
+        assert_eq!(dns_parsed[0].host, "example.com");
+        assert_eq!(dns_parsed[0].path, "/");
+        assert_eq!(dns_parsed[0].severity, Severity::Info);
+
+        assert_eq!(dns_parsed[1].name, "DNS Service Banner");
+        assert_eq!(dns_parsed[1].host, "ns1.example.com:53");
+        assert_eq!(dns_parsed[1].path, "/");
+        assert_eq!(dns_parsed[1].severity, Severity::Low);
     }
 
     #[test]

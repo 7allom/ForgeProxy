@@ -1208,4 +1208,69 @@ mod tests {
             "wildcard bind normalizes to loopback for tool proxy routing"
         );
     }
+
+    #[test]
+    fn run_automation_and_right_click_dispatch_respect_tool_launch_mode() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        app.automation_target = "https://shop.test/api".into();
+        app.settings.external_tools = vec![
+            crate::tooling::ExternalTool {
+                name: "ConsoleProbe".into(),
+                command: "forgeproxy-missing-console-bin".into(),
+                args: "-u {url}".into(),
+                launch_mode: crate::tooling::ToolLaunchMode::Console,
+                ..Default::default()
+            },
+            crate::tooling::ExternalTool {
+                name: "TermProbe".into(),
+                command: "ffuf".into(),
+                args: "-u \"{origin}/FUZZ".into(), // unclosed quote stops before OS spawn
+                launch_mode: crate::tooling::ToolLaunchMode::Terminal,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Single Run button in Console mode starts a tracked console run.
+        app.automation_sel = crate::ui_automation::AutomationSel::Program(0);
+        run_automation_selection(&mut app);
+        assert_eq!(app.automation_msg, "Running ConsoleProbe.");
+        let console_id = app.automation_run_sel.expect("console run selected");
+        assert!(app.runs.get(console_id).is_some());
+
+        // 2. Single Run button in Terminal mode dispatches to launch_in_system_terminal.
+        app.automation_sel = crate::ui_automation::AutomationSel::Program(1);
+        app.automation_run_sel = None;
+        run_automation_selection(&mut app);
+        assert!(
+            app.automation_msg.starts_with("TermProbe: Unclosed"),
+            "Terminal launch_mode should dispatch to launch_in_system_terminal: {:?}",
+            app.automation_msg
+        );
+        assert!(app.automation_run_sel.is_none());
+
+        // 3. Right-click Send to -> <Tool> respects Console launch_mode.
+        app.pending_toasts.clear();
+        run_external_tool(&mut app, 0, "https://shop.test/api", "", "");
+        assert!(app.automation_run_sel.is_some());
+        assert!(
+            app.pending_toasts
+                .iter()
+                .any(|(k, m)| *k == crate::theme::NoticeKind::Info && m.contains("Running ConsoleProbe")),
+            "expected Console toast, got {:?}",
+            app.pending_toasts
+        );
+
+        // 4. Right-click Send to -> <Tool> respects Terminal launch_mode.
+        app.pending_toasts.clear();
+        app.automation_run_sel = None;
+        run_external_tool(&mut app, 1, "https://shop.test/api", "", "");
+        assert!(app.automation_run_sel.is_none());
+        assert!(
+            app.pending_toasts.iter().any(|(k, m)| {
+                *k == crate::theme::NoticeKind::Warning && m.starts_with("TermProbe: Unclosed")
+            }),
+            "expected Terminal dispatch warning toast, got {:?}",
+            app.pending_toasts
+        );
+    }
 }
