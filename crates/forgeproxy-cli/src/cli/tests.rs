@@ -46,19 +46,9 @@ mod tests {
             },
             Case { apart: "--port 9090", joined: "--port=9090", want: |o| o.port == Some(9090) },
             Case {
-                apart: "--tool Survey",
-                joined: "--tool=Survey",
-                want: |o| o.tool.as_deref() == Some("Survey"),
-            },
-            Case {
                 apart: "--target http://shop.test/",
                 joined: "--target=http://shop.test/",
                 want: |o| o.target.as_deref() == Some("http://shop.test/"),
-            },
-            Case {
-                apart: "--report /tmp/r.xml",
-                joined: "--report=/tmp/r.xml",
-                want: |o| o.report.as_deref() == Some(Path::new("/tmp/r.xml")),
             },
             Case { apart: "--tab Proxy", joined: "--tab=Proxy", want: |o| o.tab.as_deref() == Some("Proxy") },
             Case {
@@ -79,8 +69,6 @@ mod tests {
     #[test]
     fn the_flags_that_carry_no_value() {
         assert!(parsed("--light").light);
-        assert!(parsed("--fail-on-findings").fail_on_findings);
-        assert!(parsed("--export-all").export_all);
         assert_eq!(parsed("-h"), parsed("--help"));
         assert!(parsed("-h").help);
         assert_eq!(parsed("-V"), parsed("--version"));
@@ -127,7 +115,7 @@ mod tests {
     /// `--help` and `--version` print and stop, touching nothing else.
     #[test]
     fn help_and_version_print_and_stop() {
-        for (text, want) in [("--help", "--tool"), ("--version", env!("CARGO_PKG_NAME"))] {
+        for (text, want) in [("--help", "tool"), ("--version", env!("CARGO_PKG_NAME"))] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = run(&parsed(text), &mut out, &mut err);
             let printed = String::from_utf8(out).expect("text");
@@ -245,17 +233,48 @@ mod tests {
         settings.save(dir).expect("settings.json");
     }
 
-    /// Run a command line as `main` would, giving back (exit code, what was printed, what was
-    /// said on the error stream).
+    /// Run a `tool` subcommand line as `main` would, giving back (exit code, stdout, stderr).
     #[cfg(unix)]
-    fn headless(text: &str) -> (Option<i32>, String, String) {
-        let opts = parse(line(text)).unwrap_or_else(|e| panic!("{text:?} should read: {e}"));
+    fn run_tool_cli(text: &str) -> (i32, String, String) {
+        let argv = line(text);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&opts, &mut out, &mut err);
-        (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
+        let code = run_subcommand(&argv, &mut out, &mut err)
+            .unwrap_or_else(|| panic!("{text:?} should dispatch as a subcommand"));
+        (
+            code,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        )
     }
 
-    /// An unattended tool run: findings are consolidated into the project and written to the report.
+    /// `forgeproxy tool list` prints registered external tools or an empty notice.
+    #[cfg(unix)]
+    #[test]
+    fn tool_list_prints_registered_programs() {
+        let dir = work_dir("tool-list");
+        let cfg = dir.join("config");
+        saved_settings(&cfg, Vec::new());
+        let (code, out, err) = run_tool_cli(&format!("tool list --config {}", cfg.display()));
+        assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
+        assert!(out.contains("No external tools registered."), "{out}");
+
+        let survey = shell_tool(&dir, "Survey", "echo ok\n", "{url}");
+        let note = ExternalTool {
+            name: "Ping".into(),
+            command: "echo".into(),
+            args: String::new(),
+            ..Default::default()
+        };
+        saved_settings(&cfg, vec![survey, note]);
+        let (code, out, err) = run_tool_cli(&format!("tool list --config {}", cfg.display()));
+        assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
+        assert!(out.contains("Survey\t"), "{out}");
+        assert!(out.contains("Ping\techo"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `forgeproxy tool run` consolidates findings into the project, persists the run in
+    /// SQLite `tool_runs`, and writes reports.
     #[cfg(unix)]
     #[test]
     fn an_unattended_run_keeps_what_it_finds_in_the_project_and_the_report() {
@@ -272,13 +291,13 @@ mod tests {
 
         let project = dir.join("triage.forge");
         let report = dir.join("out").join("report.html");
-        let (code, out, err) = headless(&format!(
-            "--config {} --tool survey --target http://shop.test/account --project {} --report {}",
+        let (code, out, err) = run_tool_cli(&format!(
+            "tool run survey --config {} --target http://shop.test/account --project {} --report {}",
             cfg.display(),
             project.display(),
             report.display()
         ));
-        assert_eq!(code, Some(EXIT_OK), "a clean run ends well. out: {out}\nerr: {err}");
+        assert_eq!(code, EXIT_OK, "a clean run ends well. out: {out}\nerr: {err}");
         assert!(out.contains("Survey on http://shop.test/account."), "{out}");
         assert!(out.contains("Succeeded after"), "{out}");
         assert!(out.contains("[Medium] Transport protection not enforced"), "{out}");
@@ -290,17 +309,27 @@ mod tests {
         assert_eq!(saved.version, crate::project::FORMAT, "written as the app writes a new project");
         assert!(!saved.skip_extensions.is_empty(), "with the lists that have defaults of their own");
 
+        // The completed run is also persisted in the project's SQLite `tool_runs` table.
+        let store = crate::store::Store::at(&project).expect("store opens");
+        let stored_runs = store.list_tool_runs().expect("tool_runs readable");
+        assert_eq!(stored_runs.len(), 1);
+        assert_eq!(stored_runs[0].tool_name, "Survey");
+        assert_eq!(stored_runs[0].target_url, "http://shop.test/account");
+        assert_eq!(stored_runs[0].status, "succeeded");
+        assert_eq!(stored_runs[0].imported_count, 2);
+        drop(store);
+
         let html = std::fs::read_to_string(&report).expect("the report was written");
         assert!(html.starts_with("<!doctype html>"), "{html}");
         assert!(html.contains("Transport protection not enforced"), "{html}");
         assert!(out.contains("Wrote the HTML report"), "{out}");
 
-        let (code, out, _) = headless(&format!(
-            "--config {} --tool Survey --target http://shop.test/account --project {}",
+        let (code, out, _) = run_tool_cli(&format!(
+            "tool run Survey --config {} --target http://shop.test/account --project {}",
             cfg.display(),
             project.display()
         ));
-        assert_eq!(code, Some(EXIT_OK));
+        assert_eq!(code, EXIT_OK);
         assert!(out.contains("2 reported, 0 new."), "the repeat was merged: {out}");
         let again = crate::project::read_all(&project.display().to_string()).expect("still a project");
         assert_eq!(again.imported_findings.len(), 2, "and the project still holds two");
@@ -317,12 +346,12 @@ mod tests {
         survey.findings_format = crate::tooling::FindingsFormat::ForgeJson;
         saved_settings(&cfg, vec![survey]);
         let report = dir.join("report.xml");
-        let (code, out, err) = headless(&format!(
-            "--config {} --tool survey --target http://shop.test/ --report {}",
+        let (code, out, err) = run_tool_cli(&format!(
+            "tool run survey --config {} --target http://shop.test/ --report {}",
             cfg.display(),
             report.display()
         ));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
+        assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
         let xml = std::fs::read_to_string(&report).expect("the report was written");
         assert!(xml.starts_with("<?xml version=\"1.0\"?>"), "{xml}");
         assert!(xml.contains("<severity>Medium</severity>"), "{xml}");
@@ -330,8 +359,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--fail-on-findings` turns a clean run that reported something into exit code 2, and
-    /// leaves one that reported nothing at 0.
+    /// `--fail-on-findings` turns a clean run that reported findings (ForgeJson, SARIF 2.1.0,
+    /// or Nuclei JSONL) into exit code 2, and leaves one that reported nothing at 0.
     #[cfg(unix)]
     #[test]
     fn fail_on_findings_reports_through_the_exit_code_matrix() {
@@ -341,17 +370,28 @@ mod tests {
         quiet.findings_format = crate::tooling::FindingsFormat::ForgeJson;
         let mut noisy = shell_tool(&dir, "Noisy", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
         noisy.findings_format = crate::tooling::FindingsFormat::ForgeJson;
-        saved_settings(&cfg, vec![quiet, noisy]);
-        let cases: [(&str, bool, Option<i32>); 4] = [
-            ("Quiet", false, Some(EXIT_OK)),
-            ("Quiet", true, Some(EXIT_OK)),
-            ("Noisy", false, Some(EXIT_OK)),
-            ("Noisy", true, Some(EXIT_FINDINGS)),
+
+        let sarif_doc = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"sec","rules":[{"id":"R1","name":"Weak TLS"}]}},"results":[{"ruleId":"R1","level":"error","message":{"text":"Weak cipher"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"https://shop.test/login"}}}]}]}]}"#;
+        let mut sarif_tool = shell_tool(&dir, "SarifTool", &format!("cat <<'DOC'\n{sarif_doc}\nDOC\n"), "");
+        sarif_tool.findings_format = crate::tooling::FindingsFormat::Sarif;
+
+        let nuclei_doc = r#"{"template-id":"git-config","info":{"name":"Exposed Git Config","severity":"high"},"matched-at":"https://shop.test/.git/config"}"#;
+        let mut nuclei_tool = shell_tool(&dir, "NucleiTool", &format!("cat <<'DOC'\n{nuclei_doc}\nDOC\n"), "");
+        nuclei_tool.findings_format = crate::tooling::FindingsFormat::NucleiJsonl;
+
+        saved_settings(&cfg, vec![quiet, noisy, sarif_tool, nuclei_tool]);
+        let cases: [(&str, bool, i32); 6] = [
+            ("Quiet", false, EXIT_OK),
+            ("Quiet", true, EXIT_OK),
+            ("Noisy", false, EXIT_OK),
+            ("Noisy", true, EXIT_FINDINGS),
+            ("SarifTool", true, EXIT_FINDINGS),
+            ("NucleiTool", true, EXIT_FINDINGS),
         ];
         assert_table!(cases, |idx, (name, strict, want)| {
             let flag = if strict { " --fail-on-findings" } else { "" };
-            let (code, out, err) = headless(&format!(
-                "--config {} --tool {name} --target http://shop.test/{flag}",
+            let (code, out, err) = run_tool_cli(&format!(
+                "tool run {name} --config {} --target http://shop.test/{flag}",
                 cfg.display()
             ));
             assert_eq!(code, want, "case #{idx}: {name}{flag}\nout: {out}\nerr: {err}");
@@ -359,7 +399,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Everything an unattended run can refuse to do, and what it says about it.
+    /// Everything `tool run` can refuse to do, and what it says about it.
     #[cfg(unix)]
     #[test]
     fn an_unattended_run_that_cannot_finish_ends_with_one_matrix() {
@@ -371,46 +411,46 @@ mod tests {
         struct Case {
             name: &'static str,
             line: String,
-            want: Option<i32>,
+            want: i32,
             says: &'static str,
             on_err: bool,
         }
         let cases = [
             Case {
                 name: "no program of that name",
-                line: format!("--config {} --tool Nothing --target http://shop.test/", cfg.display()),
-                want: Some(EXIT_FAILED),
+                line: format!("tool run Nothing --config {} --target http://shop.test/", cfg.display()),
+                want: EXIT_FAILED,
                 says: "No program is called",
                 on_err: true,
             },
             Case {
                 name: "no address to run it on",
-                line: format!("--config {} --tool Fine", cfg.display()),
-                want: Some(EXIT_FAILED),
+                line: format!("tool run Fine --config {}", cfg.display()),
+                want: EXIT_FAILED,
                 says: "needs --target",
                 on_err: true,
             },
             Case {
                 name: "a program that failed",
-                line: format!("--config {} --tool Broken --target http://shop.test/", cfg.display()),
-                want: Some(EXIT_FAILED),
+                line: format!("tool run Broken --config {} --target http://shop.test/", cfg.display()),
+                want: EXIT_FAILED,
                 says: "Failed (exit status 3)",
                 on_err: false,
             },
             Case {
                 name: "a project that is not a project",
                 line: format!(
-                    "--config {} --tool Fine --target http://shop.test/ --project {}",
+                    "tool run Fine --config {} --target http://shop.test/ --project {}",
                     cfg.display(),
                     dir.join("Broken.sh").display()
                 ),
-                want: Some(EXIT_FAILED),
+                want: EXIT_FAILED,
                 says: "Not a project file",
                 on_err: true,
             },
         ];
         assert_table!(cases, |idx, case| {
-            let (code, out, err) = headless(&case.line);
+            let (code, out, err) = run_tool_cli(&case.line);
             assert_eq!(code, case.want, "case #{idx} ({}):\nout: {out}\nerr: {err}", case.name);
             let looked_in = if case.on_err { &err } else { &out };
             assert!(
@@ -423,46 +463,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Tool import/export flags read the same both ways round, and every advertised flag is parsed.
+    /// Legacy flat top-level tool flags are removed; every flag advertised in USAGE is parsed.
     #[test]
-    fn the_tool_and_io_flags_read_both_ways_round() {
-        for (apart, joined) in [
-            ("--tool Survey", "--tool=Survey"),
-            ("--req /tmp/req.txt", "--req=/tmp/req.txt"),
-            ("--res /tmp/res.txt", "--res=/tmp/res.txt"),
-            ("--import /tmp/tools.json", "--import=/tmp/tools.json"),
-            ("--export Survey", "--export=Survey"),
-            ("--out /tmp/tools.json", "--out=/tmp/tools.json"),
+    fn legacy_flat_tool_flags_are_refused_and_usage_matches_parser() {
+        for flag in [
+            "--tool Survey",
+            "--req /tmp/req.txt",
+            "--res /tmp/res.txt",
+            "--report /tmp/r.html",
+            "--fail-on-findings",
+            "--import /tmp/tools.json",
+            "--export Survey",
+            "--export-all",
+            "--out /tmp/tools.json",
+            "--run-plan Nightly",
+            "--list-plans",
+            "--run-file /tmp/b.json",
+            "--on-conflict skip",
         ] {
-            assert_eq!(parsed(apart), parsed(joined), "{apart:?} and {joined:?} read the same");
+            let got = refused(flag);
+            assert!(got.contains("is not a flag"), "{flag:?} should be refused, said {got:?}");
         }
-        let o = parsed("--tool Survey --req /tmp/q --res /tmp/s --export-all --out /tmp/o.json");
-        assert_eq!(o.tool.as_deref(), Some("Survey"));
-        assert_eq!(o.req.as_deref(), Some(Path::new("/tmp/q")));
-        assert_eq!(o.res.as_deref(), Some(Path::new("/tmp/s")));
-        assert!(o.export_all);
-        assert_eq!(o.out.as_deref(), Some(Path::new("/tmp/o.json")));
-
-        for (text, want) in [
-            ("--export-all=yes", "takes no value"),
-            ("--import", "needs a JSON file path"),
-            ("--run-plan Nightly", "is not a flag"),
-            ("--list-plans", "is not a flag"),
-            ("--run-file /tmp/b.json", "is not a flag"),
-            ("--on-conflict skip", "is not a flag"),
-        ] {
-            let got = refused(text);
-            assert!(got.contains(want), "{text:?} should mention {want:?}, said {got:?}");
-        }
-        // every flag the usage text advertises is one the parser knows
+        // every flag the usage text advertises (except subcommand-only --fail-on-findings in exit-code note)
+        // is one the top-level parser knows
         for word in USAGE.split_whitespace().filter(|w| w.starts_with("--") && w.len() > 2) {
-            let flag = word.trim_end_matches(|c: char| !c.is_alphanumeric());
+            let flag = word.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '-');
+            if flag == "--fail-on-findings" {
+                continue;
+            }
             let e = parse(vec![flag.to_string()]).err().unwrap_or_default();
             assert!(!e.contains("is not a flag"), "{flag:?} is in the usage text but not in the parser");
         }
     }
 
-    /// `--export`, `--export-all`, and `--import` round-trip external tools as lean JSON arrays
+    /// `tool export` and `tool import` round-trip external tools as lean JSON arrays
     /// and assign unique numbered names on collision.
     #[cfg(unix)]
     #[test]
@@ -475,54 +509,60 @@ mod tests {
 
         // Export a single tool
         let single_path = dir.join("note.json");
-        let (code, out, err) = headless(&format!(
-            "--config {} --export note --out {}",
+        let (code, out, err) = run_tool_cli(&format!(
+            "tool export note --config {} --out {}",
             theirs.display(),
             single_path.display()
         ));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
+        assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
         assert!(out.contains("Wrote 1 program"), "{out}");
 
-        // Export all tools
+        // Export all tools (omit <name>)
         let all_path = dir.join("all.json");
-        let (code, out, err) = headless(&format!(
-            "--config {} --export-all --out {}",
+        let (code, out, err) = run_tool_cli(&format!(
+            "tool export --config {} --out {}",
             theirs.display(),
             all_path.display()
         ));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
+        assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
         assert!(out.contains("Wrote 2 programs"), "{out}");
 
         // Import into empty config
-        let (code, out, err) = headless(&format!(
-            "--config {} --import {}",
-            mine.display(),
-            single_path.display()
+        let (code, out, err) = run_tool_cli(&format!(
+            "tool import {} --config {}",
+            single_path.display(),
+            mine.display()
         ));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
+        assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
         assert!(out.contains("Program \"note\": registered"), "{out}");
 
         // Importing all tools numbers the colliding "note" as "note (2)"
-        let (code, out, err) = headless(&format!(
-            "--config {} --import {}",
-            mine.display(),
-            all_path.display()
+        let (code, out, err) = run_tool_cli(&format!(
+            "tool import {} --config {}",
+            all_path.display(),
+            mine.display()
         ));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
+        assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
         assert!(out.contains("Program \"note (2)\": registered"), "{out}");
         let after = crate::settings::UserSettings::load(&mine).expect("readable");
         let names: Vec<&str> = after.external_tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["note", "note (2)", "other"]);
 
         // Error paths
-        let e = headless(&format!("--config {} --export-all", theirs.display())).2;
+        let (code, _, e) = run_tool_cli(&format!("tool export --config {}", theirs.display()));
+        assert_eq!(code, EXIT_FAILED);
         assert!(e.contains("needs --out"), "{e}");
-        let e = headless(&format!("--config {} --export Nothing --out {}", theirs.display(), all_path.display())).2;
+        let (code, _, e) = run_tool_cli(&format!(
+            "tool export Nothing --config {} --out {}",
+            theirs.display(),
+            all_path.display()
+        ));
+        assert_eq!(code, EXIT_FAILED);
         assert!(e.contains("No program is called"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--tool` runs one registered program, given the request and the response from files.
+    /// `tool run` passes `--req`, `--res`, `--proxy`, and one-off `--args` overrides cleanly.
     #[cfg(unix)]
     #[test]
     fn a_single_program_runs_with_the_files_and_values_it_was_given() {
@@ -531,10 +571,11 @@ mod tests {
         let mut survey = shell_tool(
             &dir,
             "survey",
-            "echo \"host=$1\"\nhead -n 1 \"$2\"\nhead -n 1 \"$3\"\n",
-            "{host} {req_file} {res_file}",
+            "echo \"host=$1\"\necho \"proxy=$4\"\necho \"env_proxy=$HTTP_PROXY\"\nhead -n 1 \"$2\"\nhead -n 1 \"$3\"\n",
+            "{host} {req_file} {res_file} {proxy}",
         );
         survey.stdin_mode = crate::tooling::ToolStdinMode::RawRequest;
+        survey.route_via_proxy = true;
         let unfinished = ExternalTool { name: "unfinished".into(), ..Default::default() };
         saved_settings(&cfg, vec![survey, unfinished]);
         let req = dir.join("request.txt");
@@ -542,28 +583,52 @@ mod tests {
         std::fs::write(&req, "GET /account HTTP/1.1\r\nHost: shop.test\r\n\r\n").expect("a request");
         std::fs::write(&res, "HTTP/1.1 200 OK\r\n\r\nok").expect("a response");
 
-        let (code, out, err) = headless(&format!(
-            "--config {} --tool survey --target http://shop.test/account --req {} --res {}",
+        let (code, out, err) = run_tool_cli(&format!(
+            "tool run survey --config {} --target http://shop.test/account --req {} --res {} --proxy http://127.0.0.1:8080",
             cfg.display(),
             req.display(),
             res.display()
         ));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
+        assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
         assert!(out.contains("survey on http://shop.test/account."), "{out}");
         assert!(out.contains("host=shop.test"), "the host placeholder reached the template: {out}");
+        assert!(out.contains("proxy=http://127.0.0.1:8080"), "{{proxy}} placeholder reached the template: {out}");
+        assert!(out.contains("env_proxy=http://127.0.0.1:8080"), "route_via_proxy injected HTTP_PROXY: {out}");
         assert!(out.contains("GET /account HTTP/1.1"), "{{req_file}} held the request: {out}");
         assert!(out.contains("HTTP/1.1 200 OK"), "{{res_file}} held the response: {out}");
         assert!(out.contains("0 reported, 0 new."), "{out}");
 
+        // `--args` overrides the template for this run without mutating saved settings.
+        let mut override_args = vec![
+            "tool".to_string(),
+            "run".to_string(),
+            "survey".to_string(),
+            "--config".to_string(),
+            cfg.display().to_string(),
+            "--target".to_string(),
+            "http://shop.test/override".to_string(),
+            "--args".to_string(),
+            format!("{} {{path}} /dev/null /dev/null custom-proxy", dir.join("survey.sh").display()),
+        ];
+        let (mut out_buf, mut err_buf) = (Vec::new(), Vec::new());
+        let code = run_subcommand(&override_args, &mut out_buf, &mut err_buf).unwrap();
+        let out_s = String::from_utf8_lossy(&out_buf);
+        assert_eq!(code, EXIT_OK, "out: {out_s}\nerr: {}", String::from_utf8_lossy(&err_buf));
+        assert!(out_s.contains("host=/override"), "override args used: {out_s}");
+        assert!(out_s.contains("proxy=custom-proxy"), "override args used: {out_s}");
+        let reloaded = crate::settings::UserSettings::load(&cfg).unwrap();
+        assert!(reloaded.external_tools[0].args.contains("{req_file}"), "saved args unchanged");
+        override_args.clear();
+
         let cases: [(String, &str); 3] = [
-            (format!("--config {} --tool nothing --target http://shop.test/", cfg.display()), "No program is called"),
+            (format!("tool run nothing --config {} --target http://shop.test/", cfg.display()), "No program is called"),
             (
-                format!("--config {} --tool unfinished --target http://shop.test/", cfg.display()),
+                format!("tool run unfinished --config {} --target http://shop.test/", cfg.display()),
                 "cannot be run",
             ),
             (
                 format!(
-                    "--config {} --tool survey --target http://shop.test/ --req {}",
+                    "tool run survey --config {} --target http://shop.test/ --req {}",
                     cfg.display(),
                     dir.join("not-there.txt").display()
                 ),
@@ -571,8 +636,8 @@ mod tests {
             ),
         ];
         assert_table!(cases, |idx, (text, says)| {
-            let (code, out, err) = headless(&text);
-            assert_eq!(code, Some(EXIT_FAILED), "case #{idx}: out: {out}\nerr: {err}");
+            let (code, out, err) = run_tool_cli(&text);
+            assert_eq!(code, EXIT_FAILED, "case #{idx}: out: {out}\nerr: {err}");
             assert!(err.contains(says), "case #{idx}: wanted {says:?}, said {err:?}");
         });
         let _ = std::fs::remove_dir_all(&dir);
@@ -701,7 +766,7 @@ mod subcommand_tests {
     /// Every subcommand prints its own help and stops, touching no network.
     #[test]
     fn each_subcommand_has_its_own_help() {
-        let subs: [(&str, fn(&[String], &mut dyn Write, &mut dyn Write) -> i32); 7] = [
+        let subs: [(&str, fn(&[String], &mut dyn Write, &mut dyn Write) -> i32); 8] = [
             ("scan", sub_scan),
             ("intruder", sub_intruder),
             ("repeat", sub_repeat),
@@ -709,6 +774,7 @@ mod subcommand_tests {
             ("sequence", sub_sequence),
             ("decode", sub_decode),
             ("discover", sub_discover),
+            ("tool", sub_tool),
         ];
         assert_table!(subs, |idx, (name, f)| {
             let (code, out, err) = run(f, &["--help"]);
@@ -722,16 +788,15 @@ mod subcommand_tests {
         assert!(err.contains("--nope is not a flag"), "{err}");
     }
 
-    /// The flat flags still parse exactly as before, subcommands or no subcommands.
+    /// The flat flags still parse cleanly for opening the desktop app.
     #[test]
     fn the_flat_flags_are_untouched() {
         // a positional project path is still that, and is not mistaken for a subcommand
         let o = parse(vec!["triage.forge".into()]).expect("reads");
         assert_eq!(o.project.as_deref(), Some("triage.forge"));
-        // every top-level flag still reads
-        let o = parse(vec!["--tool".into(), "Survey".into(), "--target".into(), "http://h/".into()]).expect("reads");
-        assert_eq!(o.tool.as_deref(), Some("Survey"));
+        let o = parse(vec!["--target".into(), "http://h/".into(), "--port".into(), "8081".into()]).expect("reads");
         assert_eq!(o.target.as_deref(), Some("http://h/"));
+        assert_eq!(o.port, Some(8081));
     }
 
     // ---- decode ---------------------------------------------------------
