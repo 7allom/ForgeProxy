@@ -1149,7 +1149,7 @@ mod subcommand_tests {
         };
         let project_arg = project.display().to_string();
         let handle = std::thread::spawn(move || {
-            let argv: Vec<String> = ["--port", &proxy_port.to_string(), "--project", &project_arg, "--duration", "2"]
+            let argv: Vec<String> = ["--port", &proxy_port.to_string(), "--project", &project_arg, "--duration", "3"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
@@ -1158,14 +1158,9 @@ mod subcommand_tests {
             sub_proxy_until(&argv, &mut out, &mut err, Some(Arc::new(AtomicBool::new(false))))
         });
 
-        // give the listener a moment, then send an absolute-form request as a browser's proxy would
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", proxy_port)) {
-            let req = format!("GET http://{host_port}/proxied HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-            let _ = stream.write_all(req.as_bytes());
-            let mut sink = Vec::new();
-            let _ = stream.read_to_end(&mut sink);
-        }
+        // Wait for the listener to come up, then send an absolute-form request as a browser's proxy would.
+        let answer = through_proxy(proxy_port, &host_port, "/proxied");
+        assert!(answer.contains("served /proxied"), "proxy forwarded the response: {answer:?}");
 
         let code = handle.join().expect("the proxy thread");
         assert_eq!(code, EXIT_OK);
