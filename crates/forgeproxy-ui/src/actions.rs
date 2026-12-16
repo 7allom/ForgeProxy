@@ -1825,6 +1825,9 @@ pub fn drain_tool_findings(app: &mut App) {
         let added = take_in_findings(app, findings);
         app.runs.record_imported(id, added, lines);
     }
+    for run in app.runs.take_finished_unpersisted() {
+        let _ = app.history.insert_tool_run(&run);
+    }
 }
 
 /// The scope prefix for an entry: its origin ("https://host:port/").

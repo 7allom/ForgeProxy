@@ -395,6 +395,27 @@ impl RunStatus {
     pub fn finished(self) -> bool {
         self != RunStatus::Running
     }
+
+    pub fn as_store_str(self) -> &'static str {
+        match self {
+            RunStatus::Running => "running",
+            RunStatus::Succeeded => "succeeded",
+            RunStatus::Detached => "detached",
+            RunStatus::Failed => "failed",
+            RunStatus::TimedOut => "timed_out",
+            RunStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_store_str(s: &str) -> RunStatus {
+        match s {
+            "succeeded" => RunStatus::Succeeded,
+            "detached" => RunStatus::Detached,
+            "timed_out" => RunStatus::TimedOut,
+            "cancelled" => RunStatus::Cancelled,
+            _ => RunStatus::Failed,
+        }
+    }
 }
 
 /// What a run was started from, so it can be started again. Held by name rather than by
@@ -405,7 +426,7 @@ pub enum RunOrigin {
 }
 
 /// Origin of a segment in [`ToolRun::combined_segments`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConsoleStream {
     Stdout,
     Stderr,
@@ -414,7 +435,7 @@ pub enum ConsoleStream {
 }
 
 /// One contiguous chunk in the chronological `Combined` console stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CombinedSegment {
     pub stream: ConsoleStream,
     pub text: String,
@@ -424,6 +445,8 @@ pub struct CombinedSegment {
 #[derive(Clone, Debug)]
 pub struct ToolRun {
     pub id: u64,
+    /// Unix epoch timestamp in milliseconds when this run started.
+    pub started_at: u64,
     /// The program or the pipeline this run is of.
     pub label: String,
     pub target_url: String,
@@ -460,9 +483,77 @@ pub struct ToolRun {
     pub origin: RunOrigin,
     /// The message this run was started on, to start it again on the same one.
     pub context: ToolContext,
+    /// Whether this finished run has already been written to the active `.forge` project store.
+    persisted: bool,
 }
 
 impl ToolRun {
+    /// Convert this run into a [`forgeproxy_store::store::StoredToolRun`] for SQLite persistence.
+    pub fn to_stored(&self) -> forgeproxy_store::store::StoredToolRun {
+        let RunOrigin::Program(tool_name) = &self.origin;
+        let output_segments_json =
+            serde_json::to_string(&self.combined_segments).unwrap_or_else(|_| "[]".to_string());
+        forgeproxy_store::store::StoredToolRun {
+            id: self.id,
+            started_at: self.started_at,
+            label: self.label.clone(),
+            tool_name: tool_name.clone(),
+            target_url: self.target_url.clone(),
+            command_line: self.command_line.clone(),
+            status: self.status.as_store_str().to_string(),
+            exit_code: self.exit_code,
+            elapsed_ms: self.elapsed_ms.min(u64::MAX as u128) as u64,
+            imported_count: self.imported_count,
+            output_segments_json,
+        }
+    }
+
+    /// Reconstruct a finished [`ToolRun`] from a persisted [`forgeproxy_store::store::StoredToolRun`].
+    pub fn from_stored(stored: forgeproxy_store::store::StoredToolRun) -> Self {
+        let combined_segments: Vec<CombinedSegment> =
+            serde_json::from_str(&stored.output_segments_json).unwrap_or_default();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        for seg in &combined_segments {
+            match seg.stream {
+                ConsoleStream::Stdout => stdout.push_str(&seg.text),
+                ConsoleStream::Stderr => stderr.push_str(&seg.text),
+                ConsoleStream::Note => {}
+            }
+        }
+        let command_lines = if stored.command_line.is_empty() {
+            Vec::new()
+        } else {
+            vec![stored.command_line.clone()]
+        };
+        let ctx = tool_context(&stored.target_url, "", "");
+        ToolRun {
+            id: stored.id,
+            started_at: stored.started_at,
+            label: stored.label,
+            target_url: stored.target_url,
+            status: RunStatus::from_store_str(&stored.status),
+            exit_code: stored.exit_code,
+            elapsed_ms: stored.elapsed_ms as u128,
+            command_line: stored.command_line,
+            command_lines,
+            stdout,
+            stderr,
+            combined_segments,
+            revision: 1,
+            combined_dropped: 0,
+            stdout_pending_cr: false,
+            stderr_pending_cr: false,
+            combined_pending_cr: false,
+            imported_count: stored.imported_count,
+            imported: Vec::new(),
+            pending_findings: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            origin: RunOrigin::Program(stored.tool_name),
+            context: ctx,
+            persisted: true,
+        }
+    }
     /// Derive plain combined output text on demand from [`Self::combined_segments`].
     pub fn combined_text(&self) -> String {
         let total_len: usize = self.combined_segments.iter().map(|s| s.text.len()).sum();
@@ -835,6 +926,7 @@ impl RunLog {
         keep_within(&mut context.response, MAX_CONTEXT_KEPT);
         let run = ToolRun {
             id,
+            started_at: crate::http::now_ms(),
             label: label.to_string(),
             target_url: ctx.url.clone(),
             status: RunStatus::Running,
@@ -856,6 +948,7 @@ impl RunLog {
             cancel: Arc::new(AtomicBool::new(false)),
             origin,
             context,
+            persisted: false,
         };
         {
             let mut runs = self.guard();
@@ -1024,6 +1117,40 @@ impl RunLog {
     /// Drop the runs that have finished, leaving anything still going.
     pub fn clear_finished(&self) {
         self.guard().retain(|r| !r.status.finished());
+        self.woken();
+    }
+
+    /// Collect finished runs that have not yet been persisted to the active `.forge` store
+    /// (and have no pending findings awaiting drain), marking them as persisted.
+    pub fn take_finished_unpersisted(&self) -> Vec<forgeproxy_store::store::StoredToolRun> {
+        let mut out = Vec::new();
+        for run in self.guard().iter_mut() {
+            if run.status.finished() && !run.persisted && run.pending_findings.is_empty() {
+                run.persisted = true;
+                out.push(run.to_stored());
+            }
+        }
+        out
+    }
+
+    /// Replace the run history with runs hydrated from a `.forge` project store, advancing
+    /// the next-id counter past any loaded run id so new runs never collide.
+    pub fn replace_with_persisted(&self, stored: Vec<forgeproxy_store::store::StoredToolRun>) {
+        let mut max_id = 0u64;
+        let mut loaded = VecDeque::with_capacity(stored.len().min(MAX_RUNS));
+        for item in stored {
+            max_id = max_id.max(item.id);
+            while loaded.len() >= MAX_RUNS {
+                loaded.pop_front();
+            }
+            loaded.push_back(ToolRun::from_stored(item));
+        }
+        {
+            let mut runs = self.guard();
+            *runs = loaded;
+        }
+        self.next
+            .fetch_max(max_id.saturating_add(1).max(1), Ordering::Relaxed);
         self.woken();
     }
 }
@@ -1592,6 +1719,8 @@ pub struct HeadlessOutcome {
     pub elapsed_ms: u128,
     /// Findings the tool reported, as parsed, before consolidation.
     pub findings: Vec<Finding>,
+    /// Completed run record ready for SQLite persistence when `--project` is supplied.
+    pub stored_run: Option<forgeproxy_store::store::StoredToolRun>,
 }
 
 /// How often an unattended run looks for more output to pass on to the terminal. Short enough
@@ -1661,18 +1790,23 @@ fn stream_until_done(
     if let Some(run) = &run {
         pass_on(run, out);
     }
-    let findings = runs
+    let findings: Vec<Finding> = runs
         .take_findings()
         .into_iter()
         .flat_map(|(_, f)| f)
         .collect();
     match run {
-        Some(run) => HeadlessOutcome {
-            status: run.status,
-            exit_code: run.exit_code,
-            elapsed_ms: run.elapsed_ms,
-            findings,
-        },
+        Some(run) => {
+            let mut stored = run.to_stored();
+            stored.imported_count = findings.len();
+            HeadlessOutcome {
+                status: run.status,
+                exit_code: run.exit_code,
+                elapsed_ms: run.elapsed_ms,
+                findings,
+                stored_run: Some(stored),
+            }
+        }
         // the record cannot go missing (nothing clears it here), but a lost run is a failed
         // one rather than a silent success
         None => HeadlessOutcome {
@@ -1680,6 +1814,7 @@ fn stream_until_done(
             exit_code: None,
             elapsed_ms: 0,
             findings,
+            stored_run: None,
         },
     }
 }

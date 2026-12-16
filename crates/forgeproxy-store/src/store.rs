@@ -157,7 +157,41 @@ const SCHEMA: &str = "
         response BLOB NOT NULL
     );
     CREATE TABLE IF NOT EXISTS websocket_messages (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS tool_runs (
+        id INTEGER PRIMARY KEY,
+        started_at INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        target_url TEXT NOT NULL,
+        command_line TEXT NOT NULL,
+        status TEXT NOT NULL,
+        exit_code INTEGER,
+        elapsed_ms INTEGER NOT NULL,
+        imported_count INTEGER NOT NULL,
+        output_segments_json TEXT NOT NULL
+    );
 ";
+
+/// Maximum bytes of `output_segments_json` persisted per external tool run.
+pub const MAX_TOOL_RUN_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum number of external tool runs kept in SQLite (oldest pruned first).
+pub const MAX_TOOL_RUNS_STORED: usize = 200;
+
+/// One completed external tool run persisted in the `.forge` SQLite `tool_runs` table.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredToolRun {
+    pub id: u64,
+    pub started_at: u64,
+    pub label: String,
+    pub tool_name: String,
+    pub target_url: String,
+    pub command_line: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub elapsed_ms: u64,
+    pub imported_count: usize,
+    pub output_segments_json: String,
+}
 
 /// The `meta` key the project's own state is kept under.
 const PROJECT_KEY: &str = "project";
@@ -721,6 +755,167 @@ impl Store {
     pub fn path(&self) -> Option<PathBuf> {
         self.db().path.clone()
     }
+
+    /// Persist a completed external tool run in the project database, capping its serialized
+    /// output segments at [`MAX_TOOL_RUN_OUTPUT_BYTES`] and pruning oldest rows past
+    /// [`MAX_TOOL_RUNS_STORED`].
+    pub fn insert_tool_run(&self, run: &StoredToolRun) -> Result<(), String> {
+        let mut db = self.db();
+        let Some(conn) = &db.conn else {
+            return Ok(());
+        };
+        if let Err(e) = insert_tool_run_conn(conn, run) {
+            let msg = format!("Couldn't save tool run #{} to the project database: {e}", run.id);
+            db.error = Some(msg.clone());
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    /// Load all persisted external tool runs from the project database, oldest first.
+    pub fn list_tool_runs(&self) -> Result<Vec<StoredToolRun>, String> {
+        let db = self.db();
+        let Some(conn) = &db.conn else {
+            return Ok(Vec::new());
+        };
+        list_tool_runs_conn(conn)
+            .map_err(|e| format!("Couldn't read tool runs from the project database: {e}"))
+    }
+
+    /// Remove all persisted external tool runs from the project database.
+    pub fn clear_tool_runs(&self) -> Result<(), String> {
+        let mut db = self.db();
+        let Some(conn) = &db.conn else {
+            return Ok(());
+        };
+        if let Err(e) = conn.execute("DELETE FROM tool_runs", []) {
+            let msg = format!("Couldn't clear tool runs from the project database: {e}");
+            db.error = Some(msg.clone());
+            return Err(msg);
+        }
+        Ok(())
+    }
+}
+
+/// Cap `output_segments_json` to at most `max_bytes`. When `raw` is a JSON array of segment
+/// objects (`[{"stream": ..., "text": ...}]`), oldest segments are dropped first (and, if a
+/// single segment still exceeds the budget, its tail text is trimmed) so the result remains valid
+/// JSON. Otherwise, `raw` is truncated on a UTF-8 boundary.
+fn cap_output_segments_json(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(raw) {
+        while serde_json::to_string(&arr).map_or(usize::MAX, |s| s.len()) > max_bytes {
+            if arr.len() > 1 {
+                arr.remove(0);
+                continue;
+            }
+            let Some(text) = arr
+                .first()
+                .and_then(|v| v.get("text"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                arr.clear();
+                break;
+            };
+            // Binary-search the earliest byte offset whose tail keeps the serialized JSON <= max_bytes.
+            let mut lo = 0usize;
+            let mut hi = text.len();
+            let mut best = None;
+            while lo <= hi {
+                let mut mid = lo + (hi - lo) / 2;
+                while mid < text.len() && !text.is_char_boundary(mid) {
+                    mid += 1;
+                }
+                if let Some(obj) = arr.first_mut().and_then(|v| v.as_object_mut()) {
+                    obj.insert("text".to_string(), serde_json::Value::String(text[mid..].to_string()));
+                }
+                let len = serde_json::to_string(&arr).map_or(usize::MAX, |s| s.len());
+                if len <= max_bytes {
+                    best = Some(mid);
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid.saturating_sub(1);
+                } else {
+                    lo = mid.saturating_add(1);
+                }
+            }
+            match best {
+                Some(cut) => {
+                    if let Some(obj) = arr.first_mut().and_then(|v| v.as_object_mut()) {
+                        obj.insert("text".to_string(), serde_json::Value::String(text[cut..].to_string()));
+                    }
+                }
+                None => arr.clear(),
+            }
+            break;
+        }
+        if let Ok(s) = serde_json::to_string(&arr) {
+            if s.len() <= max_bytes {
+                return s;
+            }
+        }
+        return if max_bytes >= 2 { "[]".to_string() } else { String::new() };
+    }
+    let mut cut = max_bytes.min(raw.len());
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    raw[..cut].to_string()
+}
+
+fn insert_tool_run_conn(conn: &Connection, run: &StoredToolRun) -> rusqlite::Result<()> {
+    let capped = cap_output_segments_json(&run.output_segments_json, MAX_TOOL_RUN_OUTPUT_BYTES);
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO tool_runs \
+         (id, started_at, label, tool_name, target_url, command_line, status, exit_code, elapsed_ms, imported_count, output_segments_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?
+    .execute(params![
+        run.id as i64,
+        run.started_at as i64,
+        &run.label,
+        &run.tool_name,
+        &run.target_url,
+        &run.command_line,
+        &run.status,
+        run.exit_code,
+        run.elapsed_ms as i64,
+        run.imported_count as i64,
+        &capped,
+    ])?;
+    conn.prepare_cached(
+        "DELETE FROM tool_runs WHERE id NOT IN \
+         (SELECT id FROM tool_runs ORDER BY started_at DESC, id DESC LIMIT ?1)",
+    )?
+    .execute(params![MAX_TOOL_RUNS_STORED as i64])?;
+    Ok(())
+}
+
+fn list_tool_runs_conn(conn: &Connection) -> rusqlite::Result<Vec<StoredToolRun>> {
+    let mut st = conn.prepare(
+        "SELECT id, started_at, label, tool_name, target_url, command_line, status, exit_code, elapsed_ms, imported_count, output_segments_json \
+         FROM tool_runs ORDER BY started_at ASC, id ASC",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(StoredToolRun {
+            id: r.get::<_, i64>(0)?.max(0) as u64,
+            started_at: r.get::<_, i64>(1)?.max(0) as u64,
+            label: r.get(2)?,
+            tool_name: r.get(3)?,
+            target_url: r.get(4)?,
+            command_line: r.get(5)?,
+            status: r.get(6)?,
+            exit_code: r.get(7)?,
+            elapsed_ms: r.get::<_, i64>(8)?.max(0) as u64,
+            imported_count: r.get::<_, i64>(9)?.max(0) as usize,
+            output_segments_json: r.get(10)?,
+        })
+    })?;
+    rows.collect()
 }
 
 fn load_rows(conn: &Connection) -> rusqlite::Result<Vec<Arc<EntryRow>>> {
@@ -830,6 +1025,13 @@ impl ProjectWriter {
     pub fn add(&mut self, e: &HttpEntry) -> Result<(), String> {
         let conn = self.conn.as_ref().expect("open until finished");
         insert_entry(conn, e).map_err(|err| self.fail(err))
+    }
+
+    pub fn add_tool_run(&mut self, run: &StoredToolRun) -> Result<(), String> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Err(self.fail("writer already finished"));
+        };
+        insert_tool_run_conn(conn, run).map_err(|err| self.fail(err))
     }
 
     /// Save the project's JSON and WebSocket messages, and put the file in place.
@@ -1061,5 +1263,116 @@ mod tests {
             let _ = rec.record(|id| entry_with(id, &format!("/p{i}")));
         }
         assert_eq!(rec.history.entries().len(), 5, "the new limit took effect on the same recorder");
+    }
+
+    fn sample_tool_run(id: u64, started_at: u64, segments_json: String) -> StoredToolRun {
+        StoredToolRun {
+            id,
+            started_at,
+            label: format!("tool-{id}"),
+            tool_name: "nuclei".into(),
+            target_url: format!("https://app.test/{id}"),
+            command_line: format!("nuclei -u https://app.test/{id}"),
+            status: "succeeded".into(),
+            exit_code: Some(0),
+            elapsed_ms: 420 + id,
+            imported_count: 2,
+            output_segments_json: segments_json,
+        }
+    }
+
+    #[test]
+    fn tool_runs_round_trip_survive_save_as_and_clear() {
+        let store = Store::temporary();
+        let saved = std::env::temp_dir().join(format!(
+            "forgeproxy-tool-runs-rt-{}.forge",
+            std::process::id()
+        ));
+        let r1 = sample_tool_run(
+            1,
+            1_700_000_001,
+            r#"[{"stream":"Stdout","text":"hello\n"}]"#.into(),
+        );
+        let r2 = sample_tool_run(
+            2,
+            1_700_000_002,
+            r#"[{"stream":"Stderr","text":"warn\n"}]"#.into(),
+        );
+        store.insert_tool_run(&r1).unwrap();
+        store.insert_tool_run(&r2).unwrap();
+        assert_eq!(store.list_tool_runs().unwrap(), vec![r1.clone(), r2.clone()]);
+
+        store.save_as(&saved).unwrap();
+        let reopened = Store::at(&saved).unwrap();
+        assert_eq!(reopened.list_tool_runs().unwrap(), vec![r1, r2]);
+
+        reopened.clear_tool_runs().unwrap();
+        assert!(reopened.list_tool_runs().unwrap().is_empty());
+
+        drop(store);
+        drop(reopened);
+        remove_database(&saved);
+    }
+
+    #[test]
+    fn tool_run_output_segments_are_capped_at_64kib_and_stay_valid_json() {
+        let store = Store::temporary();
+        let big_chunk = "A".repeat(40 * 1024);
+        let tail_chunk = "Z".repeat(40 * 1024);
+        let multi = serde_json::json!([
+            {"stream": "Stdout", "text": big_chunk},
+            {"stream": "Stdout", "text": tail_chunk},
+        ])
+        .to_string();
+        assert!(multi.len() > MAX_TOOL_RUN_OUTPUT_BYTES);
+        store
+            .insert_tool_run(&sample_tool_run(1, 100, multi))
+            .unwrap();
+
+        let single = serde_json::json!([
+            {"stream": "Stdout", "text": format!("{}{}", "B".repeat(70 * 1024), "END_MARKER")}
+        ])
+        .to_string();
+        assert!(single.len() > MAX_TOOL_RUN_OUTPUT_BYTES);
+        store
+            .insert_tool_run(&sample_tool_run(2, 200, single))
+            .unwrap();
+
+        let loaded = store.list_tool_runs().unwrap();
+        assert_eq!(loaded.len(), 2);
+        for run in &loaded {
+            assert!(
+                run.output_segments_json.len() <= MAX_TOOL_RUN_OUTPUT_BYTES,
+                "run {} exceeded 64 KiB cap: {} bytes",
+                run.id,
+                run.output_segments_json.len()
+            );
+            let parsed: Vec<serde_json::Value> =
+                serde_json::from_str(&run.output_segments_json).expect("capped segments stay valid JSON");
+            assert!(!parsed.is_empty());
+        }
+        assert!(
+            loaded[0].output_segments_json.contains("ZZZZ"),
+            "newest segment is preserved when dropping oldest segments"
+        );
+        assert!(
+            loaded[1].output_segments_json.contains("END_MARKER"),
+            "tail of oversized single segment is preserved"
+        );
+    }
+
+    #[test]
+    fn tool_runs_prune_oldest_past_200_rows() {
+        let store = Store::temporary();
+        let total = (MAX_TOOL_RUNS_STORED + 15) as u64;
+        for id in 1..=total {
+            store
+                .insert_tool_run(&sample_tool_run(id, 10_000 + id, "[]".into()))
+                .unwrap();
+        }
+        let loaded = store.list_tool_runs().unwrap();
+        assert_eq!(loaded.len(), MAX_TOOL_RUNS_STORED);
+        assert_eq!(loaded.first().map(|r| r.id), Some(16));
+        assert_eq!(loaded.last().map(|r| r.id), Some(total));
     }
 }

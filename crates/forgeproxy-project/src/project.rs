@@ -140,6 +140,10 @@ pub struct ProjectFile {
     /// captured, which open with none. Kept in a table of their own in a format-2 file.
     #[serde(default, skip_serializing)]
     pub websocket_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>>,
+    /// Completed external tool runs to persist into the `tool_runs` SQLite table on write.
+    /// Never written into the JSON meta blob.
+    #[serde(default, skip_serializing)]
+    pub tool_runs: Vec<crate::store::StoredToolRun>,
 }
 
 /// The format a project is written in: a SQLite database with the project's JSON in it.
@@ -224,6 +228,9 @@ fn write_with(file: &ProjectFile, path: &str, fresh: bool) -> Result<(), String>
     let mut w = crate::store::ProjectWriter::create(p, fresh)?;
     for e in &file.history {
         w.add(e)?;
+    }
+    for run in &file.tool_runs {
+        w.add_tool_run(run)?;
     }
     w.finish(&meta, &ws)
 }
