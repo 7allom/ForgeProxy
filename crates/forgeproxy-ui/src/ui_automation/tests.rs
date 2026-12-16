@@ -94,7 +94,8 @@ mod tests {
                     "{host}",
                     "{req_file}",
                     "Copy sample JSON schema",
-                    "Run in Terminal",
+                    "Launch in:",
+                    "Run",
                 ],
             },
         ];
@@ -581,7 +582,13 @@ mod tests {
             !prog_labels.iter().any(|l| l.contains("Interactive (run in system terminal)")),
             "Terminal checkbox removed: {prog_labels:?}"
         );
-        assert!(prog_labels.iter().any(|l| l == "Run in Terminal"), "Run in Terminal kept: {prog_labels:?}");
+        assert!(
+            !prog_labels.iter().any(|l| l == "Run in Terminal"),
+            "separate Run in Terminal button removed in favor of Launch in mode: {prog_labels:?}"
+        );
+        assert!(prog_labels.iter().any(|l| l == "Run"), "single Run button present: {prog_labels:?}");
+        assert!(prog_labels.iter().any(|l| l == "Console"), "Console launch mode present: {prog_labels:?}");
+        assert!(prog_labels.iter().any(|l| l == "Terminal"), "Terminal launch mode present: {prog_labels:?}");
         let col_names: Vec<&str> = RUN_HISTORY_COLUMNS.iter().map(|(name, _, _)| *name).collect();
         assert_eq!(col_names, vec!["Status", "Tool", "Target", "Duration", "Findings"]);
     }
@@ -745,10 +752,14 @@ mod tests {
             "Standard output",
             "Standard error",
             "Imported issues",
-            "Run in Terminal",
+            "Run",
         ] {
             assert!(seen.iter().any(|l| l == want), "expected {want:?} in Automation UI: {seen:?}");
         }
+        assert!(
+            !seen.iter().any(|l| l == "Run in Terminal"),
+            "separate Run in Terminal button should be removed: {seen:?}"
+        );
         assert!(
             !seen.iter().any(|l| l.contains("Interactive (run in system terminal)")),
             "interactive checkbox should be removed: {seen:?}"

@@ -2121,11 +2121,29 @@ pub fn parse_nuclei_jsonl_findings(text: &str, ctx: &ToolContext) -> Result<Vec<
             })
             .unwrap_or(Severity::Info);
 
-        let url = str_field(obj, "matched-at")
+        let raw_target = str_field(obj, "matched-at")
             .or_else(|| str_field(obj, "url"))
             .or_else(|| str_field(obj, "host"))
             .unwrap_or(fallback_url);
-        let (host, path) = crate::http::split_url(url);
+        let normalized_url: std::borrow::Cow<'_, str> = if raw_target.is_empty() {
+            std::borrow::Cow::Borrowed(fallback_url)
+        } else if raw_target.contains("://") {
+            std::borrow::Cow::Borrowed(raw_target)
+        } else if raw_target.starts_with('/') {
+            if !ctx.origin.trim().is_empty() {
+                std::borrow::Cow::Owned(format!(
+                    "{}{}",
+                    ctx.origin.trim_end_matches('/'),
+                    raw_target
+                ))
+            } else {
+                std::borrow::Cow::Borrowed(fallback_url)
+            }
+        } else {
+            // Bare hostname (e.g. DNS/network Nuclei templates with `"matched-at": "example.com"`)
+            std::borrow::Cow::Owned(format!("https://{raw_target}"))
+        };
+        let (host, path) = crate::http::split_url(&normalized_url);
 
         let cwe = info
             .and_then(|i| i.get("classification"))

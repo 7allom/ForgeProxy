@@ -1516,7 +1516,6 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(4.0);
     let recent = recent_targets(app);
     let mut run = false;
-    let mut run_in_terminal = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(bold("Target", theme::FONT_UI).color(p.strong));
         let target_w = (ui.available_width() * 0.45).clamp(160.0, 340.0);
@@ -1559,20 +1558,21 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
 
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        let can_run = !matches!(app.automation_sel, AutomationSel::None);
-        let is_program = matches!(app.automation_sel, AutomationSel::Program(_));
+        let selected_tool = match app.automation_sel {
+            AutomationSel::Program(i) => app.settings.external_tools.get(i),
+            AutomationSel::None => None,
+        };
+        let can_run = selected_tool.is_some();
+        let run_hint = match selected_tool.map(|t| t.launch_mode) {
+            Some(ToolLaunchMode::Terminal) => "Launch this program in your native system terminal.",
+            _ => "Run this program in the integrated console.",
+        };
         if theme::action_button(ui, p, "Run", can_run, egui::vec2(56.0, theme::CONTROL_H))
+            .on_hover_text(run_hint)
             .on_disabled_hover_text("Select a program on the left first")
             .clicked()
         {
             run = true;
-        }
-        if is_program
-            && theme::plain_button(ui, p, "Run in Terminal", true)
-                .on_hover_text("Launch this program in your native system terminal.")
-                .clicked()
-        {
-            run_in_terminal = true;
         }
         if app.automation_msg.starts_with("Running ") && app.runs.running() == 0 {
             app.automation_msg.clear();
@@ -1590,9 +1590,6 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     if run {
         crate::actions::run_automation_selection(app);
-    }
-    if run_in_terminal {
-        crate::actions::run_automation_in_terminal(app);
     }
 }
 
