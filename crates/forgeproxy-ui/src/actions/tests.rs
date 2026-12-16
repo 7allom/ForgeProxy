@@ -914,16 +914,6 @@ mod tests {
                 },
                 says: "menu label",
             },
-            Case {
-                name: "a pipeline with no steps",
-                open: |app| {
-                    app.automation_target = "http://h.test/".into();
-                    app.settings.automation_plans =
-                        vec![crate::tooling::AutomationPlan { name: "empty".into(), steps: Vec::new(), ..Default::default() }];
-                    app.automation_sel = AutomationSel::Pipeline(0);
-                },
-                says: "at least one step",
-            },
         ];
         assert_table!(cases, |idx, case| {
             let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();

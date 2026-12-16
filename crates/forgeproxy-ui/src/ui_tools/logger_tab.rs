@@ -566,15 +566,14 @@ const MENU_TOOLS_HINT: &str = "Run external tool from Automation";
 
 /// The registered programs a right-click menu offers, as (place in the registry, menu label).
 ///
-/// An entry too unfinished to run is left out, as is one the user has kept off the menus; the
-/// index is the one in the registry, so what comes back can be routed with
-/// [`actions::SendTo::External`] whatever the filtering left out.
+/// An entry too unfinished to run is left out; the index is the one in the registry, so what
+/// comes back can be routed with [`actions::SendTo::External`] whatever the filtering left out.
 pub fn menu_external_tools(settings: &crate::state::UserSettings) -> Vec<(usize, String)> {
     settings
         .external_tools
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.on_menus())
+        .filter(|(_, t)| t.is_runnable())
         .map(|(i, t)| (i, t.name.trim().to_string()))
         .collect()
 }

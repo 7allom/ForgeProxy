@@ -1,15 +1,7 @@
 //! The command line: the flags, the usage text, and everything the app can be asked to do
 //! without opening a window.
-//!
-//! Two of those things need no display server at all -- listing the saved pipelines, and
-//! running one unattended -- so a container or a build agent can run a pipeline over a target
-//! and act on what it reports. The engine that runs it is the same one the Automation tab
-//! drives, and the report it writes is the same document the Dashboard's buttons write; only
-//! the way in is different.
 
-use crate::tooling::{
-    AutomationBundle, AutomationPlan, ConflictPolicy, ExternalTool, HeadlessOutcome, RunStatus, ToolContext,
-};
+use crate::tooling::{ExternalTool, HeadlessOutcome, RunStatus, ToolContext};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,7 +37,7 @@ With no subcommand, the flags below open the app or run an automation, as before
 
 Opening:
   <project.forge>        Open this project (the same as --project).
-  --project <path>       Open this project. With --run-plan it is written back when the run
+  --project <path>       Open this project. With --tool it is written back when the run
                          ends, and created if it is not there yet.
   --config <dir>         Read and write settings.json in this folder instead of the usual
                          one. For an isolated run on a build agent or in a container.
@@ -55,13 +47,6 @@ Opening:
                          the Automation tab's target bar.
 
 Running without a window:
-  --list-plans           Print each saved pipeline with its number of steps, and exit.
-  --run-plan <name>      Run this saved pipeline and exit. No display server is needed. The
-                         name is matched exactly first, then ignoring capitals.
-  --run-file <path>      Run the pipeline in this bundle file, using the programs the bundle
-                         carries and falling back to the registered ones for any it does not.
-                         Nothing has to be imported first. With --run-plan, that names which
-                         of the bundle's pipelines to run.
   --tool <name>          Run one registered program and exit.
   --req <path>           A file holding the raw request the run is about, for {req_file} and
                          for a program given the request on its input.
@@ -70,14 +55,10 @@ Running without a window:
                          .sarif, .md, or HTML by default).
   --fail-on-findings     Exit 2 when the run finishes having reported one issue or more.
 
-Sharing programs and pipelines:
-  --import <path>        Register what a bundle file holds, and exit.
-  --on-conflict <word>   What to do with a name already registered, when importing: rename
-                         (the default), replace, or skip.
-  --export <name>        Write the pipeline or program of this name out as a bundle, and exit.
-                         A pipeline takes every program its steps run with it, so the file
-                         stands on its own.
-  --export-all           Write every program and pipeline out as one bundle, and exit.
+Sharing programs:
+  --import <path>        Register external tools from a JSON file, and exit.
+  --export <name>        Write the external tool of this name out as JSON, and exit.
+  --export-all           Write every registered external tool out as JSON, and exit.
   --out <path>           Where --export and --export-all write to.
 
 Other:
@@ -105,10 +86,6 @@ pub struct Options {
     pub project: Option<String>,
     pub bind: Option<String>,
     pub port: Option<u16>,
-    pub list_plans: bool,
-    pub run_plan: Option<String>,
-    /// A bundle file to run the pipeline out of, without registering anything.
-    pub run_file: Option<PathBuf>,
     /// One registered program to run on its own.
     pub tool: Option<String>,
     /// Files holding the raw request and response a run is about.
@@ -117,14 +94,12 @@ pub struct Options {
     pub target: Option<String>,
     pub report: Option<PathBuf>,
     pub fail_on_findings: bool,
-    /// A bundle file to register what is in.
+    /// A JSON file of external tools to register.
     pub import: Option<PathBuf>,
-    /// How a name already registered is settled on import. `None` leaves it to the default.
-    pub on_conflict: Option<ConflictPolicy>,
-    /// The pipeline or program to write out as a bundle.
+    /// The external tool to write out as JSON.
     pub export: Option<String>,
     pub export_all: bool,
-    /// Where a bundle is written.
+    /// Where exported tools JSON is written.
     pub out: Option<PathBuf>,
     pub screenshot: Option<String>,
     pub tab: Option<String>,
@@ -137,12 +112,6 @@ impl Options {
     /// Where settings.json is read from and written to for this run.
     pub fn config_dir(&self) -> PathBuf {
         self.config.clone().unwrap_or_else(crate::ca::config_dir)
-    }
-
-    /// How a name already registered is settled on import: what was asked for, else a
-    /// rename, which is the one answer that loses nothing.
-    pub fn conflict_policy(&self) -> ConflictPolicy {
-        self.on_conflict.unwrap_or(ConflictPolicy::KeepBoth)
     }
 
     /// What the app itself needs from the command line at startup.
@@ -241,18 +210,6 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 o.port = Some(port);
                 step = with_value;
             }
-            "--list-plans" => {
-                no_value()?;
-                o.list_plans = true;
-            }
-            "--run-plan" => {
-                o.run_plan = Some(value("a pipeline name")?);
-                step = with_value;
-            }
-            "--run-file" => {
-                o.run_file = Some(PathBuf::from(value("a bundle path")?));
-                step = with_value;
-            }
             "--tool" => {
                 o.tool = Some(value("a program name")?);
                 step = with_value;
@@ -266,18 +223,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 step = with_value;
             }
             "--import" => {
-                o.import = Some(PathBuf::from(value("a bundle path")?));
-                step = with_value;
-            }
-            "--on-conflict" => {
-                let word = value("rename, replace or skip")?;
-                o.on_conflict = Some(ConflictPolicy::from_word(&word).ok_or_else(|| {
-                    format!("{word:?} is not one of rename, replace or skip.")
-                })?);
+                o.import = Some(PathBuf::from(value("a JSON file path")?));
                 step = with_value;
             }
             "--export" => {
-                o.export = Some(value("a pipeline or program name")?);
+                o.export = Some(value("a program name")?);
                 step = with_value;
             }
             "--export-all" => {
@@ -323,34 +273,6 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
         i += step;
     }
     Ok(o)
-}
-
-/// The pipeline `name` asks for: the one of that exact name, or, failing that, the one whose
-/// name differs only in its capitals. A name that matches several that way is refused rather
-/// than picked between.
-pub fn find_plan<'a>(plans: &'a [AutomationPlan], name: &str) -> Result<&'a AutomationPlan, String> {
-    let wanted = name.trim();
-    if let Some(p) = plans.iter().find(|p| p.name.trim() == wanted) {
-        return Ok(p);
-    }
-    let mut folded = plans.iter().filter(|p| p.name.trim().eq_ignore_ascii_case(wanted));
-    match (folded.next(), folded.next()) {
-        (Some(p), None) => Ok(p),
-        (Some(_), Some(_)) => Err(format!(
-            "More than one pipeline is called {wanted:?} but for its capitals. Ask for one of them exactly.{}",
-            plan_list(plans)
-        )),
-        _ => Err(format!("No pipeline is called {wanted:?}.{}", plan_list(plans))),
-    }
-}
-
-/// The saved pipelines, for an error that has to say what there is instead.
-fn plan_list(plans: &[AutomationPlan]) -> String {
-    if plans.is_empty() {
-        return " No pipelines are saved; the Automation tab builds them.".to_string();
-    }
-    let names: Vec<String> = plans.iter().map(|p| format!("  {}", p.display_name())).collect();
-    format!("\nThe pipelines saved are:\n{}", names.join("\n"))
 }
 
 /// The registered program `name` asks for: exactly, else but for its capitals, and never
@@ -403,117 +325,76 @@ pub fn run(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> Option<i
         let _ = writeln!(out, "{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return Some(EXIT_OK);
     }
-    if opts.list_plans {
-        return Some(list_plans(opts, out, err));
-    }
     if opts.import.is_some() {
-        return Some(import_bundle(opts, out, err));
+        return Some(import_tools_file(opts, out, err));
     }
     if opts.export.is_some() || opts.export_all {
-        return Some(export_bundle(opts, out, err));
-    }
-    // a bundle file is run from where it is; --run-plan beside it names which of its pipelines
-    if opts.run_file.is_some() {
-        return Some(run_file(opts, out, err));
+        return Some(export_tools_file(opts, out, err));
     }
     if opts.tool.is_some() {
         return Some(run_one_tool(opts, out, err));
     }
-    if opts.run_plan.is_some() {
-        return Some(run_plan(opts, out, err));
-    }
     None
 }
 
-/// `--import`: register what a bundle holds, settling any name already taken.
-fn import_bundle(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// `--import`: register external tools from a JSON file, numbering any colliding names.
+fn import_tools_file(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(path) = &opts.import else { return EXIT_FAILED };
-    let bundle = match crate::tooling::read_bundle(path) {
-        Ok(b) => b,
+    let incoming = match crate::tooling::read_tools_json(path) {
+        Ok(tools) => tools,
         Err(e) => {
             let _ = writeln!(err, "{e}");
             return EXIT_FAILED;
         }
     };
     let mut settings = settings_of(opts, err);
-    let policy = opts.conflict_policy();
-    let report = bundle.merge_into(&mut settings.external_tools, &mut settings.automation_plans, policy);
+    let registered = crate::tooling::import_tools(&mut settings.external_tools, &incoming);
     let dir = opts.config_dir();
     if let Err(e) = settings.save(&dir) {
         let _ = writeln!(err, "Couldn't save the settings in {}: {e}", dir.display());
         return EXIT_FAILED;
     }
-    let name = match bundle.name.trim() {
-        "" => path.display().to_string(),
-        named => named.to_string(),
-    };
-    let _ = writeln!(out, "{name}: a name already registered was set to {}.", policy.word());
-    for line in report.lines() {
-        let _ = writeln!(out, "{line}");
+    for name in &registered {
+        let _ = writeln!(out, "Program {name:?}: registered");
     }
     let _ = writeln!(
         out,
-        "{} of {} registered in {}.",
-        report.taken(),
-        report.tools.len() + report.plans.len(),
+        "{} {} registered in {}.",
+        registered.len(),
+        if registered.len() == 1 { "program" } else { "programs" },
         dir.join(crate::settings::SETTINGS_FILE).display()
     );
     EXIT_OK
 }
 
-/// `--export` and `--export-all`: write a bundle out to `--out`.
-fn export_bundle(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// `--export` and `--export-all`: write external tools as JSON to `--out`.
+fn export_tools_file(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(path) = &opts.out else {
         let _ = writeln!(err, "--export needs --out <path.json>: there is nowhere to write it otherwise.");
         return EXIT_FAILED;
     };
     let settings = settings_of(opts, err);
-    // the author is left for whoever shares the file to fill in; nothing here signs it for them
-    let bundle = match &opts.export {
-        None => AutomationBundle::from_all(&settings.external_tools, &settings.automation_plans, ""),
-        Some(name) => match find_plan(&settings.automation_plans, name) {
-            Ok(plan) => AutomationBundle::from_plan(plan, &settings.external_tools, ""),
-            // a name that is no pipeline may still be a program
-            Err(no_plan) => match find_tool(&settings.external_tools, name) {
-                Ok(tool) => AutomationBundle::from_tool(tool, ""),
-                Err(no_tool) => {
-                    let _ = writeln!(err, "{no_plan}\n{no_tool}");
-                    return EXIT_FAILED;
-                }
-            },
+    let tools: Vec<ExternalTool> = match &opts.export {
+        None => settings.external_tools.clone(),
+        Some(name) => match find_tool(&settings.external_tools, name) {
+            Ok(tool) => vec![tool.clone()],
+            Err(e) => {
+                let _ = writeln!(err, "{e}");
+                return EXIT_FAILED;
+            }
         },
     };
-    if let Err(e) = crate::tooling::write_bundle(&bundle, path) {
+    if let Err(e) = crate::tooling::write_tools_json(&tools, path) {
         let _ = writeln!(err, "{e}");
         return EXIT_FAILED;
     }
     let _ = writeln!(
         out,
-        "Wrote {} {} and {} {} to {}.",
-        bundle.tools.len(),
-        if bundle.tools.len() == 1 { "program" } else { "programs" },
-        bundle.plans.len(),
-        if bundle.plans.len() == 1 { "pipeline" } else { "pipelines" },
+        "Wrote {} {} to {}.",
+        tools.len(),
+        if tools.len() == 1 { "program" } else { "programs" },
         path.display()
     );
-    EXIT_OK
-}
-
-/// `--list-plans`: every saved pipeline with how many steps it has.
-fn list_plans(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let settings = settings_of(opts, err);
-    if settings.automation_plans.is_empty() {
-        let _ = writeln!(
-            out,
-            "No pipelines are saved in {}.",
-            opts.config_dir().join(crate::settings::SETTINGS_FILE).display()
-        );
-        return EXIT_OK;
-    }
-    for plan in &settings.automation_plans {
-        let n = plan.steps.len();
-        let _ = writeln!(out, "{}\t{n} {}", plan.display_name(), if n == 1 { "step" } else { "steps" });
-    }
     EXIT_OK
 }
 
@@ -635,105 +516,8 @@ fn settle(opts: &Options, out: &mut dyn Write, err: &mut dyn Write, outcome: Hea
 }
 
 /// The line a run opens with, saying what is about to be run on what.
-fn announce(out: &mut dyn Write, what: &str, target: &str, steps: Option<usize>) {
-    match steps {
-        Some(1) => {
-            let _ = writeln!(out, "{what} on {target}: 1 step.");
-        }
-        Some(n) => {
-            let _ = writeln!(out, "{what} on {target}: {n} steps.");
-        }
-        None => {
-            let _ = writeln!(out, "{what} on {target}.");
-        }
-    }
-}
-
-/// `--run-plan`: run one saved pipeline unattended, from the settings in `--config`.
-fn run_plan(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let wanted = opts.run_plan.clone().unwrap_or_default();
-    let settings = settings_of(opts, err);
-    let plan = match find_plan(&settings.automation_plans, &wanted) {
-        Ok(p) => p.clone(),
-        Err(e) => {
-            let _ = writeln!(err, "{e}");
-            return EXIT_FAILED;
-        }
-    };
-    let setup = match setup(opts, out, err) {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-    announce(out, &plan.display_name(), &setup.target, Some(plan.steps.len()));
-    let outcome = crate::tooling::run_plan_streaming(&plan, &settings.external_tools, &setup.ctx, out);
-    settle(opts, out, err, outcome, setup)
-}
-
-/// `--run-file`: run a pipeline straight out of a bundle, with the programs the bundle carries.
-///
-/// Nothing is registered: the file is read, the pipeline in it is run, and the settings are
-/// left exactly as they were. Programs the bundle does not carry are looked for among the
-/// registered ones, so a bundle holding only a pipeline still works for whoever has the
-/// programs it names.
-fn run_file(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let Some(path) = &opts.run_file else { return EXIT_FAILED };
-    let bundle = match crate::tooling::read_bundle(path) {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = writeln!(err, "{e}");
-            return EXIT_FAILED;
-        }
-    };
-    let plan = match (&opts.run_plan, bundle.plans.len()) {
-        // --run-plan beside --run-file names which of the bundle's pipelines is meant
-        (Some(name), _) => match find_plan(&bundle.plans, name) {
-            Ok(p) => p.clone(),
-            Err(e) => {
-                let _ = writeln!(err, "{} holds no such pipeline. {e}", path.display());
-                return EXIT_FAILED;
-            }
-        },
-        (None, 1) => bundle.plans[0].clone(),
-        (None, 0) => {
-            let _ = writeln!(err, "{} holds no pipeline to run; --tool runs a single program.", path.display());
-            return EXIT_FAILED;
-        }
-        (None, _) => {
-            let names: Vec<String> = bundle.plans.iter().map(|p| format!("  {}", p.display_name())).collect();
-            let _ = writeln!(
-                err,
-                "{} holds more than one pipeline; name the one to run with --run-plan.\nThe pipelines in it are:\n{}",
-                path.display(),
-                names.join("\n")
-            );
-            return EXIT_FAILED;
-        }
-    };
-    let settings = settings_of(opts, err);
-    // the bundle's own programs first; anything it did not carry falls back to the registry
-    let mut tools = bundle.tools.clone();
-    for registered in &settings.external_tools {
-        if !tools.iter().any(|t| t.name.trim() == registered.name.trim()) {
-            tools.push(registered.clone());
-        }
-    }
-    let mut plan = plan;
-    crate::tooling::bind_steps(&tools, std::slice::from_mut(&mut plan));
-    let setup = match setup(opts, out, err) {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-    let _ = writeln!(
-        out,
-        "From {}: {} {} carried, {} registered.",
-        path.display(),
-        bundle.tools.len(),
-        if bundle.tools.len() == 1 { "program" } else { "programs" },
-        settings.external_tools.len()
-    );
-    announce(out, &plan.display_name(), &setup.target, Some(plan.steps.len()));
-    let outcome = crate::tooling::run_plan_streaming(&plan, &tools, &setup.ctx, out);
-    settle(opts, out, err, outcome, setup)
+fn announce(out: &mut dyn Write, what: &str, target: &str) {
+    let _ = writeln!(out, "{what} on {target}.");
 }
 
 /// `--tool`: run one registered program on its own.
@@ -760,7 +544,7 @@ fn run_one_tool(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> i32
         Ok(s) => s,
         Err(code) => return code,
     };
-    announce(out, &tool.display_name(), &setup.target, None);
+    announce(out, &tool.display_name(), &setup.target);
     let outcome = crate::tooling::run_tool_streaming(&tool, &setup.ctx, out);
     settle(opts, out, err, outcome, setup)
 }

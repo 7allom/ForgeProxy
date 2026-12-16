@@ -1,4 +1,4 @@
-//! Automation: the program registry, multi-step pipelines, the record of what has been run,
+//! External tools: the program registry, the record of what has been run,
 //! and the findings a program reports.
 //!
 //! Nothing here goes through a shell. An argument template is split into separate arguments
@@ -20,162 +20,15 @@ use std::sync::{Arc, Mutex};
 
 pub use crate::tokenize::{ExternalTool, TIMEOUT_RANGE, TokenizeError, ToolStdinMode, tokenize, tokenize_strict};
 
-/// What a step does when the program before it did not succeed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StepFailurePolicy {
-    /// Give up: the steps after this one are not run.
-    #[default]
-    Stop,
-    /// Carry on with the next step anyway.
-    Continue,
-}
-
-impl StepFailurePolicy {
-    pub const ALL: [StepFailurePolicy; 2] = [StepFailurePolicy::Stop, StepFailurePolicy::Continue];
-    pub fn label(self) -> &'static str {
-        match self {
-            StepFailurePolicy::Stop => "Stop",
-            StepFailurePolicy::Continue => "Continue",
-        }
-    }
-}
-
-/// One program in a pipeline, and what to do if it fails.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct PipelineStep {
-    /// Which registered program, by its place in the registry. Kept beside `tool_name` and
-    /// brought back into line with it whenever the registry changes.
-    pub tool_index: usize,
-    /// Which registered program, by name. A name survives the registry being reordered, a
-    /// program being added above this one, or a pipeline travelling to another workstation in
-    /// a bundle, none of which a place in a list survives. Blank in a plan saved before names
-    /// were kept, which is read by its place instead.
-    pub tool_name: String,
-    /// Arguments for this step only. Blank leaves the program's own template in place.
-    pub args_override: String,
-    pub on_failure: StepFailurePolicy,
-    /// Read this step's output as a findings document, whatever the program itself says.
-    pub import_findings: bool,
-}
-
-impl PipelineStep {
-    /// The program this step runs, out of `tools`: the one it names, else the one at the place
-    /// it holds.
-    ///
-    /// The name comes first, so a pipeline keeps working when the registry is reordered. The
-    /// place is the fallback for a step that names nothing (a plan saved before names were
-    /// kept) and for one whose program has since been renamed, which is better than a step
-    /// that suddenly runs nothing at all.
-    /// Resolve this step's program: by name when `tool_name` is set (never silently falling back
-    /// to an unrelated tool at `tool_index` if the named program was deleted or not registered),
-    /// and by `tool_index` only for legacy steps saved before names existed.
-    pub fn resolve<'a>(&self, tools: &'a [ExternalTool]) -> Option<&'a ExternalTool> {
-        let wanted = self.tool_name.trim();
-        if !wanted.is_empty() {
-            return tools.iter().find(|t| t.name.trim() == wanted);
-        }
-        tools.get(self.tool_index)
-    }
-
-    /// What this step says it runs, for a message about it: the name it holds, else the place.
-    pub fn display_target(&self) -> String {
-        match self.tool_name.trim() {
-            "" => format!("the program in slot {}", self.tool_index + 1),
-            name => name.to_string(),
-        }
-    }
-}
-
-/// A run of registered programs, one after another.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct AutomationPlan {
-    pub name: String,
-    /// What this pipeline is for, in the author's own words.
-    #[serde(default)]
-    pub description: String,
-    pub steps: Vec<PipelineStep>,
-}
-
-impl AutomationPlan {
-    /// Is this plan worth running? A plan with no steps does nothing, and one with no name
-    /// cannot be told from another in a list.
-    pub fn is_runnable(&self) -> bool {
-        !self.name.trim().is_empty() && !self.steps.is_empty()
-    }
-
-    pub fn display_name(&self) -> String {
-        let name = self.name.trim();
-        if name.is_empty() {
-            "Unnamed pipeline".to_string()
-        } else {
-            name.to_string()
-        }
-    }
-}
-
-/// Bring every step back into line with the registry, both ways round.
-///
-/// A step that names a program is pointed at wherever that program now is; one that names
-/// none takes the name of the program its place holds, which is how a plan saved before names
-/// were kept gains them. Run whenever either list changes -- on load, after an edit, and after
-/// a bundle is merged -- so the name and the place never disagree about which program is meant.
-pub fn bind_steps(tools: &[ExternalTool], plans: &mut [AutomationPlan]) {
-    for plan in plans {
-        for step in &mut plan.steps {
-            let named = step.tool_name.trim();
-            if named.is_empty() {
-                if let Some(tool) = tools.get(step.tool_index) {
-                    step.tool_name = tool.name.trim().to_string();
-                }
-            } else if let Some(at) = tools.iter().position(|t| t.name.trim() == named) {
-                step.tool_index = at;
-            }
-        }
-    }
-}
-
-/// Follow a program's new name into every step that named its old one, so renaming a program
-/// does not quietly leave the pipelines that use it pointing at nothing.
-pub fn rename_in_steps(plans: &mut [AutomationPlan], from: &str, to: &str) {
-    let (from, to) = (from.trim(), to.trim());
-    if from.is_empty() || to.is_empty() || from == to {
-        return;
-    }
-    for plan in plans {
-        for step in &mut plan.steps {
-            if step.tool_name.trim() == from {
-                step.tool_name = to.to_string();
-            }
-        }
-    }
-}
-
-/// Every placeholder a standalone program template may carry, with what each one stands for.
-pub const PROGRAM_PLACEHOLDERS: [(&str, &str); 5] = [
-    ("{url}", "the whole address"),
-    ("{host}", "host name, with the port when there is one"),
-    ("{path}", "path and query"),
-    ("{req_file}", "a temporary file holding the raw request"),
-    ("{res_file}", "a temporary file holding the raw response"),
-];
-
-/// Every placeholder an argument template may carry (including pipeline step handoff),
-/// with what each one stands for.
+/// Every placeholder an argument template may carry, with what each one stands for.
 ///
 /// Shown in the Automation tab's reference, and held by a test to matching what [`fill`] replaces.
-pub const PLACEHOLDERS: [(&str, &str); 6] = [
+pub const PLACEHOLDERS: [(&str, &str); 5] = [
     ("{url}", "the whole address"),
     ("{host}", "host name, with the port when there is one"),
     ("{path}", "path and query"),
     ("{req_file}", "a temporary file holding the raw request"),
     ("{res_file}", "a temporary file holding the raw response"),
-    (
-        "{prev_out_file}",
-        "a temporary file holding the previous pipeline step's output",
-    ),
 ];
 
 /// What one message is, for filling a template in.
@@ -189,9 +42,6 @@ pub struct ToolContext {
     pub path: String,
     pub request: String,
     pub response: String,
-    /// The file holding the output of the step before this one, while a pipeline is running.
-    /// Blank for a program run on its own, which has no step before it.
-    pub prev_out_file: String,
 }
 
 /// What one message is, for filling a program's argument template in.
@@ -210,7 +60,6 @@ pub fn tool_context(url: &str, request: &str, response: &str) -> ToolContext {
         path,
         request: request.to_string(),
         response: response.to_string(),
-        prev_out_file: String::new(),
     }
 }
 
@@ -231,7 +80,6 @@ fn fill_one(
         ("{path}", ctx.path.as_str()),
         ("{req_file}", req_file.unwrap_or("")),
         ("{res_file}", res_file.unwrap_or("")),
-        ("{prev_out_file}", ctx.prev_out_file.as_str()),
     ];
     let mut out = String::with_capacity(arg.len());
     let mut rest = arg;
@@ -431,7 +279,6 @@ impl RunStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunOrigin {
     Program(String),
-    Pipeline(String),
 }
 
 /// Origin of a segment in [`ToolRun::combined_segments`].
@@ -813,7 +660,6 @@ impl RunLog {
         let mut context = ctx.clone();
         keep_within(&mut context.request, MAX_CONTEXT_KEPT);
         keep_within(&mut context.response, MAX_CONTEXT_KEPT);
-        context.prev_out_file.clear();
         let run = ToolRun {
             id,
             label: label.to_string(),
@@ -1426,488 +1272,72 @@ pub fn run_tool_blocking(
     );
 }
 
-/// Run `plan`'s steps one after another, off the drawing thread, tracked in `runs`.
-pub fn run_plan(
-    plan: &AutomationPlan,
-    tools: &[ExternalTool],
-    ctx: &ToolContext,
-    runs: &RunLog,
-    events: &crate::events::Events,
-) -> u64 {
-    let id = runs.begin(
-        &plan.display_name(),
-        RunOrigin::Pipeline(plan.name.trim().to_string()),
-        ctx,
-    );
-    let (plan, tools, ctx, runs, events) = (
-        plan.clone(),
-        tools.to_vec(),
-        ctx.clone(),
-        runs.clone(),
-        events.clone(),
-    );
-    std::thread::spawn(move || {
-        run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events);
-    });
-    id
-}
+// ---- tool JSON import / export -------------------------------------------
 
-/// The body of [`run_plan`], on whichever thread calls it.
-///
-/// Each step's output is written to a file only its owner can read, which the next step
-/// reaches through `{prev_out_file}`. Every one of those files is removed when the pipeline
-/// ends, however it ends.
-pub fn run_plan_blocking(
-    plan: &AutomationPlan,
-    tools: &[ExternalTool],
-    ctx: &ToolContext,
-    runs: &RunLog,
-    id: u64,
-    events: &crate::events::Events,
-) {
-    let started = std::time::Instant::now();
-    let mut guard = RunFinishGuard::new(runs, id, started);
-    let cancel = runs.cancel_flag(id);
-    // removed together when the pipeline ends, so no step's output outlives the run
-    let mut handoffs = StepFiles(Vec::new());
-    let mut prev_out = String::new();
-    let mut outcome_status = RunStatus::Succeeded;
-    let mut last_code = None;
-    let total = plan.steps.len();
-    if total == 0 {
-        runs.append_stderr(id, "This pipeline has no steps.\n");
-    }
-
-    for (n, step) in plan.steps.iter().enumerate() {
-        let step_no = n + 1;
-        if cancel.load(Ordering::SeqCst) {
-            outcome_status = RunStatus::Cancelled;
-            runs.note(
-                id,
-                &format!("Stopped at your request before step {step_no}."),
-            );
-            break;
-        }
-        let Some(base) = step.resolve(tools).filter(|t| t.is_runnable()) else {
-            runs.append_stderr(
-                id,
-                &format!(
-                    "Step {step_no}: there is no finished program for {}.\n",
-                    step.display_target()
-                ),
-            );
-            outcome_status = RunStatus::Failed;
-            if step.on_failure == StepFailurePolicy::Stop {
-                break;
+/// Parse one or more external tools from JSON (either a JSON array of [`ExternalTool`] or a
+/// single [`ExternalTool`] object).
+pub fn parse_tools_json(text: &str) -> Result<Vec<ExternalTool>, String> {
+    let doc: serde_json::Value =
+        serde_json::from_str(text.trim()).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let looks_like_tool = |v: &serde_json::Value| {
+        v.as_object()
+            .is_some_and(|o| o.contains_key("command") || o.contains_key("name"))
+    };
+    match doc {
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return Err("JSON array contains no external tools.".to_string());
             }
-            continue;
-        };
-        // the step's own arguments win over the program's template; its import switch adds
-        // to the program's rather than replacing it
-        let mut tool = base.clone();
-        if !step.args_override.trim().is_empty() {
-            tool.args = step.args_override.clone();
-        }
-        tool.import_findings = tool.import_findings || step.import_findings;
-
-        let mut step_ctx = ctx.clone();
-        step_ctx.prev_out_file = prev_out.clone();
-        runs.note(
-            id,
-            &format!("Step {step_no} of {total}: {}", tool.display_name()),
-        );
-        let outcome = execute(&tool, &step_ctx, Some(runs), id, &cancel);
-        last_code = outcome.exit_code;
-        if tool.import_findings {
-            import_step_findings(&outcome, &step_ctx, runs, id);
-        }
-        runs.note(
-            id,
-            &format!("Step {step_no} {}", outcome.status.label().to_lowercase()),
-        );
-
-        if outcome.status != RunStatus::Succeeded {
-            outcome_status = outcome.status;
-            if outcome.status == RunStatus::Cancelled || step.on_failure == StepFailurePolicy::Stop
-            {
-                break;
+            if !items.iter().all(looks_like_tool) {
+                return Err(
+                    "Each entry in the JSON array must be an external tool object.".to_string(),
+                );
             }
+            serde_json::from_value(serde_json::Value::Array(items))
+                .map_err(|e| format!("Invalid external tool list: {e}"))
         }
-
-        // Only write `{prev_out_file}` when another step will actually run after this one.
-        if n + 1 < total {
-            match temp_file(&format!("step{step_no}"), &outcome.stdout) {
-                Ok(path) => {
-                    prev_out = path.to_string_lossy().into_owned();
-                    handoffs.0.push(path);
-                }
-                Err(e) => {
-                    runs.append_stderr(
-                        id,
-                        &format!(
-                            "Step {step_no}: couldn't keep its output for the next step: {e}\n"
-                        ),
-                    );
-                    prev_out.clear();
-                }
+        serde_json::Value::Object(_) => {
+            if !looks_like_tool(&doc) {
+                return Err(
+                    "JSON object does not look like an external tool (missing 'name' or 'command')."
+                        .to_string(),
+                );
             }
+            let tool: ExternalTool = serde_json::from_value(doc)
+                .map_err(|e| format!("Invalid external tool object: {e}"))?;
+            Ok(vec![tool])
         }
-    }
-    drop(handoffs);
-    guard.disarm();
-    runs.finish(id, outcome_status, last_code, started.elapsed().as_millis());
-    report(events, &plan.display_name(), outcome_status, last_code);
-}
-
-// ---- shareable bundles ---------------------------------------------------
-
-/// The bundle format this build writes. A bundle naming a later one is refused rather than
-/// read as far as it goes: a pipeline half understood is worse than one not imported.
-pub const BUNDLE_FORMAT_VERSION: u32 = 1;
-
-/// What becomes of one entry arriving in a bundle when something is already registered under
-/// its name.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ConflictPolicy {
-    /// Register the arriving one under a name of its own, keeping both.
-    #[default]
-    KeepBoth,
-    /// Let the arriving one take the place of the one already registered.
-    Replace,
-    /// Leave the one already registered and pass the arriving one over.
-    Skip,
-}
-
-impl ConflictPolicy {
-    pub const ALL: [ConflictPolicy; 3] = [
-        ConflictPolicy::KeepBoth,
-        ConflictPolicy::Replace,
-        ConflictPolicy::Skip,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ConflictPolicy::KeepBoth => "Keep both (rename)",
-            ConflictPolicy::Replace => "Replace existing",
-            ConflictPolicy::Skip => "Skip existing",
-        }
-    }
-
-    /// The word for this policy on a command line.
-    pub fn word(self) -> &'static str {
-        match self {
-            ConflictPolicy::KeepBoth => "rename",
-            ConflictPolicy::Replace => "replace",
-            ConflictPolicy::Skip => "skip",
-        }
-    }
-
-    pub fn from_word(word: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|p| p.word().eq_ignore_ascii_case(word.trim()))
+        _ => Err(
+            "Expected a JSON array of external tools or a single external tool object.".to_string(),
+        ),
     }
 }
 
-/// What became of one entry that arrived in a bundle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MergeOutcome {
-    /// Nothing was registered under that name, so it was registered as it came.
-    Added,
-    /// It took the place of the one already registered under that name.
-    Replaced,
-    /// Something was already registered under that name, so it was registered under this one.
-    Renamed(String),
-    /// Something was already registered under that name and was left alone.
-    Skipped,
+/// Format external tools as pretty-printed JSON.
+pub fn format_tools_json(tools: &[ExternalTool]) -> Result<String, String> {
+    serde_json::to_string_pretty(tools)
+        .map(|mut s| {
+            s.push('\n');
+            s
+        })
+        .map_err(|e| e.to_string())
 }
 
-impl MergeOutcome {
-    /// How this reads in the line that says what an import did.
-    pub fn describe(&self) -> String {
-        match self {
-            MergeOutcome::Added => "added".to_string(),
-            MergeOutcome::Replaced => "replaced the one already registered".to_string(),
-            MergeOutcome::Renamed(to) => format!("already taken, registered as {to:?}"),
-            MergeOutcome::Skipped => "skipped: already registered".to_string(),
-        }
+/// Append `incoming` tools into `existing`, assigning unique numbered names on collision.
+/// Returns the final registered names in order.
+pub fn import_tools(existing: &mut Vec<ExternalTool>, incoming: &[ExternalTool]) -> Vec<String> {
+    let mut registered = Vec::with_capacity(incoming.len());
+    for tool in incoming {
+        let taken: Vec<String> = existing.iter().map(|t| t.name.trim().to_string()).collect();
+        let base = tool.display_name();
+        let name = free_name(&base, &taken);
+        existing.push(ExternalTool {
+            name: name.clone(),
+            ..tool.clone()
+        });
+        registered.push(name);
     }
-}
-
-/// What one import did, entry by entry, so it can be printed or shown.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MergeReport {
-    /// Each program that arrived, by the name it arrived under, and what became of it.
-    pub tools: Vec<(String, MergeOutcome)>,
-    pub plans: Vec<(String, MergeOutcome)>,
-}
-
-impl MergeReport {
-    /// How many entries actually reached the registry.
-    pub fn taken(&self) -> usize {
-        self.tools
-            .iter()
-            .chain(self.plans.iter())
-            .filter(|(_, o)| *o != MergeOutcome::Skipped)
-            .count()
-    }
-
-    /// One line per entry, for a terminal or a status line.
-    pub fn lines(&self) -> Vec<String> {
-        let one = |kind: &str, (name, outcome): &(String, MergeOutcome)| {
-            format!("{kind} {name:?}: {}", outcome.describe())
-        };
-        self.tools
-            .iter()
-            .map(|e| one("Program", e))
-            .chain(self.plans.iter().map(|e| one("Pipeline", e)))
-            .collect()
-    }
-}
-
-/// Programs and pipelines as one file, to be sent to someone else and registered by them.
-///
-/// A bundle holding a pipeline carries the programs its steps run, so the file is enough on
-/// its own: nothing has to be registered beforehand for it to work. Steps are bound by the
-/// program's name rather than its place in a registry, which is what lets a pipeline arrive
-/// into a registry that already has programs of its own.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct AutomationBundle {
-    pub format_version: u32,
-    pub name: String,
-    pub description: String,
-    /// Whoever put the bundle together, as they chose to be named. Never filled in from the
-    /// account this is running as.
-    pub author: String,
-    pub tools: Vec<ExternalTool>,
-    pub plans: Vec<AutomationPlan>,
-}
-
-impl AutomationBundle {
-    /// A bundle holding one program.
-    pub fn from_tool(tool: &ExternalTool, author: &str) -> Self {
-        AutomationBundle {
-            format_version: BUNDLE_FORMAT_VERSION,
-            name: tool.display_name(),
-            description: tool.description.clone(),
-            author: author.trim().to_string(),
-            tools: vec![tool.clone()],
-            plans: Vec::new(),
-        }
-    }
-
-    /// A bundle holding one pipeline and every program its steps run.
-    ///
-    /// The programs are gathered from `all_tools` as the steps are walked, so the bundle is
-    /// self-contained: whoever imports it needs nothing registered beforehand. A step whose
-    /// program is not in `all_tools` any more is carried as it is, and binds to a program of
-    /// that name wherever it lands.
-    pub fn from_plan(plan: &AutomationPlan, all_tools: &[ExternalTool], author: &str) -> Self {
-        let mut tools: Vec<ExternalTool> = Vec::new();
-        let mut plan = plan.clone();
-        for step in &mut plan.steps {
-            let Some(tool) = step.resolve(all_tools) else {
-                continue;
-            };
-            // bound by name from here on, so the place it had in this registry means nothing
-            // to whoever receives it
-            step.tool_name = tool.name.trim().to_string();
-            if !tools.iter().any(|t| t.name.trim() == tool.name.trim()) {
-                tools.push(tool.clone());
-            }
-        }
-        // the places in the bundle's own, smaller list
-        bind_steps(&tools, std::slice::from_mut(&mut plan));
-        AutomationBundle {
-            format_version: BUNDLE_FORMAT_VERSION,
-            name: plan.display_name(),
-            description: plan.description.clone(),
-            author: author.trim().to_string(),
-            tools,
-            plans: vec![plan],
-        }
-    }
-
-    /// A bundle holding a whole registry.
-    pub fn from_all(tools: &[ExternalTool], plans: &[AutomationPlan], author: &str) -> Self {
-        let mut plans = plans.to_vec();
-        bind_steps(tools, &mut plans);
-        AutomationBundle {
-            format_version: BUNDLE_FORMAT_VERSION,
-            name: "Automation registry".to_string(),
-            description: String::new(),
-            author: author.trim().to_string(),
-            tools: tools.to_vec(),
-            plans,
-        }
-    }
-
-    /// Read a bundle from JSON.
-    ///
-    /// A whole bundle is read as one. So is a bare program or a bare pipeline, which is what
-    /// someone pasting a single entry out of a settings file will have: either is wrapped in a
-    /// bundle of its own rather than refused on a technicality.
-    pub fn from_json(text: &str) -> Result<Self, String> {
-        let doc: serde_json::Value =
-            serde_json::from_str(text.trim()).map_err(|e| format!("this is not JSON ({e})."))?;
-        let fields = doc
-            .as_object()
-            .ok_or("a bundle is a JSON object, and this is not one.")?;
-        let named = |key: &str| fields.contains_key(key);
-        if named("steps") && !named("plans") {
-            let plan: AutomationPlan = serde_json::from_value(doc)
-                .map_err(|e| format!("this is not a pipeline ({e})."))?;
-            return Ok(AutomationBundle {
-                format_version: BUNDLE_FORMAT_VERSION,
-                name: plan.display_name(),
-                description: plan.description.clone(),
-                plans: vec![plan],
-                ..Default::default()
-            });
-        }
-        if named("command") && !named("tools") {
-            let tool: ExternalTool =
-                serde_json::from_value(doc).map_err(|e| format!("this is not a program ({e})."))?;
-            return Ok(Self::from_tool(&tool, ""));
-        }
-        let mut bundle: Self =
-            serde_json::from_value(doc).map_err(|e| format!("this is not a bundle ({e})."))?;
-        if bundle.format_version > BUNDLE_FORMAT_VERSION {
-            return Err(format!(
-                "this bundle is in format {}, which this build does not read; it understands up to {BUNDLE_FORMAT_VERSION}.",
-                bundle.format_version
-            ));
-        }
-        if bundle.tools.is_empty() && bundle.plans.is_empty() {
-            return Err("this bundle holds no programs and no pipelines.".to_string());
-        }
-        bundle.format_version = BUNDLE_FORMAT_VERSION;
-        Ok(bundle)
-    }
-
-    /// The bundle as the file that is sent: laid out to be read and reviewed before it is
-    /// trusted, not packed as small as it will go.
-    pub fn to_json(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(self)
-            .map(|mut s| {
-                s.push('\n');
-                s
-            })
-            .map_err(|e| e.to_string())
-    }
-
-    /// Is a program of this name already registered?
-    pub fn tool_is_registered(tools: &[ExternalTool], name: &str) -> bool {
-        tools.iter().any(|t| t.name.trim() == name.trim())
-    }
-
-    /// Is a pipeline of this name already saved?
-    pub fn plan_is_registered(plans: &[AutomationPlan], name: &str) -> bool {
-        plans.iter().any(|p| p.name.trim() == name.trim())
-    }
-
-    /// Register everything in this bundle, settling each name that is already taken the way
-    /// `policy` says.
-    ///
-    /// Each step is then pointed at whatever the program it named actually became: renamed if
-    /// it had to be, left where it was if the arriving one was skipped. Every step's place in
-    /// the registry is worked out again at the end, so the merged settings are consistent
-    /// however the two lists happened to be ordered.
-    pub fn merge_into(
-        &self,
-        external_tools: &mut Vec<ExternalTool>,
-        automation_plans: &mut Vec<AutomationPlan>,
-        policy: ConflictPolicy,
-    ) -> MergeReport {
-        let mut report = MergeReport::default();
-        // what each program in the bundle is called once it is registered, so the steps that
-        // name it can be pointed at the right one
-        let mut landed: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        for tool in &self.tools {
-            let arrived = tool.name.trim().to_string();
-            let at = external_tools
-                .iter()
-                .position(|t| t.name.trim() == arrived);
-            let outcome = match (at, policy) {
-                (None, _) => {
-                    external_tools.push(tool.clone());
-                    MergeOutcome::Added
-                }
-                (Some(i), ConflictPolicy::Replace) => {
-                    external_tools[i] = tool.clone();
-                    MergeOutcome::Replaced
-                }
-                (Some(_), ConflictPolicy::Skip) => MergeOutcome::Skipped,
-                (Some(_), ConflictPolicy::KeepBoth) => {
-                    let taken: Vec<String> = external_tools
-                        .iter()
-                        .map(|t| t.name.trim().to_string())
-                        .collect();
-                    let free = free_name(&arrived, &taken);
-                    external_tools.push(ExternalTool {
-                        name: free.clone(),
-                        ..tool.clone()
-                    });
-                    MergeOutcome::Renamed(free)
-                }
-            };
-            let now = match &outcome {
-                MergeOutcome::Renamed(to) => to.clone(),
-                _ => arrived.clone(),
-            };
-            landed.insert(arrived.clone(), now);
-            report.tools.push((arrived, outcome));
-        }
-
-        for plan in &self.plans {
-            let mut plan = plan.clone();
-            // each step follows the program it named to wherever that program ended up; a step
-            // naming one the bundle did not carry is left to bind against what is registered
-            for step in &mut plan.steps {
-                let named = match step.resolve(&self.tools) {
-                    Some(tool) => tool.name.trim().to_string(),
-                    None => step.tool_name.trim().to_string(),
-                };
-                if let Some(now) = landed.get(&named) {
-                    step.tool_name = now.clone();
-                } else if !named.is_empty() {
-                    step.tool_name = named;
-                }
-            }
-            let arrived = plan.name.trim().to_string();
-            let at = automation_plans
-                .iter()
-                .position(|p| p.name.trim() == arrived);
-            let outcome = match (at, policy) {
-                (None, _) => {
-                    automation_plans.push(plan);
-                    MergeOutcome::Added
-                }
-                (Some(i), ConflictPolicy::Replace) => {
-                    automation_plans[i] = plan;
-                    MergeOutcome::Replaced
-                }
-                (Some(_), ConflictPolicy::Skip) => MergeOutcome::Skipped,
-                (Some(_), ConflictPolicy::KeepBoth) => {
-                    let taken: Vec<String> = automation_plans
-                        .iter()
-                        .map(|p| p.name.trim().to_string())
-                        .collect();
-                    let free = free_name(&arrived, &taken);
-                    plan.name = free.clone();
-                    automation_plans.push(plan);
-                    MergeOutcome::Renamed(free)
-                }
-            };
-            report.plans.push((arrived, outcome));
-        }
-
-        let tools = external_tools.clone();
-        bind_steps(&tools, automation_plans);
-        report
-    }
+    registered
 }
 
 /// A name like `base` that nothing in `taken` already answers to, by numbering it.
@@ -1924,16 +1354,16 @@ fn free_name(base: &str, taken: &[String]) -> String {
         .unwrap_or_else(|| base.to_string())
 }
 
-/// Read a bundle from a file.
-pub fn read_bundle(path: &std::path::Path) -> Result<AutomationBundle, String> {
+/// Read external tools from a JSON file.
+pub fn read_tools_json(path: &std::path::Path) -> Result<Vec<ExternalTool>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-    AutomationBundle::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))
+    parse_tools_json(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Write a bundle to a file, making the folder above it if it is not there yet.
-pub fn write_bundle(bundle: &AutomationBundle, path: &std::path::Path) -> Result<(), String> {
-    let json = bundle.to_json()?;
+/// Write external tools to a JSON file, creating parent directories if needed.
+pub fn write_tools_json(tools: &[ExternalTool], path: &std::path::Path) -> Result<(), String> {
+    let json = format_tools_json(tools)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
@@ -1942,23 +1372,22 @@ pub fn write_bundle(bundle: &AutomationBundle, path: &std::path::Path) -> Result
         .map_err(|e| format!("Couldn't write {}: {e}", path.display()))
 }
 
-/// What a pipeline run with no window behind it came to.
+/// What a headless tool run came to.
 #[derive(Clone, Debug)]
 pub struct HeadlessOutcome {
     pub status: RunStatus,
-    /// The exit status of the last step that had one.
     pub exit_code: Option<i32>,
     pub elapsed_ms: u128,
-    /// Findings the steps reported, as parsed, before consolidation.
+    /// Findings the tool reported, as parsed, before consolidation.
     pub findings: Vec<Finding>,
 }
 
 /// How often an unattended run looks for more output to pass on to the terminal. Short enough
-/// that a step's output reads as it arrives, long enough not to spin.
+/// that output reads as it arrives, long enough not to spin.
 const STREAM_POLL: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// Run one registered program to completion with no drawn app behind it, writing the account
-/// of it to `out` as it arrives. The pipeline runner's own account of itself, for one program.
+/// of it to `out` as it arrives.
 pub fn run_tool_streaming(
     tool: &ExternalTool,
     ctx: &ToolContext,
@@ -1974,44 +1403,6 @@ pub fn run_tool_streaming(
     let worker = {
         let (tool, ctx, runs, events) = (tool.clone(), ctx.clone(), runs.clone(), events.clone());
         std::thread::spawn(move || run_tool_blocking(&tool, &ctx, &runs, id, &events))
-    };
-    stream_until_done(&runs, id, worker, out)
-}
-
-/// Run `plan` to completion with no drawn app behind it, writing the account of it to `out`
-/// as it arrives.
-///
-/// The engine is the same one the Automation tab uses -- [`run_plan_blocking`], with its
-/// placeholders, timeouts, failure policies and owner-only temporary files -- run on a worker
-/// here so this thread can pass the output on while it is still being produced. The findings
-/// the steps reported come back rather than being filed: there is no issue store out here, and
-/// the caller knows where they are to go.
-///
-/// A run record keeps at most [`MAX_STREAM_KEPT`] of each stream, so that is also as much of
-/// each as reaches the terminal; the whole of a step's output still goes to the findings
-/// parser and on to the next step.
-pub fn run_plan_streaming(
-    plan: &AutomationPlan,
-    tools: &[ExternalTool],
-    ctx: &ToolContext,
-    out: &mut dyn std::io::Write,
-) -> HeadlessOutcome {
-    let runs = RunLog::new(None);
-    let events: crate::events::Events = Default::default();
-    let id = runs.begin(
-        &plan.display_name(),
-        RunOrigin::Pipeline(plan.name.trim().to_string()),
-        ctx,
-    );
-    let worker = {
-        let (plan, tools, ctx, runs, events) = (
-            plan.clone(),
-            tools.to_vec(),
-            ctx.clone(),
-            runs.clone(),
-            events.clone(),
-        );
-        std::thread::spawn(move || run_plan_blocking(&plan, &tools, &ctx, &runs, id, &events))
     };
     stream_until_done(&runs, id, worker, out)
 }
@@ -2237,7 +1628,6 @@ impl ToolPreset {
             stdin_mode: self.stdin_mode,
             timeout_secs: self.timeout_secs,
             import_findings: self.import_findings,
-            show_in_menu: true,
             description: self.description.to_string(),
         }
     }
@@ -2411,7 +1801,6 @@ fn preview_command_inner(
     args_template: &str,
     ctx: &ToolContext,
     source_id: Option<usize>,
-    in_pipeline: bool,
 ) -> CommandPreview {
     let cmd = tool.command.trim();
     if cmd.is_empty() {
@@ -2506,11 +1895,6 @@ fn preview_command_inner(
                 .to_string(),
         );
     }
-    if !in_pipeline && args_template.contains("{prev_out_file}") {
-        warnings.push(
-            "Uses {prev_out_file}, which is only populated when run inside a pipeline.".to_string(),
-        );
-    }
 
     let severity = if warnings.is_empty() {
         PreviewSeverity::Ok
@@ -2536,83 +1920,7 @@ pub fn preview_tool_command(
     ctx: &ToolContext,
     source_id: Option<usize>,
 ) -> CommandPreview {
-    preview_command_inner(tool, &tool.args, ctx, source_id, false)
-}
-
-/// Preview the exact resolved command and stdin source for one step inside a pipeline.
-pub fn preview_pipeline_step(
-    step: &PipelineStep,
-    step_index: usize,
-    tools: &[ExternalTool],
-    ctx: &ToolContext,
-    source_id: Option<usize>,
-) -> CommandPreview {
-    let Some(tool) = step.resolve(tools) else {
-        return CommandPreview {
-            command_line: format!("<missing: {}>", step.display_target()),
-            stdin_summary: None,
-            warning: Some(format!(
-                "Program \"{}\" is not registered.",
-                step.display_target()
-            )),
-            severity: PreviewSeverity::Error,
-        };
-    };
-    let mut step_ctx = ctx.clone();
-    if step_index > 0 {
-        step_ctx.prev_out_file = format!("<step_{step_index}_stdout>");
-    }
-    let args_template = if step.args_override.trim().is_empty() {
-        tool.args.as_str()
-    } else {
-        step.args_override.as_str()
-    };
-    preview_command_inner(tool, args_template, &step_ctx, source_id, true)
-}
-
-/// Return whether `step` references `{prev_out_file}` in its effective argument template
-/// (either its step override or its resolved program's default template).
-pub fn pipeline_step_uses_prev_out(step: &PipelineStep, tools: &[ExternalTool]) -> bool {
-    let effective = if step.args_override.trim().is_empty() {
-        step.resolve(tools).map(|t| t.args.as_str()).unwrap_or("")
-    } else {
-        step.args_override.as_str()
-    };
-    effective.contains("{prev_out_file}")
-}
-
-/// One node in a pipeline's visual step-by-step chain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PipelineChainNode {
-    pub step_index: usize,
-    pub label: String,
-    pub resolved: bool,
-    pub reads_prev_out: bool,
-    pub on_failure: StepFailurePolicy,
-    pub import_findings: bool,
-}
-
-/// Summarize each step of a pipeline for visual chain rendering.
-pub fn pipeline_chain_nodes(plan: &AutomationPlan, tools: &[ExternalTool]) -> Vec<PipelineChainNode> {
-    plan.steps
-        .iter()
-        .enumerate()
-        .map(|(i, step)| {
-            let resolved_tool = step.resolve(tools);
-            let label = resolved_tool
-                .map(ExternalTool::display_name)
-                .unwrap_or_else(|| step.display_target());
-            PipelineChainNode {
-                step_index: i,
-                label,
-                resolved: resolved_tool.is_some(),
-                reads_prev_out: i > 0 && pipeline_step_uses_prev_out(step, tools),
-                on_failure: step.on_failure,
-                import_findings: step.import_findings
-                    || resolved_tool.is_some_and(|t| t.import_findings),
-            }
-        })
-        .collect()
+    preview_command_inner(tool, &tool.args, ctx, source_id)
 }
 
 pub mod terminal;

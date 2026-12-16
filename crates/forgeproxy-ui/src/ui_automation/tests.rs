@@ -5,7 +5,6 @@ mod tests {
     use super::*;
     use crate::test_utils::{assert_table, MockAppBuilder};
     use crate::theme::ThemeMode;
-    use crate::tooling::{AutomationPlan, PipelineStep};
 
     fn frame(ctx: &egui::Context, app: &mut App) -> Option<egui::accesskit::TreeUpdate> {
         frame_with(ctx, app, Vec::new())
@@ -73,7 +72,7 @@ mod tests {
             Case {
                 name: "nothing selected yet",
                 open: |_| {},
-                wants: &["Automation", "+ New tool", "+ New pipeline", "Import...", "Export...", "Nothing selected"],
+                wants: &["Automation", "+ New tool", "Import...", "Export...", "Nothing selected"],
             },
             Case {
                 name: "a program selected",
@@ -97,20 +96,6 @@ mod tests {
                     "Copy sample JSON schema",
                     "Run in Terminal",
                 ],
-            },
-            Case {
-                name: "a pipeline selected",
-                open: |app| {
-                    app.settings.external_tools =
-                        vec![ExternalTool { name: "one".into(), command: "true".into(), ..Default::default() }];
-                    app.settings.automation_plans = vec![AutomationPlan {
-                        name: "Collect and report".into(),
-                        steps: vec![PipelineStep::default(), PipelineStep::default()],
-                        ..Default::default()
-                    }];
-                    app.automation_sel = AutomationSel::Pipeline(0);
-                },
-                wants: &["Pipeline name:", "Description:", "Step 1", "Step 2", "+ Add step", "Import findings"],
             },
         ];
         assert_table!(cases, |idx, case| {
@@ -144,180 +129,106 @@ mod tests {
         });
     }
 
-    /// The sidebar's search narrows both lists -- by a name, by the program a row runs, and
-    /// for a pipeline by the programs its steps run -- and a row it leaves showing still
-    /// selects the entry it stands for, not the one at that place in the shortened list.
+    /// The sidebar's search narrows the tool list by name or executable, and a visible row
+    /// still selects its original index in the registry.
     #[test]
-    fn the_sidebar_search_narrows_both_lists() {
+    fn the_sidebar_search_narrows_tools_and_preserves_index() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
         app.settings.external_tools = vec![
             ExternalTool { name: "Header survey".into(), command: "/opt/survey".into(), ..Default::default() },
             ExternalTool { name: "Token report".into(), command: "python3".into(), ..Default::default() },
         ];
-        app.settings.automation_plans = vec![
-            AutomationPlan {
-                name: "Collect and report".into(),
-                steps: vec![PipelineStep { tool_index: 1, ..Default::default() }],
-                ..Default::default()
-            },
-            AutomationPlan {
-                name: "Headers only".into(),
-                steps: vec![PipelineStep { tool_index: 0, ..Default::default() }],
-                ..Default::default()
-            },
-        ];
-        // nothing is selected while the lists are read, so the editor's own text boxes are
-        // not on the screen holding a program's name: a name found here is a row's
         let listed = |ctx: &egui::Context, app: &mut App| {
             frame(ctx, app);
             labels(&frame(ctx, app))
         };
 
         let all = listed(&ctx, &mut app);
-        for want in ["Header survey", "Token report", "Collect and report", "Headers only"] {
+        for want in ["Header survey", "Token report"] {
             assert!(all.iter().any(|l| l == want), "{want:?} is listed when nothing is searched for: {all:?}");
         }
 
-        // by name, ignoring case; the pipeline comes with it because its step runs that program
         app.automation_filter = "token".into();
         let seen = listed(&ctx, &mut app);
         assert!(seen.iter().any(|l| l == "Token report"), "the program searched for: {seen:?}");
         assert!(!seen.iter().any(|l| l == "Header survey"), "and not the one beside it: {seen:?}");
-        assert!(
-            seen.iter().any(|l| l == "Collect and report"),
-            "a pipeline matches through the programs its steps run: {seen:?}"
-        );
-        assert!(!seen.iter().any(|l| l == "Headers only"), "but not one that runs something else: {seen:?}");
 
-        // by the program itself, which is what answers "what runs this?"
         app.automation_filter = "/opt/survey".into();
         let seen = listed(&ctx, &mut app);
         assert!(seen.iter().any(|l| l == "Header survey"), "matched by its program: {seen:?}");
-        assert!(seen.iter().any(|l| l == "Headers only"), "and the pipeline that runs it: {seen:?}");
         assert!(!seen.iter().any(|l| l == "Token report"), "{seen:?}");
 
-        // a search that matches nothing says so, rather than looking like an empty registry
         app.automation_filter = "no such thing".into();
         let seen = listed(&ctx, &mut app);
         assert!(seen.iter().any(|l| l == "No program matches the search."), "{seen:?}");
-        assert!(seen.iter().any(|l| l == "No pipeline matches the search."), "{seen:?}");
-        for gone in ["Header survey", "Token report", "Collect and report", "Headers only"] {
+        for gone in ["Header survey", "Token report"] {
             assert!(!seen.iter().any(|l| l == gone), "{gone:?} is hidden: {seen:?}");
         }
         assert_eq!(app.settings.external_tools.len(), 2, "and nothing was unregistered by searching");
-        assert_eq!(app.settings.automation_plans.len(), 2);
 
-        // the one row a search leaves showing still stands for the second entry in the
-        // registry, not for the first place in the shortened list
         app.automation_filter = "token".into();
         click(&ctx, &mut app, "Token report");
         assert_eq!(app.automation_sel, AutomationSel::Program(1), "the place in the registry travels with the row");
     }
 
-    /// The import dialog shows what a bundle holds -- what it says about itself, every program
-    /// with its arguments, every pipeline with what its steps run, and which names are already
-    /// registered -- and registers nothing until it is confirmed.
+    /// The compact import review modal lists (Name, Program, Arguments) and registers tools
+    /// with unique names only when confirmed.
     #[test]
-    fn the_import_dialog_shows_a_bundle_and_registers_it_only_when_confirmed() {
-        let bundle = || AutomationBundle {
-            format_version: crate::tooling::BUNDLE_FORMAT_VERSION,
-            name: "Nightly sweep".into(),
-            description: "Looks over a response, then reports.".into(),
-            author: "a colleague".into(),
-            tools: vec![
+    fn the_import_dialog_reviews_tools_and_registers_only_when_confirmed() {
+        let incoming = || {
+            vec![
                 ExternalTool {
                     name: "Collect".into(),
                     command: "/opt/collect".into(),
-                    args: "--url {url} --token {var:TOKEN}".into(),
-                    stdin_mode: ToolStdinMode::RawResponse,
+                    args: "--url {url}".into(),
                     ..Default::default()
                 },
                 ExternalTool { name: "Report".into(), command: "/opt/report".into(), ..Default::default() },
-            ],
-            plans: vec![AutomationPlan {
-                name: "Nightly".into(),
-                steps: vec![
-                    PipelineStep { tool_name: "Collect".into(), ..Default::default() },
-                    PipelineStep { tool_name: "Report".into(), ..Default::default() },
-                ],
-                ..Default::default()
-            }],
+            ]
         };
         let opened = |app: &mut App| {
             app.automation_import = Some(ImportPreview {
-                path: "/tmp/nightly.json".into(),
-                bundle: bundle(),
-                policy: ConflictPolicy::default(),
+                path: "/tmp/tools.json".into(),
+                tools: incoming(),
             });
         };
 
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        // one of the names is already registered, so the dialog has both badges to show
         app.settings.external_tools =
             vec![ExternalTool { name: "Report".into(), command: "/usr/bin/mine".into(), ..Default::default() }];
         opened(&mut app);
         frame(&ctx, &mut app);
         let seen = labels(&frame(&ctx, &mut app));
 
-        for want in [
-            IMPORT_TITLE,
-            "/tmp/nightly.json",
-            "Nightly sweep",
-            "Looks over a response, then reports.",
-            "a colleague",
-            IMPORT_CONFIRM,
-            "Cancel",
-        ] {
+        for want in [IMPORT_TITLE, "/tmp/tools.json", IMPORT_CONFIRM, "Cancel"] {
             assert!(seen.iter().any(|l| l == want), "the dialog shows {want:?}: {seen:?}");
         }
         assert!(
             seen.iter().any(|l| l.contains("came from somewhere else")),
             "and warns about what it is: {seen:?}"
         );
-        for choice in ConflictPolicy::ALL {
-            assert!(seen.iter().any(|l| l == choice.label()), "{:?} is on offer: {seen:?}", choice.label());
-        }
-        // the programs, with their arguments and whether the name is taken
         let row = |part: &str| seen.iter().find(|l| l.contains(part)).cloned();
         let collect = row("/opt/collect").unwrap_or_else(|| panic!("no row for the first program: {seen:?}"));
-        for part in ["Collect", "/opt/collect", "--url {url} --token {var:TOKEN}", "Raw response", "New"] {
+        for part in ["Collect", "/opt/collect", "--url {url}"] {
             assert!(collect.contains(part), "the row says {part:?}: {collect:?}");
         }
-        let report = row("/opt/report").expect("a row for the second program");
-        assert!(report.contains("Exists"), "the name already registered is marked: {report:?}");
-        // and the pipeline, with what its steps run
-        let pipeline = row("2 steps").expect("a row for the pipeline");
-        for part in ["Nightly", "Collect, Report", "New"] {
-            assert!(pipeline.contains(part), "the pipeline row says {part:?}: {pipeline:?}");
-        }
-        // nothing has been registered by looking at it
-        assert_eq!(app.settings.external_tools.len(), 1, "still only ours");
-        assert!(app.settings.automation_plans.is_empty());
+        assert!(row("/opt/report").is_some(), "a row for the second program");
+        assert_eq!(app.settings.external_tools.len(), 1, "nothing registered before confirm");
 
-        // cancelling leaves the registry alone and closes the dialog
         click(&ctx, &mut app, "Cancel");
         assert!(app.automation_import.is_none(), "the dialog closed");
         assert_eq!(app.settings.external_tools.len(), 1, "and registered nothing");
         assert_eq!(app.automation_msg, "Nothing was imported.");
 
-        // confirming registers it, keeping both where a name was taken
         opened(&mut app);
         click(&ctx, &mut app, IMPORT_CONFIRM);
         assert!(app.automation_import.is_none(), "the dialog closed");
         let names: Vec<&str> = app.settings.external_tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["Report", "Collect", "Report (2)"], "the taken name was kept and theirs renamed");
-        assert_eq!(app.settings.automation_plans.len(), 1);
-        // and the imported pipeline runs the programs it arrived with, not ours
-        let runs: Vec<String> = app.settings.automation_plans[0]
-            .steps
-            .iter()
-            .map(|s| s.resolve(&app.settings.external_tools).map(|t| t.command.clone()).unwrap_or_default())
-            .collect();
-        assert_eq!(runs, ["/opt/collect", "/opt/report"], "{:?}", app.settings.automation_plans[0].steps);
-        assert!(app.automation_msg.contains("Imported 3 of 3"), "{}", app.automation_msg);
-        assert!(app.automation_msg.contains("registered as \"Report (2)\""), "{}", app.automation_msg);
+        assert_eq!(names, ["Report", "Collect", "Report (2)"], "colliding name is numbered");
+        assert!(app.automation_msg.contains("Imported 2 programs"), "{}", app.automation_msg);
+        assert!(app.automation_msg.contains("Report (2)"), "{}", app.automation_msg);
     }
 
     /// Both of the tab's splitters hold where they were let go, and neither can be dragged
@@ -456,10 +367,9 @@ mod tests {
         assert!(console.top() > 60.0, "the editor above the console is still on screen (top {:.0})", console.top());
     }
 
-    /// Adding, duplicating and deleting from the sidebar does what it says, and deleting a
-    /// program carries the steps that pointed past it down with it.
+    /// Adding, duplicating and deleting from the sidebar edits the tool registry cleanly.
     #[test]
-    fn the_sidebar_edits_the_registry_and_the_plans() {
+    fn the_sidebar_edits_the_registry() {
         let mut app = MockAppBuilder::new().with_tab(Tab::Automation).build();
 
         apply_sidebar_edit(&mut app, SidebarEdit::NewProgram);
@@ -475,29 +385,10 @@ mod tests {
         assert_eq!(app.settings.external_tools[1].name, "first copy", "the copy sits next to its original");
         assert_eq!(app.automation_sel, AutomationSel::Program(1));
 
-        apply_sidebar_edit(&mut app, SidebarEdit::NewPipeline);
-        let plan = AutomationPlan {
-            name: "p".into(),
-            steps: vec![
-                PipelineStep { tool_index: 0, ..Default::default() },
-                PipelineStep { tool_index: 2, ..Default::default() },
-            ],
-            ..Default::default()
-        };
-        app.settings.automation_plans = vec![plan];
-
-        // the first program goes: the step that ran it is left pointing at slot 0, and the
-        // step that ran the third program follows it down to slot 1
         app.automation_sel = AutomationSel::Program(0);
         apply_sidebar_edit(&mut app, SidebarEdit::Delete);
         assert_eq!(app.settings.external_tools.len(), 2);
-        let steps = &app.settings.automation_plans[0].steps;
-        assert_eq!((steps[0].tool_index, steps[1].tool_index), (0, 1), "the later step came with it");
         assert_eq!(app.automation_sel, AutomationSel::None, "and nothing is selected afterwards");
-
-        app.automation_sel = AutomationSel::Pipeline(0);
-        apply_sidebar_edit(&mut app, SidebarEdit::Delete);
-        assert!(app.settings.automation_plans.is_empty());
     }
 
     #[test]
@@ -613,29 +504,6 @@ mod tests {
         for removed in ["{scheme}", "{port}", "{method}", "{var:KEY}", "{prev_out_file}"] {
             assert!(!seen.iter().any(|l| l == removed), "unexpected chip {removed:?} in {seen:?}");
         }
-
-        // Pipeline step 2 includes {prev_out_file} and excludes removed placeholders.
-        app.settings.automation_plans = vec![AutomationPlan {
-            name: "TwoStep".into(),
-            steps: vec![
-                PipelineStep { tool_name: "Probe".into(), ..Default::default() },
-                PipelineStep { tool_name: "Probe".into(), ..Default::default() },
-            ],
-            ..Default::default()
-        }];
-        app.automation_sel = AutomationSel::Pipeline(0);
-        frame(&ctx, &mut app);
-        let pipe_seen = labels(&frame(&ctx, &mut app));
-        assert!(
-            pipe_seen.iter().any(|l| l == "{prev_out_file}"),
-            "pipeline step 2 should offer {{prev_out_file}}: {pipe_seen:?}"
-        );
-        for removed in ["{scheme}", "{port}", "{method}", "{var:KEY}"] {
-            assert!(
-                !pipe_seen.iter().any(|l| l == removed),
-                "pipeline step should not offer {removed:?}: {pipe_seen:?}"
-            );
-        }
     }
 
     #[test]
@@ -675,22 +543,13 @@ mod tests {
     }
 
     #[test]
-    fn program_and_pipeline_editors_are_visually_distinct_with_chain_flow() {
+    fn program_editor_layout_omits_removed_chrome_and_keeps_terminal_button() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
 
         app.settings.external_tools = vec![
             ExternalTool { name: "Fetch".into(), command: "curl".into(), args: "-s {url}".into(), ..Default::default() },
-            ExternalTool { name: "Parse".into(), command: "jq".into(), args: ". {prev_out_file}".into(), ..Default::default() },
         ];
-        app.settings.automation_plans = vec![AutomationPlan {
-            name: "Fetch and parse".into(),
-            steps: vec![
-                PipelineStep { tool_name: "Fetch".into(), ..Default::default() },
-                PipelineStep { tool_name: "Parse".into(), ..Default::default() },
-            ],
-            ..Default::default()
-        }];
 
         app.automation_sel = AutomationSel::Program(0);
         frame(&ctx, &mut app);
@@ -709,15 +568,6 @@ mod tests {
         assert!(prog_labels.iter().any(|l| l == "Run in Terminal"), "Run in Terminal kept: {prog_labels:?}");
         let col_names: Vec<&str> = RUN_HISTORY_COLUMNS.iter().map(|(name, _, _)| *name).collect();
         assert_eq!(col_names, vec!["Status", "Tool", "Target", "Duration", "Findings"]);
-
-        app.automation_sel = AutomationSel::Pipeline(0);
-        frame(&ctx, &mut app);
-        let pipe_labels = labels(&frame(&ctx, &mut app));
-        assert!(!pipe_labels.iter().any(|l| l == "PIPELINE"), "redundant pipeline badge removed: {pipe_labels:?}");
-        assert!(
-            pipe_labels.iter().any(|l| l.contains("stdout -> {prev_out_file}")),
-            "pipeline flow indicator shown: {pipe_labels:?}"
-        );
     }
 
     #[test]
@@ -962,50 +812,6 @@ mod tests {
             app.automation_msg.to_ascii_lowercase().contains("unclosed"),
             "expected unclosed quote message, got {:?}",
             app.automation_msg
-        );
-    }
-
-    #[test]
-    fn pipeline_console_shows_all_step_commands() {
-        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
-        ctx.enable_accesskit();
-        app.automation_target = "https://demo.test/".into();
-        app.settings.external_tools = vec![ExternalTool {
-            name: "FetchStep".into(),
-            command: "curl".into(),
-            args: "-i -s {url}".into(),
-            ..Default::default()
-        }];
-        app.settings.automation_plans = vec![AutomationPlan {
-            name: "FetchPipe".into(),
-            steps: vec![PipelineStep {
-                tool_name: "FetchStep".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }];
-        app.automation_sel = AutomationSel::Pipeline(0);
-
-        let run_ctx = crate::tooling::tool_context("https://demo.test/", "", "");
-        let id = app.runs.begin(
-            "FetchPipe",
-            crate::tooling::RunOrigin::Pipeline("FetchPipe".into()),
-            &run_ctx,
-        );
-        app.runs.set_command_line(id, "curl -i -s https://demo.test/");
-        app.runs.set_command_line(id, "jq . /tmp/step1");
-        app.runs.note(id, "Step 1 of 2: Fetch");
-        app.runs.append_stdout(id, "ok\n");
-        app.runs.finish(id, crate::tooling::RunStatus::Succeeded, Some(0), 12);
-        app.automation_run_sel = Some(id);
-        app.automation_console = ConsoleTab::Combined;
-
-        frame(&ctx, &mut app);
-        let seen = labels(&frame(&ctx, &mut app));
-        assert!(
-            seen.iter()
-                .any(|l| l.contains("$ curl -i -s https://demo.test/") && l.contains("$ jq . /tmp/step1")),
-            "expected all pipeline step command lines in console header: {seen:?}"
         );
     }
 }

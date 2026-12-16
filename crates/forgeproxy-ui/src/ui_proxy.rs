@@ -2,7 +2,7 @@
 
 use crate::editor;
 use crate::proxy::{self, Decision, HeldKind};
-use crate::rewrite::{self, RuleAction, RuleType};
+use crate::rewrite::{self, RuleType};
 use crate::rules;
 use crate::state::{App, Tab};
 use crate::theme::{self, bold, EmptyIcon, Palette};
@@ -1132,15 +1132,6 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                     let (row, cells) = theme::table_row_cells(ui, p, ("mr_row", id, i), w, theme::WIDGET_ROW_HEIGHT, is_sel, i % 2 == 1, None);
                     let r = &mut app.mr_rules[i];
                     let fg = if is_sel { p.selection_text } else { p.text };
-                    let replace_col = if r.action == RuleAction::TransformCommand {
-                        if r.program.trim().is_empty() {
-                            "[cmd] (unset)".to_string()
-                        } else {
-                            format!("[cmd] {}", r.program.trim())
-                        }
-                    } else {
-                        r.replace_text.clone()
-                    };
                     let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt(("mr_cb", id, i)).max_rect(cells[0]));
                     cb_ui.spacing_mut().interact_size.y = 18.0;
                     let cb_resp = cb_ui
@@ -1148,7 +1139,7 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                         .inner;
                     theme::cell_text(ui, cells[1], r.kind.label(), fg);
                     theme::cell_text(ui, cells[2], &r.match_text, fg);
-                    theme::cell_text(ui, cells[3], &replace_col, fg);
+                    theme::cell_text(ui, cells[3], &r.replace_text, fg);
                     theme::cell_text(ui, cells[4], if r.regex { "Regex" } else { "Literal" }, fg);
                     theme::cell_text(ui, cells[5], if r.case_sensitive { "Aa" } else { "" }, fg);
                     theme::cell_text(ui, cells[6], &r.comment, fg);
@@ -1167,7 +1158,6 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
         ui.add_space(10.0);
         ui.label(bold("Edit selected rule", theme::FONT_UI).color(p.strong));
         ui.add_space(4.0);
-        let names: Vec<String> = app.settings.external_tools.iter().filter(|t| t.is_runnable()).map(|t| t.name.trim().to_string()).collect();
         let field_w = (ui.available_width() - 150.0).clamp(160.0, 440.0);
         let r = &mut app.mr_rules[i];
         egui::Grid::new(("mr_edit", id)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -1181,51 +1171,14 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                 }
             });
             ui.end_row();
-            theme::grid_label(ui, p, "Action:");
-            egui::ComboBox::from_id_salt(("mr_action", id)).selected_text(r.action.label()).show_ui(ui, |ui| {
-                for a in RuleAction::ALL {
-                    ui.selectable_value(&mut r.action, a, a.label());
-                }
-            });
-            ui.end_row();
-            let command = r.action == RuleAction::TransformCommand;
-            let match_hint = if command { "Match (gate):" } else { "Match:" };
-            theme::grid_label(ui, p, match_hint);
+            theme::grid_label(ui, p, "Match:");
             ui.add(egui::TextEdit::singleline(&mut r.match_text).id_salt((id, i, "match")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
-                .on_hover_text(if command {
-                    "Optional gate; leave blank to run on every message"
-                } else {
-                    "Header rules run line by line; blank adds a new header. First-line rules see e.g. \"GET /path HTTP/1.1\"."
-                });
+                .on_hover_text("Header rules run line by line; blank adds a new header. First-line rules see e.g. \"GET /path HTTP/1.1\".");
             ui.end_row();
-            if command {
-                theme::grid_label(ui, p, "Program:");
-                let shown = if r.program.trim().is_empty() {
-                    "Choose a registered program".to_string()
-                } else if names.contains(&r.program.trim().to_string()) {
-                    r.program.clone()
-                } else {
-                    format!("{} (not registered)", r.program)
-                };
-                egui::ComboBox::from_id_salt(("mr_program", id, i)).selected_text(shown).width(field_w.min(300.0)).show_ui(ui, |ui| {
-                    for n in &names {
-                        ui.selectable_value(&mut r.program, n.clone(), n);
-                    }
-                    if names.is_empty() {
-                        ui.label(RichText::new("No programs registered. Add one in the Automation tab.").color(p.disabled));
-                    }
-                });
-                ui.end_row();
-                theme::grid_label(ui, p, "Timeout (ms):");
-                ui.add(egui::DragValue::new(&mut r.timeout_ms).range(1..=600_000).speed(10))
-                    .on_hover_text("Matched bytes are piped to the program; timeouts or non-zero exits keep the original bytes");
-                ui.end_row();
-            } else {
-                theme::grid_label(ui, p, "Replace:");
-                ui.add(egui::TextEdit::singleline(&mut r.replace_text).id_salt((id, i, "replace")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
-                    .on_hover_text("Leave blank to remove matching header lines");
-                ui.end_row();
-            }
+            theme::grid_label(ui, p, "Replace:");
+            ui.add(egui::TextEdit::singleline(&mut r.replace_text).id_salt((id, i, "replace")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
+                .on_hover_text("Leave blank to remove matching header lines");
+            ui.end_row();
             theme::grid_label(ui, p, "Regex match:"); ui.checkbox(&mut r.regex, ""); ui.end_row();
             theme::grid_label(ui, p, "Case sensitive:");
             ui.checkbox(&mut r.case_sensitive, "")
@@ -1975,24 +1928,18 @@ mod tests {
     }
 
     /// A program registered in the Automation tab belongs on a history row's right-click menu,
-    /// not only on the menus the message editors and viewers put up -- and one the user has
-    /// kept off the menus stays off this one too.
+    /// not only on the menus the message editors and viewers put up.
     #[test]
     fn a_history_row_offers_the_programs_the_user_registered() {
         let (ctx, mut app) = history_app();
         app.settings.external_tools = vec![
             tool("Header survey"),
-            crate::tooling::ExternalTool { show_in_menu: false, ..tool("Pipeline helper") },
             crate::tooling::ExternalTool { command: String::new(), ..tool("Unfinished") },
         ];
         let open = history_row_menu(&ctx, &mut app);
         assert!(
             open.iter().any(|l| l == "Header survey"),
             "the registered program is offered on the row's menu: {open:?}"
-        );
-        assert!(
-            !open.iter().any(|l| l == "Pipeline helper"),
-            "a program kept off the menus is not offered: {open:?}"
         );
         assert!(!open.iter().any(|l| l == "Unfinished"), "nor one that cannot run: {open:?}");
         assert!(

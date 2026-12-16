@@ -1,6 +1,6 @@
 //! Embedded sandboxed Rhai scripting engine and Match & Replace rewrite rules.
 
-pub(crate) use forgeproxy_core::{codec, findings, regex_cache, tokenize};
+pub(crate) use forgeproxy_core::{codec, findings, regex_cache};
 pub(crate) use forgeproxy_net::http;
 
 pub mod rewrite;

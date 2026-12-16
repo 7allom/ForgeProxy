@@ -1,8 +1,8 @@
-//! The Automation tab: the program registry, the pipelines built from it, the target a run is
-//! started on, and the console the run writes into while it works.
+//! The Automation tab: the external tool registry, the target a run is started on,
+//! and the console the run writes into while it works.
 //!
-//! Three panes, two splitters. The sidebar lists what can be run; the editor above the fold
-//! sets up whichever of those is selected; the console below it holds the run history and the
+//! Three panes, two splitters. The sidebar lists registered tools; the editor above the fold
+//! sets up whichever tool is selected; the console below it holds the run history and the
 //! output. Both splitters are bounded against the region the tab was given -- never against
 //! the height still unspent in it, which falls as a pane grows and so would let a pane chase
 //! its own ceiling down the screen.
@@ -10,10 +10,8 @@
 use crate::state::{App, Tab};
 use crate::theme::{self, bold, Palette};
 use crate::tooling::{
-    add_preset_tool, insert_placeholder_at_cursor, pipeline_chain_nodes,
-    pipeline_step_uses_prev_out, preview_pipeline_step, preview_tool_command, AutomationBundle,
-    AutomationPlan, CommandPreview, ConflictPolicy, ExternalTool, PipelineStep, PreviewSeverity,
-    StepFailurePolicy, ToolPreset, ToolRun, ToolStdinMode, PLACEHOLDERS, PROGRAM_PLACEHOLDERS,
+    add_preset_tool, insert_placeholder_at_cursor, preview_tool_command, CommandPreview,
+    ExternalTool, PreviewSeverity, ToolPreset, ToolRun, ToolStdinMode, PLACEHOLDERS,
     STARTER_PRESETS,
 };
 use eframe::egui;
@@ -39,8 +37,6 @@ pub enum AutomationSel {
     None,
     /// A registered program, by its place in the registry.
     Program(usize),
-    /// A pipeline, by its place in the plan list.
-    Pipeline(usize),
 }
 
 /// How wide the sidebar may be: never more than this share of the tab, so the editor beside
@@ -55,34 +51,28 @@ const CONSOLE_DEFAULT: f32 = 260.0;
 /// How many recent exchanges the target bar offers to pick from.
 const QUICK_PICK_ROWS: usize = 20;
 
-/// One edit the sidebar's buttons ask for, carried out after the lists have been drawn (a
+/// One edit the sidebar's buttons ask for, carried out after the list has been drawn (a
 /// list cannot be added to or removed from while it is being walked).
 enum SidebarEdit {
     NewProgram,
-    NewPipeline,
     AddPreset(&'static ToolPreset),
     Duplicate,
     Delete,
-    /// Choose a bundle file and put its contents up for review.
+    /// Choose a JSON file and put its tools up for review.
     Import,
-    /// Write whatever is selected -- or the whole registry -- out as a bundle file.
+    /// Write whatever is selected -- or the whole registry -- out as a JSON file.
     Export,
 }
 
-/// A bundle chosen for import, held while the user looks over what is in it.
-///
-/// Nothing is registered until they say so: a bundle is a file from somewhere else naming
-/// programs to run on this machine, so what it holds is shown first and imported second.
+/// External tools loaded from a JSON file, held while the user reviews them before registering.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportPreview {
     /// Where it was read from, to show which file is being considered.
     pub path: String,
-    pub bundle: AutomationBundle,
-    /// How names already registered are to be settled.
-    pub policy: ConflictPolicy,
+    pub tools: Vec<ExternalTool>,
 }
 
-/// What the preview dialog warns about. A bundle is someone else's list of programs to start.
+/// What the preview dialog warns about. An imported file names programs to start on this machine.
 const IMPORT_WARNING: &str = "This file came from somewhere else and names programs to run on \
      this machine, with the arguments below. Read them over before importing, and import only \
      from someone you trust.";
@@ -124,11 +114,10 @@ pub fn automation(app: &mut App, ui: &mut Ui, p: &Palette) {
     import_dialog(app, ui, p);
 }
 
-/// Column minimums and flex weights in the preview dialog's tables.
-const PREVIEW_PROG_COLS: [(f32, f32); 5] = [(130.0, 0.2), (140.0, 0.25), (170.0, 0.4), (95.0, 0.15), (64.0, 0.0)];
-const PREVIEW_PLAN_COLS: [(f32, f32); 4] = [(140.0, 0.25), (90.0, 0.0), (240.0, 0.75), (64.0, 0.0)];
-/// What the dialog is called, and what its two buttons say.
-pub const IMPORT_TITLE: &str = "Import Automation Bundle";
+/// Column minimums and flex weights in the preview dialog's table: (Name, Program, Arguments).
+const PREVIEW_PROG_COLS: [(f32, f32); 3] = [(160.0, 0.25), (170.0, 0.3), (240.0, 0.45)];
+/// What the dialog is called, and what its confirm button says.
+pub const IMPORT_TITLE: &str = "Import External Tools";
 pub const IMPORT_CONFIRM: &str = "Import";
 
 /// What a painted table row says about itself: its cells, in order, with the empty ones left
@@ -138,41 +127,20 @@ fn row_label(cells: &[(String, f32, Option<egui::Color32>)]) -> String {
     said.join(" — ")
 }
 
-/// The review dialog for a bundle chosen with "Import...": what is in the file, how names
-/// already registered are to be settled, and nothing registered until it is confirmed.
+/// Compact review modal for tools chosen with "Import...": lists (Name, Program, Arguments)
+/// and registers them with unique names only when confirmed.
 fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
     let Some(preview) = app.automation_import.clone() else { return };
-    /// What the dialog was closed with.
     enum Choice {
-        Import(ConflictPolicy),
+        Import,
         Cancel,
     }
-    let mut policy = preview.policy;
     let modal = egui::Modal::new(egui::Id::new("automation_import_preview")).show(ui.ctx(), |ui| {
-        ui.set_width(theme::modal_width(ui.ctx(), 760.0));
+        ui.set_width(theme::modal_width(ui.ctx(), 680.0));
         ui.label(bold(IMPORT_TITLE, theme::FONT_TITLE).color(p.strong));
         ui.add(egui::Label::new(RichText::new(&preview.path).size(theme::FONT_CAPTION).monospace().color(p.disabled)).truncate());
         ui.add_space(6.0);
 
-        // what the file says about itself
-        let b = &preview.bundle;
-        egui::Grid::new("automation_import_about").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-            for (label, text) in [
-                ("Bundle:", b.name.trim()),
-                ("Description:", b.description.trim()),
-                ("Author:", b.author.trim()),
-            ] {
-                theme::grid_label(ui, p, label);
-                let (text, colour) = match text.is_empty() {
-                    true => ("not given", p.disabled),
-                    false => (text, p.text),
-                };
-                ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_CAPTION).color(colour)).wrap());
-                ui.end_row();
-            }
-        });
-        ui.add_space(6.0);
-        // the banner: this is someone else's list of programs to start
         egui::Frame::new()
             .fill(p.banner)
             .stroke(egui::Stroke::new(1.0_f32, p.warning))
@@ -184,140 +152,29 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
         ui.add_space(8.0);
 
-        let badge = |exists: bool| if exists { ("Exists", p.warning) } else { ("New", p.success) };
-        let preview_max_h = (ui.ctx().screen_rect().height() - 330.0).clamp(110.0, 280.0);
+        let preview_max_h = (ui.ctx().screen_rect().height() - 280.0).clamp(110.0, 280.0);
         egui::ScrollArea::vertical().id_salt("automation_import_rows").max_height(preview_max_h).show(ui, |ui| {
-            if !b.tools.is_empty() {
-                ui.label(bold("Programs", theme::FONT_UI).color(p.strong));
-                ui.add_space(2.0);
-                let h = 22.0 + (b.tools.len() as f32) * theme::ROW_HEIGHT + 4.0;
-                theme::fitted_table(ui, p, "import_preview_tools", h, &PREVIEW_PROG_COLS, |ui, w| {
-                    theme::table_header(
-                        ui,
-                        p,
-                        &[("Name", w[0]), ("Program", w[1]), ("Arguments", w[2]), ("Given on input", w[3]), ("Status", w[4])],
-                    );
-                    for (n, tool) in b.tools.iter().enumerate() {
-                        let (word, colour) = badge(AutomationBundle::tool_is_registered(&app.settings.external_tools, &tool.name));
-                        let cells = [
-                            (tool.display_name(), w[0], None),
-                            (tool.command.clone(), w[1], None),
-                            (tool.args.clone(), w[2], None),
-                            (tool.stdin_mode.label().to_string(), w[3], None),
-                            (word.to_string(), w[4], Some(colour)),
-                        ];
-                        let said = row_label(&cells);
-                        let tip = format!(
-                            "Program: {}\nArguments: {}\nInput: {}",
-                            tool.command,
-                            if tool.args.is_empty() { "(none)" } else { &tool.args },
-                            tool.stdin_mode.label()
-                        );
-                        let row = theme::table_row(ui, p, &cells, false, n % 2 == 1);
-                        row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
-                        row.on_hover_text(tip);
-                    }
-                });
-                ui.add_space(8.0);
-            }
-            if !b.plans.is_empty() {
-                ui.label(bold("Pipelines", theme::FONT_UI).color(p.strong));
-                ui.add_space(2.0);
-                let h = 22.0 + (b.plans.len() as f32) * theme::ROW_HEIGHT + 4.0;
-                theme::fitted_table(ui, p, "import_preview_plans", h, &PREVIEW_PLAN_COLS, |ui, w| {
-                    theme::table_header(ui, p, &[("Name", w[0]), ("Steps", w[1]), ("Runs", w[2]), ("Status", w[3])]);
-                    for (n, plan) in b.plans.iter().enumerate() {
-                        let (word, colour) = badge(AutomationBundle::plan_is_registered(&app.settings.automation_plans, &plan.name));
-                        let steps = match plan.steps.len() {
-                            1 => "1 step".to_string(),
-                            k => format!("{k} steps"),
-                        };
-                        let runs: Vec<String> = plan
-                            .steps
-                            .iter()
-                            .map(|s| {
-                                let ov = s.args_override.trim();
-                                if ov.is_empty() {
-                                    s.display_target()
-                                } else {
-                                    format!("{} ({ov})", s.display_target())
-                                }
-                            })
-                            .collect();
-                        let tip: String = plan
-                            .steps
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| {
-                                let ov = s.args_override.trim();
-                                if ov.is_empty() {
-                                    format!("{}. {}", i + 1, s.display_target())
-                                } else {
-                                    format!("{}. {} — args override: {ov}", i + 1, s.display_target())
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let cells = [
-                            (plan.display_name(), w[0], None),
-                            (steps, w[1], None),
-                            (runs.join(", "), w[2], None),
-                            (word.to_string(), w[3], Some(colour)),
-                        ];
-                        let said = row_label(&cells);
-                        let row = theme::table_row(ui, p, &cells, false, n % 2 == 1);
-                        row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
-                        if !tip.is_empty() {
-                            row.on_hover_text(tip);
-                        }
-                    }
-                });
-            }
+            let h = 22.0 + (preview.tools.len() as f32) * theme::ROW_HEIGHT + 4.0;
+            theme::fitted_table(ui, p, "import_preview_tools", h, &PREVIEW_PROG_COLS, |ui, w| {
+                theme::table_header(ui, p, &[("Name", w[0]), ("Program", w[1]), ("Arguments", w[2])]);
+                for (n, tool) in preview.tools.iter().enumerate() {
+                    let cells = [
+                        (tool.display_name(), w[0], None),
+                        (tool.command.clone(), w[1], None),
+                        (tool.args.clone(), w[2], None),
+                    ];
+                    let said = row_label(&cells);
+                    let row = theme::table_row(ui, p, &cells, false, n % 2 == 1);
+                    row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+                }
+            });
         });
 
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("If name exists:").size(theme::FONT_CAPTION).color(p.disabled));
-            for choice in ConflictPolicy::ALL {
-                if theme::pill(ui, p, choice.label(), policy == choice).clicked() {
-                    policy = choice;
-                }
-            }
-        });
-        if policy == ConflictPolicy::Replace {
-            let affected: Vec<String> = b
-                .tools
-                .iter()
-                .filter(|t| {
-                    let name = t.name.trim();
-                    !name.is_empty()
-                        && app.mr_rules.iter().any(|r| {
-                            r.action == crate::rewrite::RuleAction::TransformCommand
-                                && r.program.trim() == name
-                        })
-                })
-                .map(|t| t.display_name())
-                .collect();
-            if !affected.is_empty() {
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Warning: replacing {} will change the command run automatically by Proxy Match & Replace rules.",
-                            affected.join(", ")
-                        ))
-                        .size(theme::FONT_CAPTION)
-                        .color(p.warning),
-                    )
-                    .wrap(),
-                );
-            }
-        }
         ui.add_space(10.0);
         let mut chosen = None;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if theme::primary_button(ui, p, IMPORT_CONFIRM).clicked() {
-                chosen = Some(Choice::Import(policy));
+                chosen = Some(Choice::Import);
             }
             if theme::plain_button(ui, p, "Cancel", true).clicked() {
                 chosen = Some(Choice::Cancel);
@@ -328,28 +185,29 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
 
     let closed = modal.should_close();
     match modal.inner.or_else(|| closed.then_some(Choice::Cancel)) {
-        Some(Choice::Import(policy)) => {
-            let report = preview.bundle.merge_into(&mut app.settings.external_tools, &mut app.settings.automation_plans, policy);
+        Some(Choice::Import) => {
+            let registered = crate::tooling::import_tools(&mut app.settings.external_tools, &preview.tools);
             app.automation_import = None;
-            app.automation_sel = AutomationSel::None;
+            app.automation_sel = app
+                .settings
+                .external_tools
+                .len()
+                .checked_sub(1)
+                .map(AutomationSel::Program)
+                .unwrap_or(AutomationSel::None);
             app.automation_msg = format!(
-                "Imported {} of {} from {}: {}",
-                report.taken(),
-                report.tools.len() + report.plans.len(),
+                "Imported {} {} from {}: {}",
+                registered.len(),
+                if registered.len() == 1 { "program" } else { "programs" },
                 preview.path,
-                report.lines().join("; ")
+                registered.join(", ")
             );
         }
         Some(Choice::Cancel) => {
             app.automation_import = None;
             app.automation_msg = "Nothing was imported.".into();
         }
-        // still open: keep whichever policy is showing
-        None => {
-            if let Some(open) = &mut app.automation_import {
-                open.policy = policy;
-            }
-        }
+        None => {}
     }
 }
 
@@ -360,9 +218,9 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
         theme::segmented(ui, p, &["External tools", "Scripts"], &mut app.automation_subtab);
         if app.automation_subtab == 0 {
             theme::icon_help(ui, p).on_hover_text(
-                "Register a program, or chain several into a pipeline, and run it on a recorded \
-                 exchange. Programs run directly with their arguments (no shell), and JSON findings \
-                 written to stdout can be imported into the issue store.",
+                "Register an external program and run it on a recorded exchange. Programs run \
+                 directly with their arguments (no shell), and JSON findings written to stdout \
+                 can be imported into the issue store.",
             );
         } else {
             theme::icon_help(ui, p).on_hover_text(
@@ -1032,9 +890,6 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         if theme::plain_button(ui, p, "+ New tool", true).clicked() {
             edit = Some(SidebarEdit::NewProgram);
         }
-        if theme::plain_button(ui, p, "+ New pipeline", true).clicked() {
-            edit = Some(SidebarEdit::NewPipeline);
-        }
         theme::menu_button(ui, p, "automation_presets", "+ Preset", |ui| {
             for preset in &STARTER_PRESETS {
                 let tip = format!(
@@ -1062,17 +917,14 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     ui.horizontal_wrapped(|ui| {
         if theme::plain_button(ui, p, "Import...", true)
-            .on_hover_text("Read a bundle file someone sent you. What is in it is shown before anything is registered.")
+            .on_hover_text("Read external tools from a JSON file. Tools are shown for review before registering.")
             .clicked()
         {
             edit = Some(SidebarEdit::Import);
         }
         let what = match app.automation_sel {
-            AutomationSel::Program(_) => "Write the selected program out as a bundle file.",
-            AutomationSel::Pipeline(_) => {
-                "Write the selected pipeline out as a bundle file, with every program its steps run."
-            }
-            AutomationSel::None => "Write every program and pipeline out as one bundle file.",
+            AutomationSel::Program(_) => "Write the selected program out as a JSON file.",
+            AutomationSel::None => "Write every registered program out as a JSON file.",
         };
         if theme::plain_button(ui, p, "Export...", true).on_hover_text(what).clicked() {
             edit = Some(SidebarEdit::Export);
@@ -1083,21 +935,12 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
 
     let query = app.automation_filter.trim().to_lowercase();
     egui::ScrollArea::vertical().id_salt("automation_sidebar_scroll").auto_shrink([false, false]).show(ui, |ui| {
-        // the places in the registry and the plan list are kept with the rows, so what the
-        // search leaves out never shifts what a visible row selects
         let programs: Vec<(usize, &ExternalTool)> = app
             .settings
             .external_tools
             .iter()
             .enumerate()
             .filter(|(_, t)| program_matches(t, &query))
-            .collect();
-        let plans: Vec<(usize, &AutomationPlan)> = app
-            .settings
-            .automation_plans
-            .iter()
-            .enumerate()
-            .filter(|(_, pl)| plan_matches(pl, &app.settings.external_tools, &query))
             .collect();
 
         ui.label(bold("Registered programs", 12.5).color(p.strong));
@@ -1113,24 +956,6 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 pick = Some(AutomationSel::Program(i));
             }
         }
-        ui.add_space(8.0);
-        ui.label(bold("Pipelines", 12.5).color(p.strong));
-        if app.settings.automation_plans.is_empty() {
-            ui.label(RichText::new("None yet. \"+ New pipeline\" adds one.").size(11.5).color(p.disabled));
-        } else if plans.is_empty() {
-            ui.label(RichText::new("No pipeline matches the search.").size(11.5).color(p.disabled));
-        }
-        for (i, plan) in plans {
-            let sel = app.automation_sel == AutomationSel::Pipeline(i);
-            let colour = if plan.is_runnable() { p.text } else { p.disabled };
-            let steps = match plan.steps.len() {
-                1 => "1 step".to_string(),
-                n => format!("{n} steps"),
-            };
-            if list_row(ui, p, &plan.display_name(), &steps, sel, colour, p.badge_info).clicked() {
-                pick = Some(AutomationSel::Pipeline(i));
-            }
-        }
     });
 
     if let Some(sel) = pick {
@@ -1141,8 +966,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
 }
 
-/// The sidebar's search box: one line, with a button to empty it again. It narrows both
-/// lists below and changes nothing that is registered.
+/// The sidebar's search box: one line, with a button to empty it again.
 fn search_box(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -1153,7 +977,7 @@ fn search_box(app: &mut App, ui: &mut Ui) {
                 .hint_text("Search…")
                 .desired_width(room),
         )
-        .on_hover_text("Matches a name or a program, ignoring case; a pipeline also matches the programs its steps run");
+        .on_hover_text("Matches a name or executable, ignoring case");
         if ui
             .add_enabled(!app.automation_filter.is_empty(), egui::Button::new("×").frame(false))
             .on_hover_text("Clear the search")
@@ -1164,9 +988,7 @@ fn search_box(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// Does `text` hold `query`, ignoring case? `query` is already folded by the caller, which
-/// does it once for the whole list rather than once per row. An empty query matches
-/// everything, so an empty search box hides nothing.
+/// Does `text` hold `query`, ignoring case?
 fn holds(text: &str, query: &str) -> bool {
     query.is_empty() || text.to_lowercase().contains(query)
 }
@@ -1175,17 +997,6 @@ fn holds(text: &str, query: &str) -> bool {
 /// program it runs?
 fn program_matches(tool: &ExternalTool, query: &str) -> bool {
     holds(&tool.name, query) || holds(&tool.command, query)
-}
-
-/// Is this pipeline one the search is looking for: by its own name, or by any program its
-/// steps run -- which is what answers "what uses this script?".
-fn plan_matches(plan: &AutomationPlan, tools: &[ExternalTool], query: &str) -> bool {
-    holds(&plan.name, query)
-        || plan
-            .steps
-            .iter()
-            .filter_map(|s| s.resolve(tools))
-            .any(|t| program_matches(t, query))
 }
 
 /// One row of a sidebar list: a name, and under it the one thing worth knowing at a glance.
@@ -1236,12 +1047,6 @@ fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
             app.settings.external_tools.push(ExternalTool { name: "New tool".into(), ..Default::default() });
             app.automation_sel = AutomationSel::Program(app.settings.external_tools.len() - 1);
         }
-        SidebarEdit::NewPipeline => {
-            app.settings
-                .automation_plans
-                .push(AutomationPlan { name: "New pipeline".into(), steps: Vec::new(), ..Default::default() });
-            app.automation_sel = AutomationSel::Pipeline(app.settings.automation_plans.len() - 1);
-        }
         SidebarEdit::AddPreset(preset) => {
             let idx = add_preset_tool(&mut app.settings.external_tools, preset);
             let added_name = app.settings.external_tools[idx].name.clone();
@@ -1253,21 +1058,7 @@ fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
                 if let Some(tool) = app.settings.external_tools.get(i).cloned() {
                     let copy = ExternalTool { name: format!("{} copy", tool.display_name()), ..tool };
                     app.settings.external_tools.insert(i + 1, copy);
-                    for plan in &mut app.settings.automation_plans {
-                        for step in &mut plan.steps {
-                            if step.tool_index > i {
-                                step.tool_index += 1;
-                            }
-                        }
-                    }
                     app.automation_sel = AutomationSel::Program(i + 1);
-                }
-            }
-            AutomationSel::Pipeline(i) => {
-                if let Some(plan) = app.settings.automation_plans.get(i).cloned() {
-                    let copy = AutomationPlan { name: format!("{} copy", plan.display_name()), ..plan };
-                    app.settings.automation_plans.insert(i + 1, copy);
-                    app.automation_sel = AutomationSel::Pipeline(i + 1);
                 }
             }
             AutomationSel::None => {}
@@ -1275,56 +1066,28 @@ fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
         SidebarEdit::Delete => match app.automation_sel {
             AutomationSel::Program(i) if i < app.settings.external_tools.len() => {
                 app.settings.external_tools.remove(i);
-                // a pipeline step pointing past the end of the registry is caught when it
-                // runs, but the ones that pointed *after* the removed program would silently
-                // move onto their neighbour, so they are followed down with it
-                for plan in &mut app.settings.automation_plans {
-                    for step in &mut plan.steps {
-                        if step.tool_index > i {
-                            step.tool_index -= 1;
-                        }
-                    }
-                }
-                app.automation_sel = AutomationSel::None;
-            }
-            AutomationSel::Pipeline(i) if i < app.settings.automation_plans.len() => {
-                app.settings.automation_plans.remove(i);
                 app.automation_sel = AutomationSel::None;
             }
             _ => app.automation_sel = AutomationSel::None,
         },
-        SidebarEdit::Import => choose_bundle_to_import(app),
+        SidebarEdit::Import => choose_tools_to_import(app),
         SidebarEdit::Export => export_selection(app),
     }
-    // either list may have changed; every step is pointed back at the program it names
-    let tools = app.settings.external_tools.clone();
-    crate::tooling::bind_steps(&tools, &mut app.settings.automation_plans);
 }
 
-/// What the selected program or pipeline -- or the whole registry -- looks like as a bundle,
-/// and the file name to offer for it.
-fn selection_as_bundle(app: &App) -> (AutomationBundle, String) {
-    // the author is left for whoever shares the file to fill in: nothing here puts a name to
-    // it on their behalf
+/// What the selected program -- or the whole registry -- exports as, and its suggested filename.
+fn selection_for_export(app: &App) -> (Vec<ExternalTool>, String) {
     let tools = &app.settings.external_tools;
     match app.automation_sel {
         AutomationSel::Program(i) if i < tools.len() => {
-            (AutomationBundle::from_tool(&tools[i], ""), bundle_file_name(&tools[i].display_name()))
+            (vec![tools[i].clone()], export_file_name(&tools[i].display_name()))
         }
-        AutomationSel::Pipeline(i) if i < app.settings.automation_plans.len() => {
-            let plan = &app.settings.automation_plans[i];
-            (AutomationBundle::from_plan(plan, tools, ""), bundle_file_name(&plan.display_name()))
-        }
-        _ => (
-            AutomationBundle::from_all(tools, &app.settings.automation_plans, ""),
-            "forgeproxy-automation.json".to_string(),
-        ),
+        _ => (tools.clone(), "forgeproxy-tools.json".to_string()),
     }
 }
 
-/// A file name for a bundle of this name: its words joined with underscores, as project files
-/// are named.
-fn bundle_file_name(name: &str) -> String {
+/// A filename for exported tools: words joined with underscores.
+fn export_file_name(name: &str) -> String {
     let stem: String = name
         .trim()
         .chars()
@@ -1332,28 +1095,26 @@ fn bundle_file_name(name: &str) -> String {
         .collect::<String>()
         .trim_matches('_')
         .to_string();
-    let stem = if stem.is_empty() { "automation".to_string() } else { stem };
+    let stem = if stem.is_empty() { "tools".to_string() } else { stem };
     format!("{stem}.json")
 }
 
-/// "Export...": the native dialog, then the bundle is written there.
+/// "Export...": the native dialog, then the tools JSON is written there.
 fn export_selection(app: &mut App) {
-    let (bundle, suggested) = selection_as_bundle(app);
+    let (tools, suggested) = selection_for_export(app);
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Export an automation bundle")
-        .add_filter("Automation bundle", &["json"])
+        .set_title("Export external tools")
+        .add_filter("External tools JSON", &["json"])
         .set_file_name(&suggested)
         .save_file()
     else {
         return;
     };
-    app.automation_msg = match crate::tooling::write_bundle(&bundle, &path) {
+    app.automation_msg = match crate::tooling::write_tools_json(&tools, &path) {
         Ok(()) => format!(
-            "Wrote {} {} and {} {} to {}.",
-            bundle.tools.len(),
-            if bundle.tools.len() == 1 { "program" } else { "programs" },
-            bundle.plans.len(),
-            if bundle.plans.len() == 1 { "pipeline" } else { "pipelines" },
+            "Wrote {} {} to {}.",
+            tools.len(),
+            if tools.len() == 1 { "program" } else { "programs" },
             path.display()
         ),
         Err(e) => e,
@@ -1361,21 +1122,20 @@ fn export_selection(app: &mut App) {
 }
 
 /// "Import...": the native dialog, then what the file holds goes up for review.
-fn choose_bundle_to_import(app: &mut App) {
+fn choose_tools_to_import(app: &mut App) {
     let Some(path) = rfd::FileDialog::new()
-        .set_title("Import an automation bundle")
-        .add_filter("Automation bundle", &["json"])
+        .set_title("Import external tools")
+        .add_filter("External tools JSON", &["json"])
         .pick_file()
     else {
         return;
     };
-    match crate::tooling::read_bundle(&path) {
-        Ok(bundle) => {
+    match crate::tooling::read_tools_json(&path) {
+        Ok(tools) => {
             app.automation_msg.clear();
             app.automation_import = Some(ImportPreview {
                 path: path.display().to_string(),
-                bundle,
-                policy: ConflictPolicy::default(),
+                tools,
             });
         }
         Err(e) => app.automation_msg = e,
@@ -1388,7 +1148,6 @@ fn editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 4 }).show(ui, |ui| {
         match app.automation_sel {
             AutomationSel::Program(i) if i < app.settings.external_tools.len() => program_editor(app, ui, p, i),
-            AutomationSel::Pipeline(i) if i < app.settings.automation_plans.len() => pipeline_editor(app, ui, p, i),
             _ => {
                 // an index left behind by a deletion counts as nothing selected
                 app.automation_sel = AutomationSel::None;
@@ -1405,7 +1164,7 @@ fn editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.label(bold("Nothing selected", theme::FONT_TITLE).color(p.strong));
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new("Select a program or pipeline on the left, or add one to configure and run it.")
+                            RichText::new("Select a program on the left, or add one to configure and run it.")
                                 .size(theme::FONT_CAPTION)
                                 .color(p.disabled),
                         );
@@ -1513,9 +1272,6 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
     let mut browse = false;
     let mut copy_schema = false;
     let field_w = (ui.available_width() - 150.0).clamp(180.0, 420.0);
-    // the name before this frame's editing, so a rename can be followed into the pipelines
-    // whose steps name this program
-    let was_called = app.settings.external_tools[index].name.clone();
     {
         let tool = &mut app.settings.external_tools[index];
         egui::Grid::new("automation_tool_edit").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -1527,7 +1283,7 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
             ui.add(
                 egui::TextEdit::singleline(&mut tool.description)
                     .desired_width(field_w)
-                    .hint_text("what it does, for exported bundles"),
+                    .hint_text("short description of what this tool does"),
             );
             ui.end_row();
 
@@ -1555,7 +1311,7 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
                         id: args_id,
                         width: field_w,
                         hint: "-r --url {url} {req_file}",
-                        chips: &PROGRAM_PLACEHOLDERS,
+                        chips: &PLACEHOLDERS,
                         show_insert_label: true,
                     },
                 );
@@ -1588,18 +1344,6 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
             app.settings.external_tools[index].command = path.display().to_string();
         }
     }
-    // a program renamed here keeps the pipelines and Match & Replace rules that run it
-    let now_called = app.settings.external_tools[index].name.clone();
-    if !was_called.trim().is_empty() && !now_called.trim().is_empty() && now_called.trim() != was_called.trim() {
-        crate::tooling::rename_in_steps(&mut app.settings.automation_plans, &was_called, &now_called);
-        for rule in &mut app.mr_rules {
-            if rule.action == crate::rewrite::RuleAction::TransformCommand
-                && rule.program.trim() == was_called.trim()
-            {
-                rule.program = now_called.trim().to_string();
-            }
-        }
-    }
 
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
@@ -1629,233 +1373,6 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
             }
         });
     });
-}
-
-/// One change to a step list, carried out once the list has been drawn.
-enum StepEdit {
-    Add,
-    Remove(usize),
-    Up(usize),
-    Down(usize),
-}
-
-fn pipeline_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
-    let field_w = (ui.available_width() - 140.0).clamp(180.0, 420.0);
-    let names: Vec<String> = app
-        .settings
-        .external_tools
-        .iter()
-        .enumerate()
-        .map(|(i, t)| format!("{}. {}", i + 1, t.display_name()))
-        .collect();
-    // the registered names as they are, for the step that is picked to hold
-    let raw_names: Vec<String> =
-        app.settings.external_tools.iter().map(|t| t.name.trim().to_string()).collect();
-    let tools_snapshot = app.settings.external_tools.clone();
-    let chain = pipeline_chain_nodes(&app.settings.automation_plans[index], &tools_snapshot);
-    let next_uses_prev: Vec<bool> = app.settings.automation_plans[index]
-        .steps
-        .windows(2)
-        .map(|pair| pipeline_step_uses_prev_out(&pair[1], &tools_snapshot))
-        .collect();
-    let mut edit: Option<StepEdit> = None;
-    {
-        let plan = &mut app.settings.automation_plans[index];
-        egui::Grid::new("automation_plan_meta").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            theme::grid_label(ui, p, "Pipeline name:");
-            ui.add(egui::TextEdit::singleline(&mut plan.name).desired_width(field_w).hint_text("Collect and report"));
-            ui.end_row();
-
-            theme::grid_label(ui, p, "Description:");
-            ui.add(
-                egui::TextEdit::singleline(&mut plan.description)
-                    .desired_width(field_w)
-                    .hint_text("what this pipeline is for"),
-            )
-            .on_hover_text("Included when exported as a bundle.");
-            ui.end_row();
-        });
-        ui.add_space(8.0);
-        if !chain.is_empty() {
-            egui::Frame::new()
-                .fill(p.deep)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(p.corner)
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                        ui.label(bold("Flow:", theme::FONT_CAPTION).color(p.disabled));
-                        for (i, node) in chain.iter().enumerate() {
-                            if i > 0 {
-                                let (arrow, col) = if node.reads_prev_out {
-                                    ("--({prev_out_file})-->", p.badge_info)
-                                } else {
-                                    ("-->", p.disabled)
-                                };
-                                ui.label(RichText::new(arrow).size(theme::FONT_CAPTION).monospace().color(col));
-                            }
-                            let label_col = if node.resolved { p.strong } else { p.error };
-                            ui.label(
-                                RichText::new(format!("{}. {}", node.step_index + 1, node.label))
-                                    .size(theme::FONT_CAPTION)
-                                    .strong()
-                                    .color(label_col),
-                            );
-                        }
-                    });
-                });
-            ui.add_space(6.0);
-        }
-        if plan.steps.is_empty() {
-            ui.label(
-                RichText::new("No steps yet. Each step runs one registered program in order.")
-                    .size(theme::FONT_CAPTION)
-                    .color(p.disabled),
-            );
-        }
-        let last = plan.steps.len().saturating_sub(1);
-        for (n, step) in plan.steps.iter_mut().enumerate() {
-            egui::Frame::new()
-                .fill(p.deep)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(p.corner)
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(bold(format!("Step {}", n + 1), theme::FONT_UI).color(p.strong));
-                        let at = if step.tool_name.trim().is_empty() {
-                            Some(step.tool_index).filter(|i| *i < names.len())
-                        } else {
-                            raw_names.iter().position(|known| known == step.tool_name.trim())
-                        };
-                        let selected = match at {
-                            Some(i) => names[i].clone(),
-                            None => format!("{} (not registered here)", step.display_target()),
-                        };
-                        let combo_w = (ui.available_width() - 210.0).clamp(110.0, 220.0);
-                        egui::ComboBox::from_id_salt(("automation_step_tool", index, n))
-                            .selected_text(selected)
-                            .width(combo_w)
-                            .show_ui(ui, |ui| {
-                                for (i, name) in names.iter().enumerate() {
-                                    if ui.selectable_label(at == Some(i), name).clicked() {
-                                        step.tool_index = i;
-                                        step.tool_name = raw_names[i].clone();
-                                    }
-                                }
-                            });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::plain_button(ui, p, "Remove", true).clicked() {
-                                edit = Some(StepEdit::Remove(n));
-                            }
-                            if theme::plain_button(ui, p, "Down", n < last).clicked() {
-                                edit = Some(StepEdit::Down(n));
-                            }
-                            if theme::plain_button(ui, p, "Up", n > 0).clicked() {
-                                edit = Some(StepEdit::Up(n));
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                    egui::Grid::new(("automation_step_grid", index, n)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                        theme::grid_label(ui, p, "Arguments:");
-                        ui.vertical(|ui| {
-                            let step_w = (ui.available_width() - 8.0).clamp(160.0, 360.0);
-                            let step_args_id =
-                                egui::Id::new(("automation_step_args", index, n));
-                            let chips: &[(&str, &str)] = if n > 0 {
-                                &PLACEHOLDERS
-                            } else {
-                                &PROGRAM_PLACEHOLDERS
-                            };
-                            arguments_field_with_chips(
-                                ui,
-                                p,
-                                &mut step.args_override,
-                                ArgsFieldConfig {
-                                    id: step_args_id,
-                                    width: step_w,
-                                    hint: "blank: use the program's template",
-                                    chips,
-                                    show_insert_label: false,
-                                },
-                            );
-                        });
-                        ui.end_row();
-
-                        theme::grid_label(ui, p, "On failure:");
-                        ui.horizontal_wrapped(|ui| {
-                            for policy in StepFailurePolicy::ALL {
-                                if theme::pill(ui, p, policy.label(), step.on_failure == policy).clicked() {
-                                    step.on_failure = policy;
-                                }
-                            }
-                            ui.add_space(8.0);
-                            ui.checkbox(&mut step.import_findings, "Import findings");
-                        });
-                        ui.end_row();
-                    });
-                });
-            if n < last {
-                let uses_prev = next_uses_prev.get(n).copied().unwrap_or(false);
-                let policy_note = match step.on_failure {
-                    StepFailurePolicy::Stop => "stop on error",
-                    StepFailurePolicy::Continue => "continue on error",
-                };
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    if uses_prev {
-                        ui.label(
-                            RichText::new("|  stdout -> {prev_out_file}")
-                                .size(theme::FONT_CAPTION)
-                                .monospace()
-                                .color(p.badge_info),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("|  then")
-                                .size(theme::FONT_CAPTION)
-                                .monospace()
-                                .color(p.disabled),
-                        );
-                    }
-                    ui.label(
-                        RichText::new(format!("({policy_note})"))
-                            .size(theme::FONT_CAPTION)
-                            .color(p.disabled),
-                    );
-                });
-            } else {
-                ui.add_space(4.0);
-            }
-        }
-        if theme::plain_button(ui, p, "+ Add step", !names.is_empty())
-            .on_disabled_hover_text("Register a program first; a step runs one of them.")
-            .clicked()
-        {
-            edit = Some(StepEdit::Add);
-        }
-    }
-    if let Some(edit) = edit {
-        let first = app.settings.external_tools.first().map(|t| t.name.trim().to_string());
-        let steps = &mut app.settings.automation_plans[index].steps;
-        match edit {
-            // a new step runs the first registered program until it is pointed at another
-            StepEdit::Add => steps.push(PipelineStep { tool_name: first.unwrap_or_default(), ..Default::default() }),
-            StepEdit::Remove(n) if n < steps.len() => {
-                steps.remove(n);
-            }
-            StepEdit::Up(n) if n > 0 && n < steps.len() => steps.swap(n, n - 1),
-            StepEdit::Down(n) if n + 1 < steps.len() => steps.swap(n, n + 1),
-            _ => {}
-        }
-    }
-    // the name is what binds a step; the place beside it is brought back into line here
-    let tools = app.settings.external_tools.clone();
-    crate::tooling::bind_steps(&tools, &mut app.settings.automation_plans);
 }
 
 // ---------------------------------------------------------------- target and run
@@ -1951,59 +1468,6 @@ fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
                     }
                 });
         }
-        AutomationSel::Pipeline(i) if i < app.settings.automation_plans.len() => {
-            let plan = &app.settings.automation_plans[i];
-            let step_previews: Vec<CommandPreview> = plan
-                .steps
-                .iter()
-                .enumerate()
-                .map(|(n, step)| preview_pipeline_step(step, n, &app.settings.external_tools, &ctx, source_id))
-                .collect();
-            egui::Frame::new()
-                .fill(p.deep)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(p.corner)
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        bold(format!("Pipeline preview ({} steps)", plan.steps.len()), theme::FONT_CAPTION)
-                            .color(p.strong),
-                    );
-                    if step_previews.is_empty() {
-                        ui.label(
-                            RichText::new("No steps configured yet.")
-                                .size(theme::FONT_CAPTION)
-                                .color(p.disabled),
-                        );
-                    } else {
-                        for (n, sp) in step_previews.iter().enumerate() {
-                            let line_col = if sp.severity == PreviewSeverity::Error { p.error } else { p.ed_text };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{}. {}", n + 1, format_preview_line(sp)))
-                                        .size(theme::FONT_CAPTION)
-                                        .monospace()
-                                        .color(line_col),
-                                )
-                                .wrap(),
-                            );
-                            if sp.severity == PreviewSeverity::Error {
-                                if let Some(ref err) = sp.warning {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!("   {err}"))
-                                                .size(theme::FONT_CAPTION)
-                                                .color(p.error),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                });
-        }
         _ => {}
     }
 }
@@ -2059,7 +1523,7 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
         let can_run = !matches!(app.automation_sel, AutomationSel::None);
         let is_program = matches!(app.automation_sel, AutomationSel::Program(_));
         if theme::action_button(ui, p, "Run", can_run, egui::vec2(56.0, theme::CONTROL_H))
-            .on_disabled_hover_text("Select a program or pipeline on the left first")
+            .on_disabled_hover_text("Select a program on the left first")
             .clicked()
         {
             run = true;

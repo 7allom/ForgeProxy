@@ -7,40 +7,29 @@ mod external_tools_menu_tests {
     use crate::tooling::ExternalTool;
     use eframe::egui;
 
-    fn tool(name: &str, command: &str, show_in_menu: bool) -> ExternalTool {
-        ExternalTool { name: name.into(), command: command.into(), show_in_menu, ..Default::default() }
+    fn tool(name: &str, command: &str) -> ExternalTool {
+        ExternalTool { name: name.into(), command: command.into(), ..Default::default() }
     }
 
-    /// What a right-click menu offers: every program that can run and that the user has not
-    /// kept off the menus, labelled by its trimmed name and carrying the place in the registry
-    /// it is dispatched by.
+    /// What a right-click menu offers: every runnable program, labelled by its trimmed name and
+    /// carrying the place in the registry it is dispatched by.
     #[test]
-    fn the_menus_offer_the_runnable_programs_that_are_not_hidden() {
+    fn the_menus_offer_all_runnable_programs() {
         let settings = UserSettings {
             external_tools: vec![
-                tool("  Header survey  ", "/bin/echo", true),
-                tool("Unfinished", "", true),
-                tool("", "/bin/echo", true),
-                tool("Pipeline helper", "/bin/echo", false),
-                tool("Token report", "/bin/echo", true),
+                tool("  Header survey  ", "/bin/echo"),
+                tool("Unfinished", ""),
+                tool("", "/bin/echo"),
+                tool("Token report", "/bin/echo"),
             ],
             ..Default::default()
         };
         let offered = super::menu_external_tools(&settings);
         assert_eq!(
             offered,
-            vec![(0, "Header survey".to_string()), (4, "Token report".to_string())],
+            vec![(0, "Header survey".to_string()), (3, "Token report".to_string())],
             "the index is the place in the registry, whatever the filtering left out"
         );
-    }
-
-    /// A program is on the menus until it is taken off them, however it came to be registered.
-    #[test]
-    fn a_program_is_on_the_menus_by_default() {
-        assert!(ExternalTool::default().show_in_menu);
-        assert!(tool("Header survey", "/bin/echo", true).on_menus());
-        assert!(!tool("Pipeline helper", "/bin/echo", false).on_menus(), "until it is turned off");
-        assert!(!tool("Unfinished", "", true).on_menus(), "and one that cannot run is never on them");
     }
 
     /// One full frame of the app with these input events; returns the accessibility update.
@@ -115,7 +104,7 @@ mod external_tools_menu_tests {
     fn an_intruder_result_row_offers_the_registered_programs() {
         let cases = [1usize, super::MENU_TOOLS_INLINE_MAX + 1];
         assert_table!(cases, |idx, count| {
-            let (ctx, mut app) = attack_app((1..=count).map(|n| tool(&format!("Survey {n}"), "/bin/echo", true)).collect());
+            let (ctx, mut app) = attack_app((1..=count).map(|n| tool(&format!("Survey {n}"), "/bin/echo")).collect());
             frame(&ctx, &mut app, vec![]);
             let at = first_row_under(&frame(&ctx, &mut app, vec![]), "Status code");
             let button = |pressed| egui::Event::PointerButton {

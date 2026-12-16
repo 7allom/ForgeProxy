@@ -4,10 +4,7 @@ use super::*;
 mod tests {
     use super::*;
     use crate::test_utils::assert_table;
-    use crate::tooling::PipelineStep;
-    // the tests that register and run a program use a Unix shell
-    #[cfg(unix)]
-    use crate::tooling::{ExternalTool, StepFailurePolicy};
+    use crate::tooling::ExternalTool;
 
     /// A command line written as it would be typed.
     fn line(text: &str) -> Vec<String> {
@@ -49,9 +46,9 @@ mod tests {
             },
             Case { apart: "--port 9090", joined: "--port=9090", want: |o| o.port == Some(9090) },
             Case {
-                apart: "--run-plan Nightly",
-                joined: "--run-plan=Nightly",
-                want: |o| o.run_plan.as_deref() == Some("Nightly"),
+                apart: "--tool Survey",
+                joined: "--tool=Survey",
+                want: |o| o.tool.as_deref() == Some("Survey"),
             },
             Case {
                 apart: "--target http://shop.test/",
@@ -83,7 +80,7 @@ mod tests {
     fn the_flags_that_carry_no_value() {
         assert!(parsed("--light").light);
         assert!(parsed("--fail-on-findings").fail_on_findings);
-        assert!(parsed("--list-plans").list_plans);
+        assert!(parsed("--export-all").export_all);
         assert_eq!(parsed("-h"), parsed("--help"));
         assert!(parsed("-h").help);
         assert_eq!(parsed("-V"), parsed("--version"));
@@ -130,7 +127,7 @@ mod tests {
     /// `--help` and `--version` print and stop, touching nothing else.
     #[test]
     fn help_and_version_print_and_stop() {
-        for (text, want) in [("--help", "--run-plan"), ("--version", env!("CARGO_PKG_NAME"))] {
+        for (text, want) in [("--help", "--tool"), ("--version", env!("CARGO_PKG_NAME"))] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let code = run(&parsed(text), &mut out, &mut err);
             let printed = String::from_utf8(out).expect("text");
@@ -165,26 +162,26 @@ mod tests {
         assert_eq!(s.project.as_deref(), Some("/tmp/a.forge"));
     }
 
-    fn plan(name: &str, steps: usize) -> AutomationPlan {
-        AutomationPlan { name: name.into(), steps: vec![PipelineStep::default(); steps], ..Default::default() }
+    fn tool_entry(name: &str) -> ExternalTool {
+        ExternalTool { name: name.into(), command: "true".into(), ..Default::default() }
     }
 
-    /// The pipeline a name asks for: exactly, else but for its capitals, and never guessed at
+    /// The program a name asks for: exactly, else but for its capitals, and never guessed at
     /// between two that both answer to it.
     #[test]
-    fn the_pipeline_asked_for_is_found_by_name_matrix() {
-        let plans = [plan("Nightly sweep", 2), plan("Header survey", 1)];
+    fn the_tool_asked_for_is_found_by_name_matrix() {
+        let tools = [tool_entry("Nightly sweep"), tool_entry("Header survey")];
         let cases: [(&str, Result<&str, &str>); 6] = [
             ("Nightly sweep", Ok("Nightly sweep")),
             ("  Nightly sweep  ", Ok("Nightly sweep")),
             ("nightly SWEEP", Ok("Nightly sweep")),
             ("header survey", Ok("Header survey")),
-            ("Nothing like it", Err("No pipeline is called")),
-            ("", Err("No pipeline is called")),
+            ("Nothing like it", Err("No program is called")),
+            ("", Err("No program is called")),
         ];
         assert_table!(cases, |idx, (asked, want)| {
-            match (find_plan(&plans, asked), want) {
-                (Ok(p), Ok(name)) => assert_eq!(p.name, name, "case #{idx}: {asked:?}"),
+            match (find_tool(&tools, asked), want) {
+                (Ok(t), Ok(name)) => assert_eq!(t.name, name, "case #{idx}: {asked:?}"),
                 (Err(e), Err(part)) => {
                     assert!(e.contains(part), "case #{idx}: {asked:?} said {e:?}");
                     assert!(e.contains("Nightly sweep"), "case #{idx}: and listed what there is: {e:?}");
@@ -192,14 +189,11 @@ mod tests {
                 (got, want) => panic!("case #{idx}: {asked:?} gave {got:?}, wanted {want:?}"),
             }
         });
-        // two that differ only in their capitals are not picked between
-        let twins = [plan("Sweep", 1), plan("SWEEP", 1)];
-        let e = find_plan(&twins, "sweep").expect_err("ambiguous");
+        let twins = [tool_entry("Sweep"), tool_entry("SWEEP")];
+        let e = find_tool(&twins, "sweep").expect_err("ambiguous");
         assert!(e.contains("More than one"), "{e}");
-        // the exact name still reaches its own
-        assert_eq!(find_plan(&twins, "SWEEP").expect("exact").name, "SWEEP");
-        // and an empty registry says where pipelines come from
-        let e = find_plan(&[], "anything").expect_err("none saved");
+        assert_eq!(find_tool(&twins, "SWEEP").expect("exact").name, "SWEEP");
+        let e = find_tool(&[], "anything").expect_err("none saved");
         assert!(e.contains("Automation tab"), "{e}");
     }
 
@@ -241,12 +235,11 @@ mod tests {
         }
     }
 
-    /// Settings saved in `dir`, holding `tools` and `plans`, as `--config` would find them.
+    /// Settings saved in `dir`, holding `tools`, as `--config` would find them.
     #[cfg(unix)]
-    fn saved_settings(dir: &Path, tools: Vec<ExternalTool>, plans: Vec<AutomationPlan>) {
+    fn saved_settings(dir: &Path, tools: Vec<ExternalTool>) {
         let settings = crate::settings::UserSettings {
             external_tools: tools,
-            automation_plans: plans,
             ..Default::default()
         };
         settings.save(dir).expect("settings.json");
@@ -262,63 +255,48 @@ mod tests {
         (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
     }
 
-    /// A two-step pipeline, run with no window and no display server: the placeholders reach
-    /// the steps, the output of each reaches the terminal, the findings the second reports are
-    /// taken in, the project is written with them, and the report is written beside it.
+    /// An unattended tool run: findings are consolidated into the project and written to the report.
     #[cfg(unix)]
     #[test]
     fn an_unattended_run_keeps_what_it_finds_in_the_project_and_the_report() {
         let dir = work_dir("whole-run");
         let cfg = dir.join("config");
-        let note = shell_tool(&dir, "note", "echo \"looked at $1 on $2\"\n", "{url} {host}");
-        let mut survey = shell_tool(&dir, "survey", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
-        survey.import_findings = true;
-        saved_settings(
-            &cfg,
-            vec![note, survey],
-            vec![AutomationPlan {
-                name: "Nightly".into(),
-                steps: vec![
-                    PipelineStep { tool_index: 0, ..Default::default() },
-                    PipelineStep { tool_index: 1, ..Default::default() },
-                ],
-                ..Default::default()
-            }],
+        let mut survey = shell_tool(
+            &dir,
+            "Survey",
+            &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"),
+            "{url} {host}",
         );
+        survey.import_findings = true;
+        saved_settings(&cfg, vec![survey]);
 
         let project = dir.join("triage.forge");
         let report = dir.join("out").join("report.html");
-        // asked for in lower case, to prove the fold reaches through the whole path
         let (code, out, err) = headless(&format!(
-            "--config {} --run-plan nightly --target http://shop.test/account --project {} --report {}",
+            "--config {} --tool survey --target http://shop.test/account --project {} --report {}",
             cfg.display(),
             project.display(),
             report.display()
         ));
         assert_eq!(code, Some(EXIT_OK), "a clean run ends well. out: {out}\nerr: {err}");
-        assert!(out.contains("Nightly on http://shop.test/account: 2 steps"), "{out}");
-        assert!(out.contains("looked at http://shop.test/account on shop.test"), "the placeholders reached step 1: {out}");
-        assert!(out.contains("Step 1 of 2") && out.contains("Step 2 of 2"), "each step said where it was: {out}");
+        assert!(out.contains("Survey on http://shop.test/account."), "{out}");
         assert!(out.contains("Succeeded after"), "{out}");
         assert!(out.contains("[Medium] Transport protection not enforced"), "{out}");
         assert!(out.contains("2 reported, 2 new."), "{out}");
 
-        // the project was created and holds the findings, highest severity first
         let saved = crate::project::read_all(&project.display().to_string()).expect("the project was written");
         let names: Vec<&str> = saved.imported_findings.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["Transport protection not enforced", "Folder contents listed"], "{names:?}");
         assert_eq!(saved.version, crate::project::FORMAT, "written as the app writes a new project");
         assert!(!saved.skip_extensions.is_empty(), "with the lists that have defaults of their own");
 
-        // and so does the report, in the format the path asked for
         let html = std::fs::read_to_string(&report).expect("the report was written");
         assert!(html.starts_with("<!doctype html>"), "{html}");
         assert!(html.contains("Transport protection not enforced"), "{html}");
         assert!(out.contains("Wrote the HTML report"), "{out}");
 
-        // run again on the same project: the same findings are merged, not listed twice
         let (code, out, _) = headless(&format!(
-            "--config {} --run-plan Nightly --target http://shop.test/account --project {}",
+            "--config {} --tool Survey --target http://shop.test/account --project {}",
             cfg.display(),
             project.display()
         ));
@@ -337,14 +315,10 @@ mod tests {
         let cfg = dir.join("config");
         let mut survey = shell_tool(&dir, "survey", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
         survey.import_findings = true;
-        saved_settings(
-            &cfg,
-            vec![survey],
-            vec![AutomationPlan { name: "Survey".into(), steps: vec![PipelineStep::default()], ..Default::default() }],
-        );
+        saved_settings(&cfg, vec![survey]);
         let report = dir.join("report.xml");
         let (code, out, err) = headless(&format!(
-            "--config {} --run-plan Survey --target http://shop.test/ --report {}",
+            "--config {} --tool survey --target http://shop.test/ --report {}",
             cfg.display(),
             report.display()
         ));
@@ -363,19 +337,11 @@ mod tests {
     fn fail_on_findings_reports_through_the_exit_code_matrix() {
         let dir = work_dir("fail-on-findings");
         let cfg = dir.join("config");
-        let quiet = shell_tool(&dir, "quiet", "echo '{\"findings\":[]}'\n", "");
-        let mut noisy = shell_tool(&dir, "noisy", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
-        noisy.import_findings = true;
-        let mut quiet = quiet;
+        let mut quiet = shell_tool(&dir, "Quiet", "echo '{\"findings\":[]}'\n", "");
         quiet.import_findings = true;
-        saved_settings(
-            &cfg,
-            vec![quiet, noisy],
-            vec![
-                AutomationPlan { name: "Quiet".into(), steps: vec![PipelineStep { tool_index: 0, ..Default::default() }], ..Default::default() },
-                AutomationPlan { name: "Noisy".into(), steps: vec![PipelineStep { tool_index: 1, ..Default::default() }], ..Default::default() },
-            ],
-        );
+        let mut noisy = shell_tool(&dir, "Noisy", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
+        noisy.import_findings = true;
+        saved_settings(&cfg, vec![quiet, noisy]);
         let cases: [(&str, bool, Option<i32>); 4] = [
             ("Quiet", false, Some(EXIT_OK)),
             ("Quiet", true, Some(EXIT_OK)),
@@ -385,7 +351,7 @@ mod tests {
         assert_table!(cases, |idx, (name, strict, want)| {
             let flag = if strict { " --fail-on-findings" } else { "" };
             let (code, out, err) = headless(&format!(
-                "--config {} --run-plan {name} --target http://shop.test/{flag}",
+                "--config {} --tool {name} --target http://shop.test/{flag}",
                 cfg.display()
             ));
             assert_eq!(code, want, "case #{idx}: {name}{flag}\nout: {out}\nerr: {err}");
@@ -399,67 +365,44 @@ mod tests {
     fn an_unattended_run_that_cannot_finish_ends_with_one_matrix() {
         let dir = work_dir("failures");
         let cfg = dir.join("config");
-        let refuse = shell_tool(&dir, "refuse", "echo 'it would not start' >&2\nexit 3\n", "");
-        let note = shell_tool(&dir, "note", "echo 'this one is fine'\n", "");
-        saved_settings(
-            &cfg,
-            vec![refuse, note],
-            vec![
-                AutomationPlan { name: "Broken".into(), steps: vec![PipelineStep { tool_index: 0, ..Default::default() }], ..Default::default() },
-                AutomationPlan {
-                    name: "Broken then on".into(),
-                    steps: vec![
-                        PipelineStep { tool_index: 0, on_failure: StepFailurePolicy::Continue, ..Default::default() },
-                        PipelineStep { tool_index: 1, ..Default::default() },
-                    ],
-                    ..Default::default()
-                },
-                AutomationPlan { name: "Fine".into(), steps: vec![PipelineStep { tool_index: 1, ..Default::default() }], ..Default::default() },
-            ],
-        );
+        let refuse = shell_tool(&dir, "Broken", "echo 'it would not start' >&2\nexit 3\n", "");
+        let note = shell_tool(&dir, "Fine", "echo 'this one is fine'\n", "");
+        saved_settings(&cfg, vec![refuse, note]);
         struct Case {
             name: &'static str,
             line: String,
             want: Option<i32>,
             says: &'static str,
-            /// Is that said on the error stream rather than printed?
             on_err: bool,
         }
         let cases = [
             Case {
-                name: "no pipeline of that name",
-                line: format!("--config {} --run-plan Nothing --target http://shop.test/", cfg.display()),
+                name: "no program of that name",
+                line: format!("--config {} --tool Nothing --target http://shop.test/", cfg.display()),
                 want: Some(EXIT_FAILED),
-                says: "No pipeline is called",
+                says: "No program is called",
                 on_err: true,
             },
             Case {
                 name: "no address to run it on",
-                line: format!("--config {} --run-plan Fine", cfg.display()),
+                line: format!("--config {} --tool Fine", cfg.display()),
                 want: Some(EXIT_FAILED),
                 says: "needs --target",
                 on_err: true,
             },
             Case {
-                name: "a step that failed",
-                line: format!("--config {} --run-plan Broken --target http://shop.test/", cfg.display()),
+                name: "a program that failed",
+                line: format!("--config {} --tool Broken --target http://shop.test/", cfg.display()),
                 want: Some(EXIT_FAILED),
                 says: "Failed (exit status 3)",
                 on_err: false,
             },
             Case {
-                name: "a step that failed, carried on past",
-                line: format!("--config {} --run-plan \"Broken then on\" --target http://shop.test/", cfg.display()),
-                want: Some(EXIT_FAILED),
-                says: "this one is fine",
-                on_err: false,
-            },
-            Case {
                 name: "a project that is not a project",
                 line: format!(
-                    "--config {} --run-plan Fine --target http://shop.test/ --project {}",
+                    "--config {} --tool Fine --target http://shop.test/ --project {}",
                     cfg.display(),
-                    dir.join("refuse.sh").display()
+                    dir.join("Broken.sh").display()
                 ),
                 want: Some(EXIT_FAILED),
                 says: "Not a project file",
@@ -467,18 +410,7 @@ mod tests {
             },
         ];
         assert_table!(cases, |idx, case| {
-            // the pipeline whose name has a space in it is given as one argument
-            let opts = match case.line.contains('"') {
-                false => parse(line(&case.line)).expect("it reads"),
-                true => {
-                    let mut o = parse(line(&case.line.replace("\"Broken then on\"", "placeholder"))).expect("it reads");
-                    o.run_plan = Some("Broken then on".to_string());
-                    o
-                }
-            };
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = run(&opts, &mut out, &mut err);
-            let (out, err) = (String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned());
+            let (code, out, err) = headless(&case.line);
             assert_eq!(code, case.want, "case #{idx} ({}):\nout: {out}\nerr: {err}", case.name);
             let looked_in = if case.on_err { &err } else { &out };
             assert!(
@@ -491,40 +423,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The flags that came with bundles and variables read the same both ways round, and
-    /// `--var` may be given more than once.
+    /// Tool import/export flags read the same both ways round, and every advertised flag is parsed.
     #[test]
-    fn the_bundle_and_variable_flags_read_both_ways_round() {
+    fn the_tool_and_io_flags_read_both_ways_round() {
         for (apart, joined) in [
-            ("--run-file /tmp/b.json", "--run-file=/tmp/b.json"),
             ("--tool Survey", "--tool=Survey"),
             ("--req /tmp/req.txt", "--req=/tmp/req.txt"),
             ("--res /tmp/res.txt", "--res=/tmp/res.txt"),
-            ("--import /tmp/b.json", "--import=/tmp/b.json"),
-            ("--on-conflict replace", "--on-conflict=replace"),
-            ("--export Nightly", "--export=Nightly"),
-            ("--out /tmp/b.json", "--out=/tmp/b.json"),
+            ("--import /tmp/tools.json", "--import=/tmp/tools.json"),
+            ("--export Survey", "--export=Survey"),
+            ("--out /tmp/tools.json", "--out=/tmp/tools.json"),
         ] {
             assert_eq!(parsed(apart), parsed(joined), "{apart:?} and {joined:?} read the same");
         }
-        let o = parsed("--run-file /tmp/b.json --tool Survey --req /tmp/q --res /tmp/s --export-all --out /tmp/o.json");
-        assert_eq!(o.run_file.as_deref(), Some(Path::new("/tmp/b.json")));
+        let o = parsed("--tool Survey --req /tmp/q --res /tmp/s --export-all --out /tmp/o.json");
         assert_eq!(o.tool.as_deref(), Some("Survey"));
         assert_eq!(o.req.as_deref(), Some(Path::new("/tmp/q")));
         assert_eq!(o.res.as_deref(), Some(Path::new("/tmp/s")));
         assert!(o.export_all);
         assert_eq!(o.out.as_deref(), Some(Path::new("/tmp/o.json")));
 
-        // how a name already registered is settled, and its default
-        assert_eq!(parsed("--on-conflict skip").conflict_policy(), crate::tooling::ConflictPolicy::Skip);
-        assert_eq!(parsed("--on-conflict rename").conflict_policy(), crate::tooling::ConflictPolicy::KeepBoth);
-        assert_eq!(parsed("--import /tmp/b.json").conflict_policy(), crate::tooling::ConflictPolicy::KeepBoth);
-
-        // and what these can get wrong
         for (text, want) in [
-            ("--on-conflict sideways", "not one of rename, replace or skip"),
             ("--export-all=yes", "takes no value"),
-            ("--run-file", "needs a bundle path"),
+            ("--import", "needs a JSON file path"),
+            ("--run-plan Nightly", "is not a flag"),
+            ("--list-plans", "is not a flag"),
+            ("--run-file /tmp/b.json", "is not a flag"),
+            ("--on-conflict skip", "is not a flag"),
         ] {
             let got = refused(text);
             assert!(got.contains(want), "{text:?} should mention {want:?}, said {got:?}");
@@ -537,153 +462,72 @@ mod tests {
         }
     }
 
-    /// A bundle exported from one registry runs on a workstation with nothing registered at
-    /// all, straight out of the file: the programs it carries are enough.
+    /// `--export`, `--export-all`, and `--import` round-trip external tools as lean JSON arrays
+    /// and assign unique numbered names on collision.
     #[cfg(unix)]
     #[test]
-    fn a_bundle_is_exported_and_then_run_from_the_file_it_was_written_to() {
-        let dir = work_dir("bundle-round-trip");
+    fn export_and_import_tools_json_round_trip() {
+        let dir = work_dir("tools-json-cli");
         let (theirs, mine) = (dir.join("theirs"), dir.join("mine"));
-        let note = shell_tool(&dir, "note", "echo \"step one saw $1\"\n", "{url}");
-        let mut survey = shell_tool(&dir, "survey", &format!("cat <<'DOC'\n{TWO_FINDINGS}\nDOC\n"), "");
-        survey.import_findings = true;
-        // their registry: two programs, a pipeline over both, and one program it never runs
-        saved_settings(
-            &theirs,
-            vec![note.clone(), survey.clone(), shell_tool(&dir, "unrelated", "true\n", "")],
-            vec![AutomationPlan {
-                name: "Nightly".into(),
-                description: "Looks, then reports.".into(),
-                steps: vec![
-                    PipelineStep { tool_name: "note".into(), ..Default::default() },
-                    PipelineStep { tool_name: "survey".into(), ..Default::default() },
-                ],
-            }],
-        );
+        let note = shell_tool(&dir, "note", "echo first\n", "{url}");
+        let other = shell_tool(&dir, "other", "echo second\n", "");
+        saved_settings(&theirs, vec![note, other]);
 
-        // exported by name, with the programs its steps run and nothing else
-        let bundle_path = dir.join("nightly.json");
+        // Export a single tool
+        let single_path = dir.join("note.json");
         let (code, out, err) = headless(&format!(
-            "--config {} --export Nightly --out {}",
+            "--config {} --export note --out {}",
             theirs.display(),
-            bundle_path.display()
+            single_path.display()
         ));
         assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
-        assert!(out.contains("Wrote 2 programs and 1 pipeline"), "{out}");
-        let written = std::fs::read_to_string(&bundle_path).expect("the bundle");
-        assert!(written.contains("\"name\": \"Nightly\""), "{written}");
-        assert!(!written.contains("unrelated"), "only what the steps run: {written}");
+        assert!(out.contains("Wrote 1 program"), "{out}");
 
-        // and run from the file, against a config directory with nothing registered in it
-        let project = dir.join("triage.forge");
+        // Export all tools
+        let all_path = dir.join("all.json");
         let (code, out, err) = headless(&format!(
-            "--config {} --run-file {} --target http://shop.test/account --project {}",
+            "--config {} --export-all --out {}",
+            theirs.display(),
+            all_path.display()
+        ));
+        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
+        assert!(out.contains("Wrote 2 programs"), "{out}");
+
+        // Import into empty config
+        let (code, out, err) = headless(&format!(
+            "--config {} --import {}",
             mine.display(),
-            bundle_path.display(),
-            project.display()
+            single_path.display()
         ));
         assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
-        assert!(out.contains("2 programs carried, 0 registered"), "{out}");
-        assert!(out.contains("step one saw http://shop.test/account"), "the carried program ran: {out}");
-        assert!(out.contains("2 reported, 2 new."), "{out}");
-        let saved = crate::project::read_all(&project.display().to_string()).expect("the project");
-        assert_eq!(saved.imported_findings.len(), 2);
-        // nothing was registered by running it
-        let after = crate::settings::UserSettings::load(&mine).expect("still readable");
-        assert!(after.external_tools.is_empty() && after.automation_plans.is_empty(), "a run registers nothing");
+        assert!(out.contains("Program \"note\": registered"), "{out}");
 
-        // the same bundle imported, and then the pipeline run by name from the registry
-        let (code, out, err) = headless(&format!("--config {} --import {}", mine.display(), bundle_path.display()));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
-        assert!(out.contains("Program \"note\": added"), "{out}");
-        assert!(out.contains("Pipeline \"Nightly\": added"), "{out}");
-        assert!(out.contains("3 of 3 registered in"), "{out}");
-        let after = crate::settings::UserSettings::load(&mine).expect("the settings were written");
-        assert_eq!(after.external_tools.len(), 2);
-        assert_eq!(after.automation_plans.len(), 1);
-        assert_eq!(after.automation_plans[0].description, "Looks, then reports.", "the words came with it");
+        // Importing all tools numbers the colliding "note" as "note (2)"
         let (code, out, err) = headless(&format!(
-            "--config {} --run-plan Nightly --target http://shop.test/",
-            mine.display()
+            "--config {} --import {}",
+            mine.display(),
+            all_path.display()
         ));
         assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
-        assert!(out.contains("step one saw http://shop.test/"), "{out}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        assert!(out.contains("Program \"note (2)\": registered"), "{out}");
+        let after = crate::settings::UserSettings::load(&mine).expect("readable");
+        let names: Vec<&str> = after.external_tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["note", "note (2)", "other"]);
 
-    /// `--export-all` writes the whole registry, and importing it a second time settles the
-    /// names already there the way `--on-conflict` says.
-    #[cfg(unix)]
-    #[test]
-    fn export_all_writes_the_registry_and_on_conflict_settles_a_second_import_matrix() {
-        let dir = work_dir("export-all");
-        let cfg = dir.join("config");
-        let note = shell_tool(&dir, "note", "echo first\n", "");
-        saved_settings(
-            &cfg,
-            vec![note],
-            vec![AutomationPlan {
-                name: "Nightly".into(),
-                steps: vec![PipelineStep { tool_name: "note".into(), ..Default::default() }],
-                ..Default::default()
-            }],
-        );
-        let whole = dir.join("all.json");
-        let (code, out, err) = headless(&format!("--config {} --export-all --out {}", cfg.display(), whole.display()));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
-        assert!(out.contains("Wrote 1 program and 1 pipeline"), "{out}");
-
-        let cases: [(&str, usize, usize, &str); 3] = [
-            ("rename", 2, 2, "already taken, registered as"),
-            ("replace", 1, 1, "replaced the one already registered"),
-            ("skip", 1, 1, "skipped: already registered"),
-        ];
-        assert_table!(cases, |idx, (word, tools, plans, says)| {
-            // a fresh copy of the registry each time, so the cases do not build on each other
-            let into = dir.join(format!("into-{word}"));
-            let _ = std::fs::remove_dir_all(&into);
-            std::fs::create_dir_all(&into).expect("a place to work");
-            std::fs::copy(cfg.join(crate::settings::SETTINGS_FILE), into.join(crate::settings::SETTINGS_FILE))
-                .expect("the settings");
-            let (code, out, err) = headless(&format!(
-                "--config {} --import {} --on-conflict {word}",
-                into.display(),
-                whole.display()
-            ));
-            assert_eq!(code, Some(EXIT_OK), "case #{idx} ({word}): out: {out}\nerr: {err}");
-            assert!(out.contains(says), "case #{idx} ({word}): {out}");
-            let after = crate::settings::UserSettings::load(&into).expect("readable");
-            assert_eq!(after.external_tools.len(), tools, "case #{idx} ({word}): programs");
-            assert_eq!(after.automation_plans.len(), plans, "case #{idx} ({word}): pipelines");
-            // whatever happened, every step still runs a program that is there
-            for plan in &after.automation_plans {
-                for step in &plan.steps {
-                    assert!(
-                        step.resolve(&after.external_tools).is_some(),
-                        "case #{idx} ({word}): {:?} runs nothing",
-                        step.display_target()
-                    );
-                }
-            }
-        });
-
-        // --export needs somewhere to write, and says so
-        let e = headless(&format!("--config {} --export-all", cfg.display())).2;
+        // Error paths
+        let e = headless(&format!("--config {} --export-all", theirs.display())).2;
         assert!(e.contains("needs --out"), "{e}");
-        // and a name that is neither a pipeline nor a program says both
-        let e = headless(&format!("--config {} --export Nothing --out {}", cfg.display(), whole.display())).2;
-        assert!(e.contains("No pipeline is called") && e.contains("No program is called"), "{e}");
+        let e = headless(&format!("--config {} --export Nothing --out {}", theirs.display(), all_path.display())).2;
+        assert!(e.contains("No program is called"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `--tool` runs one registered program, given the request and the response from files and
-    /// a value for a template variable.
+    /// `--tool` runs one registered program, given the request and the response from files.
     #[cfg(unix)]
     #[test]
     fn a_single_program_runs_with_the_files_and_values_it_was_given() {
         let dir = work_dir("single-tool");
         let cfg = dir.join("config");
-        // it reads the request file it was handed, and echoes the value it was given
         let mut survey = shell_tool(
             &dir,
             "survey",
@@ -691,9 +535,8 @@ mod tests {
             "{host} {req_file} {res_file}",
         );
         survey.stdin_mode = crate::tooling::ToolStdinMode::RawRequest;
-        // and one entry too unfinished to run: a name, but no program named
         let unfinished = ExternalTool { name: "unfinished".into(), ..Default::default() };
-        saved_settings(&cfg, vec![survey, unfinished], Vec::new());
+        saved_settings(&cfg, vec![survey, unfinished]);
         let req = dir.join("request.txt");
         let res = dir.join("response.txt");
         std::fs::write(&req, "GET /account HTTP/1.1\r\nHost: shop.test\r\n\r\n").expect("a request");
@@ -712,7 +555,6 @@ mod tests {
         assert!(out.contains("HTTP/1.1 200 OK"), "{{res_file}} held the response: {out}");
         assert!(out.contains("0 reported, 0 new."), "{out}");
 
-        // a program not registered, one that cannot run, and a file that is not there
         let cases: [(String, &str); 3] = [
             (format!("--config {} --tool nothing --target http://shop.test/", cfg.display()), "No program is called"),
             (
@@ -733,86 +575,6 @@ mod tests {
             assert_eq!(code, Some(EXIT_FAILED), "case #{idx}: out: {out}\nerr: {err}");
             assert!(err.contains(says), "case #{idx}: wanted {says:?}, said {err:?}");
         });
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A bundle holding more than one pipeline is not picked between, and `--run-plan` beside
-    /// `--run-file` names which one is meant.
-    #[cfg(unix)]
-    #[test]
-    fn a_bundle_of_several_pipelines_is_run_by_name() {
-        let dir = work_dir("several-pipelines");
-        let cfg = dir.join("config");
-        let first = shell_tool(&dir, "first", "echo 'the first one'\n", "");
-        let second = shell_tool(&dir, "second", "echo 'the second one'\n", "");
-        let bundle = crate::tooling::AutomationBundle {
-            format_version: crate::tooling::BUNDLE_FORMAT_VERSION,
-            name: "Two of them".into(),
-            tools: vec![first, second],
-            plans: vec![
-                AutomationPlan {
-                    name: "One".into(),
-                    steps: vec![PipelineStep { tool_name: "first".into(), ..Default::default() }],
-                    ..Default::default()
-                },
-                AutomationPlan {
-                    name: "Two".into(),
-                    steps: vec![PipelineStep { tool_name: "second".into(), ..Default::default() }],
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let path = dir.join("two.json");
-        crate::tooling::write_bundle(&bundle, &path).expect("the bundle");
-
-        // without a name it will not choose for you, and says what there is
-        let (code, _, err) = headless(&format!(
-            "--config {} --run-file {} --target http://shop.test/",
-            cfg.display(),
-            path.display()
-        ));
-        assert_eq!(code, Some(EXIT_FAILED));
-        assert!(err.contains("more than one pipeline") && err.contains("One") && err.contains("Two"), "{err}");
-
-        // with one, that is the one that runs
-        let (code, out, err) = headless(&format!(
-            "--config {} --run-file {} --run-plan two --target http://shop.test/",
-            cfg.display(),
-            path.display()
-        ));
-        assert_eq!(code, Some(EXIT_OK), "out: {out}\nerr: {err}");
-        assert!(out.contains("the second one") && !out.contains("the first one"), "{out}");
-
-        // a name that is in no pipeline of the bundle's
-        let (code, _, err) = headless(&format!(
-            "--config {} --run-file {} --run-plan three --target http://shop.test/",
-            cfg.display(),
-            path.display()
-        ));
-        assert_eq!(code, Some(EXIT_FAILED));
-        assert!(err.contains("holds no such pipeline"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `--list-plans` prints each saved pipeline with how many steps it has, and says so
-    /// plainly when there are none.
-    #[cfg(unix)]
-    #[test]
-    fn list_plans_prints_each_pipeline_with_its_steps() {
-        let dir = work_dir("list-plans");
-        let cfg = dir.join("config");
-        // nothing saved yet
-        let (code, out, _) = headless(&format!("--config {} --list-plans", cfg.display()));
-        assert_eq!(code, Some(EXIT_OK));
-        assert!(out.contains("No pipelines are saved in"), "{out}");
-        assert!(out.contains("settings.json"), "and says where it looked: {out}");
-
-        saved_settings(&cfg, Vec::new(), vec![plan("Nightly sweep", 2), plan("Header survey", 1)]);
-        let (code, out, err) = headless(&format!("--config {} --list-plans", cfg.display()));
-        assert_eq!(code, Some(EXIT_OK), "err: {err}");
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines, ["Nightly sweep\t2 steps", "Header survey\t1 step"], "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -966,9 +728,9 @@ mod subcommand_tests {
         // a positional project path is still that, and is not mistaken for a subcommand
         let o = parse(vec!["triage.forge".into()]).expect("reads");
         assert_eq!(o.project.as_deref(), Some("triage.forge"));
-        // every top-level flag the earlier work added still reads
-        let o = parse(vec!["--run-plan".into(), "Nightly".into(), "--target".into(), "http://h/".into()]).expect("reads");
-        assert_eq!(o.run_plan.as_deref(), Some("Nightly"));
+        // every top-level flag still reads
+        let o = parse(vec!["--tool".into(), "Survey".into(), "--target".into(), "http://h/".into()]).expect("reads");
+        assert_eq!(o.tool.as_deref(), Some("Survey"));
         assert_eq!(o.target.as_deref(), Some("http://h/"));
     }
 

@@ -1915,50 +1915,6 @@ mod tests {
         sh.stop.store(true, Ordering::SeqCst);
     }
 
-    /// An External Command rule transforms a request body before it is forwarded, and the
-    /// forwarded Content-Length matches what the command produced.
-    #[cfg(unix)]
-    #[test]
-    fn a_command_rule_transforms_a_request_body_on_the_wire() {
-        let (up, got) = capture_upstream(ok_response());
-        let sh = shared();
-        let mut rule = crate::rewrite::Rule::new(crate::rewrite::RuleType::RequestBody);
-        rule.action = crate::rewrite::RuleAction::TransformCommand;
-        rule.program = "strip".into();
-        // drop every hyphen, shrinking the body
-        let tools = [forgeproxy_core::tokenize::ExternalTool { name: "strip".into(), command: "tr".into(), args: "-d -".into(), ..Default::default() }];
-        sh.rules.lock().unwrap().extend(crate::rewrite::resolve(&[rule], &tools));
-        let pp = running_proxy(&sh);
-        let req = format!("POST http://127.0.0.1:{up}/ HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\n\r\na-b-c-d");
-        bytes_through(pp, req.as_bytes());
-        let sent = got.recv_timeout(Duration::from_secs(5)).unwrap();
-        let text = String::from_utf8_lossy(&sent);
-        assert!(text.ends_with("abcd"), "the command's output was forwarded: {text}");
-        assert!(text.contains("Content-Length: 4\r\n"), "the length followed the shorter body: {text}");
-        sh.stop.store(true, Ordering::SeqCst);
-    }
-
-    /// An External Command rule transforms a buffered response body on its way to the client.
-    #[cfg(unix)]
-    #[test]
-    fn a_command_rule_transforms_a_response_body_to_the_client() {
-        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello".to_vec();
-        let (up, _got) = capture_upstream(resp);
-        let sh = shared();
-        let mut rule = crate::rewrite::Rule::new(crate::rewrite::RuleType::ResponseBody);
-        rule.action = crate::rewrite::RuleAction::TransformCommand;
-        rule.program = "upper".into();
-        // upper-case, same length
-        let tools = [forgeproxy_core::tokenize::ExternalTool { name: "upper".into(), command: "tr".into(), args: "a-z A-Z".into(), ..Default::default() }];
-        sh.rules.lock().unwrap().extend(crate::rewrite::resolve(&[rule], &tools));
-        let pp = running_proxy(&sh);
-        let req = format!("GET http://127.0.0.1:{up}/ HTTP/1.1\r\nHost: x\r\n\r\n");
-        let back = bytes_through(pp, req.as_bytes());
-        let text = String::from_utf8_lossy(&back);
-        assert!(text.ends_with("HELLO"), "the response body reached the client transformed: {text}");
-        sh.stop.store(true, Ordering::SeqCst);
-    }
-
     #[test]
     fn binary_body_survives_an_intercept_edit_of_the_head() {
         let (up, got) = capture_upstream(ok_response());
