@@ -893,7 +893,7 @@ mod tests {
         });
         let term_labels = labels(&out_term.platform_output.accesskit_update);
         assert!(
-            term_labels.iter().any(|l| l == TERMINAL_FINDINGS_GUARD_CAPTION),
+            term_labels.iter().any(|l| l == "Available in Console mode only"),
             "guard caption must appear in Terminal mode: {term_labels:?}"
         );
         let update = out_term.platform_output.accesskit_update.expect("accesskit update");
