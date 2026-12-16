@@ -25,6 +25,7 @@ pub fn snapshot(app: &App) -> ProjectFile {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
+        tool_runs: Vec::new(),
         tasks: app
             .tasks
             .iter()
@@ -123,6 +124,10 @@ pub fn open(app: &mut App, path: &str) -> Result<(), String> {
     stop_running_work(app);
     app.history.open(p)?;
     apply_all(app, f);
+    if let Ok(runs) = app.history.list_tool_runs() {
+        app.runs.replace_with_persisted(runs);
+    }
+    app.automation_run_sel = None;
     app.project_path = Some(path.to_string());
     Ok(())
 }
@@ -287,6 +292,8 @@ pub fn reset(app: &mut App) {
     app.interactor_view = crate::interactor::InteractorView::default();
     app.interactor_msg.clear();
     app.decoder_pending_delete = None;
+    app.runs.replace_with_persisted(Vec::new());
+    app.automation_run_sel = None;
     app.project_name.clear();
     app.project_path = None;
 }
@@ -1326,6 +1333,63 @@ mod tests {
         assert!(app.session.lock().unwrap_or_else(|e| e.into_inner()).macros.is_empty());
         apply_all(&mut app, loaded);
         assert_eq!(*app.session.lock().unwrap_or_else(|e| e.into_inner()), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finished_tool_runs_persist_hydrate_on_reopen_and_clear() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        let dir = std::env::temp_dir().join(format!("forge-tool-runs-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runs.forge").to_string_lossy().to_string();
+
+        let ctx = crate::tooling::tool_context("https://app.test/api", "", "");
+        let run_id = app.runs.begin(
+            "echo-check",
+            crate::tooling::RunOrigin::Program("echo-check".into()),
+            &ctx,
+        );
+        app.runs.set_command_line(run_id, "echo hi");
+        app.runs.append_stdout(run_id, "line one\n");
+        app.runs.append_stderr(run_id, "warn one\n");
+        app.runs
+            .finish(run_id, crate::tooling::RunStatus::Succeeded, Some(0), 123);
+
+        // Draining findings persists finished runs to the active store.
+        crate::actions::drain_tool_findings(&mut app);
+        save(&app, &path).unwrap();
+
+        // Reopening into a fresh app hydrates the saved run into RunLog.
+        let mut reopened = crate::test_utils::MockAppBuilder::new().build();
+        open(&mut reopened, &path).unwrap();
+        let hydrated = reopened.runs.snapshot();
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].id, run_id);
+        assert_eq!(hydrated[0].label, "echo-check");
+        assert_eq!(hydrated[0].target_url, "https://app.test/api");
+        assert_eq!(hydrated[0].command_line, "echo hi");
+        assert_eq!(hydrated[0].status, crate::tooling::RunStatus::Succeeded);
+        assert_eq!(hydrated[0].exit_code, Some(0));
+        assert_eq!(hydrated[0].elapsed_ms, 123);
+        assert_eq!(hydrated[0].stdout, "line one\n");
+        assert_eq!(hydrated[0].stderr, "warn one\n");
+
+        // Starting a new run after hydration gets an id strictly greater than the hydrated id.
+        let next_id = reopened.runs.begin(
+            "second",
+            crate::tooling::RunOrigin::Program("second".into()),
+            &ctx,
+        );
+        assert!(next_id > run_id);
+
+        // Clearing removes persisted runs from SQLite too.
+        reopened.runs.clear_finished();
+        reopened.history.clear_tool_runs().unwrap();
+        assert!(reopened.history.list_tool_runs().unwrap().is_empty());
+
+        drop(app);
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

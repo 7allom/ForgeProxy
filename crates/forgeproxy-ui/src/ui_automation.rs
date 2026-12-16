@@ -1748,6 +1748,7 @@ fn console_inner(app: &mut App, ui: &mut Ui, p: &Palette, id_salt_prefix: &str) 
     }
     if clear {
         app.runs.clear_finished();
+        let _ = app.history.clear_tool_runs();
         app.automation_run_sel = None;
     }
 }
