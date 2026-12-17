@@ -1628,11 +1628,19 @@ impl eframe::App for App {
                         .into_iter()
                         .map(|mut f| {
                             if let Some(prev) = prior_map.get(&f.dedup_key()) {
+                                if f.original_severity.is_none() {
+                                    f.original_severity = prev
+                                        .original_severity
+                                        .filter(|&s| s != crate::scan::Severity::FalsePositive);
+                                }
                                 f.status = prev.status;
                                 f.notes = prev.notes.clone();
                                 f.severity_override = prev.severity_override;
-                                if prev.severity == crate::scan::Severity::FalsePositive || prev.severity_override.is_some() {
-                                    f.severity = prev.severity;
+                                if prev.is_false_positive() {
+                                    f.severity = crate::scan::Severity::FalsePositive;
+                                    f.status = crate::scan::FindingStatus::FalsePositive;
+                                } else if let Some(ov) = prev.severity_override {
+                                    f.severity = ov;
                                 }
                             }
                             f

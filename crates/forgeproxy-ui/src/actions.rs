@@ -1785,7 +1785,9 @@ fn finding_fallback_url(
                 None
             }
         });
-        let scheme = linked_scheme
+        let scheme = (!finding.scheme.trim().is_empty())
+            .then_some(finding.scheme.trim())
+            .or(linked_scheme)
             .or_else(|| {
                 task_idx
                     .and_then(|ti| app.tasks.get(ti))

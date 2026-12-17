@@ -444,6 +444,17 @@ impl FindingStatus {
         FindingStatus::AcceptedRisk,
         FindingStatus::Resolved,
     ];
+
+    /// Parse an analyst triage status label, defaulting to `New` if unrecognized.
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "confirmed" => FindingStatus::Confirmed,
+            "false positive" | "false_positive" | "falsepositive" => FindingStatus::FalsePositive,
+            "accepted risk" | "accepted_risk" | "acceptedrisk" => FindingStatus::AcceptedRisk,
+            "resolved" => FindingStatus::Resolved,
+            _ => FindingStatus::New,
+        }
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -455,7 +466,13 @@ pub struct Finding {
     pub name: String,
     pub severity: Severity,
     pub confidence: Confidence,
+    /// URL scheme (`"http"` or `"https"`) when known.
+    #[serde(default)]
+    pub scheme: String,
     pub host: String,
+    /// HTTP method (`"GET"`, `"POST"`, etc.) when known.
+    #[serde(default)]
+    pub method: String,
     pub path: String,
     pub detail: String,
     /// What to do about it.
@@ -477,6 +494,9 @@ pub struct Finding {
     /// Analyst notes attached to this finding.
     #[serde(default)]
     pub notes: String,
+    /// Original severity before false-positive dismissal or manual severity override.
+    #[serde(default)]
+    pub original_severity: Option<Severity>,
     /// Optional manual severity override.
     #[serde(default)]
     pub severity_override: Option<Severity>,
@@ -498,7 +518,9 @@ impl Default for Finding {
             name: String::new(),
             severity: Severity::Info,
             confidence: Confidence::Firm,
+            scheme: String::new(),
             host: String::new(),
+            method: String::new(),
             path: String::new(),
             detail: String::new(),
             remediation: String::new(),
@@ -508,11 +530,72 @@ impl Default for Finding {
             payload: String::new(),
             status: FindingStatus::New,
             notes: String::new(),
+            original_severity: None,
             severity_override: None,
             req_highlights: Vec::new(),
             resp_highlights: Vec::new(),
             entry_id: None,
         }
+    }
+}
+
+/// Canonical finding identity used across deduplication, triage merging, and baseline diffing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FindingKey {
+    pub cwe: u32,
+    pub name: String,
+    pub scheme: String,
+    pub host: String,
+    pub method: String,
+    pub path: String,
+    pub point: String,
+}
+
+impl FindingKey {
+    /// Build a canonical [`FindingKey`] from raw finding metadata, normalizing host/scheme/method
+    /// case, stripping query/fragment on endpoint issues, and collapsing path/method on host-level
+    /// issues.
+    pub fn from_parts(
+        cwe: u32,
+        name: &str,
+        scheme: &str,
+        host: &str,
+        method: &str,
+        path: &str,
+        point: &str,
+    ) -> Self {
+        let name = name.trim().to_string();
+        let scheme = scheme.trim().to_ascii_lowercase();
+        let host = host.trim().to_ascii_lowercase();
+        let host_wide = is_host_level_issue(cwe, &name);
+        let method = if host_wide {
+            String::new()
+        } else {
+            method.trim().to_ascii_uppercase()
+        };
+        let path = if host_wide {
+            String::new()
+        } else {
+            path.trim().split(['?', '#']).next().unwrap_or("").to_string()
+        };
+        let point = point.trim().to_string();
+        Self {
+            cwe,
+            name,
+            scheme,
+            host,
+            method,
+            path,
+            point,
+        }
+    }
+
+    /// Stable string fingerprint matching `FindingKey` equality.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "cwe:{}|name:{}|scheme:{}|host:{}|method:{}|path:{}|point:{}",
+            self.cwe, self.name, self.scheme, self.host, self.method, self.path, self.point
+        )
     }
 }
 
@@ -532,31 +615,99 @@ impl Finding {
             host: host.into(),
             path: path.into(),
             detail: detail.into(),
+            original_severity: Some(def.2),
             ..Default::default()
         }
     }
 
-    /// Stable deduplication key across scans: `(cwe, name, host, clean_path, point)`.
-    pub fn dedup_key(&self) -> (u32, String, String, String, String) {
-        let host_wide = HOST_LEVEL
-            .iter()
-            .any(|d| d.0 == self.cwe && d.1 == self.name);
-        let path_key = if host_wide {
-            String::new()
-        } else {
-            self.path
-                .split('?')
-                .next()
-                .unwrap_or(&self.path)
-                .to_string()
-        };
-        (
+    /// Stable deduplication key across scans.
+    pub fn dedup_key(&self) -> FindingKey {
+        FindingKey::from_parts(
             self.cwe,
-            self.name.clone(),
-            self.host.clone(),
-            path_key,
-            self.point.clone(),
+            &self.name,
+            &self.scheme,
+            &self.host,
+            &self.method,
+            &self.path,
+            &self.point,
         )
+    }
+
+    /// True when this finding is marked as a false positive in either `severity` or `status`.
+    pub fn is_false_positive(&self) -> bool {
+        self.severity == Severity::FalsePositive || self.status == FindingStatus::FalsePositive
+    }
+
+    /// True when this finding describes a host-wide property rather than a single endpoint.
+    pub fn is_host_level(&self) -> bool {
+        is_host_level_issue(self.cwe, &self.name)
+    }
+
+    /// Original severity recorded for this finding, falling back to `typical_severity`.
+    pub fn base_severity(&self) -> Severity {
+        self.original_severity
+            .filter(|&s| s != Severity::FalsePositive)
+            .unwrap_or_else(|| crate::issue_defs::typical_severity(self.cwe, &self.name))
+    }
+
+    /// Effective severity restored when undoing false-positive dismissal.
+    pub fn restored_severity(&self) -> Severity {
+        self.severity_override
+            .filter(|&s| s != Severity::FalsePositive)
+            .unwrap_or_else(|| self.base_severity())
+    }
+
+    /// Toggle false-positive state while preserving `original_severity` for later restoration.
+    pub fn set_false_positive(&mut self, fp: bool) {
+        if fp {
+            if self.original_severity.is_none()
+                && self.severity != Severity::FalsePositive
+                && self.severity_override.is_none()
+            {
+                self.original_severity = Some(self.severity);
+            }
+            self.severity = Severity::FalsePositive;
+            self.status = FindingStatus::FalsePositive;
+        } else {
+            self.severity = self.restored_severity();
+            if self.status == FindingStatus::FalsePositive {
+                self.status = FindingStatus::New;
+            }
+        }
+    }
+
+    /// Update analyst triage `status`, synchronizing `severity` on transitions into or out of
+    /// `FindingStatus::FalsePositive` while preserving `original_severity`.
+    pub fn set_status(&mut self, status: FindingStatus) {
+        if status == FindingStatus::FalsePositive {
+            if self.original_severity.is_none()
+                && self.severity != Severity::FalsePositive
+                && self.severity_override.is_none()
+            {
+                self.original_severity = Some(self.severity);
+            }
+            self.status = status;
+            self.severity = Severity::FalsePositive;
+        } else {
+            self.status = status;
+            if self.severity == Severity::FalsePositive {
+                self.severity = self.restored_severity();
+            }
+        }
+    }
+
+    /// Set or clear a manual severity override, preserving `original_severity` when cleared.
+    pub fn set_severity_override(&mut self, ov: Option<Severity>) {
+        if self.original_severity.is_none()
+            && self.severity != Severity::FalsePositive
+            && self.severity_override.is_none()
+        {
+            self.original_severity = Some(self.severity);
+        }
+        self.severity_override = ov;
+        if !self.is_false_positive() {
+            self.severity = ov.unwrap_or_else(|| self.base_severity());
+        }
     }
 
     /// Populate `req_highlights` and `resp_highlights` from `payload` or notable response markers
@@ -652,17 +803,26 @@ impl Finding {
 /// while preserving any prior analyst triage (`status`, `notes`, `severity_override`, and
 /// `FalsePositive` marking) from earlier scans.
 pub fn merge_findings(existing: &[Finding], incoming: Vec<Finding>) -> Vec<Finding> {
-    let prior: std::collections::HashMap<(u32, String, String, String, String), &Finding> =
+    let prior: std::collections::HashMap<FindingKey, &Finding> =
         existing.iter().map(|f| (f.dedup_key(), f)).collect();
     let mut combined: Vec<Finding> = existing.to_vec();
     for mut f in incoming {
         f.populate_highlights();
+        if f.original_severity.is_none() && f.severity != Severity::FalsePositive {
+            f.original_severity = Some(f.severity);
+        }
         if let Some(prev) = prior.get(&f.dedup_key()) {
+            if f.original_severity.is_none() {
+                f.original_severity = prev.original_severity.filter(|&s| s != Severity::FalsePositive);
+            }
             f.status = prev.status;
             f.notes = prev.notes.clone();
             f.severity_override = prev.severity_override;
-            if prev.severity == Severity::FalsePositive || prev.severity_override.is_some() {
-                f.severity = prev.severity;
+            if prev.is_false_positive() {
+                f.severity = Severity::FalsePositive;
+                f.status = FindingStatus::FalsePositive;
+            } else if let Some(ov) = prev.severity_override {
+                f.severity = ov;
             }
         }
         combined.push(f);
@@ -671,7 +831,7 @@ pub fn merge_findings(existing: &[Finding], incoming: Vec<Finding>) -> Vec<Findi
 }
 
 /// Issues that describe how a host answers rather than one page.
-const HOST_LEVEL: [IssueDef; 10] = [
+const HOST_LEVEL: [IssueDef; 12] = [
     HSTS_NOT_ENFORCED,
     CSP_NOT_ENFORCED,
     CSP_WEAK,
@@ -682,32 +842,34 @@ const HOST_LEVEL: [IssueDef; 10] = [
     REFERRER_POLICY,
     VERSION_BANNER,
     CACHEABLE_HTTPS,
+    TLS_LEGACY_PROTOCOL,
+    TLS_CERT_ISSUE,
 ];
 
-/// One issue per (CWE, name, host, path, point), highest severity first; host-wide header issues
-/// once per host.
+/// True when `(cwe, name)` identifies a host-wide issue (security header, server banner, TLS).
+pub fn is_host_level_issue(cwe: u32, name: &str) -> bool {
+    let trimmed = name.trim();
+    HOST_LEVEL.iter().any(|d| d.0 == cwe && d.1 == trimmed)
+}
+
+/// One issue per canonical [`FindingKey`], highest severity first; host-wide issues once per host.
 pub fn consolidate(fs: Vec<Finding>) -> Vec<Finding> {
-    let mut index: std::collections::HashMap<(u32, String, String, String, String), usize> =
+    let mut index: std::collections::HashMap<FindingKey, usize> =
         std::collections::HashMap::new();
     let mut counts: Vec<usize> = Vec::new();
     let mut out: Vec<Finding> = Vec::new();
     for mut f in fs {
         f.populate_highlights();
-        let host_level = HOST_LEVEL.iter().any(|d| d.0 == f.cwe && d.1 == f.name);
-        let path = if host_level {
-            String::new()
-        } else if f.point.is_empty() {
-            f.path.split('?').next().unwrap_or(&f.path).to_string()
-        } else {
-            f.path.clone()
-        };
-        let key = (f.cwe, f.name.clone(), f.host.clone(), path, f.point.clone());
+        let key = f.dedup_key();
         match index.get(&key) {
             Some(&i) => {
                 counts[i] += 1;
                 if f.confidence.rank() > out[i].confidence.rank() {
                     if f.entry_id.is_none() {
                         f.entry_id = out[i].entry_id;
+                    }
+                    if f.original_severity.is_none() {
+                        f.original_severity = out[i].original_severity;
                     }
                     out[i] = f;
                 } else if out[i].entry_id.is_none() && f.entry_id.is_some() {
@@ -722,8 +884,7 @@ pub fn consolidate(fs: Vec<Finding>) -> Vec<Finding> {
         }
     }
     for (f, n) in out.iter_mut().zip(counts) {
-        let host_level = HOST_LEVEL.iter().any(|d| d.0 == f.cwe && d.1 == f.name);
-        if host_level && n > 1 && !f.detail.contains(" more responses from this host") {
+        if f.is_host_level() && n > 1 && !f.detail.contains(" more responses from this host") {
             f.detail.push_str(&format!(
                 " Seen on {} more responses from this host (first at {}).",
                 n - 1,
@@ -951,5 +1112,135 @@ mod tests {
                 && Severity::Medium < Severity::High
                 && Severity::High < Severity::Critical
         );
+    }
+
+    #[test]
+    fn canonical_dedup_key_and_consolidate_strip_query_and_handle_host_level_and_scheme_method() {
+        let mut c1 = Finding::new(COOKIE_NO_HTTPONLY, Confidence::Firm, "Shop.Test", "/items?page=1", "c1");
+        c1.scheme = "HTTPS".into();
+        c1.method = "get".into();
+        c1.point = "cookie \"sid\"".into();
+        let mut c2 = Finding::new(COOKIE_NO_HTTPONLY, Confidence::Certain, "shop.test", "/items?page=2", "c2");
+        c2.scheme = "https".into();
+        c2.method = "GET".into();
+        c2.point = "cookie \"sid\"".into();
+        assert_eq!(c1.dedup_key(), c2.dedup_key());
+        let consolidated = consolidate(vec![c1, c2]);
+        assert_eq!(consolidated.len(), 1, "query variations with non-empty point must consolidate");
+        assert_eq!(consolidated[0].confidence, Confidence::Certain);
+
+        // Active param findings on different query strings also collapse
+        let mut a1 = Finding::new(SQL_INJECTION, Confidence::Firm, "shop.test", "/search?q=1&page=1", "a1");
+        a1.scheme = "https".into();
+        a1.method = "GET".into();
+        a1.point = "query parameter \"q\"".into();
+        let mut a2 = a1.clone();
+        a2.path = "/search?q=1&page=2".into();
+        assert_eq!(consolidate(vec![a1, a2]).len(), 1);
+
+        // Distinct scheme and distinct method remain distinct on endpoint findings
+        let mut http_login = Finding::new(CLEARTEXT_PASSWORD, Confidence::Firm, "shop.test", "/login", "http");
+        http_login.scheme = "http".into();
+        http_login.method = "POST".into();
+        let mut https_login = http_login.clone();
+        https_login.scheme = "https".into();
+        let mut get_login = http_login.clone();
+        get_login.method = "GET".into();
+        assert_ne!(http_login.dedup_key(), https_login.dedup_key());
+        assert_ne!(http_login.dedup_key(), get_login.dedup_key());
+        assert_eq!(consolidate(vec![http_login, https_login, get_login]).len(), 3);
+
+        // HOST_LEVEL including TLS_LEGACY_PROTOCOL and TLS_CERT_ISSUE normalize path & method
+        let mut tls1 = Finding::new(TLS_LEGACY_PROTOCOL, Confidence::Firm, "Shop.Test", "/a?x=1", "tls1");
+        tls1.scheme = "https".into();
+        tls1.method = "GET".into();
+        let mut tls2 = Finding::new(TLS_LEGACY_PROTOCOL, Confidence::Certain, "shop.test", "/b?y=2", "tls2");
+        tls2.scheme = "https".into();
+        tls2.method = "POST".into();
+        assert_eq!(tls1.dedup_key(), tls2.dedup_key());
+        let tls_out = consolidate(vec![tls1, tls2]);
+        assert_eq!(tls_out.len(), 1);
+        assert!(tls_out[0].detail.contains("Seen on 1 more responses from this host"));
+
+        let mut cert1 = Finding::new(TLS_CERT_ISSUE, Confidence::Firm, "shop.test", "/one", "c1");
+        cert1.scheme = "https".into();
+        let mut cert2 = Finding::new(TLS_CERT_ISSUE, Confidence::Firm, "shop.test", "/two", "c2");
+        cert2.scheme = "https".into();
+        assert_eq!(consolidate(vec![cert1, cert2]).len(), 1);
+    }
+
+    #[test]
+    fn original_severity_preserved_across_fp_and_override_triage() {
+        // Imported / Nuclei / Rhai finding with NO_CWE and High severity
+        let mut f = Finding {
+            cwe: NO_CWE,
+            name: "CVE-2026-1234 Remote Code Execution".into(),
+            severity: Severity::High,
+            original_severity: Some(Severity::High),
+            confidence: Confidence::Firm,
+            scheme: "https".into(),
+            host: "api.test".into(),
+            method: "GET".into(),
+            path: "/admin".into(),
+            ..Default::default()
+        };
+        f.set_false_positive(true);
+        assert_eq!(f.severity, Severity::FalsePositive);
+        assert_eq!(f.status, FindingStatus::FalsePositive);
+        assert_eq!(f.original_severity, Some(Severity::High));
+        assert!(f.is_false_positive());
+
+        f.set_false_positive(false);
+        assert_eq!(f.severity, Severity::High);
+        assert_eq!(f.status, FindingStatus::New);
+
+        // Status transition to/from FalsePositive
+        f.set_status(FindingStatus::FalsePositive);
+        assert_eq!(f.severity, Severity::FalsePositive);
+        f.set_status(FindingStatus::Confirmed);
+        assert_eq!(f.severity, Severity::High);
+
+        // Severity override set and cleared back to Default
+        f.set_severity_override(Some(Severity::Critical));
+        assert_eq!(f.severity, Severity::Critical);
+        assert_eq!(f.original_severity, Some(Severity::High));
+        f.set_severity_override(None);
+        assert_eq!(f.severity, Severity::High);
+
+        // Legacy finding loaded without original_severity snapshots its current severity on first triage
+        let mut legacy = Finding {
+            cwe: NO_CWE,
+            name: "Legacy Rhai High".into(),
+            severity: Severity::High,
+            original_severity: None,
+            ..Default::default()
+        };
+        legacy.set_false_positive(true);
+        assert_eq!(legacy.original_severity, Some(Severity::High));
+        legacy.set_false_positive(false);
+        assert_eq!(legacy.severity, Severity::High);
+    }
+
+    #[test]
+    fn merge_findings_preserves_triage_across_confidence_upgrades_and_queries() {
+        let mut existing = Finding::new(COOKIE_NO_HTTPONLY, Confidence::Firm, "shop.test", "/items?page=1", "old");
+        existing.scheme = "https".into();
+        existing.method = "GET".into();
+        existing.point = "cookie \"sid\"".into();
+        existing.notes = "Accepted for legacy subdomain".into();
+        existing.set_false_positive(true);
+
+        let mut incoming = Finding::new(COOKIE_NO_HTTPONLY, Confidence::Certain, "shop.test", "/items?page=99", "new");
+        incoming.scheme = "https".into();
+        incoming.method = "GET".into();
+        incoming.point = "cookie \"sid\"".into();
+
+        let merged = merge_findings(&[existing], vec![incoming]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].confidence, Confidence::Certain);
+        assert_eq!(merged[0].status, FindingStatus::FalsePositive);
+        assert_eq!(merged[0].severity, Severity::FalsePositive);
+        assert_eq!(merged[0].original_severity, Some(Severity::Low));
+        assert_eq!(merged[0].notes, "Accepted for legacy subdomain");
     }
 }

@@ -53,7 +53,7 @@ fn non_fp_finding_count(app: &App) -> usize {
         .iter()
         .flat_map(|t| t.findings.iter())
         .chain(app.findings.iter())
-        .filter(|f| f.severity != Severity::FalsePositive)
+        .filter(|f| !f.is_false_positive())
         .count()
 }
 
@@ -208,13 +208,17 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.add_space(6.0);
                     let mut counts = [0usize; 6];
                     for f in app.tasks.iter().flat_map(|t| t.findings.iter()).chain(app.findings.iter()) {
-                        let idx = match f.severity {
-                            Severity::Critical => 0,
-                            Severity::High => 1,
-                            Severity::Medium => 2,
-                            Severity::Low => 3,
-                            Severity::Info => 4,
-                            Severity::FalsePositive => 5,
+                        let idx = if f.is_false_positive() {
+                            5
+                        } else {
+                            match f.severity {
+                                Severity::Critical => 0,
+                                Severity::High => 1,
+                                Severity::Medium => 2,
+                                Severity::Low => 3,
+                                Severity::Info => 4,
+                                Severity::FalsePositive => 5,
+                            }
                         };
                         counts[idx] += 1;
                     }
@@ -1217,7 +1221,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
             Some("Reset filters"),
         );
         if reset {
-            app.report_filter = crate::export::ReportFilter::default();
+            app.report_filter = crate::export::ReportFilter::deliverable();
             app.finding_source_filter = FindingSourceFilter::All;
             app.finding_search.clear();
         }
@@ -1453,19 +1457,16 @@ fn finding_inspector(
                     apply_finding_action(app, row, act);
                 }
                 ui.add_space(6.0);
-                let fp = f.severity == Severity::FalsePositive;
+                let fp = f.is_false_positive();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if theme::plain_button(ui, p, if fp { "Undo false positive" } else { "Mark as false positive" }, true).clicked() {
-                        let restored = f.severity_override.unwrap_or_else(|| crate::issue_defs::typical_severity(f.cwe, &f.name));
-                        let next = if fp { restored } else { Severity::FalsePositive };
                         let slot = match home {
                             IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
                             IssueHome::Imported => app.findings.get_mut(fi),
                         };
                         if let Some(found) = slot {
-                            found.severity = next;
-                            found.status = if fp { FindingStatus::New } else { FindingStatus::FalsePositive };
+                            found.set_false_positive(!fp);
                         }
                     }
                     let mut st = f.status;
@@ -1478,18 +1479,12 @@ fn finding_inspector(
                             }
                         });
                     if st != f.status {
-                        let restored = f.severity_override.unwrap_or_else(|| crate::issue_defs::typical_severity(f.cwe, &f.name));
                         let slot = match home {
                             IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
                             IssueHome::Imported => app.findings.get_mut(fi),
                         };
                         if let Some(found) = slot {
-                            found.status = st;
-                            if st == FindingStatus::FalsePositive {
-                                found.severity = Severity::FalsePositive;
-                            } else if found.severity == Severity::FalsePositive {
-                                found.severity = restored;
-                            }
+                            found.set_status(st);
                         }
                     }
                     let mut sev_ov = f.severity_override;
@@ -1512,10 +1507,7 @@ fn finding_inspector(
                             IssueHome::Imported => app.findings.get_mut(fi),
                         };
                         if let Some(found) = slot {
-                            found.severity_override = sev_ov;
-                            if found.status != FindingStatus::FalsePositive {
-                                found.severity = sev_ov.unwrap_or_else(|| crate::issue_defs::typical_severity(found.cwe, &found.name));
-                            }
+                            found.set_severity_override(sev_ov);
                         }
                     }
                 });
