@@ -1,14 +1,41 @@
-//! Dashboard (picture-8): task list, live passive crawl, scans started with "New scan",
-//! their issues and reports, and the "All issues" window.
+//! Dashboard: `Overview | Findings | Tasks` workspace, unified findings triage,
+//! live passive crawl, scans started with "New scan", and the bottom "Findings" drawer.
 
 use crate::actions;
 use crate::rules;
-use crate::scan::{Finding, Severity};
-use crate::state::{App, Tab, Task, TaskKind};
+use crate::scan::{Finding, FindingStatus, Severity};
+use crate::state::{App, DrawerTab, FindingSourceFilter, Tab, Task, TaskKind};
 use crate::theme::{self, bold, EmptyIcon, Palette};
 use crate::ui_core::sub_tabs;
 use eframe::egui;
 use egui::{Color32, RichText, Stroke, Ui};
+
+/// Layout variant for [`findings_view`]: full-width stacked split in `Dashboard > Findings`,
+/// or compact side-by-side split in the shorter bottom `Findings` drawer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FindingsLayout {
+    Stacked,
+    SideBySide,
+}
+
+/// Where a finding in the unified listing came from: a scan task, or imported tool findings.
+/// Kept with the row so triage writes back to the exact backing slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IssueHome {
+    /// A scan task, by its place in `app.tasks`.
+    Task(usize),
+    /// Reported by an external tool or imported file, in `app.findings`.
+    Imported,
+}
+
+/// One row in the unified Findings view.
+#[derive(Clone)]
+pub(crate) struct FindingRow {
+    pub home: IssueHome,
+    pub index: usize,
+    pub source_label: String,
+    pub finding: Finding,
+}
 
 fn sev_color(p: &Palette, s: Severity) -> Color32 {
     match s {
@@ -20,7 +47,389 @@ fn sev_color(p: &Palette, s: Severity) -> Color32 {
     }
 }
 
+fn non_fp_finding_count(app: &App) -> usize {
+    app.tasks
+        .iter()
+        .flat_map(|t| t.findings.iter())
+        .chain(app.findings.iter())
+        .filter(|f| f.severity != Severity::FalsePositive)
+        .count()
+}
+
 pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let active_findings = non_fp_finding_count(app);
+    let findings_tab = if active_findings > 0 {
+        format!("Findings ({active_findings})")
+    } else {
+        "Findings".to_string()
+    };
+    sub_tabs(ui, p, &["Overview", findings_tab.as_str(), "Tasks"], &mut app.dash_sub);
+    ui.add_space(6.0);
+    match app.dash_sub {
+        1 => findings_view(app, ui, p, FindingsLayout::Stacked),
+        2 => tasks_view(app, ui, p),
+        _ => overview_view(app, ui, p),
+    }
+}
+
+fn status_card(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    title: &str,
+    value: &str,
+    subtitle: &str,
+    value_color: Color32,
+    clickable: bool,
+) -> bool {
+    let mut clicked = false;
+    let resp = egui::Frame::new()
+        .fill(p.deep)
+        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(p.corner))
+        .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
+        .show(ui, |ui| {
+            ui.set_min_width(176.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(title).size(theme::FONT_CAPTION).color(p.disabled));
+                ui.add(egui::Label::new(bold(value, theme::FONT_UI).color(value_color)).truncate());
+                ui.add(egui::Label::new(RichText::new(subtitle).size(theme::FONT_CAPTION).color(p.disabled)).truncate());
+            });
+        })
+        .response;
+    if clickable {
+        let hit = ui.interact(resp.rect, egui::Id::new(("dash_card", id)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if hit.hovered() {
+            ui.painter().rect_stroke(
+                resp.rect,
+                egui::CornerRadius::same(p.corner),
+                Stroke::new(1.0_f32, p.border_focus),
+                egui::StrokeKind::Inside,
+            );
+        }
+        clicked = hit.clicked();
+    }
+    clicked
+}
+
+fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
+    use std::sync::atomic::Ordering;
+
+    egui::ScrollArea::vertical()
+        .id_salt("dash_overview_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            // Quick actions
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if theme::primary_button(ui, p, "New scan").clicked() {
+                    app.show_new_scan = true;
+                }
+                if theme::plain_button(ui, p, "Passive audit", app.has_traffic())
+                    .on_hover_text("Run passive checks over all captured traffic without sending new requests")
+                    .clicked()
+                {
+                    actions::audit_traffic_passively(app);
+                }
+                if theme::plain_button(ui, p, "Open browser", true)
+                    .on_hover_text("Launch a browser pre-configured to route through ForgeProxy")
+                    .clicked()
+                {
+                    crate::ui_proxy::open_browser(app);
+                }
+            });
+
+            // Live Project / Proxy / Scope / Tasks status cards
+            let project_kind = if app.project_path.is_some() {
+                "Saved project"
+            } else {
+                "Temporary project"
+            };
+            let proxy_running = app.proxy.running.load(Ordering::SeqCst);
+            let proxy_intercept = app.proxy.intercept.load(Ordering::SeqCst);
+            let (proxy_val, proxy_sub, proxy_col) = match (proxy_running, proxy_intercept) {
+                (false, _) => ("Listener off".to_string(), "Click to configure in Proxy".to_string(), p.error),
+                (true, true) => (format!("Intercepting :{}", app.proxy_port), "Holding requests in Proxy > Intercept".to_string(), p.warning),
+                (true, false) => (format!("Listening :{}", app.proxy_port), "Passing and recording traffic".to_string(), p.success),
+            };
+            let (scope_val, scope_sub) = {
+                let inc = app.target_scope.include.iter().filter(|r| r.enabled).count();
+                let exc = app.target_scope.exclude.iter().filter(|r| r.enabled).count();
+                if inc == 0 && exc == 0 {
+                    ("All targets".to_string(), "No scope rules configured".to_string())
+                } else {
+                    (format!("{inc} include, {exc} exclude"), "Click to edit Target > Scope".to_string())
+                }
+            };
+            let active_scans = app
+                .tasks
+                .iter()
+                .filter(|t| matches!(t.kind, TaskKind::Scan { .. }) && t.running)
+                .count();
+            let running_tools = app.runs.running();
+            let tasks_val = format!("{active_scans} active scan(s)");
+            let tasks_sub = format!("{running_tools} external tool(s) running");
+            let tasks_col = if active_scans > 0 || running_tools > 0 { p.accent } else { p.strong };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let _ = status_card(ui, p, "project", "Project", &app.project_name, project_kind, p.strong, false);
+                if status_card(ui, p, "proxy", "Proxy", &proxy_val, &proxy_sub, proxy_col, true) {
+                    app.tab = Tab::Proxy;
+                }
+                if status_card(ui, p, "scope", "Scope", &scope_val, &scope_sub, p.strong, true) {
+                    app.tab = Tab::Target;
+                    app.target_sub = 1;
+                }
+                if status_card(ui, p, "tasks", "Tasks", &tasks_val, &tasks_sub, tasks_col, true) {
+                    app.dash_sub = 2;
+                }
+            });
+
+            // Clickable Severity Summary across ALL project findings (scans + imported)
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(bold("Findings by severity", theme::FONT_UI).color(p.strong));
+                        ui.label(
+                            RichText::new("Click a severity to inspect in Findings")
+                                .size(theme::FONT_CAPTION)
+                                .color(p.disabled),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let mut counts = [0usize; 5];
+                    for f in app.tasks.iter().flat_map(|t| t.findings.iter()).chain(app.findings.iter()) {
+                        let idx = match f.severity {
+                            Severity::High => 0,
+                            Severity::Medium => 1,
+                            Severity::Low => 2,
+                            Severity::Info => 3,
+                            Severity::FalsePositive => 4,
+                        };
+                        counts[idx] += 1;
+                    }
+                    let total_all: usize = counts.iter().sum();
+                    let max = total_all.max(1) as f32;
+                    let mut jump_sev: Option<Severity> = None;
+                    egui::Grid::new("overview_sev_bars")
+                        .num_columns(3)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            for (idx, s) in [
+                                Severity::High,
+                                Severity::Medium,
+                                Severity::Low,
+                                Severity::Info,
+                                Severity::FalsePositive,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let n = counts[idx];
+                                let lbl = ui
+                                    .add(egui::Label::new(RichText::new(s.label()).color(p.text)).sense(egui::Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!("View {} findings", s.label()));
+                                let bar_w = (ui.available_width() - 60.0).clamp(40.0, 420.0);
+                                let (r, bar_resp) = ui.allocate_exact_size(egui::vec2(bar_w, 12.0), egui::Sense::click());
+                                let bar_resp = bar_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!("{}: {n} — click to open in Findings", s.label()));
+                                let hovered = bar_resp.hovered() || lbl.hovered();
+                                ui.painter().rect_filled(r, egui::CornerRadius::same(p.corner), if hovered { p.hover } else { p.panel });
+                                let w = r.width() * (n as f32 / max);
+                                if w > 0.0 {
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(r.min, egui::vec2(w, r.height())),
+                                        egui::CornerRadius::same(p.corner),
+                                        sev_color(p, s),
+                                    );
+                                }
+                                if hovered {
+                                    ui.painter().rect_stroke(
+                                        r,
+                                        egui::CornerRadius::same(p.corner),
+                                        Stroke::new(1.0_f32, sev_color(p, s)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                ui.label(RichText::new(n.to_string()).monospace().color(p.text));
+                                if bar_resp.clicked() || lbl.clicked() {
+                                    jump_sev = Some(s);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(sev) = jump_sev {
+                        app.finding_source_filter = FindingSourceFilter::All;
+                        app.finding_search.clear();
+                        app.finding_sel = 0;
+                        if sev == Severity::FalsePositive {
+                            app.report_filter.min_severity = Severity::Info;
+                            app.report_filter.statuses = vec![FindingStatus::FalsePositive];
+                            app.report_filter.include_false_positives = true;
+                        } else {
+                            app.report_filter.min_severity = sev;
+                            app.report_filter.statuses.clear();
+                        }
+                        app.dash_sub = 1;
+                    }
+                });
+
+            // Tasks at a glance
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(bold("Tasks at a glance", theme::FONT_UI).color(p.strong));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::compact_button(ui, p, "Manage tasks", true).clicked() {
+                                app.dash_sub = 2;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let mut open_task: Option<usize> = None;
+                    let mut open_task_findings: Option<u64> = None;
+                    for i in 0..app.tasks.len() {
+                        let t = &mut app.tasks[i];
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            match t.kind {
+                                TaskKind::LiveCrawl => {
+                                    ui.label(bold(t.title(), theme::FONT_UI).color(p.strong));
+                                    theme::toggle_labeled(ui, &mut t.capturing, "Capturing");
+                                    ui.label(
+                                        RichText::new(if t.capturing { "Capturing" } else { "Paused" })
+                                            .size(theme::FONT_CAPTION)
+                                            .color(if t.capturing { p.success } else { p.disabled }),
+                                    );
+                                    if theme::compact_button(ui, p, "Details", true).clicked() {
+                                        open_task = Some(i);
+                                    }
+                                }
+                                TaskKind::Scan { .. } => {
+                                    let stopping = t.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst));
+                                    let paused = t.is_paused();
+                                    let (badge, col) = match (t.running, stopping, paused) {
+                                        (true, true, _) => ("Stopping", p.medium),
+                                        (true, false, true) => ("Paused", p.medium),
+                                        (true, false, false) => ("Running", p.success),
+                                        (false, _, _) => ("Finished", p.disabled),
+                                    };
+                                    theme::status_badge(ui, p, badge, col);
+                                    ui.add(egui::Label::new(bold(t.title(), theme::FONT_UI).color(p.text)).truncate());
+                                    ui.label(
+                                        RichText::new(format!("{} req · {} findings", t.requests, t.findings.len()))
+                                            .size(theme::FONT_CAPTION)
+                                            .color(p.disabled),
+                                    );
+                                    if t.running && !stopping {
+                                        if t.pause.is_some()
+                                            && theme::compact_button(ui, p, if paused { "Resume" } else { "Pause" }, true).clicked()
+                                        {
+                                            t.toggle_pause();
+                                        }
+                                        if t.stop.is_some()
+                                            && theme::compact_button(ui, p, "Stop", true).clicked()
+                                        {
+                                            t.request_stop();
+                                        }
+                                    }
+                                    if theme::compact_button(ui, p, "View findings", true).clicked() {
+                                        open_task_findings = Some(t.id);
+                                    }
+                                    if theme::compact_button(ui, p, "Details", true).clicked() {
+                                        open_task = Some(i);
+                                    }
+                                }
+                            }
+                        });
+                        if i + 1 < app.tasks.len() {
+                            ui.add_space(4.0);
+                        }
+                    }
+                    if let Some(ti) = open_task {
+                        app.task_sel = ti;
+                        app.task_sub = 0;
+                        app.dash_sub = 2;
+                    }
+                    if let Some(tid) = open_task_findings {
+                        app.finding_source_filter = FindingSourceFilter::Task(tid);
+                        app.finding_sel = 0;
+                        app.dash_sub = 1;
+                    }
+                });
+
+            // Recent events preview (clicks through to bottom Event log drawer)
+            let recent: Vec<(String, String, crate::proxy::Level)> = {
+                let ev = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
+                let start = ev.len().saturating_sub(5);
+                ev.range(start..ev.len())
+                    .rev()
+                    .map(|e| (e.time.clone(), e.message.clone(), e.level))
+                    .collect()
+            };
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let hdr = ui
+                            .add(egui::Label::new(bold("Recent events", theme::FONT_UI).color(p.strong)).sense(egui::Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Open Event log drawer");
+                        if hdr.clicked() {
+                            app.drawer = Some(DrawerTab::EventLog);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::compact_button(ui, p, "Open Event log", true).clicked() {
+                                app.drawer = Some(DrawerTab::EventLog);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if recent.is_empty() {
+                        ui.label(
+                            RichText::new("No events yet. Listener starts, browser launches, and connection errors appear here.")
+                                .size(theme::FONT_CAPTION)
+                                .color(p.disabled),
+                        );
+                    } else {
+                        for (time, msg, level) in recent {
+                            let col = match level {
+                                crate::proxy::Level::Error => p.error,
+                                crate::proxy::Level::Warning => p.warning,
+                                crate::proxy::Level::Info => p.text,
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(time).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                                ui.add(egui::Label::new(RichText::new(msg).size(theme::FONT_CAPTION).color(col)).truncate());
+                            });
+                        }
+                    }
+                });
+        });
+}
+
+fn tasks_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     let tasks_w = 256.0_f32.min((ui.available_width() * 0.34).max(170.0));
     egui::SidePanel::left("tasks").resizable(false).exact_width(tasks_w)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 4, right: 10, top: 4, bottom: 4 }))
@@ -43,7 +452,11 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
             if let Some(rm) = remove_task {
                 if rm < app.tasks.len() && matches!(app.tasks[rm].kind, TaskKind::Scan { .. }) && !app.tasks[rm].running {
+                    let removed_id = app.tasks[rm].id;
                     app.tasks.remove(rm);
+                    if app.finding_source_filter == FindingSourceFilter::Task(removed_id) {
+                        app.finding_source_filter = FindingSourceFilter::All;
+                    }
                     if app.task_sel >= app.tasks.len() {
                         app.task_sel = app.tasks.len().saturating_sub(1);
                     } else if app.task_sel > rm {
@@ -59,10 +472,21 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
         // the task without its log, which can run to thousands of lines and is drawn straight
         // from the task below rather than copied every frame
         let Some(task) = app.tasks.get(i).map(|t| Task { log: Vec::new(), ..t.clone() }) else { return };
+        let is_scan = matches!(task.kind, TaskKind::Scan { .. });
         ui.horizontal(|ui| {
             let full_title = format!("{}. {}", i + 1, task.title());
-            if task.running && task.stop.is_some() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if is_scan {
+                    if theme::plain_button(ui, p, "View findings", true)
+                        .on_hover_text("Open Dashboard > Findings filtered to this task")
+                        .clicked()
+                    {
+                        app.finding_source_filter = FindingSourceFilter::Task(task.id);
+                        app.finding_sel = 0;
+                        app.dash_sub = 1;
+                    }
+                }
+                if task.running && task.stop.is_some() {
                     let stopping = task.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
                     let label = if stopping { "Stopping…" } else { "Stop" };
                     if theme::plain_button(ui, p, label, !stopping).on_hover_text("Stop this scan; what it has found so far is kept").clicked() {
@@ -75,15 +499,12 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                             app.tasks[i].toggle_pause();
                         }
                     }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(bold(&full_title, theme::FONT_TITLE).color(p.strong)).truncate())
-                            .on_hover_text(&full_title);
-                    });
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(bold(&full_title, theme::FONT_TITLE).color(p.strong)).truncate())
+                        .on_hover_text(&full_title);
                 });
-            } else {
-                ui.add(egui::Label::new(bold(&full_title, theme::FONT_TITLE).color(p.strong)).truncate())
-                    .on_hover_text(&full_title);
-            }
+            });
         });
         ui.add_space(6.0);
         match task.kind {
@@ -94,11 +515,13 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                 live_task(app, ui, p, &task, &items)
             }
             TaskKind::Scan { .. } => {
-                sub_tabs(ui, p, &["Summary", "Findings", "Scan log"], &mut app.task_sub);
+                if app.task_sub > 1 {
+                    app.task_sub = 0;
+                }
+                sub_tabs(ui, p, &["Summary", "Scan log"], &mut app.task_sub);
                 ui.add_space(8.0);
                 match app.task_sub {
-                    1 => issues_view(app, ui, p, Some(i)),
-                    2 => {
+                    1 => {
                         // only the rows in view are laid out, however long the log grows
                         let log = &app.tasks[i].log;
                         let row_h = ui.text_style_height(&egui::TextStyle::Body);
@@ -116,9 +539,12 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                             .map(|pr| (pr.depth, pr.max_pages))
                             .unwrap_or((app.settings.scan_depth, app.settings.scan_max_pages));
                         if let Some(sev) = scan_summary(ui, p, &task, depth, max_pages) {
+                            app.finding_source_filter = FindingSourceFilter::Task(task.id);
+                            app.finding_search.clear();
                             app.report_filter.min_severity = sev;
-                            app.task_sub = 1;
+                            app.report_filter.statuses.clear();
                             app.finding_sel = 0;
+                            app.dash_sub = 1;
                         }
                     }
                 }
@@ -473,34 +899,75 @@ fn issue_row_cells(p: &Palette, f: &Finding, w: &[f32]) -> [(String, f32, Option
     ]
 }
 
-/// Where an issue in the listing came from: a scan task, or the Automation tab's imports.
-/// Kept with the issue so the false-positive switch writes back to the right place.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IssueHome {
-    /// A scan task, by its place in `app.tasks`.
-    Task(usize),
-    /// Reported by a program, in `app.findings`.
-    Imported,
+fn finding_row_cells_7(p: &Palette, row: &FindingRow, w: &[f32]) -> [(String, f32, Option<Color32>); 7] {
+    let f = &row.finding;
+    [
+        (f.name.clone(), w[0], None),
+        (format!("{}{}", f.host, f.path), w[1], None),
+        (f.point.clone(), w[2], None),
+        (f.severity.label().into(), w[3], Some(sev_color(p, f.severity))),
+        (f.confidence.label().into(), w[4], None),
+        (f.status.label().into(), w[5], None),
+        (row.source_label.clone(), w[6], Some(p.disabled)),
+    ]
 }
 
-/// Issue list + detail. `task` = one scan task, or None for every issue in the project
-/// ("All issues"), which includes the ones a program reported through the Automation tab.
-pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<usize>) {
-    let mut list: Vec<(IssueHome, usize, Finding)> = Vec::new();
+fn matches_finding_search(row: &FindingRow, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let f = &row.finding;
+    let cwe_str = format!("cwe-{}", f.cwe);
+    f.name.to_ascii_lowercase().contains(&q)
+        || f.host.to_ascii_lowercase().contains(&q)
+        || f.path.to_ascii_lowercase().contains(&q)
+        || f.point.to_ascii_lowercase().contains(&q)
+        || f.notes.to_ascii_lowercase().contains(&q)
+        || cwe_str.contains(&q)
+        || row.source_label.to_ascii_lowercase().contains(&q)
+}
+
+/// Collect all project findings filtered by `app.finding_source_filter`, `app.finding_search`,
+/// and `app.report_filter`. Returns `(total_in_project, matched_for_export, table_rows)`.
+pub(crate) fn collect_filtered_findings(app: &App) -> (usize, usize, Vec<FindingRow>) {
+    let mut all: Vec<FindingRow> = Vec::new();
     for (ti, t) in app.tasks.iter().enumerate() {
-        if task.is_some_and(|x| x != ti) { continue; }
+        let label = t.title();
         for (fi, f) in t.findings.iter().enumerate() {
-            list.push((IssueHome::Task(ti), fi, f.clone()));
+            all.push(FindingRow {
+                home: IssueHome::Task(ti),
+                index: fi,
+                source_label: label.clone(),
+                finding: f.clone(),
+            });
         }
     }
-    // an imported issue belongs to no scan task, so it shows in "All issues" and nowhere else
-    if task.is_none() {
-        for (fi, f) in app.findings.iter().enumerate() {
-            list.push((IssueHome::Imported, fi, f.clone()));
-        }
+    for (fi, f) in app.findings.iter().enumerate() {
+        all.push(FindingRow {
+            home: IssueHome::Imported,
+            index: fi,
+            source_label: "Imported".to_string(),
+            finding: f.clone(),
+        });
     }
-    let total_count = list.len();
-    let matched_count = list.iter().filter(|x| app.report_filter.matches(&x.2)).count();
+    let total_all = all.len();
+    let in_scope: Vec<FindingRow> = all
+        .into_iter()
+        .filter(|row| match app.finding_source_filter {
+            FindingSourceFilter::All => true,
+            FindingSourceFilter::Imported => row.home == IssueHome::Imported,
+            FindingSourceFilter::Task(tid) => match row.home {
+                IssueHome::Task(ti) => app.tasks.get(ti).is_some_and(|t| t.id == tid),
+                IssueHome::Imported => false,
+            },
+        })
+        .filter(|row| matches_finding_search(row, &app.finding_search))
+        .collect();
+    let matched_count = in_scope
+        .iter()
+        .filter(|row| app.report_filter.matches(&row.finding))
+        .count();
     // Keep false positives visible in the table unless an explicit status filter excludes them,
     // so triaging a finding as false positive never hides it before the analyst can undo it;
     // `matched_count` and exports still follow `report_filter.include_false_positives`.
@@ -508,7 +975,26 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
         include_false_positives: true,
         ..app.report_filter.clone()
     };
-    let filtered: Vec<(IssueHome, usize, Finding)> = list.iter().filter(|x| table_filter.matches(&x.2)).cloned().collect();
+    let filtered: Vec<FindingRow> = in_scope
+        .into_iter()
+        .filter(|row| table_filter.matches(&row.finding))
+        .collect();
+    (total_all, matched_count, filtered)
+}
+
+/// Unified Findings workspace used by both `Dashboard > Findings` (`FindingsLayout::Stacked`)
+/// and the bottom `Findings` drawer (`FindingsLayout::SideBySide`).
+pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: FindingsLayout) {
+    let layout_salt: u8 = match layout {
+        FindingsLayout::Stacked => 0,
+        FindingsLayout::SideBySide => 1,
+    };
+    let (total_count, matched_count, filtered) = collect_filtered_findings(app);
+    let source_task_idx: Option<usize> = match app.finding_source_filter {
+        FindingSourceFilter::Task(tid) => app.tasks.iter().position(|t| t.id == tid),
+        _ => None,
+    };
+
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if theme::plain_button(ui, p, "Import…", true)
@@ -537,16 +1023,57 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                 .on_hover_text(format!("Export {matched_count} matching finding(s) as {label}"))
                 .clicked()
             {
-                let findings: Vec<Finding> = list.iter().map(|x| x.2.clone()).collect();
-                let meta = report_meta_for(app, task);
+                let findings: Vec<Finding> = filtered.iter().map(|row| row.finding.clone()).collect();
+                let meta = report_meta_for(app, source_task_idx);
                 if let Some(msg) = export_report(&findings, fmt, &app.report_filter, &meta) {
                     app.report_msg = msg;
                 }
             }
         }
         theme::chrome_divider(ui, p);
+        ui.label(RichText::new("Source:").size(theme::FONT_CAPTION).color(p.disabled));
+        let source_label = match app.finding_source_filter {
+            FindingSourceFilter::All => "All sources".to_string(),
+            FindingSourceFilter::Imported => "Imported".to_string(),
+            FindingSourceFilter::Task(tid) => app
+                .tasks
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.title())
+                .unwrap_or_else(|| "All sources".to_string()),
+        };
+        let scan_tasks: Vec<(u64, String)> = app
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.kind, TaskKind::Scan { .. }))
+            .map(|t| (t.id, t.title()))
+            .collect();
+        egui::ComboBox::from_id_salt(("finding_source", layout_salt))
+            .width(136.0)
+            .selected_text(&source_label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::All, "All sources");
+                ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::Imported, "Imported");
+                for (tid, title) in &scan_tasks {
+                    ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::Task(*tid), title);
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add(
+                egui::TextEdit::singleline(&mut app.finding_search)
+                    .id_salt(("finding_search", layout_salt))
+                    .desired_width(150.0)
+                    .hint_text("Search findings…"),
+            );
+            if !app.finding_search.is_empty()
+                && theme::compact_button(ui, p, "×", true).on_hover_text("Clear search").clicked()
+            {
+                app.finding_search.clear();
+            }
+        });
         ui.label(RichText::new("Min severity:").size(theme::FONT_CAPTION).color(p.disabled));
-        egui::ComboBox::from_id_salt(("rep_min_sev", task))
+        egui::ComboBox::from_id_salt(("rep_min_sev", layout_salt))
             .width(92.0)
             .selected_text(app.report_filter.min_severity.label())
             .show_ui(ui, |ui| {
@@ -555,15 +1082,15 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                 }
             });
         ui.label(RichText::new("Min confidence:").size(theme::FONT_CAPTION).color(p.disabled));
-        egui::ComboBox::from_id_salt(("rep_min_conf", task))
+        egui::ComboBox::from_id_salt(("rep_min_conf", layout_salt))
             .width(104.0)
             .selected_text(app.report_filter.min_confidence.label())
             .show_ui(ui, |ui| {
-            for conf in [
-                crate::scan::Confidence::Tentative,
-                crate::scan::Confidence::Firm,
-                crate::scan::Confidence::Certain,
-            ] {
+                for conf in [
+                    crate::scan::Confidence::Tentative,
+                    crate::scan::Confidence::Firm,
+                    crate::scan::Confidence::Certain,
+                ] {
                     ui.selectable_value(&mut app.report_filter.min_confidence, conf, conf.label());
                 }
             });
@@ -572,18 +1099,18 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
             [one] => one.label(),
             _ => "Custom",
         };
-        egui::ComboBox::from_id_salt(("rep_status", task))
+        egui::ComboBox::from_id_salt(("rep_status", layout_salt))
             .width(126.0)
             .selected_text(status_label)
             .show_ui(ui, |ui| {
                 if ui.selectable_label(app.report_filter.statuses.is_empty(), "All statuses").clicked() {
                     app.report_filter.statuses.clear();
                 }
-                for st in crate::scan::FindingStatus::ALL {
+                for st in FindingStatus::ALL {
                     let selected = app.report_filter.statuses == [st];
                     if ui.selectable_label(selected, st.label()).clicked() {
                         app.report_filter.statuses = vec![st];
-                        if st == crate::scan::FindingStatus::FalsePositive {
+                        if st == FindingStatus::FalsePositive {
                             app.report_filter.include_false_positives = true;
                         }
                     }
@@ -606,8 +1133,15 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
         });
     }
     ui.add_space(6.0);
-    if list.is_empty() {
-        let _ = theme::empty_state(ui, p, EmptyIcon::SiteMap, "No findings yet", "Findings from scans and external tools will display here.", None);
+    if total_count == 0 {
+        let _ = theme::empty_state(
+            ui,
+            p,
+            EmptyIcon::SiteMap,
+            "No findings yet",
+            "Findings from scans and external tools will display here.",
+            None,
+        );
         return;
     }
     if filtered.is_empty() {
@@ -616,17 +1150,19 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
             p,
             EmptyIcon::SiteMap,
             "No matching findings",
-            &format!("All {total_count} finding(s) are hidden by the active severity, confidence, or status filter."),
+            &format!("All {total_count} finding(s) are hidden by the active source, search, severity, confidence, or status filter."),
             Some("Reset filters"),
         );
         if reset {
             app.report_filter = crate::export::ReportFilter::default();
+            app.finding_source_filter = FindingSourceFilter::All;
+            app.finding_search.clear();
         }
         return;
     }
     let mut sel = app.finding_sel.min(filtered.len() - 1);
     let mut scroll_to_idx: Option<usize> = None;
-    let in_drawer = task.is_none();
+    let in_drawer = layout == FindingsLayout::SideBySide;
     let allow_nav = !app.has_modal_or_overlay() && (!in_drawer || ui.rect_contains_pointer(ui.max_rect()));
     if allow_nav {
         if let Some(next_idx) = theme::table_arrow_nav(ui, filtered.len(), Some(sel)) {
@@ -635,42 +1171,132 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
             scroll_to_idx = Some(next_idx);
         }
     }
-    let table_h = ui.available_height().max(120.0);
-    const ISSUE_COLS: [(f32, f32); 4] = [(135.0, 0.40), (100.0, 0.28), (100.0, 0.32), (96.0, 0.0)];
-    theme::columns(ui, 2, |cols| {
-        theme::fitted_table(&mut cols[0], p, ("issues_tbl", task), table_h, &ISSUE_COLS, |ui, w| {
-            theme::table_header(ui, p, &[("Finding", w[0]), ("Point", w[1]), ("Host", w[2]), ("Severity", w[3])]);
-            egui::ScrollArea::vertical().id_salt(("issues", task)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, filtered.len(), |ui, range| {
-                if let Some(idx) = scroll_to_idx {
-                    theme::scroll_row_into_view(ui, idx);
-                }
-                for k in range {
-                    let (_, _, f) = &filtered[k];
-                    let cells = issue_row_cells(p, f, w);
-                    let r = theme::table_row(ui, p, &cells, k == sel, k % 2 == 1);
-                    if !f.point.is_empty() {
-                        r.clone().on_hover_text(format!("{} — {} ({}{})", f.name, f.point, f.host, f.path));
-                    }
-                    if r.clicked() { app.finding_sel = k; }
-                }
+    let selected_row = filtered[sel].clone();
+
+    match layout {
+        FindingsLayout::Stacked => {
+            let avail = ui.available_height();
+            egui::TopBottomPanel::bottom(egui::Id::new("findings_inspector_panel"))
+                .resizable(true)
+                .default_height((avail * 0.48).clamp(180.0, 360.0))
+                .min_height(150.0)
+                .max_height((avail - 120.0).max(150.0))
+                .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
+                .show_inside(ui, |ui| {
+                    finding_inspector(app, ui, p, &selected_row, layout_salt);
+                });
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+                let table_h = ui.available_height().max(100.0);
+                const FINDING_COLS_7: [(f32, f32); 7] = [
+                    (128.0, 0.28),
+                    (136.0, 0.28),
+                    (84.0, 0.14),
+                    (74.0, 0.0),
+                    (78.0, 0.0),
+                    (90.0, 0.10),
+                    (90.0, 0.20),
+                ];
+                theme::fitted_table(ui, p, "findings_tbl_stacked", table_h, &FINDING_COLS_7, |ui, w| {
+                    theme::table_header(
+                        ui,
+                        p,
+                        &[
+                            ("Finding", w[0]),
+                            ("Host / Path", w[1]),
+                            ("Point", w[2]),
+                            ("Severity", w[3]),
+                            ("Confidence", w[4]),
+                            ("Status", w[5]),
+                            ("Source", w[6]),
+                        ],
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("findings_rows_stacked")
+                        .auto_shrink([false, false])
+                        .show_rows(ui, theme::ROW_HEIGHT, filtered.len(), |ui, range| {
+                            if let Some(idx) = scroll_to_idx {
+                                theme::scroll_row_into_view(ui, idx);
+                            }
+                            for k in range {
+                                let row = &filtered[k];
+                                let cells = finding_row_cells_7(p, row, w);
+                                let r = theme::table_row(ui, p, &cells, k == sel, k % 2 == 1);
+                                if !row.finding.point.is_empty() {
+                                    r.clone().on_hover_text(format!(
+                                        "{} — {} ({}{})",
+                                        row.finding.name, row.finding.point, row.finding.host, row.finding.path
+                                    ));
+                                }
+                                if r.clicked() || r.secondary_clicked() {
+                                    app.finding_sel = k;
+                                }
+                            }
+                        });
+                });
             });
-        });
-        let (home, fi, f) = filtered[sel].clone();
-        let home_key = match home { IssueHome::Task(ti) => (0u8, ti), IssueHome::Imported => (1u8, 0) };
-        egui::ScrollArea::vertical().id_salt(("issue_detail", task)).auto_shrink([false, false]).show(&mut cols[1], |ui| {
+        }
+        FindingsLayout::SideBySide => {
+            let table_h = ui.available_height().max(120.0);
+            const ISSUE_COLS: [(f32, f32); 4] = [(135.0, 0.40), (100.0, 0.28), (100.0, 0.32), (96.0, 0.0)];
+            theme::columns(ui, 2, |cols| {
+                theme::fitted_table(&mut cols[0], p, "findings_tbl_drawer", table_h, &ISSUE_COLS, |ui, w| {
+                    theme::table_header(ui, p, &[("Finding", w[0]), ("Point", w[1]), ("Host", w[2]), ("Severity", w[3])]);
+                    egui::ScrollArea::vertical()
+                        .id_salt("findings_rows_drawer")
+                        .auto_shrink([false, false])
+                        .show_rows(ui, theme::ROW_HEIGHT, filtered.len(), |ui, range| {
+                            if let Some(idx) = scroll_to_idx {
+                                theme::scroll_row_into_view(ui, idx);
+                            }
+                            for k in range {
+                                let f = &filtered[k].finding;
+                                let cells = issue_row_cells(p, f, w);
+                                let r = theme::table_row(ui, p, &cells, k == sel, k % 2 == 1);
+                                if !f.point.is_empty() {
+                                    r.clone().on_hover_text(format!("{} — {} ({}{})", f.name, f.point, f.host, f.path));
+                                }
+                                if r.clicked() || r.secondary_clicked() {
+                                    app.finding_sel = k;
+                                }
+                            }
+                        });
+                });
+                finding_inspector(app, &mut cols[1], p, &selected_row, layout_salt);
+            });
+        }
+    }
+}
+
+fn finding_inspector(app: &mut App, ui: &mut Ui, p: &Palette, row: &FindingRow, layout_salt: u8) {
+    let home = row.home;
+    let fi = row.index;
+    let f = &row.finding;
+    let home_key = match home {
+        IssueHome::Task(ti) => (0u8, ti),
+        IssueHome::Imported => (1u8, 0),
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(("finding_detail", layout_salt))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.label(bold(&f.name, theme::FONT_TITLE).color(p.strong));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     theme::status_badge(ui, p, f.severity.label(), sev_color(p, f.severity));
                     ui.label(RichText::new(format!("Confidence: {}", f.confidence.label())).color(p.text));
+                    ui.label(RichText::new(format!("Source: {}", row.source_label)).size(theme::FONT_CAPTION).color(p.disabled));
                 });
                 ui.label(RichText::new(format!("{}{}", f.host, f.path)).monospace().color(p.disabled));
                 if !f.point.is_empty() {
                     ui.label(RichText::new(format!("Insertion point: {}", f.point)).size(theme::FONT_CAPTION).color(p.text));
                 }
                 match crate::issue_defs::cwe_url(f.cwe) {
-                    Some(url) => { ui.hyperlink_to(RichText::new(crate::cwe_catalog::title(f.cwe)).size(theme::FONT_CAPTION), url); }
-                    None => { ui.label(RichText::new(crate::scan::cwe_label(f.cwe)).size(theme::FONT_CAPTION).color(p.disabled)); }
+                    Some(url) => {
+                        ui.hyperlink_to(RichText::new(crate::cwe_catalog::title(f.cwe)).size(theme::FONT_CAPTION), url);
+                    }
+                    None => {
+                        ui.label(RichText::new(crate::scan::cwe_label(f.cwe)).size(theme::FONT_CAPTION).color(p.disabled));
+                    }
                 }
                 let st = crate::issue_defs::standards(f.cwe, f.severity);
                 ui.label(
@@ -692,15 +1318,15 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                         };
                         if let Some(found) = slot {
                             found.severity = next;
-                            found.status = if fp { crate::scan::FindingStatus::New } else { crate::scan::FindingStatus::FalsePositive };
+                            found.status = if fp { FindingStatus::New } else { FindingStatus::FalsePositive };
                         }
                     }
                     let mut st = f.status;
-                    egui::ComboBox::from_id_salt(("issue_status", task, home_key, fi))
+                    egui::ComboBox::from_id_salt(("issue_status", layout_salt, home_key, fi))
                         .selected_text(format!("Status: {}", st.label()))
                         .width(176.0)
                         .show_ui(ui, |ui| {
-                            for opt in crate::scan::FindingStatus::ALL {
+                            for opt in FindingStatus::ALL {
                                 ui.selectable_value(&mut st, opt, opt.label());
                             }
                         });
@@ -712,7 +1338,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                         };
                         if let Some(found) = slot {
                             found.status = st;
-                            if st == crate::scan::FindingStatus::FalsePositive {
+                            if st == FindingStatus::FalsePositive {
                                 found.severity = Severity::FalsePositive;
                             } else if found.severity == Severity::FalsePositive {
                                 found.severity = restored;
@@ -724,7 +1350,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                         Some(s) => format!("Override: {}", s.label()),
                         None => "Override: Default".into(),
                     };
-                    egui::ComboBox::from_id_salt(("issue_sev_ov", task, home_key, fi))
+                    egui::ComboBox::from_id_salt(("issue_sev_ov", layout_salt, home_key, fi))
                         .selected_text(sev_label)
                         .width(156.0)
                         .show_ui(ui, |ui| {
@@ -740,7 +1366,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                         };
                         if let Some(found) = slot {
                             found.severity_override = sev_ov;
-                            if found.status != crate::scan::FindingStatus::FalsePositive {
+                            if found.status != FindingStatus::FalsePositive {
                                 found.severity = sev_ov.unwrap_or_else(|| crate::issue_defs::typical_severity(found.cwe, &found.name));
                             }
                         }
@@ -751,7 +1377,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut notes)
-                            .id_salt(("issue_notes", task, home_key, fi))
+                            .id_salt(("issue_notes", layout_salt, home_key, fi))
                             .desired_width(f32::INFINITY)
                             .hint_text("Analyst notes…"),
                     )
@@ -786,7 +1412,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                 }
                 if !f.request.is_empty() || !f.response.is_empty() {
                     ui.add_space(6.0);
-                    let search_id = egui::Id::new(("evidence_search", task, home_key, fi));
+                    let search_id = egui::Id::new(("evidence_search", layout_salt, home_key, fi));
                     let mut ev_query: String = ui.ctx().data(|d| d.get_temp(search_id)).unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.label(bold("Evidence", theme::FONT_UI).color(p.strong));
@@ -798,18 +1424,17 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                             }
                             ui.add(
                                 egui::TextEdit::singleline(&mut ev_query)
-                                    .id_salt(("evidence_search_input", task, home_key, fi))
+                                    .id_salt(("evidence_search_input", layout_salt, home_key, fi))
                                     .desired_width(170.0)
                                     .hint_text("Search evidence…"),
                             );
                         });
                     });
                     ui.ctx().data_mut(|d| d.insert_temp(search_id, ev_query.clone()));
-                    let mut send_req_to_repeater = false;
                     let mut copy_toast: Option<&'static str> = None;
-                    for (heading, text, spans, is_req) in [
-                        ("Request", f.request.as_str(), f.req_highlights.as_slice(), true),
-                        ("Response", f.response.as_str(), f.resp_highlights.as_slice(), false),
+                    for (heading, text, spans) in [
+                        ("Request", f.request.as_str(), f.req_highlights.as_slice()),
+                        ("Response", f.response.as_str(), f.resp_highlights.as_slice()),
                     ] {
                         if text.is_empty() {
                             continue;
@@ -824,13 +1449,6 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                                 {
                                     ui.ctx().copy_text(text.to_owned());
                                     copy_toast = Some(heading);
-                                }
-                                if is_req
-                                    && theme::compact_button(ui, p, "Send to Repeater", true)
-                                        .on_hover_text("Open this evidence request in a new Repeater tab")
-                                        .clicked()
-                                {
-                                    send_req_to_repeater = true;
                                 }
                             });
                         });
@@ -856,34 +1474,9 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                     if let Some(heading) = copy_toast {
                         app.toast(theme::NoticeKind::Success, format!("Copied evidence {} to clipboard", heading.to_ascii_lowercase()));
                     }
-                    if send_req_to_repeater {
-                        let method = f
-                            .request
-                            .lines()
-                            .next()
-                            .and_then(|l| l.split_whitespace().next())
-                            .filter(|m| !m.is_empty())
-                            .unwrap_or("GET");
-                        let url = if f.host.starts_with("http://") || f.host.starts_with("https://") {
-                            format!("{}{}", f.host, f.path)
-                        } else {
-                            let scheme = match home {
-                                IssueHome::Task(ti) => app
-                                    .tasks
-                                    .get(ti)
-                                    .filter(|t| t.url.starts_with("http://"))
-                                    .map(|_| "http")
-                                    .unwrap_or("https"),
-                                IssueHome::Imported => "https",
-                            };
-                            format!("{scheme}://{}{}", f.host, f.path)
-                        };
-                        actions::send_to_repeater(app, method, &url, &f.request);
-                    }
                 }
             });
         });
-    });
 }
 
 /// Build an egui `LayoutJob` for an evidence snippet, highlighting matched byte spans with the
@@ -1240,6 +1833,7 @@ mod tests {
     #[test]
     fn clicking_task_card_selects_task() {
         let (ctx, mut app) = dash_app();
+        app.dash_sub = 2; // Tasks
         app.tasks.push(Task {
             id: crate::state::next_task_id(),
             stop: None,
@@ -1309,8 +1903,9 @@ mod tests {
             }],
             log: Vec::new(),
         });
+        app.dash_sub = 1; // Findings
         app.task_sel = 1;
-        app.task_sub = 1;
+        app.task_sub = 0;
         (ctx, app)
     }
 
@@ -1369,8 +1964,8 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
         let before = find_rect(&update, "Remediation", None);
-
-        let at = center(before);
+        // Hover over a visible heading inside the inspector scroll area (Remediation itself may start clipped near the bottom)
+        let at = center(find_rect(&update, "Finding detail", None));
         let wheel = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -200.0),
@@ -1436,18 +2031,21 @@ mod tests {
     #[test]
     fn clicking_severity_bar_filters_and_opens_issues() {
         let (ctx, mut app) = issues_app();
+        app.dash_sub = 2; // Tasks
         app.task_sub = 0; // Summary
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
         let high_pos = center(find_rect(&update, "High", None));
         click_at(&ctx, &mut app, high_pos);
-        assert_eq!(app.task_sub, 1, "clicking severity label switches to Issues");
+        assert_eq!(app.dash_sub, 1, "clicking severity label switches to Dashboard > Findings");
         assert_eq!(app.report_filter.min_severity, Severity::High);
+        assert_eq!(app.finding_source_filter, FindingSourceFilter::Task(app.tasks[1].id));
     }
 
     #[test]
     fn audit_only_summary_omits_crawler_limits() {
         let (ctx, mut app) = issues_app();
+        app.dash_sub = 2; // Tasks
         app.task_sub = 0; // Summary
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
@@ -1509,8 +2107,9 @@ mod tests {
             findings: vec![make("JSON value email"), make("JSON value password")],
             log: Vec::new(),
         });
+        app.dash_sub = 1; // Findings
         app.task_sel = 1;
-        app.task_sub = 1;
+        app.task_sub = 0;
 
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
@@ -1587,5 +2186,184 @@ mod tests {
 
         let err_msg = import_findings_from_text(&mut app, "bad.json", "not json");
         assert!(err_msg.contains("Couldn't import findings from bad.json"));
+    }
+
+    #[test]
+    fn dashboard_overview_navigation_and_findings_badge() {
+        let (ctx, mut app) = dash_app();
+        let labels_of = |u: &Option<egui::accesskit::TreeUpdate>| -> Vec<String> {
+            u.as_ref()
+                .expect("accesskit output")
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_string))
+                .collect()
+        };
+
+        // Zero findings: sub-tab shows "Findings" without a count
+        frame(&ctx, &mut app, vec![]);
+        let l0 = labels_of(&frame(&ctx, &mut app, vec![]));
+        for want in ["Overview", "Findings", "Tasks", "New scan", "Passive audit", "Open browser", "Recent events"] {
+            assert!(l0.iter().any(|l| l == want), "Overview missing {want:?}: {l0:?}");
+        }
+
+        // Clicking "Open Event log" opens the bottom Event log drawer
+        let update = frame(&ctx, &mut app, vec![]);
+        let ev_btn = center(find_rect(&update, "Open Event log", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, ev_btn);
+        assert_eq!(app.drawer, Some(DrawerTab::EventLog));
+        app.drawer = None;
+
+        // Add 1 scan finding + 1 imported finding -> sub-tab becomes "Findings (2)"
+        app.tasks.push(Task {
+            id: crate::state::next_task_id(),
+            stop: None,
+            pause: None,
+            kind: TaskKind::Scan { crawl: false },
+            url: "https://shop.test/".into(),
+            capturing: false,
+            running: false,
+            requests: 5,
+            findings: vec![Finding {
+                cwe: 79,
+                name: "Reflected XSS".into(),
+                severity: Severity::High,
+                confidence: crate::scan::Confidence::Firm,
+                host: "shop.test".into(),
+                path: "/search".into(),
+                point: "query q".into(),
+                detail: "Reflected input".into(),
+                ..Default::default()
+            }],
+            log: vec!["Scan completed".into()],
+        });
+        app.findings.push(Finding {
+            cwe: 601,
+            name: "Open Redirect".into(),
+            severity: Severity::Medium,
+            confidence: crate::scan::Confidence::Firm,
+            host: "shop.test".into(),
+            path: "/next".into(),
+            detail: "Redirected to external URL".into(),
+            notes: "needs retest".into(),
+            ..Default::default()
+        });
+        frame(&ctx, &mut app, vec![]);
+        let l1 = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(l1.iter().any(|l| l == "Findings (2)"), "expected Findings (2) sub-tab: {l1:?}");
+
+        // Clicking "High" severity in Overview jumps to Dashboard > Findings filtered to High
+        let update1 = frame(&ctx, &mut app, vec![]);
+        let high_pos = center(find_rect(&update1, "High", None));
+        click_at(&ctx, &mut app, high_pos);
+        assert_eq!(app.dash_sub, 1);
+        assert_eq!(app.report_filter.min_severity, Severity::High);
+        assert_eq!(app.finding_source_filter, FindingSourceFilter::All);
+
+        // Tasks view exposes "Scan log" (not "Event log") and "View findings"
+        app.dash_sub = 2;
+        app.task_sel = 1;
+        app.task_sub = 0;
+        frame(&ctx, &mut app, vec![]);
+        let task_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(task_labels.iter().any(|l| l == "Scan log"), "Tasks scan view should name inner log tab 'Scan log': {task_labels:?}");
+        assert!(task_labels.iter().any(|l| l == "View findings"), "Tasks scan view should offer 'View findings': {task_labels:?}");
+    }
+
+    #[test]
+    fn unified_findings_filtering_triage_and_console_jump() {
+        let (ctx, mut app) = dash_app();
+        let tid = crate::state::next_task_id();
+        app.tasks.push(Task {
+            id: tid,
+            stop: None,
+            pause: None,
+            kind: TaskKind::Scan { crawl: false },
+            url: "https://api.test/".into(),
+            capturing: false,
+            running: false,
+            requests: 3,
+            findings: vec![Finding {
+                cwe: 89,
+                name: "SQL Injection".into(),
+                severity: Severity::High,
+                confidence: crate::scan::Confidence::Certain,
+                host: "api.test".into(),
+                path: "/users".into(),
+                point: "param id".into(),
+                detail: "SQL error".into(),
+                ..Default::default()
+            }],
+            log: Vec::new(),
+        });
+        app.findings.push(Finding {
+            cwe: 601,
+            name: "Open Redirect".into(),
+            severity: Severity::Medium,
+            confidence: crate::scan::Confidence::Firm,
+            host: "api.test".into(),
+            path: "/go".into(),
+            detail: "Unvalidated redirect".into(),
+            notes: "triage-alpha".into(),
+            ..Default::default()
+        });
+        app.dash_sub = 1;
+
+        // Both scan and imported findings appear together
+        let (total, matched, rows) = collect_filtered_findings(&app);
+        assert_eq!(total, 2);
+        assert_eq!(matched, 2);
+        assert_eq!(rows.len(), 2);
+
+        // Source filter: Imported only
+        app.finding_source_filter = FindingSourceFilter::Imported;
+        let (_, _, imp_rows) = collect_filtered_findings(&app);
+        assert_eq!(imp_rows.len(), 1);
+        assert_eq!(imp_rows[0].finding.name, "Open Redirect");
+
+        // Source filter: specific task
+        app.finding_source_filter = FindingSourceFilter::Task(tid);
+        let (_, _, task_rows) = collect_filtered_findings(&app);
+        assert_eq!(task_rows.len(), 1);
+        assert_eq!(task_rows[0].finding.name, "SQL Injection");
+
+        // Text search across CWE and notes
+        app.finding_source_filter = FindingSourceFilter::All;
+        app.finding_search = "triage-alpha".into();
+        let (_, _, note_rows) = collect_filtered_findings(&app);
+        assert_eq!(note_rows.len(), 1);
+        assert_eq!(note_rows[0].finding.name, "Open Redirect");
+
+        app.finding_search = "cwe-89".into();
+        let (_, _, cwe_rows) = collect_filtered_findings(&app);
+        assert_eq!(cwe_rows.len(), 1);
+        assert_eq!(cwe_rows[0].finding.name, "SQL Injection");
+
+        // jump_to_imported_finding resets filters and selects the exact imported row in Dashboard > Findings
+        app.tab = Tab::Automation;
+        let jumped = crate::ui_automation::console::jump_to_imported_finding(
+            &mut app,
+            "[new] [Medium] Open Redirect — api.test/go",
+        );
+        assert!(jumped);
+        assert_eq!(app.tab, Tab::Dashboard);
+        assert_eq!(app.dash_sub, 1);
+        assert_eq!(app.finding_source_filter, FindingSourceFilter::All);
+        assert!(app.finding_search.is_empty());
+        assert_eq!(app.finding_sel, 1);
+
+        // Triage on imported finding writes back to app.findings without hiding the row
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let fp_btn = center(find_rect(&update, "Mark as false positive", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, fp_btn);
+        assert_eq!(app.findings[0].severity, Severity::FalsePositive);
+        assert_eq!(app.findings[0].status, FindingStatus::FalsePositive);
+
+        let update_after = frame(&ctx, &mut app, vec![]);
+        let undo_btn = center(find_rect(&update_after, "Undo false positive", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, undo_btn);
+        assert_ne!(app.findings[0].severity, Severity::FalsePositive);
+        assert_eq!(app.findings[0].status, FindingStatus::New);
     }
 }

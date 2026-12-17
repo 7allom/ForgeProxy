@@ -641,7 +641,7 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
             ui.add_space(4.0);
             match tab {
                 DrawerTab::EventLog => event_log(app, ui, p),
-                DrawerTab::Findings => crate::ui_dash::issues_view(app, ui, p, None),
+                DrawerTab::Findings => crate::ui_dash::findings_view(app, ui, p, crate::ui_dash::FindingsLayout::SideBySide),
                 DrawerTab::Runs => crate::ui_automation::console_drawer(app, ui, p),
             }
         });

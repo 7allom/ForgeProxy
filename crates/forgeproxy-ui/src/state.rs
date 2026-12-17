@@ -71,6 +71,7 @@ impl Tab {
     /// the tool -- so the Dashboard's card header carries no bar either.
     pub fn sub_views(&self) -> &'static [&'static str] {
         match self {
+            Tab::Dashboard => &["Overview", "Findings", "Tasks"],
             Tab::Target => &["Site map", "Scope", "Definitions", "Discovery"],
             Tab::Proxy => &["Intercept", "HTTP history", "WebSockets", "Match and replace", "Proxy settings"],
             Tab::Sequencer => &["Capture", "Manual load", "Analysis"],
@@ -132,6 +133,15 @@ pub enum Job {
     DiscoveryHit { run_id: u64, hit: crate::discovery::DiscoveryHit },
     DiscoveryProgress { run_id: u64, sent: usize, max: usize, last_url: String },
     DiscoveryDone { run_id: u64, error: Option<String> },
+}
+
+/// Source filter for the unified Findings workspace (`Dashboard > Findings` and `Findings` drawer).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FindingSourceFilter {
+    #[default]
+    All,
+    Imported,
+    Task(u64),
 }
 
 /// Tabs of the bottom drawer.
@@ -570,10 +580,13 @@ pub struct App {
     pub sequencer_threads: usize,
 
     // dashboard
+    pub dash_sub: u8,
     pub tasks: Vec<Task>,
     pub task_sel: usize,
     pub task_sub: u8,
     pub finding_sel: usize,
+    pub finding_source_filter: FindingSourceFilter,
+    pub finding_search: String,
     pub show_new_scan: bool,
     pub new_scan_urls: String,
     pub new_scan_crawl: bool,
@@ -980,10 +993,13 @@ impl App {
             int_concurrency: rules::POOL_CONCURRENT_LIMIT,
             int_delay_ms: 0,
             sequencer_threads: rules::SEQUENCER_THREADS,
+            dash_sub: 0,
             tasks: default_tasks(),
             task_sel: 0,
             task_sub: 0,
             finding_sel: 0,
+            finding_source_filter: FindingSourceFilter::All,
+            finding_search: String::new(),
             show_new_scan: false,
             new_scan_urls: String::new(),
             new_scan_crawl: true,
