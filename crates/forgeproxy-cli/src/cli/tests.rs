@@ -359,6 +359,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn tool_run_project_preserves_prior_triage_on_confidence_upgrade() {
+        let dir = work_dir("tool-triage");
+        let cfg = dir.join("config");
+        let firm_doc = r#"{"findings":[
+          {"title":"Custom RCE","severity":"high","confidence":"firm","url":"https://shop.test/api?v=1","method":"POST","point":"json field \"cmd\""},
+          {"title":"Verbose Banner","severity":"medium","confidence":"firm","url":"https://shop.test/api"}
+        ]}"#;
+        let certain_doc = r#"{"findings":[
+          {"title":"Custom RCE","severity":"high","confidence":"certain","url":"https://shop.test/api?v=2","method":"POST","point":"json field \"cmd\""},
+          {"title":"Verbose Banner","severity":"medium","confidence":"certain","url":"https://shop.test/api"}
+        ]}"#;
+        let mut t_firm = shell_tool(&dir, "ScannerA", &format!("cat <<'DOC'\n{firm_doc}\nDOC\n"), "");
+        t_firm.findings_format = crate::tooling::FindingsFormat::ForgeJson;
+        let mut t_certain = shell_tool(&dir, "ScannerB", &format!("cat <<'DOC'\n{certain_doc}\nDOC\n"), "");
+        t_certain.findings_format = crate::tooling::FindingsFormat::ForgeJson;
+        saved_settings(&cfg, vec![t_firm, t_certain]);
+
+        let project = dir.join("triage.forge");
+        let (code, _, err) = run_tool_cli(&format!(
+            "tool run ScannerA --config {} --target https://shop.test/api --project {}",
+            cfg.display(),
+            project.display()
+        ));
+        assert_eq!(code, EXIT_OK, "first tool run: {err}");
+
+        // Analyst triages both findings
+        let mut file = crate::project::read_all(&project.display().to_string()).expect("project");
+        assert_eq!(file.imported_findings.len(), 2);
+        for f in &mut file.imported_findings {
+            if f.name == "Custom RCE" {
+                f.set_false_positive(true);
+                f.notes = "Mock endpoint only".into();
+            } else {
+                f.set_status(crate::scan::FindingStatus::Confirmed);
+                f.set_severity_override(Some(crate::scan::Severity::Low));
+                f.notes = "Confirmed low priority".into();
+            }
+        }
+        crate::project::write(&file, &project.display().to_string()).expect("save triaged project");
+
+        // Second run reports the same findings at Certain confidence
+        let (code, _, err) = run_tool_cli(&format!(
+            "tool run ScannerB --config {} --target https://shop.test/api --project {}",
+            cfg.display(),
+            project.display()
+        ));
+        assert_eq!(code, EXIT_OK, "second tool run: {err}");
+
+        let after = crate::project::read_all(&project.display().to_string()).expect("reload project");
+        assert_eq!(after.imported_findings.len(), 2);
+        let rce = after.imported_findings.iter().find(|f| f.name == "Custom RCE").unwrap();
+        assert_eq!(rce.confidence, crate::scan::Confidence::Certain);
+        assert_eq!(rce.status, crate::scan::FindingStatus::FalsePositive);
+        assert_eq!(rce.severity, crate::scan::Severity::FalsePositive);
+        assert_eq!(rce.original_severity, Some(crate::scan::Severity::High));
+        assert_eq!(rce.notes, "Mock endpoint only");
+
+        let banner = after.imported_findings.iter().find(|f| f.name == "Verbose Banner").unwrap();
+        assert_eq!(banner.confidence, crate::scan::Confidence::Certain);
+        assert_eq!(banner.status, crate::scan::FindingStatus::Confirmed);
+        assert_eq!(banner.severity_override, Some(crate::scan::Severity::Low));
+        assert_eq!(banner.severity, crate::scan::Severity::Low);
+        assert_eq!(banner.original_severity, Some(crate::scan::Severity::Medium));
+        assert_eq!(banner.notes, "Confirmed low priority");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `--fail-on-findings` turns a clean run that reported findings (ForgeJson, SARIF 2.1.0,
     /// or Nuclei JSONL) into exit code 2, and leaves one that reported nothing at 0.
     #[cfg(unix)]
@@ -1701,5 +1771,86 @@ mod subcommand_tests {
         assert_eq!(code_plain, EXIT_OK);
         assert!(!plain_certain.contains("Tentative"), "plain stdout leaked Tentative: {plain_certain}");
         assert!(!plain_certain.contains("Firm"), "plain stdout leaked Firm: {plain_certain}");
+    }
+
+    #[test]
+    fn scan_project_preserves_prior_triage_and_json_baseline_matches_active_point_and_host_level() {
+        let origin = serve(|path, _| {
+            let raw_q = path
+                .split_once('?')
+                .and_then(|(_, qs)| qs.split('&').find_map(|p| p.strip_prefix("q=")))
+                .unwrap_or("");
+            let q = raw_q
+                .replace("%22", "\"")
+                .replace("%3C", "<")
+                .replace("%3c", "<")
+                .replace("%3E", ">")
+                .replace("%3e", ">");
+            (200, format!("<html><body>echo:{q}</body></html>"))
+        });
+
+        let dir = std::env::temp_dir().join(format!("forge-scan-triage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("work dir");
+        let project = dir.join("scan.forge");
+        let proj_str = project.display().to_string();
+
+        // 1. Initial scan with --project and --json
+        let url1 = format!("{origin}/search?q=one&page=1");
+        let (code, json1, err) = run(sub_scan, &[&url1, "--intensity", "light", "--project", &proj_str, "--json"]);
+        assert_eq!(code, EXIT_OK, "initial scan failed: {err}");
+        let doc1: serde_json::Value = serde_json::from_str(&json1).expect("scan --json");
+        let arr1 = doc1["findings"].as_array().expect("findings array");
+        let xss_item = arr1
+            .iter()
+            .find(|item| item["name"] == crate::scan::REFLECTED_XSS.1)
+            .expect("expected reflected XSS in light scan");
+        assert_eq!(xss_item["scheme"], "http");
+        assert_eq!(xss_item["method"], "GET");
+        assert_eq!(xss_item["point"], "query parameter \"q\"");
+        assert_eq!(xss_item["status"], "New");
+
+        // 2. Triage the reflected XSS in the saved project, then re-scan with --project
+        let mut file = crate::project::read_all(&proj_str).expect("read saved project");
+        let xss_saved = file
+            .imported_findings
+            .iter_mut()
+            .find(|f| f.name == crate::scan::REFLECTED_XSS.1)
+            .expect("saved XSS");
+        xss_saved.set_false_positive(true);
+        xss_saved.notes = "Intentional echo endpoint".into();
+        crate::project::write(&file, &proj_str).expect("write triaged project");
+
+        let url2 = format!("{origin}/search?q=one&page=2");
+        let (code, _, err) = run(sub_scan, &[&url2, "--intensity", "light", "--project", &proj_str]);
+        assert_eq!(code, EXIT_OK, "second scan failed: {err}");
+        let reloaded = crate::project::read_all(&proj_str).expect("reload project");
+        let xss_after = reloaded
+            .imported_findings
+            .iter()
+            .find(|f| f.name == crate::scan::REFLECTED_XSS.1)
+            .expect("reloaded XSS");
+        assert_eq!(xss_after.status, crate::scan::FindingStatus::FalsePositive);
+        assert_eq!(xss_after.severity, crate::scan::Severity::FalsePositive);
+        assert_eq!(xss_after.original_severity, Some(crate::scan::Severity::High));
+        assert_eq!(xss_after.notes, "Intentional echo endpoint");
+
+        // 3. Use scan --json as --baseline against a scan with different query string & host-level path
+        let baseline_path = dir.join("baseline.json");
+        std::fs::write(&baseline_path, &json1).expect("write baseline");
+        let base_str = baseline_path.display().to_string();
+        let (code, json_diff, err_diff) = run(
+            sub_scan,
+            &[&url2, "--intensity", "light", "--baseline", &base_str, "--json"],
+        );
+        assert_eq!(code, EXIT_OK, "baseline scan failed: {err_diff}");
+        let doc_diff: serde_json::Value = serde_json::from_str(&json_diff).expect("diff json");
+        let diff_arr = doc_diff["findings"].as_array().expect("diff findings array");
+        assert!(
+            diff_arr.is_empty(),
+            "all existing active-point and host-level findings must be suppressed by scan --json baseline: {json_diff}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

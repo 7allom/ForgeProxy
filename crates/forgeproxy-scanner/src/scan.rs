@@ -1840,9 +1840,20 @@ pub fn run_scan(
             }
             // keyed on where the form submits, so one site-wide form is one finding, not one
             // for every page it appears on
-            let (fhost, fpath) = crate::http::split_url(form.action.split('?').next().unwrap_or(&form.action));
+            let form_clean = form.action.split('?').next().unwrap_or(&form.action);
+            let (form_scheme, fhost, fpath) = crate::http::url_parts(form_clean);
             if let Some(mut f) = crate::crawler::csrf_finding(&form, &fhost, &fpath) {
                 f.entry_id = Some(page_entry_id);
+                f.scheme = if form_scheme.is_empty() {
+                    page_scheme.clone()
+                } else {
+                    form_scheme
+                };
+                f.method = if form.method.trim().is_empty() {
+                    page_method.clone()
+                } else {
+                    form.method.trim().to_ascii_uppercase()
+                };
                 findings.push(f);
             }
             if active && form_sigs.insert(form.signature()) {
@@ -2225,6 +2236,11 @@ pub fn run_scan(
     }
     let (start_scheme, start_host, _) = crate::http::url_parts(start);
     for f in &mut findings {
+        if (f.scheme.is_empty() || f.method.is_empty()) && f.entry_id.is_some() {
+            if let Some(e) = f.entry_id.and_then(|eid| history.iter().find(|e| e.id == eid)) {
+                fill_finding_meta_from_entry(f, e);
+            }
+        }
         if f.method.is_empty() && !f.request.is_empty() {
             if let Some(tok) = f
                 .request

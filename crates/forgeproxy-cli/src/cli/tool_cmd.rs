@@ -331,9 +331,7 @@ fn settle_tool_run(
 
     let reported = outcome.findings.len();
     let before = setup.prior.len();
-    let mut all = setup.prior;
-    all.extend(outcome.findings.iter().cloned());
-    let kept = crate::scan::consolidate(all);
+    let kept = crate::scan::merge_findings(&setup.prior, outcome.findings.clone());
     let added = kept.len().saturating_sub(before);
     for f in &outcome.findings {
         let _ = writeln!(out, "{}", finding_line(f));

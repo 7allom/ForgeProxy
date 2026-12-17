@@ -575,9 +575,8 @@ pub(super) fn sub_scan_until(
         if let Some(sess) = shared_session.as_ref() {
             file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
-        let mut all = file.imported_findings.clone();
-        all.extend(outcome.findings.iter().cloned());
-        file.imported_findings = crate::scan::consolidate(all);
+        file.imported_findings =
+            crate::scan::merge_findings(&file.imported_findings, outcome.findings.clone());
         append_history(file, std::mem::take(&mut outcome.history));
         if let Err(e) = crate::project::write(file, path) {
             return refuse(err, &format!("Couldn't save {path}: {e}"));
@@ -639,8 +638,8 @@ pub(super) fn sub_scan_until(
 
     let gate_matches = |threshold: crate::scan::Severity| -> bool {
         reported_findings.iter().any(|f| {
-            f.severity >= threshold
-                && f.severity != crate::scan::Severity::FalsePositive
+            !f.is_false_positive()
+                && f.severity >= threshold
                 && f.confidence.rank() >= min_confidence.rank()
         })
     };
@@ -686,9 +685,13 @@ fn findings_json(findings: &[crate::scan::Finding]) -> String {
             serde_json::json!({
                 "severity": f.severity.label(),
                 "confidence": f.confidence.label(),
+                "status": f.status.label(),
                 "name": f.name,
+                "scheme": f.scheme,
                 "host": f.host,
+                "method": f.method,
                 "path": f.path,
+                "point": f.point,
                 "cwe": f.cwe,
                 "detail": f.detail,
                 "entry_id": f.entry_id,
