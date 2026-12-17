@@ -63,13 +63,32 @@ fn attribute_quote(body: &str, at: usize) -> Option<char> {
 /// which escapes the attribute even where angle brackets are encoded. Otherwise a plain marker
 /// reflected and confirmed with a second is reported as the weaker "input returned" signal.
 pub fn reflected(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) -> Vec<Finding> {
+    reflected_filtered(base, point, &std::collections::HashSet::new(), send)
+}
+
+/// Reflected input / XSS check honoring `disabled` check names before sending probes.
+pub fn reflected_filtered(
+    base: &BaseRequest,
+    point: &InsertionPoint,
+    disabled: &std::collections::HashSet<String>,
+    send: &mut Sender,
+) -> Vec<Finding> {
+    let check_xss = !disabled.contains(REFLECTED_XSS.1);
+    let check_reflected = !disabled.contains(INPUT_REFLECTED.1);
+    if !check_xss && !check_reflected {
+        return Vec::new();
+    }
     let n = crate::insertion::nonce();
     // the nonce wrapped in the characters that matter in HTML, assembled so no markup literal
     // is written in the source
-    let probe = format!("{}{}{}{}", '"', '<', n, '>');
+    let probe = if check_xss {
+        format!("{}{}{}{}", '"', '<', n, '>')
+    } else {
+        n.clone()
+    };
     let r = send(&base.apply(point, &probe), true);
     let html = renders_as_html(&r);
-    if html {
+    if check_xss && html {
         if let Some(at) = r.body.find(&probe) {
             let inert = in_inert_context(&r.body, at);
             let mut f = Finding::new(
@@ -98,7 +117,7 @@ pub fn reflected(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) 
     if reflects_marker(&r.body, &n) {
         // the marker came back but its brackets did not: if it sits inside a quoted attribute,
         // that quote alone is enough to leave the attribute and add one of its own
-        if html {
+        if check_xss && html {
             // where a plain marker lands, without characters of the probe's own changing it
             let plain = crate::insertion::nonce();
             let located = send(&base.apply(point, &plain), true);
@@ -128,23 +147,25 @@ pub fn reflected(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) 
                 }
             }
         }
-        let n2 = crate::insertion::nonce();
-        if reflects_marker(&send(&base.apply(point, &n2), true).body, &n2) {
-            let mut f = Finding::new(
-                INPUT_REFLECTED,
-                Confidence::Certain,
-                "",
-                "",
-                &format!(
-                    "A value sent in the {} came back unchanged in the {} (encoded, or in a context \
-                     where it is harmless as sent). Check how it is encoded wherever it is output.",
-                    point.label(),
-                    if html { "page" } else { "response, which is not served as HTML" }
-                ),
-            );
-            f.point = point.label();
-            f.payload = n2;
-            return vec![f];
+        if check_reflected {
+            let n2 = crate::insertion::nonce();
+            if reflects_marker(&send(&base.apply(point, &n2), true).body, &n2) {
+                let mut f = Finding::new(
+                    INPUT_REFLECTED,
+                    Confidence::Certain,
+                    "",
+                    "",
+                    &format!(
+                        "A value sent in the {} came back unchanged in the {} (encoded, or in a context \
+                         where it is harmless as sent). Check how it is encoded wherever it is output.",
+                        point.label(),
+                        if html { "page" } else { "response, which is not served as HTML" }
+                    ),
+                );
+                f.point = point.label();
+                f.payload = n2;
+                return vec![f];
+            }
         }
     }
     Vec::new()
@@ -359,12 +380,26 @@ pub fn timing(
     intensity: crate::checks::Intensity,
     send: &mut Sender,
 ) -> Vec<Finding> {
-    if intensity < crate::checks::Intensity::Thorough {
+    timing_filtered(base, point, intensity, &std::collections::HashSet::new(), send)
+}
+
+/// Time-based injection check honoring `disabled` check names before sending baseline or delay
+/// probes.
+pub fn timing_filtered(
+    base: &BaseRequest,
+    point: &InsertionPoint,
+    intensity: crate::checks::Intensity,
+    disabled: &std::collections::HashSet<String>,
+    send: &mut Sender,
+) -> Vec<Finding> {
+    let check_sql = !disabled.contains(crate::scan::TIMED_SQL_INJECTION.1);
+    let check_cmd = !disabled.contains(crate::scan::TIMED_COMMAND_INJECTION.1);
+    if intensity < crate::checks::Intensity::Thorough || (!check_sql && !check_cmd) {
         return Vec::new();
     }
     // a five-second delay beats ordinary jitter; the response must beat the baseline by at least
     // 3.5s, twice, to count
-    timing_probe(base, point, send, 5, 3.5)
+    timing_probe(base, point, send, 5, 3.5, check_sql, check_cmd)
 }
 
 /// The timing check with the delay and confirmation threshold as parameters, so it can be tested
@@ -375,6 +410,8 @@ fn timing_probe(
     send: &mut Sender,
     delay_s: u64,
     threshold: f64,
+    check_sql: bool,
+    check_cmd: bool,
 ) -> Vec<Finding> {
     // the slowest of three ordinary requests: a single fast sample on an endpoint whose latency
     // wanders would make any slow response look like a delay the probe caused
@@ -392,7 +429,13 @@ fn timing_probe(
         |d| format!("1{} {} {d}", ';', "sleep"),
         |d| format!("1{}{}{} {d})", '$', '(', "sleep"),
     ];
-    let vectors = sql.iter().map(|v| (crate::scan::TIMED_SQL_INJECTION, v)).chain(cmd.iter().map(|v| (crate::scan::TIMED_COMMAND_INJECTION, v)));
+    let mut vectors: Vec<(crate::scan::IssueDef, Vector)> = Vec::new();
+    if check_sql {
+        vectors.extend(sql.iter().map(|&v| (crate::scan::TIMED_SQL_INJECTION, v)));
+    }
+    if check_cmd {
+        vectors.extend(cmd.iter().map(|&v| (crate::scan::TIMED_COMMAND_INJECTION, v)));
+    }
 
     for (def, vector) in vectors {
         let payload = vector(delay_s);
@@ -489,13 +532,13 @@ mod tests {
             ok()
         };
         // a short per-probe delay and a 30ms threshold keep the test fast while exercising the logic
-        let f = timing_probe(&base, &point, &mut slow, 1, 0.03);
+        let f = timing_probe(&base, &point, &mut slow, 1, 0.03, true, true);
         assert_eq!(f.len(), 1, "a reproduced delay is reported");
         assert_eq!(f[0].cwe, crate::scan::TIMED_SQL_INJECTION.0);
 
         // a server that never pauses raises nothing
         let mut fast = |_: &PreparedRequest, _f: bool| ok();
-        assert!(timing_probe(&base, &point, &mut fast, 1, 0.03).is_empty());
+        assert!(timing_probe(&base, &point, &mut fast, 1, 0.03, true, true).is_empty());
     }
 
     #[test]
@@ -641,6 +684,6 @@ mod tests {
             }
             ok()
         };
-        assert!(timing_probe(&base, &point, &mut srv, 1, 0.03).is_empty());
+        assert!(timing_probe(&base, &point, &mut srv, 1, 0.03, true, true).is_empty());
     }
 }

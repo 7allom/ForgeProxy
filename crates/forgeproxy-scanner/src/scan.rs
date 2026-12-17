@@ -1978,37 +1978,71 @@ pub fn run_scan(
             r
         };
         let mut host_wide_done = std::collections::HashSet::new();
-        findings.extend(crate::checks::active::audit_in_band_with_stop(&base, &host, &path, limits.intensity, stop, &mut host_wide_done, &mut send));
-        findings.extend(crate::checks::active::apis::jwt_active(&base, &extra, &ctx.jwt_keys, &mut send));
-        findings.extend(crate::checks::active::tls::audit_websocket_origin(&base, opts));
-        findings.extend(crate::checks::active::audit_endpoint_scoped(start, &host, &path, limits.intensity, &in_scope, stop, &mut send));
+        findings.extend(crate::checks::active::audit_in_band_with_stop(
+            &base,
+            &host,
+            &path,
+            limits.intensity,
+            stop,
+            &mut host_wide_done,
+            &limits.disabled_checks,
+            &mut send,
+        ));
+        findings.extend(crate::checks::active::apis::jwt_active_filtered(
+            &base,
+            &extra,
+            &ctx.jwt_keys,
+            &limits.disabled_checks,
+            &mut send,
+        ));
+        findings.extend(crate::checks::active::tls::audit_websocket_origin_filtered(
+            &base,
+            opts,
+            &limits.disabled_checks,
+        ));
+        findings.extend(crate::checks::active::audit_endpoint_scoped(
+            start,
+            &host,
+            &path,
+            limits.intensity,
+            &in_scope,
+            stop,
+            &limits.disabled_checks,
+            &mut send,
+        ));
         // Inspect TLS certificates on HTTPS origins discovered during the scan.
+        let check_tls = !limits.disabled_checks.contains(TLS_LEGACY_PROTOCOL.1)
+            || !limits.disabled_checks.contains(TLS_CERT_ISSUE.1);
         let mut tls_audited = std::collections::HashSet::new();
-        for origin_url in std::iter::once(start).chain(other_origins.iter().map(String::as_str)) {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            if let Some((scheme, h, p)) = origin_of_url(origin_url) {
-                if scheme == "https" && tls_audited.insert((h.clone(), p)) {
-                    findings.extend(
-                        crate::checks::active::tls::audit_tls_origin(&h, p, opts)
-                            .into_iter()
-                            .map(|mut f| {
-                                if f.scheme.is_empty() {
-                                    f.scheme = "https".into();
-                                }
-                                f
-                            }),
-                    );
+        if check_tls {
+            for origin_url in std::iter::once(start).chain(other_origins.iter().map(String::as_str)) {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some((scheme, h, p)) = origin_of_url(origin_url) {
+                    if scheme == "https" && tls_audited.insert((h.clone(), p)) {
+                        findings.extend(
+                            crate::checks::active::tls::audit_tls_origin(&h, p, opts)
+                                .into_iter()
+                                .map(|mut f| {
+                                    if f.scheme.is_empty() {
+                                        f.scheme = "https".into();
+                                    }
+                                    f
+                                }),
+                        );
+                    }
                 }
             }
         }
         // the other origins the scope let the crawl reach get the same exposed-file check
-        for root in &other_origins {
-            if stop.load(Ordering::Relaxed) {
-                break;
+        if !limits.disabled_checks.contains(EXPOSED_FILE.1) {
+            for root in &other_origins {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                findings.extend(crate::checks::active::files::exposed_files_scoped(root, &in_scope, &mut send));
             }
-            findings.extend(crate::checks::active::files::exposed_files_scoped(root, &in_scope, &mut send));
         }
         // Seed requests from API importers (OpenAPI, Postman, HAR, GraphQL) and browser crawls
         let mut seed_targets: Vec<crate::insertion::BaseRequest> = Vec::new();
@@ -2031,7 +2065,11 @@ pub fn run_scan(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            findings.extend(crate::checks::active::apis::graphql(gql, &mut send));
+            findings.extend(crate::checks::active::apis::graphql_filtered(
+                gql,
+                &limits.disabled_checks,
+                &mut send,
+            ));
         }
         // Each form, page, and imported API seed is submitted and audited like any other request,
         // so its fields become insertion points. The list is already deduplicated by signature.
@@ -2040,9 +2078,28 @@ pub fn run_scan(
                 break;
             }
             let (fh, fp) = crate::http::split_url(&ft.url);
-            findings.extend(crate::checks::active::audit_in_band_with_stop(ft, &fh, &fp, limits.intensity, stop, &mut host_wide_done, &mut send));
-            findings.extend(crate::checks::active::apis::jwt_active(ft, &extra, &ctx.jwt_keys, &mut send));
-            findings.extend(crate::checks::active::tls::audit_websocket_origin(ft, opts));
+            findings.extend(crate::checks::active::audit_in_band_with_stop(
+                ft,
+                &fh,
+                &fp,
+                limits.intensity,
+                stop,
+                &mut host_wide_done,
+                &limits.disabled_checks,
+                &mut send,
+            ));
+            findings.extend(crate::checks::active::apis::jwt_active_filtered(
+                ft,
+                &extra,
+                &ctx.jwt_keys,
+                &limits.disabled_checks,
+                &mut send,
+            ));
+            findings.extend(crate::checks::active::tls::audit_websocket_origin_filtered(
+                ft,
+                opts,
+                &limits.disabled_checks,
+            ));
         }
         drop(send);
         attach_entry_ids(&mut findings[active_findings_start..], &history[active_history_start..]);
@@ -2116,7 +2173,9 @@ pub fn run_scan(
         // Multi-identity request replay & response comparison (roadmap B3 / C3):
         // replay authenticated endpoints as each configured secondary or anonymous identity and
         // compare status + body similarity against the primary response.
-        if !stop.load(Ordering::Relaxed) && !auth_candidates.is_empty() {
+        let check_missing_authz = !limits.disabled_checks.contains(MISSING_AUTHORIZATION.1);
+        let check_bac = !limits.disabled_checks.contains(BROKEN_ACCESS_CONTROL.1);
+        if !stop.load(Ordering::Relaxed) && !auth_candidates.is_empty() && (check_missing_authz || check_bac) {
             if let Some(sess) = ctx.session.as_ref() {
                 let snapshot = {
                     let mgr = sess.lock().unwrap_or_else(|e| e.into_inner());
@@ -2127,7 +2186,14 @@ pub fn run_scan(
                     for w in id_warnings {
                         push_warning(w);
                     }
-                    if !resolved.is_empty() {
+                    let has_runnable_identity = resolved.iter().any(|id| {
+                        if id.identity.is_anonymous() {
+                            check_missing_authz
+                        } else {
+                            check_bac
+                        }
+                    });
+                    if has_runnable_identity {
                         let anon_identity = crate::session::UserIdentity {
                             name: "Anonymous".into(),
                             enabled: true,
@@ -2163,6 +2229,12 @@ pub fn run_scan(
                                 if stop.load(Ordering::Relaxed) {
                                     break;
                                 }
+                                if id.identity.is_anonymous() && !check_missing_authz {
+                                    continue;
+                                }
+                                if !id.identity.is_anonymous() && !check_bac {
+                                    continue;
+                                }
                                 let (replay_req, replay_resp) = if id.identity.is_anonymous() && !recorded_anon {
                                     recorded_anon = true;
                                     (anon_req.clone(), anon_resp.clone())
@@ -2194,8 +2266,12 @@ pub fn run_scan(
     }
 
     // Out-of-band audit: plant the canaries, record each probe exchange, settle, and poll the
-    // relay for callbacks. Skipped entirely when no relay is configured or the scan was stopped.
-    if let Some(mut oast) = oast {
+    // relay for callbacks. Skipped entirely when no relay is configured, the scan was stopped,
+    // or every OAST check is disabled.
+    let any_oast = !limits.disabled_checks.contains(BLIND_SSRF.1)
+        || !limits.disabled_checks.contains(BLIND_XXE.1)
+        || !limits.disabled_checks.contains(OOB_COMMAND_INJECTION.1);
+    if let Some(mut oast) = oast.filter(|_| any_oast) {
         if !stop.load(Ordering::Relaxed) {
             if let Some(note) = oast.note.take() {
                 push_warning(note);

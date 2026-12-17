@@ -1001,4 +1001,234 @@ mod tests {
         t.join().unwrap();
         assert!(started.elapsed() >= std::time::Duration::from_millis(80));
     }
+
+    fn spawn_recording_server(
+        reflect_q: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_bg = std::sync::Arc::clone(&seen);
+        let stop_bg = std::sync::Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let Ok(peek) = stream.try_clone() else { continue };
+                        let mut reader = BufReader::new(peek);
+                        let mut head = String::new();
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            head.push_str(&line);
+                        }
+                        let mut first = head.lines().next().unwrap_or("").split_whitespace();
+                        let method = first.next().unwrap_or("GET").to_string();
+                        let path = first.next().unwrap_or("/").to_string();
+                        let clen = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        let mut body_buf = vec![0u8; clen];
+                        let _ = reader.read_exact(&mut body_buf);
+                        let body = String::from_utf8_lossy(&body_buf).into_owned();
+                        seen_bg.lock().unwrap().push((method, path.clone(), body));
+                        let rbody = if reflect_q {
+                            let raw_q = path
+                                .split_once('?')
+                                .and_then(|(_, qs)| qs.split('&').find_map(|p| p.strip_prefix("q=")))
+                                .unwrap_or("");
+                            let decoded = raw_q
+                                .replace("%22", "\"")
+                                .replace("%3C", "<")
+                                .replace("%3c", "<")
+                                .replace("%3E", ">")
+                                .replace("%3e", ">");
+                            format!("<html><body>echo:{decoded}</body></html>")
+                        } else {
+                            "<html><body>ok</body></html>".to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            rbody.len(),
+                            rbody
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), seen, shutdown)
+    }
+
+    #[test]
+    fn scan_with_all_active_checks_disabled_sends_zero_active_probes() {
+        let (origin, seen, shutdown) = spawn_recording_server(false);
+        let url = format!("{origin}/graphql?q=1");
+
+        let all_active: std::collections::HashSet<String> = [
+            REFLECTED_XSS.1,
+            INPUT_REFLECTED.1,
+            SQL_INJECTION.1,
+            OPEN_REDIRECT.1,
+            SSTI.1,
+            PATH_TRAVERSAL.1,
+            XPATH_INJECTION.1,
+            LDAP_INJECTION.1,
+            CRLF_INJECTION.1,
+            TIMED_SQL_INJECTION.1,
+            TIMED_COMMAND_INJECTION.1,
+            HOST_HEADER_INJECTION.1,
+            CORS_ORIGIN_REFLECTED.1,
+            PROTOTYPE_POLLUTION.1,
+            HTTP_VERB_TAMPERING.1,
+            EXPOSED_FILE.1,
+            GRAPHQL_INTROSPECTION.1,
+            GRAPHQL_FIELD_SUGGESTIONS.1,
+            GRAPHQL_BATCHING.1,
+            GRAPHQL_ALIAS_LIMIT.1,
+            GRAPHQL_CSRF.1,
+            JWT_WEAK_SECRET.1,
+            JWT_SIG_NOT_VERIFIED.1,
+            CSWSH.1,
+            TLS_LEGACY_PROTOCOL.1,
+            TLS_CERT_ISSUE.1,
+            MISSING_AUTHORIZATION.1,
+            BROKEN_ACCESS_CONTROL.1,
+            BLIND_SSRF.1,
+            BLIND_XXE.1,
+            OOB_COMMAND_INJECTION.1,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let limits = ScanLimits {
+            intensity: crate::checks::Intensity::Thorough,
+            disabled_checks: all_active,
+            ..Default::default()
+        };
+        let mut mgr = crate::session::SessionManager::default();
+        mgr.identities.push(crate::session::UserIdentity {
+            name: "Viewer".into(),
+            enabled: true,
+            role: "viewer".into(),
+            auth_header: "Bearer viewer-tok".into(),
+            ..Default::default()
+        });
+        let h = crate::codec::base64_encode(br#"{"alg":"HS256","typ":"JWT"}"#, true, false);
+        let p = crate::codec::base64_encode(br#"{"sub":"1"}"#, true, false);
+        let tok = format!("{h}.{p}.sig");
+        let ctx = ScanContext {
+            headers: vec![("Authorization".into(), format!("Bearer {tok}"))],
+            session: Some(std::sync::Arc::new(std::sync::Mutex::new(mgr))),
+            ..Default::default()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let _outcome = run_scan(
+            &url,
+            false,
+            limits,
+            None,
+            &crate::http::SendOptions::default(),
+            &ctx,
+            &stop,
+            &mut |_, _, _, _, _| {},
+        );
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "with every active check disabled, only the initial GET /graphql?q=1 should hit the wire: {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "GET");
+        assert_eq!(recorded[0].1, "/graphql?q=1");
+    }
+
+    #[test]
+    fn scan_with_selective_disabled_checks_omits_their_wire_probes() {
+        let (origin, seen, shutdown) = spawn_recording_server(true);
+        let url = format!("{origin}/graphql?q=1");
+
+        let disabled: std::collections::HashSet<String> = [
+            PROTOTYPE_POLLUTION.1,
+            TIMED_SQL_INJECTION.1,
+            TIMED_COMMAND_INJECTION.1,
+            EXPOSED_FILE.1,
+            GRAPHQL_INTROSPECTION.1,
+            GRAPHQL_FIELD_SUGGESTIONS.1,
+            GRAPHQL_BATCHING.1,
+            GRAPHQL_ALIAS_LIMIT.1,
+            GRAPHQL_CSRF.1,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let limits = ScanLimits {
+            intensity: crate::checks::Intensity::Thorough,
+            disabled_checks: disabled,
+            ..Default::default()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let outcome = run_scan(
+            &url,
+            false,
+            limits,
+            None,
+            &crate::http::SendOptions::default(),
+            &ScanContext::default(),
+            &stop,
+            &mut |_, _, _, _, _| {},
+        );
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        assert!(
+            outcome.findings.iter().any(|f| f.name == REFLECTED_XSS.1),
+            "enabled reflected XSS check should still run and report"
+        );
+        let recorded = seen.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|(_, path, _)| path.contains("__proto__")),
+            "prototype pollution probe hit the wire: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|(_, path, _)| {
+                let low = path.to_ascii_lowercase();
+                low.contains("sleep") || low.contains("pg_sleep")
+            }),
+            "timing probe hit the wire: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|(_, path, _)| path.contains("/.env") || path.contains("/.git")),
+            "exposed-file probe hit the wire: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|(_, path, body)| {
+                body.contains("__schema") || body.contains("__typename") || path.contains("__typename")
+            }),
+            "GraphQL probe hit the wire: {recorded:?}"
+        );
+    }
 }

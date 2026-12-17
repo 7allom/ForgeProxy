@@ -11,7 +11,17 @@ pub mod apis;
 pub mod tls;
 
 use crate::insertion::{BaseRequest, PreparedRequest};
-use crate::scan::Finding;
+use crate::scan::{
+    CORS_ORIGIN_REFLECTED, CRLF_INJECTION, EXPOSED_FILE, Finding, HOST_HEADER_INJECTION,
+    HTTP_VERB_TAMPERING, INPUT_REFLECTED, LDAP_INJECTION, OPEN_REDIRECT, PATH_TRAVERSAL,
+    PROTOTYPE_POLLUTION, REFLECTED_XSS, SQL_INJECTION, SSTI, TIMED_COMMAND_INJECTION,
+    TIMED_SQL_INJECTION, XPATH_INJECTION,
+};
+#[cfg(test)]
+use crate::scan::{
+    GRAPHQL_ALIAS_LIMIT, GRAPHQL_BATCHING, GRAPHQL_CSRF, GRAPHQL_FIELD_SUGGESTIONS,
+    GRAPHQL_INTROSPECTION,
+};
 
 /// How a check sends a prepared request: the engine records the exchange, applies any rate
 /// limit, and returns the response. `follow` chooses whether redirects are followed -- a check
@@ -91,7 +101,8 @@ pub fn audit_in_band(
     send: &mut Sender,
 ) -> Vec<Finding> {
     let never_stop = std::sync::atomic::AtomicBool::new(false);
-    audit_in_band_with_stop(base, host, path, intensity, &never_stop, &mut Default::default(), send)
+    let empty = std::collections::HashSet::new();
+    audit_in_band_with_stop(base, host, path, intensity, &never_stop, &mut Default::default(), &empty, send)
 }
 
 /// The most recent exchange a check made through a [`Sender`], kept so the finding it raises can
@@ -123,12 +134,42 @@ pub fn audit_in_band_with_stop(
     intensity: crate::checks::Intensity,
     stop: &std::sync::atomic::AtomicBool,
     host_wide_done: &mut std::collections::HashSet<String>,
+    disabled: &std::collections::HashSet<String>,
     send: &mut Sender,
 ) -> Vec<Finding> {
     use std::sync::atomic::Ordering;
     if intensity <= crate::checks::Intensity::PassiveOnly || stop.load(Ordering::Relaxed) {
         return Vec::new();
     }
+    let en = |def: crate::scan::IssueDef| !disabled.contains(def.1);
+    let check_reflected = en(REFLECTED_XSS) || en(INPUT_REFLECTED);
+    let check_sqli = en(SQL_INJECTION);
+    let check_redirect = en(OPEN_REDIRECT);
+    let check_ssti = intensity >= crate::checks::Intensity::Standard && en(SSTI);
+    let check_traversal = intensity >= crate::checks::Intensity::Standard && en(PATH_TRAVERSAL);
+    let check_xpath_ldap =
+        intensity >= crate::checks::Intensity::Standard && (en(XPATH_INJECTION) || en(LDAP_INJECTION));
+    let check_crlf = intensity >= crate::checks::Intensity::Standard && en(CRLF_INJECTION);
+    let check_timing = intensity >= crate::checks::Intensity::Thorough
+        && (en(TIMED_SQL_INJECTION) || en(TIMED_COMMAND_INJECTION));
+    let check_host_header = en(HOST_HEADER_INJECTION);
+    let check_cors = en(CORS_ORIGIN_REFLECTED);
+    let check_proto = intensity >= crate::checks::Intensity::Thorough && en(PROTOTYPE_POLLUTION);
+    let check_verb = intensity >= crate::checks::Intensity::Standard && en(HTTP_VERB_TAMPERING);
+
+    let any_point_check = check_reflected
+        || check_sqli
+        || check_redirect
+        || check_ssti
+        || check_traversal
+        || check_xpath_ldap
+        || check_crlf
+        || check_timing;
+    let any_host_check = check_host_header || check_cors || check_proto;
+    if !any_point_check && !any_host_check && !check_verb {
+        return Vec::new();
+    }
+
     // A request with no insertion point of its own is still probed through one appended query
     // parameter, so a parameterless page is audited as it was before the point model. Findings
     // on it say the parameter was the scanner's, not the application's.
@@ -150,60 +191,119 @@ pub fn audit_in_band_with_stop(
     };
     let send: &mut Sender = &mut send;
 
-    let baseline = Baseline::capture(target, send);
+    let needs_baseline = check_sqli || check_ssti || check_traversal || check_xpath_ldap || check_verb;
+    let baseline = needs_baseline.then(|| Baseline::capture(target, send));
     let mut out = Vec::new();
-    for point in target.points() {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        out.extend(with_evidence(injection::reflected(target, &point, send), &last));
-        out.extend(with_evidence(injection::sql_error(target, &point, &baseline, send), &last));
-        out.extend(with_evidence(routing::open_redirect(target, &point, send), &last));
-        if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
-            out.extend(with_evidence(injection::ssti(target, &point, &baseline, send), &last));
-            out.extend(with_evidence(injection::path_traversal(target, &point, &baseline, send), &last));
-            out.extend(with_evidence(injection::xpath_ldap(target, &point, &baseline, send), &last));
-            out.extend(with_evidence(injection::crlf(target, &point, send), &last));
-        }
-        if intensity >= crate::checks::Intensity::Thorough && !stop.load(Ordering::Relaxed) {
-            out.extend(with_evidence(injection::timing(target, &point, intensity, send), &last));
+    if any_point_check {
+        for point in target.points() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if check_reflected {
+                out.extend(with_evidence(injection::reflected_filtered(target, &point, disabled, send), &last));
+            }
+            if check_sqli {
+                if let Some(ref base_snap) = baseline {
+                    out.extend(with_evidence(injection::sql_error(target, &point, base_snap, send), &last));
+                }
+            }
+            if check_redirect {
+                out.extend(with_evidence(routing::open_redirect(target, &point, send), &last));
+            }
+            if check_ssti && !stop.load(Ordering::Relaxed) {
+                if let Some(ref base_snap) = baseline {
+                    out.extend(with_evidence(injection::ssti(target, &point, base_snap, send), &last));
+                }
+            }
+            if check_traversal && !stop.load(Ordering::Relaxed) {
+                if let Some(ref base_snap) = baseline {
+                    out.extend(with_evidence(injection::path_traversal(target, &point, base_snap, send), &last));
+                }
+            }
+            if check_xpath_ldap && !stop.load(Ordering::Relaxed) {
+                if let Some(ref base_snap) = baseline {
+                    out.extend(with_evidence(injection::xpath_ldap(target, &point, base_snap, send), &last));
+                }
+            }
+            if check_crlf && !stop.load(Ordering::Relaxed) {
+                out.extend(with_evidence(injection::crlf(target, &point, send), &last));
+            }
+            if check_timing && !stop.load(Ordering::Relaxed) {
+                out.extend(with_evidence(injection::timing_filtered(target, &point, intensity, disabled, send), &last));
+            }
         }
     }
     // Extended structural insertion points (URL path segments & filename, parameter names, whole
     // body) and header-borne injection points run at Standard+ so Light stays fast.
     if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
-        for point in base.extended_points() {
-            if stop.load(Ordering::Relaxed) {
-                break;
+        if check_reflected || check_sqli || check_ssti || check_traversal {
+            for point in base.extended_points() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if check_reflected {
+                    out.extend(with_evidence(injection::reflected_filtered(base, &point, disabled, send), &last));
+                }
+                if check_sqli {
+                    if let Some(ref base_snap) = baseline {
+                        out.extend(with_evidence(injection::sql_error(base, &point, base_snap, send), &last));
+                    }
+                }
+                if check_ssti {
+                    if let Some(ref base_snap) = baseline {
+                        out.extend(with_evidence(injection::ssti(base, &point, base_snap, send), &last));
+                    }
+                }
+                if check_traversal {
+                    if let Some(ref base_snap) = baseline {
+                        out.extend(with_evidence(injection::path_traversal(base, &point, base_snap, send), &last));
+                    }
+                }
             }
-            out.extend(with_evidence(injection::reflected(base, &point, send), &last));
-            out.extend(with_evidence(injection::sql_error(base, &point, &baseline, send), &last));
-            out.extend(with_evidence(injection::ssti(base, &point, &baseline, send), &last));
-            out.extend(with_evidence(injection::path_traversal(base, &point, &baseline, send), &last));
         }
-        for point in base.injectable_header_points() {
-            if stop.load(Ordering::Relaxed) {
-                break;
+        if check_reflected || check_sqli || check_ssti {
+            for point in base.injectable_header_points() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if check_reflected {
+                    out.extend(with_evidence(injection::reflected_filtered(base, &point, disabled, send), &last));
+                }
+                if check_sqli {
+                    if let Some(ref base_snap) = baseline {
+                        out.extend(with_evidence(injection::sql_error(base, &point, base_snap, send), &last));
+                    }
+                }
+                if check_ssti {
+                    if let Some(ref base_snap) = baseline {
+                        out.extend(with_evidence(injection::ssti(base, &point, base_snap, send), &last));
+                    }
+                }
             }
-            out.extend(with_evidence(injection::reflected(base, &point, send), &last));
-            out.extend(with_evidence(injection::sql_error(base, &point, &baseline, send), &last));
-            out.extend(with_evidence(injection::ssti(base, &point, &baseline, send), &last));
         }
     }
     // Host-wide checks: the Host header a back end may trust, active CORS origin reflection,
     // and (at Thorough) a prototype-polluting parameter whose effect shows on a later request.
-    let origin = crate::scan::origin_of_url(&target.url).map(|(s, h, p)| format!("{s}://{h}:{p}")).unwrap_or_default();
-    if !stop.load(Ordering::Relaxed) && host_wide_done.insert(origin) {
-        out.extend(with_evidence(routing::host_header(target, send), &last));
-        out.extend(with_evidence(routing::cors_reflection(target, send), &last));
-        // a successful pollution probe changes the running server for everyone, so it waits for
-        // the intensity whose description says the scan may change the target's state
-        if intensity >= crate::checks::Intensity::Thorough && !stop.load(Ordering::Relaxed) {
-            out.extend(with_evidence(routing::prototype_pollution(target, send), &last));
+    if any_host_check && !stop.load(Ordering::Relaxed) {
+        let origin = crate::scan::origin_of_url(&target.url).map(|(s, h, p)| format!("{s}://{h}:{p}")).unwrap_or_default();
+        if host_wide_done.insert(origin) {
+            if check_host_header {
+                out.extend(with_evidence(routing::host_header(target, send), &last));
+            }
+            if check_cors && !stop.load(Ordering::Relaxed) {
+                out.extend(with_evidence(routing::cors_reflection(target, send), &last));
+            }
+            // a successful pollution probe changes the running server for everyone, so it waits for
+            // the intensity whose description says the scan may change the target's state
+            if check_proto && !stop.load(Ordering::Relaxed) {
+                out.extend(with_evidence(routing::prototype_pollution(target, send), &last));
+            }
         }
     }
-    if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
-        out.extend(with_evidence(routing::verb_tampering(base, &baseline, send), &last));
+    if check_verb && !stop.load(Ordering::Relaxed) {
+        if let Some(ref base_snap) = baseline {
+            out.extend(with_evidence(routing::verb_tampering(base, base_snap, send), &last));
+        }
     }
 
     for f in out.iter_mut() {
@@ -229,7 +329,8 @@ pub fn audit_endpoint(
     send: &mut Sender,
 ) -> Vec<Finding> {
     let never_stop = std::sync::atomic::AtomicBool::new(false);
-    audit_endpoint_scoped(start, host, path, intensity, &|_| true, &never_stop, send)
+    let empty = std::collections::HashSet::new();
+    audit_endpoint_scoped(start, host, path, intensity, &|_| true, &never_stop, &empty, send)
 }
 
 pub fn audit_endpoint_scoped(
@@ -239,12 +340,14 @@ pub fn audit_endpoint_scoped(
     intensity: crate::checks::Intensity,
     in_scope: &dyn Fn(&str) -> bool,
     stop: &std::sync::atomic::AtomicBool,
+    disabled: &std::collections::HashSet<String>,
     send: &mut Sender,
 ) -> Vec<Finding> {
     use std::sync::atomic::Ordering;
     if intensity <= crate::checks::Intensity::PassiveOnly || stop.load(Ordering::Relaxed) {
         return Vec::new();
     }
+    let check_files = !disabled.contains(EXPOSED_FILE.1);
     let last: LastExchange = std::cell::RefCell::new(None);
     let mut send = |p: &PreparedRequest, follow: bool| {
         let r = send(p, follow);
@@ -253,12 +356,14 @@ pub fn audit_endpoint_scoped(
     };
     let mut out = Vec::new();
     // each exposed file carries the exchange that found it already
-    out.extend(files::exposed_files_scoped(start, in_scope, &mut send));
-    if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
-        out.extend(files::backup_copies(start, in_scope, &mut send));
+    if check_files {
+        out.extend(files::exposed_files_scoped(start, in_scope, &mut send));
+        if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
+            out.extend(files::backup_copies(start, in_scope, &mut send));
+        }
     }
     if !stop.load(Ordering::Relaxed) {
-        out.extend(with_evidence(apis::graphql(start, &mut send), &last));
+        out.extend(with_evidence(apis::graphql_filtered(start, disabled, &mut send), &last));
     }
     for f in out.iter_mut() {
         if f.host.is_empty() {
@@ -495,7 +600,7 @@ mod tests {
             resp("200 OK", "", "x")
         };
         for page in ["https://a.test/one?a=1", "https://a.test/two?b=1"] {
-            audit_in_band_with_stop(&BaseRequest::get(page), "a.test", "/", crate::checks::Intensity::Light, &never, &mut done, &mut srv);
+            audit_in_band_with_stop(&BaseRequest::get(page), "a.test", "/", crate::checks::Intensity::Light, &never, &mut done, &Default::default(), &mut srv);
         }
         assert_eq!(host_probes, 1);
     }
@@ -555,5 +660,109 @@ mod tests {
         let f = files::backup_copies("https://a.test/config.php", &|_| true, &mut srv);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].cwe, crate::scan::EXPOSED_FILE.0);
+    }
+
+    #[test]
+    fn disabled_active_checks_send_zero_probes() {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let all_in_band: std::collections::HashSet<String> = [
+            REFLECTED_XSS.1,
+            INPUT_REFLECTED.1,
+            SQL_INJECTION.1,
+            OPEN_REDIRECT.1,
+            SSTI.1,
+            PATH_TRAVERSAL.1,
+            XPATH_INJECTION.1,
+            LDAP_INJECTION.1,
+            CRLF_INJECTION.1,
+            TIMED_SQL_INJECTION.1,
+            TIMED_COMMAND_INJECTION.1,
+            HOST_HEADER_INJECTION.1,
+            CORS_ORIGIN_REFLECTED.1,
+            PROTOTYPE_POLLUTION.1,
+            HTTP_VERB_TAMPERING.1,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let calls = std::cell::Cell::new(0usize);
+        let mut counting_srv = |_: &PreparedRequest, _: bool| {
+            calls.set(calls.get() + 1);
+            resp("200 OK", "", "ok")
+        };
+        let mut done = std::collections::HashSet::new();
+        let base = BaseRequest::get("https://a.test/search?q=1");
+        assert!(audit_in_band_with_stop(
+            &base,
+            "a.test",
+            "/search",
+            crate::checks::Intensity::Thorough,
+            &never,
+            &mut done,
+            &all_in_band,
+            &mut counting_srv,
+        )
+        .is_empty());
+        assert_eq!(calls.get(), 0, "all in-band checks disabled must send 0 probes");
+
+        let all_endpoint: std::collections::HashSet<String> = [
+            EXPOSED_FILE.1,
+            GRAPHQL_INTROSPECTION.1,
+            GRAPHQL_FIELD_SUGGESTIONS.1,
+            GRAPHQL_BATCHING.1,
+            GRAPHQL_ALIAS_LIMIT.1,
+            GRAPHQL_CSRF.1,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert!(audit_endpoint_scoped(
+            "https://a.test/graphql",
+            "a.test",
+            "/graphql",
+            crate::checks::Intensity::Thorough,
+            &|_| true,
+            &never,
+            &all_endpoint,
+            &mut counting_srv,
+        )
+        .is_empty());
+        assert_eq!(calls.get(), 0, "all endpoint checks disabled must send 0 probes");
+
+        // Selective disable: prototype pollution, timing, host-header, CORS, and verb tampering
+        let selective: std::collections::HashSet<String> = [
+            PROTOTYPE_POLLUTION.1,
+            TIMED_SQL_INJECTION.1,
+            TIMED_COMMAND_INJECTION.1,
+            HOST_HEADER_INJECTION.1,
+            CORS_ORIGIN_REFLECTED.1,
+            HTTP_VERB_TAMPERING.1,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut seen = Vec::new();
+        let mut rec_srv = |p: &PreparedRequest, _: bool| {
+            seen.push((p.method.clone(), p.url.clone(), p.headers.clone()));
+            resp("200 OK", "", "ok")
+        };
+        let mut done2 = std::collections::HashSet::new();
+        let _ = audit_in_band_with_stop(
+            &base,
+            "a.test",
+            "/search",
+            crate::checks::Intensity::Thorough,
+            &never,
+            &mut done2,
+            &selective,
+            &mut rec_srv,
+        );
+        assert!(!seen.is_empty(), "enabled checks still run");
+        assert!(!seen.iter().any(|(_, u, _)| u.contains("__proto__")));
+        assert!(!seen.iter().any(|(_, u, _)| u.to_ascii_lowercase().contains("sleep")));
+        assert!(!seen.iter().any(|(_, _, h)| h.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-host"))));
+        assert!(!seen.iter().any(|(_, _, h)| h.iter().any(|(k, _)| k.eq_ignore_ascii_case("origin"))));
+        assert!(!seen.iter().any(|(m, _, _)| m != "GET"));
     }
 }
