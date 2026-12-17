@@ -370,8 +370,7 @@ impl ReportFilter {
 
     /// True when `f` passes this filter.
     pub fn matches(&self, f: &Finding) -> bool {
-        let is_fp = f.severity == crate::findings::Severity::FalsePositive
-            || f.status == crate::findings::FindingStatus::FalsePositive;
+        let is_fp = f.is_false_positive();
         if is_fp && !self.include_false_positives {
             return false;
         }
@@ -418,12 +417,9 @@ pub fn filter_findings(findings: &[Finding], filter: &ReportFilter) -> Vec<Findi
 }
 
 /// Stable fingerprint for baseline comparison and SARIF `partialFingerprints`.
-/// Combines CWE, check name, normalized host, path, and insertion point.
+/// Combines CWE, check name, normalized scheme, host, method, path, and insertion point.
 pub fn finding_fingerprint(f: &Finding) -> String {
-    let host = f.host.trim().to_ascii_lowercase();
-    let path = f.path.trim();
-    let point = f.point.trim();
-    format!("cwe:{}|name:{}|host:{}|path:{}|point:{}", f.cwe, f.name.trim(), host, path, point)
+    f.dedup_key().fingerprint()
 }
 
 /// Extract baseline finding fingerprints from a previously written ForgeProxy JSON report
@@ -438,16 +434,15 @@ pub fn parse_baseline_keys(raw: &str) -> Result<std::collections::HashSet<String
         for run in runs {
             if let Some(results) = run.get("results").and_then(|v| v.as_array()) {
                 for r in results {
-                    if let Some(fp) = r
+                    let raw_fp = r
                         .get("partialFingerprints")
                         .and_then(|p| p.get("primaryLocationLineHash"))
                         .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
+                        .filter(|s| !s.is_empty());
+                    if let Some(fp) = raw_fp.filter(|s| s.contains("|scheme:") && s.contains("|method:")) {
                         keys.insert(fp.to_string());
                         continue;
                     }
-                    // Fallback if a third-party/trimmed SARIF omitted partialFingerprints
                     let props = r.get("properties");
                     let cwe = props.and_then(|p| p.get("cwe")).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                     let name = props
@@ -455,17 +450,46 @@ pub fn parse_baseline_keys(raw: &str) -> Result<std::collections::HashSet<String
                         .and_then(|v| v.as_str())
                         .or_else(|| r.get("ruleId").and_then(|v| v.as_str()))
                         .unwrap_or("");
-                    let host = props.and_then(|p| p.get("host")).and_then(|v| v.as_str()).unwrap_or("");
-                    let path = props.and_then(|p| p.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+                    let loc_uri = r
+                        .get("locations")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|l| l.get("physicalLocation"))
+                        .and_then(|pl| pl.get("artifactLocation"))
+                        .and_then(|al| al.get("uri"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let (uri_scheme, uri_host, uri_path) = if loc_uri.contains("://") {
+                        crate::http::url_parts(loc_uri)
+                    } else {
+                        (String::new(), String::new(), String::new())
+                    };
+                    let scheme = props
+                        .and_then(|p| p.get("scheme"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&uri_scheme);
+                    let host = props
+                        .and_then(|p| p.get("host"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&uri_host);
+                    let method = props
+                        .and_then(|p| p.get("method"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let path = props
+                        .and_then(|p| p.get("path"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&uri_path);
                     let point = props.and_then(|p| p.get("point")).and_then(|v| v.as_str()).unwrap_or("");
-                    if !name.is_empty() {
-                        keys.insert(format!(
-                            "cwe:{cwe}|name:{}|host:{}|path:{}|point:{}",
-                            name.trim(),
-                            host.trim().to_ascii_lowercase(),
-                            path.trim(),
-                            point.trim()
-                        ));
+                    if !name.trim().is_empty() {
+                        keys.insert(
+                            crate::findings::FindingKey::from_parts(
+                                cwe, name, scheme, host, method, path, point,
+                            )
+                            .fingerprint(),
+                        );
+                    } else if let Some(fp) = raw_fp {
+                        keys.insert(fp.to_string());
                     }
                 }
             }
@@ -483,17 +507,16 @@ pub fn parse_baseline_keys(raw: &str) -> Result<std::collections::HashSet<String
     for item in arr {
         let cwe = item.get("cwe").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let scheme = item.get("scheme").and_then(|v| v.as_str()).unwrap_or("");
         let host = item.get("host").and_then(|v| v.as_str()).unwrap_or("");
+        let method = item.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let point = item.get("point").and_then(|v| v.as_str()).unwrap_or("");
-        if !name.is_empty() {
-            keys.insert(format!(
-                "cwe:{cwe}|name:{}|host:{}|path:{}|point:{}",
-                name.trim(),
-                host.trim().to_ascii_lowercase(),
-                path.trim(),
-                point.trim()
-            ));
+        if !name.trim().is_empty() {
+            keys.insert(
+                crate::findings::FindingKey::from_parts(cwe, name, scheme, host, method, path, point)
+                    .fingerprint(),
+            );
         }
     }
     Ok(keys)
@@ -592,7 +615,7 @@ struct RemediationGroup {
 fn group_remediations(findings: &[Finding]) -> Vec<RemediationGroup> {
     let mut by_cause: std::collections::HashMap<&'static str, RemediationGroup> = std::collections::HashMap::new();
     for f in findings {
-        if f.severity == crate::findings::Severity::FalsePositive {
+        if f.is_false_positive() {
             continue;
         }
         let st = crate::issue_defs::standards(f.cwe, f.severity);
@@ -684,8 +707,20 @@ pub fn entry_raw_request(e: &HttpEntry) -> String {
     )
 }
 
-/// Populate missing `request`, `response`, and highlight spans on `finding` from `entry`.
+/// Populate missing `scheme`, `method`, `request`, `response`, and highlight spans on `finding` from `entry`.
 pub fn hydrate_finding_from_entry(finding: &mut Finding, entry: &HttpEntry) {
+    if finding.scheme.trim().is_empty() {
+        let s = crate::http::url_parts(&entry.url).0;
+        if !s.is_empty() {
+            finding.scheme = s;
+        }
+    }
+    if finding.method.trim().is_empty() {
+        let m = entry.method.trim();
+        if !m.is_empty() {
+            finding.method = m.to_ascii_uppercase();
+        }
+    }
     if finding.request.trim().is_empty() {
         finding.request = entry_raw_request(entry);
     }
@@ -823,6 +858,8 @@ pub fn report_with_options(
                         "cwe": f.cwe,
                         "name": f.name,
                         "severity": f.severity.label(),
+                        "original_severity": f.original_severity.map(|s| s.label()),
+                        "severity_override": f.severity_override.map(|s| s.label()),
                         "confidence": f.confidence.label(),
                         "status": f.status.label(),
                         "cvss_score": st.cvss_score,
@@ -830,7 +867,9 @@ pub fn report_with_options(
                         "owasp_top10": st.owasp_top10,
                         "asvs": st.asvs,
                         "root_cause": st.root_cause,
+                        "scheme": f.scheme,
                         "host": f.host,
+                        "method": f.method,
                         "path": f.path,
                         "point": f.point,
                         "payload": f.payload,
@@ -901,8 +940,8 @@ pub fn report_with_options(
                         "shortDescription": { "text": f.name },
                         "fullDescription": { "text": if background.is_empty() { f.detail.clone() } else { background } },
                         "help": {
-                            "text": if remediation.is_empty() { st.root_cause.to_string() } else { remediation.clone() },
-                            "markdown": if remediation.is_empty() { st.root_cause.to_string() } else { remediation }
+                            "text": if remediation.is_empty() { st.root_cause } else { remediation.as_str() },
+                            "markdown": if remediation.is_empty() { st.root_cause } else { remediation.as_str() }
                         },
                         "properties": {
                             "tags": tags,
@@ -934,8 +973,23 @@ pub fn report_with_options(
                 };
                 let uri = if f.host.is_empty() {
                     if f.path.is_empty() { "/".to_string() } else { f.path.clone() }
+                } else if f.host.contains("://") {
+                    if f.path.is_empty() || f.path.starts_with('/') {
+                        format!("{}{}", f.host.trim_end_matches('/'), f.path)
+                    } else {
+                        format!("{}/{}", f.host.trim_end_matches('/'), f.path)
+                    }
                 } else {
-                    format!("{}{}", f.host, f.path)
+                    let scheme = if f.scheme.trim().is_empty() {
+                        "https"
+                    } else {
+                        f.scheme.trim()
+                    };
+                    if f.path.is_empty() || f.path.starts_with('/') {
+                        format!("{scheme}://{}{}", f.host, f.path)
+                    } else {
+                        format!("{scheme}://{}/{}", f.host, f.path)
+                    }
                 };
                 let mut msg = f.detail.clone();
                 if !f.point.is_empty() {
@@ -966,13 +1020,19 @@ pub fn report_with_options(
                         "cwe": f.cwe,
                         "name": f.name,
                         "severity": f.severity.label(),
+                        "original_severity": f.original_severity.map(|s| s.label()),
+                        "severity_override": f.severity_override.map(|s| s.label()),
                         "confidence": f.confidence.label(),
                         "status": f.status.label(),
+                        "scheme": f.scheme,
                         "host": f.host,
+                        "method": f.method,
                         "path": f.path,
                         "point": f.point,
                         "payload": f.payload,
                         "notes": f.notes,
+                        "detail": f.detail,
+                        "remediation": remediation,
                         "cvss_score": st.cvss_score,
                         "cvss_vector": st.cvss_vector,
                         "owasp_top10": st.owasp_top10,
@@ -980,6 +1040,9 @@ pub fn report_with_options(
                         "root_cause": st.root_cause,
                         "request": evidence(&f.request),
                         "response": evidence(&f.response),
+                        "req_highlights": f.req_highlights,
+                        "resp_highlights": f.resp_highlights,
+                        "entry_id": f.entry_id,
                     }
                 }));
             }
@@ -1034,8 +1097,18 @@ pub fn report_with_options(
                 crate::findings::Severity::Low,
                 crate::findings::Severity::Info,
             ] {
-                let n = findings.iter().filter(|f| f.severity == sev).count();
+                let n = findings
+                    .iter()
+                    .filter(|f| !f.is_false_positive() && f.severity == sev)
+                    .count();
                 s.push_str(&format!("| {} | {n} |\n", sev.label()));
+            }
+            let fp_count = findings.iter().filter(|f| f.is_false_positive()).count();
+            if fp_count > 0 {
+                s.push_str(&format!(
+                    "| {} | {fp_count} |\n",
+                    crate::findings::Severity::FalsePositive.label()
+                ));
             }
             s.push_str(&format!("| **Total** | **{}** |\n", findings.len()));
 
@@ -1149,21 +1222,38 @@ pub fn report_with_options(
             s.push_str("</div>\n");
 
             // Executive severity summary
+            let fp_count = findings.iter().filter(|f| f.is_false_positive()).count();
             s.push_str("<h2>Executive summary</h2>\n<div class=\"summary-grid\">");
             for sev in [crate::findings::Severity::Critical, crate::findings::Severity::High, crate::findings::Severity::Medium, crate::findings::Severity::Low, crate::findings::Severity::Info] {
-                let n = findings.iter().filter(|f| f.severity == sev).count();
+                let n = findings.iter().filter(|f| !f.is_false_positive() && f.severity == sev).count();
                 let (r, g, b) = sev.rgb();
                 s.push_str(&format!(
                     "<div class=\"card\" style=\"border-top:3px solid #{r:02x}{g:02x}{b:02x}\"><b>{n}</b><span>{}</span></div>",
                     sev.label()
                 ));
             }
+            if fp_count > 0 {
+                let (r, g, b) = crate::findings::Severity::FalsePositive.rgb();
+                s.push_str(&format!(
+                    "<div class=\"card\" style=\"border-top:3px solid #{r:02x}{g:02x}{b:02x}\"><b>{fp_count}</b><span>{}</span></div>",
+                    crate::findings::Severity::FalsePositive.label()
+                ));
+            }
             s.push_str("</div>\n<table><tr><th>Severity</th><th>Issues</th></tr>");
             for sev in [crate::findings::Severity::Critical, crate::findings::Severity::High, crate::findings::Severity::Medium, crate::findings::Severity::Low, crate::findings::Severity::Info] {
-                let n = findings.iter().filter(|f| f.severity == sev).count();
+                let n = findings.iter().filter(|f| !f.is_false_positive() && f.severity == sev).count();
                 s.push_str(&format!("<tr><td>{}</td><td>{n}</td></tr>", sev.label()));
             }
-            s.push_str("</table>\n");
+            if fp_count > 0 {
+                s.push_str(&format!(
+                    "<tr><td>{}</td><td>{fp_count}</td></tr>",
+                    crate::findings::Severity::FalsePositive.label()
+                ));
+            }
+            s.push_str(&format!(
+                "<tr><td><b>Total</b></td><td><b>{}</b></td></tr></table>\n",
+                findings.len()
+            ));
             let groups = group_remediations(findings);
             if !groups.is_empty() {
                 s.push_str("<h2>Remediation grouped by root cause</h2>\n<table><tr><th>Root cause</th><th>Highest</th><th>Issues</th><th>OWASP / ASVS</th><th>Guidance</th></tr>");
@@ -1870,5 +1960,123 @@ mod tests {
         let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
         assert!(written["issues"][0]["request"].as_str().unwrap().contains("POST /cb"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_fingerprint_baseline_and_fp_summary_consistency() {
+        use crate::findings::{Confidence, FindingStatus};
+
+        // 1. Query-string variations & HOST_LEVEL + TLS_* normalize across fingerprint/baseline
+        let mut hsts_run1 = Finding::new(
+            crate::findings::HSTS_NOT_ENFORCED,
+            Confidence::Certain,
+            "Api.Test",
+            "/v1/users",
+            "no hsts",
+        );
+        hsts_run1.scheme = "https".into();
+        hsts_run1.method = "GET".into();
+
+        let mut tls_run1 = Finding::new(
+            crate::findings::TLS_LEGACY_PROTOCOL,
+            Confidence::Firm,
+            "Api.Test",
+            "/v1/users?page=1",
+            "tls 1.0",
+        );
+        tls_run1.scheme = "https".into();
+        tls_run1.method = "GET".into();
+
+        let mut cookie_run1 = Finding::new(
+            crate::findings::COOKIE_NO_HTTPONLY,
+            Confidence::Certain,
+            "Api.Test",
+            "/items?page=1",
+            "cookie",
+        );
+        cookie_run1.scheme = "https".into();
+        cookie_run1.method = "GET".into();
+        cookie_run1.point = "cookie \"sid\"".into();
+
+        let baseline_sarif = report(&[hsts_run1, tls_run1, cookie_run1], ReportFormat::Sarif);
+        let keys = parse_baseline_keys(&baseline_sarif).expect("sarif baseline parses");
+
+        let mut hsts_run2 = Finding::new(
+            crate::findings::HSTS_NOT_ENFORCED,
+            Confidence::Certain,
+            "api.test",
+            "/different/first/path",
+            "no hsts",
+        );
+        hsts_run2.scheme = "https".into();
+        hsts_run2.method = "POST".into();
+
+        let mut tls_run2 = Finding::new(
+            crate::findings::TLS_LEGACY_PROTOCOL,
+            Confidence::Firm,
+            "api.test",
+            "/other/path?x=9",
+            "tls 1.0",
+        );
+        tls_run2.scheme = "https".into();
+        tls_run2.method = "POST".into();
+
+        let mut cookie_run2 = Finding::new(
+            crate::findings::COOKIE_NO_HTTPONLY,
+            Confidence::Certain,
+            "api.test",
+            "/items?page=99",
+            "cookie",
+        );
+        cookie_run2.scheme = "https".into();
+        cookie_run2.method = "GET".into();
+        cookie_run2.point = "cookie \"sid\"".into();
+
+        // Different scheme or method on an endpoint issue must NOT match baseline
+        let mut cookie_post = cookie_run2.clone();
+        cookie_post.method = "POST".into();
+        let mut cookie_http = cookie_run2.clone();
+        cookie_http.scheme = "http".into();
+
+        let diff = diff_baseline(&[hsts_run2, tls_run2, cookie_run2, cookie_post.clone(), cookie_http.clone()], &keys);
+        assert_eq!(diff.len(), 2, "only POST and http variants should remain unsuppressed: {diff:?}");
+
+        // 2. FP consistency: status == FalsePositive with non-FP severity is excluded from
+        //    group_remediations and accounted for in Markdown/HTML executive summaries.
+        let f_real = Finding::new(crate::findings::SQL_INJECTION, Confidence::Certain, "api.test", "/q", "sqli");
+        let mut f_fp_status_only = Finding::new(crate::findings::REFLECTED_XSS, Confidence::Firm, "api.test", "/xss", "fp");
+        f_fp_status_only.status = FindingStatus::FalsePositive;
+
+        let groups = group_remediations(&[f_real.clone(), f_fp_status_only.clone()]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].count, 1);
+
+        let md_with_fp = report_with_options(
+            &[f_real.clone(), f_fp_status_only.clone()],
+            ReportFormat::Markdown,
+            &ReportFilter::all(),
+            &ReportMeta::default(),
+        );
+        assert!(md_with_fp.contains("| High | 1 |"), "{md_with_fp}");
+        assert!(md_with_fp.contains("| False positive | 1 |"), "{md_with_fp}");
+        assert!(md_with_fp.contains("| **Total** | **2** |"), "{md_with_fp}");
+
+        let html_with_fp = report_with_options(
+            &[f_real.clone(), f_fp_status_only],
+            ReportFormat::Html,
+            &ReportFilter::all(),
+            &ReportMeta::default(),
+        );
+        assert!(html_with_fp.contains("<tr><td>False positive</td><td>1</td></tr>"), "{html_with_fp}");
+        assert!(html_with_fp.contains("<tr><td><b>Total</b></td><td><b>2</b></td></tr>"), "{html_with_fp}");
+
+        let md_no_fp = report_with_options(
+            &[f_real],
+            ReportFormat::Markdown,
+            &ReportFilter::deliverable(),
+            &ReportMeta::default(),
+        );
+        assert!(!md_no_fp.contains("False positive"), "{md_no_fp}");
+        assert!(md_no_fp.contains("| **Total** | **1** |"), "{md_no_fp}");
     }
 }

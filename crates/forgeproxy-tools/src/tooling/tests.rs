@@ -2413,4 +2413,94 @@ not-json-banner-line
         assert_eq!(win_inv.program, "wt.exe");
         assert!(win_inv.args.iter().any(|a| a == "-EncodedCommand"));
     }
+
+    #[test]
+    fn sarif_and_json_report_export_import_round_trip_is_lossless() {
+        let mut f1 = Finding::new(
+            crate::findings::SQL_INJECTION,
+            Confidence::Certain,
+            "api.test",
+            "/v1/users?active=true",
+            "Parameter id triggered database syntax error.",
+        );
+        f1.scheme = "https".into();
+        f1.method = "POST".into();
+        f1.point = "json field \"id\"".into();
+        f1.payload = "1'".into();
+        f1.request = "POST /v1/users?active=true HTTP/1.1\r\nHost: api.test\r\n\r\n{\"id\":\"1'\"}".into();
+        f1.response = "HTTP/1.1 500 Internal Server Error\r\n\r\nsql syntax error".into();
+        f1.req_highlights = vec![(56, 58)];
+        f1.resp_highlights = vec![(36, 52)];
+        f1.entry_id = Some(42);
+        f1.remediation = "Use parameterized queries.".into();
+        f1.notes = "Reproduced on staging".into();
+        f1.set_status(crate::findings::FindingStatus::Confirmed);
+        f1.set_severity_override(Some(Severity::Critical));
+
+        // Second finding: imported Nuclei-style finding dismissed as FP with original_severity preserved
+        let mut f2 = Finding {
+            cwe: crate::findings::NO_CWE,
+            name: "CVE-2026-9999 Custom High".into(),
+            severity: Severity::High,
+            original_severity: Some(Severity::High),
+            confidence: Confidence::Firm,
+            scheme: "http".into(),
+            host: "legacy.test".into(),
+            method: "GET".into(),
+            path: "/status".into(),
+            detail: "Banner matched".into(),
+            notes: "False alert on mock endpoint".into(),
+            ..Default::default()
+        };
+        f2.set_false_positive(true);
+
+        let originals = vec![f1, f2];
+        let empty_ctx = ToolContext::default();
+
+        for (fmt, expected_kind) in [
+            (forgeproxy_store::export::ReportFormat::Sarif, FindingsFormat::Sarif),
+            (forgeproxy_store::export::ReportFormat::Json, FindingsFormat::ForgeJson),
+        ] {
+            let exported = forgeproxy_store::export::report(&originals, fmt);
+            let (detected, mut imported) =
+                parse_findings_auto(&exported, &empty_ctx).expect("exported report re-imports");
+            assert_eq!(detected, expected_kind, "{fmt:?}");
+            assert_eq!(imported.len(), originals.len(), "{fmt:?}");
+
+            for (orig, imp) in originals.iter().zip(imported.iter_mut()) {
+                assert_eq!(imp.cwe, orig.cwe);
+                assert_eq!(imp.name, orig.name);
+                assert_eq!(imp.severity, orig.severity);
+                assert_eq!(imp.original_severity, orig.original_severity);
+                assert_eq!(imp.severity_override, orig.severity_override);
+                assert_eq!(imp.confidence, orig.confidence);
+                assert_eq!(imp.scheme, orig.scheme);
+                assert_eq!(imp.host, orig.host);
+                assert_eq!(imp.method, orig.method);
+                assert_eq!(imp.path, orig.path);
+                assert_eq!(imp.point, orig.point);
+                assert_eq!(imp.payload, orig.payload);
+                assert_eq!(imp.status, orig.status);
+                assert_eq!(imp.notes, orig.notes);
+                assert_eq!(imp.detail, orig.detail);
+                assert_eq!(imp.remediation, orig.remediation);
+                assert_eq!(imp.request, orig.request);
+                assert_eq!(imp.response, orig.response);
+                assert_eq!(imp.req_highlights, orig.req_highlights);
+                assert_eq!(imp.resp_highlights, orig.resp_highlights);
+                assert_eq!(imp.entry_id, orig.entry_id);
+                assert_eq!(imp.dedup_key(), orig.dedup_key());
+                assert_eq!(
+                    forgeproxy_store::export::finding_fingerprint(imp),
+                    forgeproxy_store::export::finding_fingerprint(orig)
+                );
+
+                // Undoing FP on re-imported f2 restores its High original_severity, not Info
+                if imp.is_false_positive() {
+                    imp.set_false_positive(false);
+                    assert_eq!(imp.severity, Severity::High);
+                }
+            }
+        }
+    }
 }
