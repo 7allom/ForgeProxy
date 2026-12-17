@@ -135,12 +135,6 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 {
                     actions::audit_traffic_passively(app);
                 }
-                if theme::plain_button(ui, p, "Open browser", true)
-                    .on_hover_text("Launch a browser pre-configured to route through ForgeProxy")
-                    .clicked()
-                {
-                    crate::ui_proxy::open_browser(app);
-                }
             });
 
             // Live Project / Proxy / Scope / Tasks status cards
@@ -152,7 +146,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
             let proxy_running = app.proxy.running.load(Ordering::SeqCst);
             let proxy_intercept = app.proxy.intercept.load(Ordering::SeqCst);
             let (proxy_val, proxy_sub, proxy_col) = match (proxy_running, proxy_intercept) {
-                (false, _) => ("Listener off".to_string(), "Click to configure in Proxy".to_string(), p.error),
+                (false, _) => ("Listener off".to_string(), "Configure in Proxy > Settings".to_string(), p.error),
                 (true, true) => (format!("Intercepting :{}", app.proxy_port), "Holding requests in Proxy > Intercept".to_string(), p.warning),
                 (true, false) => (format!("Listening :{}", app.proxy_port), "Passing and recording traffic".to_string(), p.success),
             };
@@ -171,23 +165,27 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .filter(|t| matches!(t.kind, TaskKind::Scan { .. }) && t.running)
                 .count();
             let running_tools = app.runs.running();
-            let tasks_val = format!("{active_scans} active scan(s)");
-            let tasks_sub = format!("{running_tools} external tool(s) running");
+            let tasks_val = if active_scans == 1 {
+                "1 active scan".to_string()
+            } else {
+                format!("{active_scans} active scans")
+            };
+            let tasks_sub = if running_tools == 1 {
+                "1 external tool running".to_string()
+            } else {
+                format!("{running_tools} external tools running")
+            };
             let tasks_col = if active_scans > 0 || running_tools > 0 { p.accent } else { p.strong };
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let _ = status_card(ui, p, "project", "Project", &app.project_name, project_kind, p.strong, false);
-                if status_card(ui, p, "proxy", "Proxy", &proxy_val, &proxy_sub, proxy_col, true) {
-                    app.tab = Tab::Proxy;
-                }
+                let _ = status_card(ui, p, "proxy", "Proxy", &proxy_val, &proxy_sub, proxy_col, false);
                 if status_card(ui, p, "scope", "Scope", &scope_val, &scope_sub, p.strong, true) {
                     app.tab = Tab::Target;
                     app.target_sub = 1;
                 }
-                if status_card(ui, p, "tasks", "Tasks", &tasks_val, &tasks_sub, tasks_col, true) {
-                    app.dash_sub = 2;
-                }
+                let _ = status_card(ui, p, "tasks", "Tasks", &tasks_val, &tasks_sub, tasks_col, false);
             });
 
             // Clickable Severity Summary across ALL project findings (scans + imported)
@@ -294,14 +292,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(bold("Tasks at a glance", theme::FONT_UI).color(p.strong));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::compact_button(ui, p, "Manage tasks", true).clicked() {
-                                app.dash_sub = 2;
-                            }
-                        });
-                    });
+                    ui.label(bold("Tasks at a glance", theme::FONT_UI).color(p.strong));
                     ui.add_space(6.0);
                     let mut open_task: Option<usize> = None;
                     let mut open_task_findings: Option<u64> = None;
@@ -318,9 +309,6 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                                             .size(theme::FONT_CAPTION)
                                             .color(if t.capturing { p.success } else { p.disabled }),
                                     );
-                                    if theme::compact_button(ui, p, "Details", true).clicked() {
-                                        open_task = Some(i);
-                                    }
                                 }
                                 TaskKind::Scan { .. } => {
                                     let stopping = t.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst));
@@ -391,20 +379,13 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let hdr = ui
-                            .add(egui::Label::new(bold("Recent events", theme::FONT_UI).color(p.strong)).sense(egui::Sense::click()))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Open Event log drawer");
-                        if hdr.clicked() {
-                            app.drawer = Some(DrawerTab::EventLog);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::compact_button(ui, p, "Open Event log", true).clicked() {
-                                app.drawer = Some(DrawerTab::EventLog);
-                            }
-                        });
-                    });
+                    let hdr = ui
+                        .add(egui::Label::new(bold("Recent events", theme::FONT_UI).color(p.strong)).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Open Event log drawer");
+                    if hdr.clicked() {
+                        app.drawer = Some(DrawerTab::EventLog);
+                    }
                     ui.add_space(4.0);
                     if recent.is_empty() {
                         ui.label(
@@ -2326,17 +2307,35 @@ mod tests {
                 .collect()
         };
 
-        // Zero findings: sub-tab shows "Findings" without a count
+        // Zero findings: sub-tab shows "Findings" without a count; pluralized card text; no duplicate buttons
         frame(&ctx, &mut app, vec![]);
         let l0 = labels_of(&frame(&ctx, &mut app, vec![]));
-        for want in ["Overview", "Findings", "Tasks", "New scan", "Passive audit", "Open browser", "Recent events"] {
+        for want in [
+            "Overview",
+            "Findings",
+            "Tasks",
+            "New scan",
+            "Passive audit",
+            "Recent events",
+            "0 active scans",
+            "0 external tools running",
+        ] {
             assert!(l0.iter().any(|l| l == want), "Overview missing {want:?}: {l0:?}");
         }
+        for unwanted in ["Manage tasks", "Open Event log", "Details"] {
+            assert!(!l0.iter().any(|l| l == unwanted), "Overview should not duplicate {unwanted:?}: {l0:?}");
+        }
+        // Only the top command bar's Open browser icon button exists (no duplicate in Overview)
+        assert_eq!(
+            l0.iter().filter(|l| l.as_str() == "Open browser").count(),
+            1,
+            "Overview should not duplicate the top-bar Open browser button: {l0:?}"
+        );
 
-        // Clicking "Open Event log" opens the bottom Event log drawer
+        // Clicking "Recent events" header opens the bottom Event log drawer
         let update = frame(&ctx, &mut app, vec![]);
-        let ev_btn = center(find_rect(&update, "Open Event log", Some(egui::accesskit::Role::Button)));
-        click_at(&ctx, &mut app, ev_btn);
+        let ev_hdr = center(find_rect(&update, "Recent events", None));
+        click_at(&ctx, &mut app, ev_hdr);
         assert_eq!(app.drawer, Some(DrawerTab::EventLog));
         app.drawer = None;
 
