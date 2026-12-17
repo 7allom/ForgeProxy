@@ -12,6 +12,7 @@ use rhai::{Dynamic, Engine, Map, Scope, AST};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Hard execution limits applied to every sandboxed Rhai engine instance.
@@ -24,6 +25,8 @@ pub const MAX_ARRAY_SIZE: usize = 4_096;
 pub const MAX_MAP_SIZE: usize = 512;
 /// Maximum outbound requests one active-check script may issue per target invocation.
 pub const MAX_ACTIVE_REQUESTS: usize = 16;
+/// Maximum findings a single script invocation may emit before dropping additional reports.
+const MAX_SCRIPT_FINDINGS: usize = 32;
 /// Maximum log lines retained per script invocation.
 const MAX_LOG_LINES: usize = 64;
 /// Maximum compiled ASTs cached in RAM.
@@ -1003,63 +1006,168 @@ pub fn run_response_hooks(
     (cur_headers, cur_body, messages)
 }
 
+fn push_script_finding(
+    findings: &Arc<Mutex<Vec<Finding>>>,
+    logs: &Arc<Mutex<Vec<String>>>,
+    cap_warned: &Arc<AtomicBool>,
+    mut finding: Finding,
+) {
+    let mut guard = findings.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_SCRIPT_FINDINGS {
+        if !cap_warned.swap(true, Ordering::Relaxed) {
+            let mut log_guard = logs.lock().unwrap_or_else(|e| e.into_inner());
+            if log_guard.len() < MAX_LOG_LINES {
+                log_guard.push(format!(
+                    "Finding limit reached ({MAX_SCRIPT_FINDINGS}); additional findings from this script were dropped."
+                ));
+            }
+        }
+        return;
+    }
+    finding.populate_highlights();
+    guard.push(finding);
+}
+
+fn parse_cwe_dynamic(v: &Dynamic) -> u32 {
+    if let Ok(n) = v.as_int() {
+        return u32::try_from(n.max(0)).unwrap_or(NO_CWE);
+    }
+    if let Ok(s) = v.clone().into_string() {
+        let trimmed = s.trim();
+        let digits = trimmed
+            .strip_prefix("CWE-")
+            .or_else(|| trimmed.strip_prefix("cwe-"))
+            .unwrap_or(trimmed)
+            .trim();
+        if let Ok(n) = digits.parse::<u32>() {
+            return n;
+        }
+    }
+    NO_CWE
+}
+
+fn map_str(map: &Map, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(|v| v.clone().into_string().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn register_report_fns(
     engine: &mut Engine,
     findings: Arc<Mutex<Vec<Finding>>>,
+    logs: Arc<Mutex<Vec<String>>>,
     host: String,
     path: String,
     allow_report: bool,
 ) {
+    let cap_warned = Arc::new(AtomicBool::new(false));
     let f1 = Arc::clone(&findings);
+    let l1 = Arc::clone(&logs);
+    let cw1 = Arc::clone(&cap_warned);
     let h1 = host.clone();
     let p1 = path.clone();
     engine.register_fn("report", move |name: &str, severity: &str, confidence: &str, detail: &str| {
         if !allow_report || name.trim().is_empty() {
             return;
         }
-        let mut guard = f1.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 32 {
-            return;
-        }
         let sev = Severity::from_name(severity);
-        guard.push(Finding {
-            cwe: NO_CWE,
-            name: name.trim().to_string(),
-            severity: sev,
-            original_severity: Some(sev),
-            confidence: Confidence::from_name(confidence),
-            host: h1.clone(),
-            path: p1.clone(),
-            detail: detail.to_string(),
-            ..Default::default()
-        });
+        push_script_finding(
+            &f1,
+            &l1,
+            &cw1,
+            Finding {
+                cwe: NO_CWE,
+                name: name.trim().to_string(),
+                severity: sev,
+                original_severity: Some(sev),
+                confidence: Confidence::from_name(confidence),
+                host: h1.clone(),
+                path: p1.clone(),
+                detail: detail.to_string(),
+                ..Default::default()
+            },
+        );
     });
 
-    let f2 = findings;
+    let f2 = Arc::clone(&findings);
+    let l2 = Arc::clone(&logs);
+    let cw2 = Arc::clone(&cap_warned);
+    let h2 = host.clone();
+    let p2 = path.clone();
     engine.register_fn(
         "report_cwe",
         move |cwe: i64, name: &str, severity: &str, confidence: &str, detail: &str| {
             if !allow_report || name.trim().is_empty() {
                 return;
             }
-            let mut guard = f2.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= 32 {
-                return;
-            }
             let sev = Severity::from_name(severity);
-            guard.push(Finding {
-                cwe: u32::try_from(cwe.max(0)).unwrap_or(NO_CWE),
-                name: name.trim().to_string(),
-                severity: sev,
-                original_severity: Some(sev),
-                confidence: Confidence::from_name(confidence),
-                host: host.clone(),
-                path: path.clone(),
-                detail: detail.to_string(),
-                ..Default::default()
-            });
+            push_script_finding(
+                &f2,
+                &l2,
+                &cw2,
+                Finding {
+                    cwe: u32::try_from(cwe.max(0)).unwrap_or(NO_CWE),
+                    name: name.trim().to_string(),
+                    severity: sev,
+                    original_severity: Some(sev),
+                    confidence: Confidence::from_name(confidence),
+                    host: h2.clone(),
+                    path: p2.clone(),
+                    detail: detail.to_string(),
+                    ..Default::default()
+                },
+            );
         },
     );
+
+    engine.register_fn("report_finding", move |map: Map| {
+        if !allow_report {
+            return;
+        }
+        let Some(name) = map_str(&map, "name").or_else(|| map_str(&map, "title")) else {
+            return;
+        };
+        let sev = map_str(&map, "severity")
+            .map(|s| Severity::from_name(&s))
+            .unwrap_or(Severity::Info);
+        let conf = map_str(&map, "confidence")
+            .map(|c| Confidence::from_name(&c))
+            .unwrap_or(Confidence::Firm);
+        let cwe = map.get("cwe").map(parse_cwe_dynamic).unwrap_or(NO_CWE);
+        let detail = map_str(&map, "detail")
+            .or_else(|| map_str(&map, "description"))
+            .unwrap_or_default();
+        let finding = Finding {
+            cwe,
+            name,
+            severity: sev,
+            original_severity: Some(sev),
+            confidence: conf,
+            scheme: map_str(&map, "scheme")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default(),
+            host: map_str(&map, "host").unwrap_or_else(|| host.clone()),
+            method: map_str(&map, "method")
+                .map(|m| m.to_ascii_uppercase())
+                .unwrap_or_default(),
+            path: map_str(&map, "path").unwrap_or_else(|| path.clone()),
+            detail,
+            remediation: map_str(&map, "remediation").unwrap_or_default(),
+            request: map
+                .get("request")
+                .and_then(|v| v.clone().into_string().ok())
+                .unwrap_or_default(),
+            response: map
+                .get("response")
+                .and_then(|v| v.clone().into_string().ok())
+                .unwrap_or_default(),
+            point: map_str(&map, "point").unwrap_or_default(),
+            payload: map_str(&map, "payload").unwrap_or_default(),
+            ..Default::default()
+        };
+        push_script_finding(&findings, &logs, &cap_warned, finding);
+    });
 }
 
 /// Run all enabled `PassiveCheck` scripts with `report_findings` permission against one HTTP response.
@@ -1095,7 +1203,14 @@ pub fn run_passive_checks(
         let logs = Arc::new(Mutex::new(Vec::new()));
         let findings = Arc::new(Mutex::new(Vec::new()));
         let mut engine = build_base_engine(Arc::clone(&logs));
-        register_report_fns(&mut engine, Arc::clone(&findings), host.to_string(), path.to_string(), true);
+        register_report_fns(
+            &mut engine,
+            Arc::clone(&findings),
+            Arc::clone(&logs),
+            host.to_string(),
+            path.to_string(),
+            true,
+        );
 
         let ast = match compiled_ast(&engine, script) {
             Ok(a) => a,
@@ -1171,7 +1286,14 @@ where
         let logs = Arc::new(Mutex::new(Vec::new()));
         let findings = Arc::new(Mutex::new(Vec::new()));
         let mut engine = build_base_engine(Arc::clone(&logs));
-        register_report_fns(&mut engine, Arc::clone(&findings), host.to_string(), path.to_string(), true);
+        register_report_fns(
+            &mut engine,
+            Arc::clone(&findings),
+            Arc::clone(&logs),
+            host.to_string(),
+            path.to_string(),
+            true,
+        );
 
         let allow_net = script.permissions.network_send;
         let sent_count = Arc::new(Mutex::new(0usize));
@@ -2255,5 +2377,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn report_finding_map_populates_rich_fields_and_warns_once_at_cap() {
+        let active_script = UserScript {
+            id: 901,
+            name: "Rich Active".into(),
+            description: String::new(),
+            kind: ScriptKind::ActiveCheck,
+            enabled: true,
+            in_scope_only: false,
+            permissions: ScriptPermissions {
+                read_traffic: true,
+                report_findings: true,
+                network_send: true,
+                ..Default::default()
+            },
+            source: r#"
+                fn check_active(target) {
+                    let r = send_request("POST", target.url, "X-Test: 1", "probe=payloadX");
+                    report_finding(#{
+                        name: "Custom SSRF",
+                        cwe: "CWE-918",
+                        severity: "critical",
+                        confidence: "certain",
+                        scheme: "https",
+                        method: "post",
+                        point: "body field \"probe\"",
+                        payload: "payloadX",
+                        remediation: "Validate target URLs against an allowlist.",
+                        detail: "Server fetched internal metadata.",
+                        request: "POST /proxy HTTP/1.1\nHost: api.test\n\nprobe=payloadX",
+                        response: "HTTP/1.1 200 OK\n\npayloadX"
+                    });
+                    report("Legacy Check", "low", "tentative", "backward-compat");
+                }
+            "#
+            .into(),
+        };
+        let (found, msgs) = run_active_checks(
+            &[active_script],
+            "https://api.test/proxy",
+            "api.test",
+            "/proxy",
+            |_| true,
+            |_, _, _, _| {
+                Ok(ActiveResponse {
+                    status: 200,
+                    headers: String::new(),
+                    body: "payloadX".into(),
+                })
+            },
+        );
+        assert!(msgs.is_empty(), "unexpected msgs: {msgs:?}");
+        assert_eq!(found.len(), 2);
+        let rich = &found[0];
+        assert_eq!(rich.name, "Custom SSRF");
+        assert_eq!(rich.cwe, 918);
+        assert_eq!(rich.severity, Severity::Critical);
+        assert_eq!(rich.original_severity, Some(Severity::Critical));
+        assert_eq!(rich.confidence, Confidence::Certain);
+        assert_eq!(rich.scheme, "https");
+        assert_eq!(rich.method, "POST");
+        assert_eq!(rich.host, "api.test");
+        assert_eq!(rich.path, "/proxy");
+        assert_eq!(rich.point, "body field \"probe\"");
+        assert_eq!(rich.payload, "payloadX");
+        assert_eq!(rich.remediation, "Validate target URLs against an allowlist.");
+        assert_eq!(rich.detail, "Server fetched internal metadata.");
+        assert!(!rich.req_highlights.is_empty());
+        assert!(!rich.resp_highlights.is_empty());
+        assert_eq!(found[1].name, "Legacy Check");
+        assert_eq!(found[1].severity, Severity::Low);
+
+        // Exceeding MAX_SCRIPT_FINDINGS (32) drops extras and emits exactly one warning
+        let flood_script = UserScript {
+            id: 902,
+            name: "Flood".into(),
+            description: String::new(),
+            kind: ScriptKind::PassiveCheck,
+            enabled: true,
+            in_scope_only: false,
+            permissions: ScriptPermissions {
+                read_traffic: true,
+                report_findings: true,
+                ..Default::default()
+            },
+            source: r#"
+                fn check_passive(ex) {
+                    for i in 0..40 {
+                        report_finding(#{
+                            name: "Finding #" + i,
+                            cwe: 200,
+                            severity: "info"
+                        });
+                    }
+                }
+            "#
+            .into(),
+        };
+        let (capped, msgs) = run_passive_checks(&[flood_script], "api.test", "/", true, &[], "", true);
+        assert_eq!(capped.len(), MAX_SCRIPT_FINDINGS);
+        let cap_msgs: Vec<&String> = msgs
+            .iter()
+            .filter(|m| m.contains("Finding limit reached (32)"))
+            .collect();
+        assert_eq!(cap_msgs.len(), 1, "expected exactly one cap warning: {msgs:?}");
     }
 }
