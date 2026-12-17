@@ -143,7 +143,7 @@ pub fn reflected(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) 
                 ),
             );
             f.point = point.label();
-            f.payload = n;
+            f.payload = n2;
             return vec![f];
         }
     }
@@ -570,7 +570,30 @@ mod tests {
             let v = q(p).replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
             typed(Some("text/html"), format!("<input value=\"{v}\">"))
         };
-        assert_eq!(reflected(&base, &point, &mut safe)[0].cwe, crate::scan::INPUT_REFLECTED.0);
+        let mut reflected_findings = reflected(&base, &point, &mut safe);
+        assert_eq!(reflected_findings[0].cwe, crate::scan::INPUT_REFLECTED.0);
+        let mut last_req = String::new();
+        let mut last_resp = String::new();
+        let mut capture_srv = |p: &PreparedRequest, _f: bool| {
+            let r = safe(p, false);
+            last_req = p.to_raw();
+            last_resp = r.raw_response();
+            r
+        };
+        reflected_findings = reflected(&base, &point, &mut capture_srv);
+        assert_eq!(reflected_findings.len(), 1);
+        let mut f = reflected_findings.pop().unwrap();
+        f.request = last_req;
+        f.response = last_resp;
+        assert!(f.request.contains(&f.payload), "request must carry stored payload {}", f.payload);
+        assert!(f.response.contains(&f.payload), "response must carry stored payload {}", f.payload);
+        f.populate_highlights();
+        assert_eq!(f.req_highlights.len(), 1);
+        assert_eq!(f.resp_highlights.len(), 1);
+        let (rs, re) = f.req_highlights[0];
+        let (ps, pe) = f.resp_highlights[0];
+        assert_eq!(&f.request[rs..re], f.payload);
+        assert_eq!(&f.response[ps..pe], f.payload);
     }
 
     #[test]

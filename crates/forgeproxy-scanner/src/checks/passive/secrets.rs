@@ -199,15 +199,19 @@ pub fn token_in_url(ctx: &PassiveCtx) -> Vec<Finding> {
     for pair in query.split('&') {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         if !value.is_empty() && SENSITIVE_PARAMS.contains(&name.to_ascii_lowercase().as_str()) {
-            return vec![Finding::new(
+            let mut f = Finding::new(
                 TOKEN_IN_URL,
                 Confidence::Firm,
                 ctx.host,
                 ctx.path,
-                "A sensitive-looking parameter was carried in the URL query string, where servers and \
-                 proxies log it and it leaks to other sites in the Referer header. Send such values in \
-                 the request body or a header instead.",
-            )];
+                &format!(
+                    "Sensitive query parameter \"{name}\" was carried in the URL query string, where \
+                     servers and proxies log it and it leaks to other sites in the Referer header. \
+                     Send such values in the request body or a header instead."
+                ),
+            );
+            f.point = format!("query parameter \"{name}\"");
+            return vec![f];
         }
     }
     Vec::new()
@@ -283,39 +287,78 @@ pub fn jwt_weakness(ctx: &PassiveCtx) -> Vec<Finding> {
     out
 }
 
+fn redact_secret(raw: &str) -> String {
+    if raw.len() >= 8 && raw.is_char_boundary(4) && raw.is_char_boundary(raw.len() - 2) {
+        format!("{}…{}", &raw[..4], &raw[raw.len() - 2..])
+    } else {
+        "***".into()
+    }
+}
+
+fn extract_line_snippet(body: &str, byte_pos: usize, max_chars: usize) -> String {
+    let pos = byte_pos.min(body.len());
+    let pos = body.floor_char_boundary(pos);
+    let line_start = body[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = body[pos..].find(['\r', '\n']).map_or(body.len(), |i| pos + i);
+    let line = body[line_start..line_end].trim();
+    if line.chars().count() <= max_chars {
+        line.to_string()
+    } else {
+        let prefix: String = line.chars().take(max_chars).collect();
+        format!("{prefix}…")
+    }
+}
+
 /// A credential left in a response: a PEM private-key block, or a secret-named field assigned a
 /// long, non-placeholder value.
 pub fn secret_in_response(ctx: &PassiveCtx) -> Vec<Finding> {
     if ctx.lbody.contains("-----begin") && ctx.lbody.contains("private key-----") {
-        return vec![Finding::new(
+        let header = ctx
+            .lbody
+            .find("-----begin")
+            .filter(|&p| ctx.body.is_char_boundary(p))
+            .map(|p| extract_line_snippet(ctx.body, p, 80))
+            .unwrap_or_else(|| "-----BEGIN ... PRIVATE KEY-----".into());
+        let mut f = Finding::new(
             SECRET_IN_RESPONSE,
             Confidence::Firm,
             ctx.host,
             ctx.path,
-            "A PEM private-key block was present in the response. A private key must never be served to \
-             clients; rotate it and remove it from the response.",
-        )];
+            &format!(
+                "A PEM private-key block ({header}) was present in the response. A private key must \
+                 never be served to clients; rotate it and remove it from the response."
+            ),
+        );
+        f.point = "PEM private key".to_string();
+        return vec![f];
     }
-    let pattern = r#"(?:password|passwd|secret|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']([A-Za-z0-9+/_\-]{16,})["']"#;
+    let pattern = r#"(password|passwd|secret|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key)["']?\s*[:=]\s*["']([A-Za-z0-9+/_\-]{16,})["']"#;
     if let Some(re) = crate::regex_cache::get_with(pattern, true) {
         for caps in re.captures_iter(ctx.body) {
-            let value = caps.get(1).map(|m| m.as_str()).unwrap_or_default().to_ascii_lowercase();
+            let field_name = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+            let raw = caps.get(2).map(|m| m.as_str()).unwrap_or_default();
+            let value = raw.to_ascii_lowercase();
             let placeholder = ["example", "changeme", "your", "xxxx", "placeholder", "redacted", "dummy", "test", "none", "null"]
                 .iter()
                 .any(|p| value.contains(p));
             // a real key is random: it mixes letters with digits and has high entropy, where a
             // label or a message key ("PasswordRequiredMessage") is a readable word run
-            let raw = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
             let mixed = raw.bytes().any(|b| b.is_ascii_digit()) && raw.bytes().any(|b| b.is_ascii_alphabetic());
             if !placeholder && mixed && crate::checks::entropy(raw) >= 3.5 {
-                return vec![Finding::new(
+                let redacted = redact_secret(raw);
+                let mut f = Finding::new(
                     SECRET_IN_RESPONSE,
                     Confidence::Tentative,
                     ctx.host,
                     ctx.path,
-                    "A secret-named field in the response was assigned a long, credential-shaped value. If \
-                     it is a real key or password, move it server-side and rotate it.",
-                )];
+                    &format!(
+                        "Secret-named field \"{field_name}\" in the response was assigned a long, \
+                         credential-shaped value ({redacted}). If it is a real key or password, move it \
+                         server-side and rotate it."
+                    ),
+                );
+                f.point = format!("response field \"{field_name}\"");
+                return vec![f];
             }
         }
     }
@@ -351,15 +394,29 @@ const TRACE_SIGNATURES: &[&str] = &[
 pub fn stack_trace(ctx: &PassiveCtx) -> Vec<Finding> {
     // a call frame: "at name (file:line)" or "at pkg.Class.method(File.ext:line)" at the start
     // of an indented line -- not merely a line that begins with the word "at"
-    let frame = crate::regex_cache::get(r"(?m)^\s+at [\w$.<>/]+ ?\(?[^\s()]*:\d+").is_some_and(|re| re.is_match(ctx.body));
-    if frame || TRACE_SIGNATURES.iter().any(|s| ctx.lbody.contains(s)) {
+    let sig_pos = TRACE_SIGNATURES
+        .iter()
+        .filter_map(|s| ctx.lbody.find(s).filter(|&p| ctx.body.is_char_boundary(p)))
+        .min();
+    let frame_pos = crate::regex_cache::get(r"(?m)^\s+at [\w$.<>/]+ ?\(?[^\s()]*:\d+")
+        .and_then(|re| re.find(ctx.body))
+        .map(|m| {
+            let matched = m.as_str();
+            let lead = matched.len() - matched.trim_start().len();
+            m.start() + lead
+        });
+    if let Some(pos) = sig_pos.or(frame_pos) {
+        let snippet = extract_line_snippet(ctx.body, pos, 120);
         return vec![Finding::new(
             STACK_TRACE,
             Confidence::Firm,
             ctx.host,
             ctx.path,
-            "The response contained a stack trace or debug error message, which leaks internal file paths, \
-             software versions and application logic. Return a generic error page instead.",
+            &format!(
+                "The response contained a stack trace or debug error message (`{snippet}`), which leaks \
+                 internal file paths, software versions and application logic. Return a generic error \
+                 page instead."
+            ),
         )];
     }
     Vec::new()
@@ -386,15 +443,45 @@ mod tests {
         let prose = PassiveCtx::new("a.test", "/", true, "", "<p>\n    at the end of the day</p>");
         assert!(stack_trace(&prose).is_empty());
         let js = PassiveCtx::new("a.test", "/", true, "", "Error: x\n    at render (app.js:10:5)");
-        assert_eq!(stack_trace(&js).len(), 1);
+        let js_findings = stack_trace(&js);
+        assert_eq!(js_findings.len(), 1);
+        assert!(js_findings[0].detail.contains("at render (app.js:10:5)"), "{}", js_findings[0].detail);
+
+        let py = PassiveCtx::new("a.test", "/", true, "", "Traceback (most recent call last):\n  File \"srv.py\", line 3");
+        let py_findings = stack_trace(&py);
+        assert_eq!(py_findings.len(), 1);
+        assert!(py_findings[0].detail.contains("Traceback (most recent call last):"), "{}", py_findings[0].detail);
     }
 
     #[test]
     fn a_message_key_is_not_a_secret() {
         let label = PassiveCtx::new("a.test", "/", true, "", r#"{"password":"PasswordRequiredMessage"}"#);
         assert!(secret_in_response(&label).is_empty());
-        let key = PassiveCtx::new("a.test", "/", true, "", r#"{"api_key":"sk7Qz9Lm2Xv4Rt8Wn3Pb6Yc1"}"#);
-        assert_eq!(secret_in_response(&key).len(), 1);
+        let raw_secret = "sk7Qz9Lm2Xv4Rt8Wn3Pb6Yc1";
+        let body = format!(r#"{{"api_key":"{raw_secret}"}}"#);
+        let key = PassiveCtx::new("a.test", "/", true, "", &body);
+        let fs = secret_in_response(&key);
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].point, "response field \"api_key\"");
+        assert!(fs[0].detail.contains("api_key"), "{}", fs[0].detail);
+        assert!(fs[0].detail.contains("sk7Q…c1"), "{}", fs[0].detail);
+        assert!(!fs[0].detail.contains(raw_secret), "full secret must not be repeated in detail");
+
+        let pem = PassiveCtx::new("a.test", "/", true, "", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA");
+        let pem_fs = secret_in_response(&pem);
+        assert_eq!(pem_fs.len(), 1);
+        assert_eq!(pem_fs[0].point, "PEM private key");
+        assert!(pem_fs[0].detail.contains("-----BEGIN RSA PRIVATE KEY-----"), "{}", pem_fs[0].detail);
+    }
+
+    #[test]
+    fn token_in_url_names_matched_parameter() {
+        let ctx = PassiveCtx::new("a.test", "/cb?next=/home&access_token=secret999&v=1", true, "", "ok");
+        let fs = token_in_url(&ctx);
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].point, "query parameter \"access_token\"");
+        assert!(fs[0].detail.contains("access_token"), "{}", fs[0].detail);
+        assert!(!fs[0].detail.contains("secret999"), "token value should not leak into detail");
     }
 
     #[test]
