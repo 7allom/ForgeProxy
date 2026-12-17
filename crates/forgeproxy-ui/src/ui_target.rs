@@ -453,12 +453,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     let scope = app.target_scope.clone();
     // likewise the registered programs the node menus offer: the tree is drawn from `app`
     let menu_tools = crate::ui_tools::menu_external_tools(&app.settings);
-    let all_findings_owned: Vec<crate::scan::Finding> = app
-        .findings
-        .iter()
-        .chain(app.tasks.iter().flat_map(|t| t.findings.iter()))
-        .cloned()
-        .collect();
+    let all_findings_owned: Vec<crate::scan::Finding> =
+        crate::ui_dash::deduped_project_findings(app);
     let all_findings_refs: Vec<&crate::scan::Finding> = all_findings_owned.iter().collect();
 
     // the tree gives way as the window narrows: it keeps at most 60% of whatever width there
@@ -539,14 +535,14 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         // Branch insights header & cached computation when a node is selected (C8)
         let branch_insights = if let Some(branch_url) = app.target_selected_node.clone() {
             let rev = app.history.revision();
-            let f_count = all_findings_refs.len();
+            let f_rev = app.findings_rev;
             let cache_hit = app
                 .site_map_insights_cache
                 .as_ref()
-                .is_some_and(|(u, r, fc, _)| u == &branch_url && *r == rev && *fc == f_count);
+                .is_some_and(|(u, r, fr, _)| u == &branch_url && *r == rev && *fr == f_rev);
             if !cache_hit {
                 let ins = crate::target::collect_branch_insights(&branch_url, &ids, &app.history, &all_findings_refs);
-                app.site_map_insights_cache = Some((branch_url, rev, f_count, ins));
+                app.site_map_insights_cache = Some((branch_url, rev, f_rev, ins));
             }
             app.site_map_insights_cache.as_ref().map(|(_, _, _, ins)| ins.clone())
         } else {
@@ -883,6 +879,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
 fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::target::BranchInsights) {
     let mut open_history_id = None;
     let mut send_url_to_repeater = None;
+    let mut open_finding: Option<crate::scan::Finding> = None;
     egui::ScrollArea::vertical().id_salt("site_map_insights_scroll").auto_shrink([false, false]).show(ui, |ui| {
         // Parameters
         egui::CollapsingHeader::new(bold(format!("Discovered parameters ({})", ins.parameters.len()), theme::FONT_UI).color(p.strong))
@@ -912,8 +909,13 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
                     for f in &ins.issues {
                         ui.horizontal(|ui| {
                             theme::status_badge(ui, p, f.severity.label(), sev_color(p, f.severity));
-                            ui.add(egui::Label::new(RichText::new(&f.name).size(theme::FONT_UI).color(p.text)).truncate())
-                                .on_hover_text(&f.name);
+                            if ui
+                                .link(RichText::new(&f.name).size(theme::FONT_UI))
+                                .on_hover_text("Open in Dashboard > Findings")
+                                .clicked()
+                            {
+                                open_finding = Some(f.clone());
+                            }
                             ui.add(egui::Label::new(RichText::new(&f.path).size(theme::FONT_CAPTION).monospace().color(p.disabled)).truncate())
                                 .on_hover_text(&f.path);
                         });
@@ -1005,6 +1007,9 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
         let (host, path) = crate::http::split_url(&url);
         let raw = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ForgeProxy/{}\r\nAccept: */*\r\n\r\n", env!("CARGO_PKG_VERSION"));
         actions::send_to_repeater(app, "GET", &url, &raw);
+    }
+    if let Some(target) = open_finding {
+        crate::ui_dash::jump_to_finding(app, &target);
     }
 }
 
@@ -1248,6 +1253,88 @@ mod layout_tests {
             }
             assert!(!what.is_empty(), "case #{idx} ({what}): drawn at every size");
         });
+    }
+
+    #[test]
+    fn branch_insights_cache_invalidates_on_triage_and_clicking_finding_jumps_to_dashboard() {
+        let entry = HttpFixture::get("shop.test", "/orders")
+            .with_response("200 OK", "<html>ok</html>")
+            .into_history_entry(1, "Proxy");
+        let (ctx, mut app) =
+            MockAppBuilder::new().with_tab(Tab::Target).with_history_entry(entry).build_with_ctx();
+        ctx.enable_accesskit();
+        crate::actions::sync_site_map(&mut app);
+        app.target_sub = 0;
+        app.target_selected_node = Some("http://shop.test/orders".into());
+        app.site_map_panel_tab = 1; // Branch insights
+
+        let mut f = crate::scan::Finding::new(
+            crate::scan::SQL_INJECTION,
+            crate::scan::Confidence::Firm,
+            "shop.test",
+            "/orders",
+            "sqli",
+        );
+        f.scheme = "http".into();
+        f.method = "GET".into();
+        let f_key = f.dedup_key();
+        app.findings.push(f);
+
+        let run_frame = |ctx: &egui::Context, app: &mut crate::state::App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 950.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| crate::ui_core::frame(app, ctx)).platform_output.accesskit_update
+        };
+
+        let update0 = run_frame(&ctx, &mut app, Vec::new());
+        let update1 = run_frame(&ctx, &mut app, Vec::new());
+        let cached1 = app.site_map_insights_cache.as_ref().expect("insights cached");
+        assert_eq!(cached1.2, app.findings_rev);
+        assert_eq!(cached1.3.issues.len(), 1);
+        assert_eq!(cached1.3.issues[0].severity, crate::scan::Severity::High);
+
+        // Triage finding without changing findings.len() -> bump_findings_rev invalidates cache
+        crate::ui_dash::update_findings_by_key(&mut app, &f_key, |found| {
+            found.set_severity_override(Some(crate::scan::Severity::Critical));
+        });
+        run_frame(&ctx, &mut app, Vec::new());
+        let update2 = run_frame(&ctx, &mut app, Vec::new());
+        let cached2 = app.site_map_insights_cache.as_ref().expect("insights refreshed");
+        assert_eq!(cached2.2, app.findings_rev);
+        assert_eq!(cached2.3.issues[0].severity, crate::scan::Severity::Critical);
+
+        // Clicking the finding link in Branch insights jumps to Dashboard > Findings with that finding selected
+        let find_link_bounds = |u: &Option<egui::accesskit::TreeUpdate>| {
+            u.as_ref().and_then(|tree| {
+                tree.nodes
+                    .iter()
+                    .find(|(_, n)| {
+                        n.label() == Some(crate::scan::SQL_INJECTION.1)
+                            || n.value() == Some(crate::scan::SQL_INJECTION.1)
+                    })
+                    .and_then(|(_, n)| n.bounds())
+            })
+        };
+        let bounds = find_link_bounds(&update2)
+            .or_else(|| find_link_bounds(&update1))
+            .or_else(|| find_link_bounds(&update0))
+            .expect("clickable finding link in Branch insights");
+        let pos = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        let btn = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        run_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), btn(true)]);
+        run_frame(&ctx, &mut app, vec![btn(false)]);
+
+        assert_eq!(app.tab, Tab::Dashboard);
+        assert_eq!(app.dash_sub, 1);
+        assert_eq!(app.finding_sel, Some(f_key));
     }
 }
 

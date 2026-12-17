@@ -535,27 +535,8 @@ pub fn jump_to_imported_finding(app: &mut App, line: &str) -> bool {
             || (!f.name.is_empty() && trimmed.contains(&f.name) && trimmed.contains(&f.host))
     });
     if let Some(i) = idx {
-        app.finding_source_filter = crate::state::FindingSourceFilter::All;
-        app.finding_search.clear();
-        let target = &app.findings[i];
-        let table_filter = crate::export::ReportFilter {
-            include_false_positives: true,
-            ..app.report_filter.clone()
-        };
-        if !table_filter.matches(target) {
-            app.report_filter = crate::export::ReportFilter::all();
-        }
-        let (_, _, filtered) = crate::ui_dash::collect_filtered_findings(app);
-        if let Some(pos) = filtered.iter().position(|row| {
-            matches!(row.home, crate::ui_dash::IssueHome::Imported) && row.index == i
-        }) {
-            app.finding_sel = pos;
-        } else {
-            let task_findings: usize = app.tasks.iter().map(|t| t.findings.len()).sum();
-            app.finding_sel = task_findings + i;
-        }
-        app.tab = crate::state::Tab::Dashboard;
-        app.dash_sub = 1;
+        let target = app.findings[i].clone();
+        crate::ui_dash::jump_to_finding(app, &target);
         true
     } else {
         false

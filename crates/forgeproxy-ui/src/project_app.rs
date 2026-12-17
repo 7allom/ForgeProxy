@@ -223,9 +223,10 @@ pub fn reset(app: &mut App) {
     app.tasks = default_tasks();
     app.task_sel = 0;
     app.findings.clear();
-    app.finding_sel = 0;
+    app.finding_sel = None;
     app.finding_source_filter = crate::state::FindingSourceFilter::All;
     app.finding_search.clear();
+    app.bump_findings_rev();
     app.scan_profiles = crate::scan::ScanProfile::builtins();
     app.active_scan_profile = 0;
     *app.session.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -350,9 +351,10 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     };
     app.task_sel = 0;
     app.findings = f.imported_findings;
-    app.finding_sel = 0;
+    app.finding_sel = None;
     app.finding_source_filter = crate::state::FindingSourceFilter::All;
     app.finding_search.clear();
+    app.bump_findings_rev();
     app.scan_profiles = if f.scan_profiles.is_empty() {
         crate::scan::ScanProfile::builtins()
     } else {
