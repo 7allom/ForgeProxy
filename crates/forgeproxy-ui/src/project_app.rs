@@ -203,6 +203,7 @@ pub fn reset(app: &mut App) {
     app.ws_compose.clear();
     app.ws_compose_msg.clear();
     app.history_sel = None;
+    app.history_scroll_to = None;
     app.site_map = crate::target::SiteMap::default();
     app.site_map_cursor = 0;
     app.target_selected_node = None;
@@ -321,6 +322,7 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     }
     *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = max_id;
     app.history_sel = None;
+    app.history_scroll_to = None;
     app.site_map = crate::target::SiteMap::default();
     app.site_map_cursor = 0;
     app.target_selected_node = None;

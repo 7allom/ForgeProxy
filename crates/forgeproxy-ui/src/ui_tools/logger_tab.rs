@@ -439,7 +439,10 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 return;
             }
             let cur_idx = sel_id.and_then(|id| hist.iter().position(|e| e.id == id));
-            let mut scroll_to_idx: Option<usize> = None;
+            let mut scroll_to_idx: Option<usize> = app
+                .history_scroll_to
+                .take()
+                .and_then(|id| hist.iter().position(|e| e.id == id));
             if !app.has_modal_or_overlay() {
                 if let Some(next_idx) = theme::table_arrow_nav(ui, hist.len(), cur_idx) {
                     clicked = Some((hist[next_idx].id, false));
