@@ -659,6 +659,8 @@ pub struct App {
 
     // site map / logger selection
     pub history_sel: Option<usize>,
+    /// One-shot scroll target for Proxy > HTTP history when jumping from a finding or external view.
+    pub history_scroll_to: Option<usize>,
     // traffic filter bar (HTTP history, site map, Logger)
     /// HTTP history / Logger / site map filter ribbon and sort order.
     pub history_filter: crate::history::HistoryFilter,
@@ -1045,6 +1047,7 @@ impl App {
             interactor_with_server: true,
             event_log: events,
             history_sel: None,
+            history_scroll_to: None,
             history_filter: crate::history::HistoryFilter::default(),
             history_expr_mode: false,
             history_tool_filter: Some("Proxy".to_string()),

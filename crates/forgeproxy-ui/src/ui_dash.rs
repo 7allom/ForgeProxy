@@ -965,6 +965,7 @@ pub(crate) fn collect_filtered_findings(app: &App) -> (usize, usize, Vec<Finding
 
 #[derive(Clone, Copy, Debug)]
 enum FindingAction {
+    OpenInHistory(usize),
     Repeater,
     Intruder,
     Terminal,
@@ -972,6 +973,10 @@ enum FindingAction {
 }
 
 fn apply_finding_action(app: &mut App, row: &FindingRow, action: FindingAction) {
+    if let FindingAction::OpenInHistory(eid) = action {
+        actions::open_in_http_history(app, eid);
+        return;
+    }
     let task_idx = match row.home {
         IssueHome::Task(ti) => Some(ti),
         IssueHome::Imported => None,
@@ -979,6 +984,7 @@ fn apply_finding_action(app: &mut App, row: &FindingRow, action: FindingAction) 
     let (method, full_url, raw_request, raw_response) =
         actions::finding_request_context(app, &row.finding, task_idx);
     match action {
+        FindingAction::OpenInHistory(_) => unreachable!(),
         FindingAction::Repeater => actions::send_to_repeater(app, &method, &full_url, &raw_request),
         FindingAction::Intruder => actions::send_to_intruder(app, &full_url, &raw_request),
         FindingAction::Terminal => actions::open_in_terminal(
@@ -997,8 +1003,20 @@ fn apply_finding_action(app: &mut App, row: &FindingRow, action: FindingAction) 
 fn finding_row_context_menu(
     ui: &mut Ui,
     tools: &[(usize, String)],
+    entry_id: Option<usize>,
+    entry_exists: bool,
     out: &mut Option<FindingAction>,
 ) {
+    if let Some(eid) = entry_id {
+        if ui
+            .add_enabled(entry_exists, egui::Button::new("Open in HTTP History"))
+            .clicked()
+        {
+            *out = Some(FindingAction::OpenInHistory(eid));
+            ui.close_menu();
+        }
+        ui.separator();
+    }
     if ui.button("Send to Repeater").clicked() {
         *out = Some(FindingAction::Repeater);
         ui.close_menu();
@@ -1064,7 +1082,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
             {
                 let findings: Vec<Finding> = filtered.iter().map(|row| row.finding.clone()).collect();
                 let meta = report_meta_for(app, source_task_idx);
-                if let Some(msg) = export_report(&findings, fmt, &app.report_filter, &meta) {
+                if let Some(msg) = export_report(&findings, &app.history, fmt, &app.report_filter, &meta) {
                     app.report_msg = msg;
                 }
             }
@@ -1272,8 +1290,9 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                     app.finding_sel = k;
                                 }
                                 let mut picked = None;
+                                let entry_exists = row.finding.entry_id.is_some_and(|id| app.history.row(id).is_some());
                                 r.context_menu(|ui| {
-                                    finding_row_context_menu(ui, &menu_tools, &mut picked);
+                                    finding_row_context_menu(ui, &menu_tools, row.finding.entry_id, entry_exists, &mut picked);
                                 });
                                 if let Some(act) = picked {
                                     row_action = Some((row.clone(), act));
@@ -1308,8 +1327,9 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                     app.finding_sel = k;
                                 }
                                 let mut picked = None;
+                                let entry_exists = f.entry_id.is_some_and(|id| app.history.row(id).is_some());
                                 r.context_menu(|ui| {
-                                    finding_row_context_menu(ui, &menu_tools, &mut picked);
+                                    finding_row_context_menu(ui, &menu_tools, f.entry_id, entry_exists, &mut picked);
                                 });
                                 if let Some(act) = picked {
                                     row_action = Some((row.clone(), act));
@@ -1376,6 +1396,20 @@ fn finding_inspector(
                 let mut inspector_action: Option<FindingAction> = None;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(eid) = f.entry_id {
+                        let exists = app.history.row(eid).is_some();
+                        let tip = if exists {
+                            format!("Jump to entry #{eid} in Proxy > HTTP history")
+                        } else {
+                            format!("History entry #{eid} is not in the current project history")
+                        };
+                        if theme::plain_button(ui, p, "Open in HTTP History", exists)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            inspector_action = Some(FindingAction::OpenInHistory(eid));
+                        }
+                    }
                     if theme::plain_button(ui, p, "Send to Repeater", true)
                         .on_hover_text("Open this finding's request in a new Repeater tab")
                         .clicked()
@@ -1517,7 +1551,15 @@ fn finding_inspector(
                     ui.label(bold("Remediation", theme::FONT_UI).color(p.strong));
                     ui.add(egui::Label::new(RichText::new(remediation).color(p.text)).wrap());
                 }
-                if !f.request.is_empty() || !f.response.is_empty() {
+                let resolved_evidence: Option<Finding> = if f.entry_id.is_some()
+                    && (f.request.trim().is_empty() || f.response.trim().is_empty())
+                {
+                    Some(crate::export::resolve_finding_with_store(f, &app.history))
+                } else {
+                    None
+                };
+                let ev_f: &Finding = resolved_evidence.as_ref().unwrap_or(f);
+                if !ev_f.request.is_empty() || !ev_f.response.is_empty() {
                     ui.add_space(6.0);
                     let search_id = egui::Id::new(("evidence_search", layout_salt, home_key, fi));
                     let mut ev_query: String = ui.ctx().data(|d| d.get_temp(search_id)).unwrap_or_default();
@@ -1540,8 +1582,8 @@ fn finding_inspector(
                     ui.ctx().data_mut(|d| d.insert_temp(search_id, ev_query.clone()));
                     let mut copy_toast: Option<&'static str> = None;
                     for (heading, text, spans) in [
-                        ("Request", f.request.as_str(), f.req_highlights.as_slice()),
-                        ("Response", f.response.as_str(), f.resp_highlights.as_slice()),
+                        ("Request", ev_f.request.as_str(), ev_f.req_highlights.as_slice()),
+                        ("Response", ev_f.response.as_str(), ev_f.resp_highlights.as_slice()),
                     ] {
                         if text.is_empty() {
                             continue;
@@ -1800,8 +1842,10 @@ fn report_meta_for(app: &App, task: Option<usize>) -> crate::export::ReportMeta 
 /// status message. The path's extension chooses the format.
 #[cfg_attr(not(test), allow(dead_code))]
 fn export_report_to(findings: &[Finding], path: &std::path::Path) -> String {
+    let empty = crate::store::History::temporary();
     export_report_to_with_options(
         findings,
+        &empty,
         path,
         &crate::export::ReportFilter::all(),
         &crate::export::ReportMeta::default(),
@@ -1810,11 +1854,12 @@ fn export_report_to(findings: &[Finding], path: &std::path::Path) -> String {
 
 fn export_report_to_with_options(
     findings: &[Finding],
+    store: &crate::store::History,
     path: &std::path::Path,
     filter: &crate::export::ReportFilter,
     meta: &crate::export::ReportMeta,
 ) -> String {
-    match crate::export::write_report_with_options(findings, path, filter, meta) {
+    match crate::export::write_report_with_store(findings, store, path, filter, meta) {
         Ok((_, n)) => format!("Saved {n} findings to {}", path.display()),
         Err(e) => format!("Couldn't save the report: {e}"),
     }
@@ -1864,6 +1909,7 @@ pub(crate) fn import_findings_from_path(app: &mut App, path: &std::path::Path) -
 
 fn export_report(
     findings: &[Finding],
+    store: &crate::store::History,
     fmt: crate::export::ReportFormat,
     filter: &crate::export::ReportFilter,
     meta: &crate::export::ReportMeta,
@@ -1876,7 +1922,7 @@ fn export_report(
         .set_directory(crate::paths::documents_dir())
         .set_file_name(format!("forgeproxy-report.{ext}"))
         .save_file()?;
-    Some(export_report_to_with_options(findings, &path, filter, meta))
+    Some(export_report_to_with_options(findings, store, &path, filter, meta))
 }
 
 #[cfg(test)]
@@ -2617,5 +2663,133 @@ mod tests {
         );
         assert!(app.quick_launch.is_none(), "immediate launch skips Quick-Launch modal");
         assert!(!app.runs.snapshot().is_empty(), "immediate launch records a tool run");
+    }
+
+    #[test]
+    fn passive_finding_resolves_entry_id_for_inspector_export_repeater_and_history_jump() {
+        let (ctx, mut app) = dash_app();
+        let raw_post = "POST /api/login HTTP/1.1\r\nHost: local.test\r\nCookie: session=abc\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nu=alice&p=123";
+        let raw_resp = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=xyz; Path=/\r\nContent-Length: 2\r\n\r\nok";
+        let rec = app.recorder();
+        let entry_id = rec
+            .record(|id| crate::http::HttpEntry {
+                row: crate::http::EntryRow {
+                    id,
+                    tool: "Scanner".into(),
+                    method: "POST".into(),
+                    host: "local.test".into(),
+                    path: "/api/login".into(),
+                    status: "200 OK".into(),
+                    length: raw_resp.len(),
+                    mime: "text/plain".into(),
+                    url: "http://local.test/api/login".into(),
+                    ..Default::default()
+                },
+                request: raw_post.into(),
+                response: raw_resp.into(),
+            })
+            .expect("entry recorded");
+
+        let mut passive_f = Finding::new(
+            crate::scan::COOKIE_NO_HTTPONLY,
+            crate::scan::Confidence::Certain,
+            "local.test",
+            "/api/login",
+            "cookie without HttpOnly",
+        );
+        passive_f.point = "cookie \"sid\"".into();
+        passive_f.entry_id = Some(entry_id);
+
+        app.tasks.push(Task {
+            id: crate::state::next_task_id(),
+            stop: None,
+            pause: None,
+            kind: TaskKind::Scan { crawl: false },
+            url: "Passive audit of 1 captured responses".into(),
+            capturing: false,
+            running: false,
+            requests: 1,
+            findings: vec![passive_f],
+            log: Vec::new(),
+        });
+
+        // 1. finding_request_context resolves authentic POST + http:// URL + body/response from Store
+        let (method, url, req, resp) = actions::finding_request_context(&app, &app.tasks[1].findings[0], Some(1));
+        assert_eq!(method, "POST");
+        assert_eq!(url, "http://local.test/api/login");
+        assert_eq!(req, raw_post);
+        assert_eq!(resp, raw_resp);
+
+        // 2. finding_inspector shows Evidence and "Open in HTTP History" for entry_id
+        app.dash_sub = 1;
+        app.finding_sel = 0;
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let _ = find_rect(&update, "Request", None);
+        let _ = find_rect(&update, "Response", None);
+        let _ = find_rect(&update, "Open in HTTP History", Some(egui::accesskit::Role::Button));
+
+        // 3. Send to Repeater loads authentic POST request and http:// URL
+        let rep_btn = center(find_rect(&update, "Send to Repeater", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, rep_btn);
+        assert_eq!(app.tab, Tab::Repeater);
+        assert_eq!(app.rep().url, "http://local.test/api/login");
+        assert_eq!(app.rep().request, raw_post);
+
+        // 4. Open in HTTP History jumps to Proxy > HTTP history, selects entry_id, and clears mismatched tool filter
+        app.tab = Tab::Dashboard;
+        app.dash_sub = 1;
+        app.history_tool_filter = Some("Proxy".into());
+        frame(&ctx, &mut app, vec![]);
+        let update_hist = frame(&ctx, &mut app, vec![]);
+        let hist_btn = center(find_rect(&update_hist, "Open in HTTP History", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, hist_btn);
+        assert_eq!(app.tab, Tab::Proxy);
+        assert_eq!(app.proxy_sub, 1);
+        assert_eq!(app.history_sel, Some(entry_id));
+        assert!(app.history_tool_filter.is_none());
+
+        // 5. Export resolves passive entry_id and highlights matched cookie name
+        let dir = std::env::temp_dir().join(format!("forgeproxy-ui-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let html_path = dir.join("passive.html");
+        let msg = export_report_to_with_options(
+            &app.tasks[1].findings,
+            &app.history,
+            &html_path,
+            &crate::export::ReportFilter::all(),
+            &crate::export::ReportMeta::default(),
+        );
+        assert!(msg.contains("1 findings"), "{msg}");
+        let html = std::fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("POST /api/login"), "HTML includes resolved POST request");
+        assert!(html.contains("Set-Cookie: "), "HTML includes resolved response");
+        assert!(html.contains("<mark>sid</mark>"), "HTML includes cookie highlight");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 6. Finding without entry_id does NOT show "Open in HTTP History"
+        app.tab = Tab::Dashboard;
+        app.dash_sub = 1;
+        app.tasks[1].findings.clear();
+        app.findings.push(Finding::new(
+            crate::scan::OPEN_REDIRECT,
+            crate::scan::Confidence::Firm,
+            "ext.test",
+            "/go",
+            "redirects",
+        ));
+        app.finding_sel = 0;
+        frame(&ctx, &mut app, vec![]);
+        let no_eid_update = frame(&ctx, &mut app, vec![]);
+        let has_hist_btn = no_eid_update
+            .as_ref()
+            .expect("accesskit output")
+            .nodes
+            .iter()
+            .any(|(_, n)| {
+                n.label() == Some("Open in HTTP History")
+                    && n.role() == egui::accesskit::Role::Button
+            });
+        assert!(!has_hist_btn, "Open in HTTP History button must be hidden when entry_id is None");
     }
 }

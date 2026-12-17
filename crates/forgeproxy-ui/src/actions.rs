@@ -1146,14 +1146,24 @@ fn start_scan_of(
             scripts,
             ..Default::default()
         };
-        let outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
-            let _ = record_bg_full(&rec, "Scanner", method, u, request.to_string(), elapsed, r);
+        let mut local_to_store: Vec<usize> = Vec::new();
+        let mut outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
+            let store_id = record_bg_full(&rec, "Scanner", method, u, request.to_string(), elapsed, r);
+            local_to_store.push(store_id);
             requests += 1;
             let _ = tx.send(Job::ScanProgress { task, requests, line: format!("{method} {u} — {}", r.status) });
             if started.elapsed() > limit {
                 stop_clock.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         });
+        for f in &mut outcome.findings {
+            f.entry_id = f.entry_id.and_then(|local_id| {
+                local_id
+                    .checked_sub(1)
+                    .and_then(|idx| local_to_store.get(idx).copied())
+                    .filter(|&id| id > 0)
+            });
+        }
         // Anything the run was told to do but could not goes into the task's own log, where the
         // Dashboard shows it beside the progress lines.
         for w in &outcome.warnings {
@@ -1690,48 +1700,133 @@ pub fn synthetic_get_request(url: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ForgeProxy\r\nAccept: */*\r\n\r\n")
 }
 
-/// Resolve `(method, full_url, raw_request, raw_response)` for a finding, falling back to a
-/// synthetic `GET` request when an imported finding has a target URL without captured raw HTTP.
+/// Resolve `(method, full_url, raw_request, raw_response)` for a finding, resolving
+/// `entry_id` from `app.history` when `finding.request`/`finding.response` are empty and falling
+/// back to a synthetic `GET` request only when no captured exchange is available.
 pub fn finding_request_context(
     app: &App,
     finding: &crate::scan::Finding,
     task_idx: Option<usize>,
 ) -> (String, String, String, String) {
+    let has_req = !finding.request.trim().is_empty();
+    let has_resp = !finding.response.trim().is_empty();
+    let linked = if !has_req || !has_resp {
+        finding.entry_id.and_then(|id| app.history.load(id))
+    } else {
+        None
+    };
+
     let path = if finding.path.is_empty() {
         "/"
     } else {
         finding.path.as_str()
     };
-    let full_url = if finding.host.starts_with("http://") || finding.host.starts_with("https://") {
+    let full_url = if !has_req {
+        if let Some(ref e) = linked {
+            let u = entry_url(e);
+            if !u.is_empty() {
+                u
+            } else {
+                finding_fallback_url(app, finding, task_idx, path, None)
+            }
+        } else {
+            finding_fallback_url(app, finding, task_idx, path, None)
+        }
+    } else {
+        finding_fallback_url(app, finding, task_idx, path, linked.as_deref())
+    };
+
+    let raw_request = if has_req {
+        finding.request.clone()
+    } else if let Some(ref e) = linked {
+        raw_request(e)
+    } else {
+        synthetic_get_request(&full_url)
+    };
+    let method = if has_req {
+        request_method(&finding.request).unwrap_or_else(|| "GET".to_string())
+    } else if let Some(ref e) = linked {
+        request_method(&raw_request)
+            .or_else(|| (!e.method.is_empty()).then(|| e.method.clone()))
+            .unwrap_or_else(|| "GET".to_string())
+    } else {
+        "GET".to_string()
+    };
+    let raw_response = if has_resp {
+        finding.response.clone()
+    } else if let Some(ref e) = linked {
+        e.response.text().into_owned()
+    } else {
+        String::new()
+    };
+    (method, full_url, raw_request, raw_response)
+}
+
+fn finding_fallback_url(
+    app: &App,
+    finding: &crate::scan::Finding,
+    task_idx: Option<usize>,
+    path: &str,
+    linked: Option<&HttpEntry>,
+) -> String {
+    if finding.host.starts_with("http://") || finding.host.starts_with("https://") {
         if finding.host.ends_with('/') && path.starts_with('/') {
             format!("{}{}", finding.host.trim_end_matches('/'), path)
         } else {
             format!("{}{}", finding.host, path)
         }
     } else {
-        let scheme = task_idx
-            .and_then(|ti| app.tasks.get(ti))
-            .filter(|t| t.url.starts_with("http://"))
-            .map(|_| "http")
+        let linked_scheme = linked.and_then(|e| {
+            if e.url.starts_with("http://") {
+                Some("http")
+            } else if e.url.starts_with("https://") {
+                Some("https")
+            } else {
+                None
+            }
+        });
+        let scheme = linked_scheme
+            .or_else(|| {
+                task_idx
+                    .and_then(|ti| app.tasks.get(ti))
+                    .filter(|t| t.url.starts_with("http://"))
+                    .map(|_| "http")
+            })
             .unwrap_or("https");
         if path.starts_with('/') {
             format!("{scheme}://{}{}", finding.host, path)
         } else {
             format!("{scheme}://{}/{}", finding.host, path)
         }
-    };
-    let has_req = !finding.request.trim().is_empty();
-    let method = if has_req {
-        request_method(&finding.request).unwrap_or_else(|| "GET".to_string())
-    } else {
-        "GET".to_string()
-    };
-    let raw_request = if has_req {
-        finding.request.clone()
-    } else {
-        synthetic_get_request(&full_url)
-    };
-    (method, full_url, raw_request, finding.response.clone())
+    }
+}
+
+/// Jump to `Proxy > HTTP history` and select/scroll to `entry_id`, clearing any active tool or
+/// message filter that would hide that row.
+pub fn open_in_http_history(app: &mut App, entry_id: usize) {
+    app.tab = crate::state::Tab::Proxy;
+    app.proxy_sub = 1;
+    app.history_sel = Some(entry_id);
+    app.history_scroll_to = Some(entry_id);
+    if let Some(row) = app.history.row(entry_id) {
+        if app.history_tool_filter.as_deref().is_some_and(|t| t != row.tool) {
+            app.history_tool_filter = None;
+        }
+        let no_msg_filters = app.history_filter.search_term.trim().is_empty()
+            && app.history_filter.expression.trim().is_empty();
+        let visible = no_msg_filters
+            && app.history_filter.matches(
+                &row,
+                &app.target_scope,
+                &app.skip_extensions,
+                &crate::history::FilterHits::default(),
+            );
+        if !visible {
+            app.history_filter.reset_filter();
+            app.history_filter.hide_static_assets = false;
+            app.history_filter.hide_browser_noise = false;
+        }
+    }
 }
 
 /// Hand one message to a registered program, dispatching to the integrated console or the
