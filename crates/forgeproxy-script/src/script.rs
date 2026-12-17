@@ -1021,10 +1021,12 @@ fn register_report_fns(
         if guard.len() >= 32 {
             return;
         }
+        let sev = Severity::from_name(severity);
         guard.push(Finding {
             cwe: NO_CWE,
             name: name.trim().to_string(),
-            severity: Severity::from_name(severity),
+            severity: sev,
+            original_severity: Some(sev),
             confidence: Confidence::from_name(confidence),
             host: h1.clone(),
             path: p1.clone(),
@@ -1044,10 +1046,12 @@ fn register_report_fns(
             if guard.len() >= 32 {
                 return;
             }
+            let sev = Severity::from_name(severity);
             guard.push(Finding {
                 cwe: u32::try_from(cwe.max(0)).unwrap_or(NO_CWE),
                 name: name.trim().to_string(),
-                severity: Severity::from_name(severity),
+                severity: sev,
+                original_severity: Some(sev),
                 confidence: Confidence::from_name(confidence),
                 host: host.clone(),
                 path: path.clone(),

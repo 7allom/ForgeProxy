@@ -433,7 +433,7 @@ fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
     let mut max_sev = 0u8;
     let all = app.tasks.iter().flat_map(|t| t.findings.iter()).chain(app.findings.iter());
     for f in all {
-        if f.severity == crate::scan::Severity::FalsePositive {
+        if f.is_false_positive() {
             continue;
         }
         count += 1;

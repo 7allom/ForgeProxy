@@ -185,11 +185,20 @@ pub fn passive_audit_entry_with_scripts(
             out.extend(script_findings);
         }
     }
-    if e.id > 0 {
-        for f in &mut out {
-            if f.entry_id.is_none() {
-                f.entry_id = Some(e.id);
-            }
+    let scheme = crate::http::url_parts(&e.url).0;
+    let method = e.method.trim().to_ascii_uppercase();
+    for f in &mut out {
+        if f.scheme.is_empty() && !scheme.is_empty() {
+            f.scheme = scheme.clone();
+        }
+        if f.method.is_empty() && !method.is_empty() {
+            f.method = method.clone();
+        }
+        if f.original_severity.is_none() && f.severity != Severity::FalsePositive {
+            f.original_severity = Some(f.severity);
+        }
+        if e.id > 0 && f.entry_id.is_none() {
+            f.entry_id = Some(e.id);
         }
     }
     out
@@ -1245,20 +1254,39 @@ fn normalize_http_text(s: &str) -> String {
     s.replace("\r\n", "\n").trim().to_string()
 }
 
+fn fill_finding_meta_from_entry(f: &mut Finding, e: &crate::http::HttpEntry) {
+    if f.scheme.is_empty() {
+        let s = crate::http::url_parts(&e.url).0;
+        if !s.is_empty() {
+            f.scheme = s;
+        }
+    }
+    if f.method.is_empty() {
+        let m = e.method.trim();
+        if !m.is_empty() {
+            f.method = m.to_ascii_uppercase();
+        }
+    }
+}
+
 /// Link active/OAST findings whose `entry_id` is `None` back to the recorded `HttpEntry`
-/// in `entries` that produced them.
+/// in `entries` that produced them, and populate missing `scheme`/`method` metadata.
 fn attach_entry_ids(findings: &mut [Finding], entries: &[crate::http::HttpEntry]) {
     if entries.is_empty() {
         return;
     }
     for f in findings.iter_mut() {
-        if f.entry_id.is_some() {
+        if let Some(eid) = f.entry_id {
+            if let Some(e) = entries.iter().find(|e| e.id == eid) {
+                fill_finding_meta_from_entry(f, e);
+            }
             continue;
         }
         let req_norm = (!f.request.is_empty()).then(|| normalize_http_text(&f.request));
         if let Some(ref rn) = req_norm {
             if let Some(e) = entries.iter().rev().find(|e| normalize_http_text(&e.request.text()) == *rn) {
                 f.entry_id = Some(e.id);
+                fill_finding_meta_from_entry(f, e);
                 continue;
             }
             if let Some(first_line) = rn.lines().next().filter(|l| !l.is_empty()) {
@@ -1267,6 +1295,7 @@ fn attach_entry_ids(findings: &mut [Finding], entries: &[crate::http::HttpEntry]
                         && e.request.text().lines().next().map(str::trim) == Some(first_line.trim())
                 }) {
                     f.entry_id = Some(e.id);
+                    fill_finding_meta_from_entry(f, e);
                     continue;
                 }
             }
@@ -1278,6 +1307,7 @@ fn attach_entry_ids(findings: &mut [Finding], entries: &[crate::http::HttpEntry]
                     && normalize_http_text(&e.response.text()) == resp_norm
             }) {
                 f.entry_id = Some(e.id);
+                fill_finding_meta_from_entry(f, e);
                 continue;
             }
         }
@@ -1287,6 +1317,7 @@ fn attach_entry_ids(findings: &mut [Finding], entries: &[crate::http::HttpEntry]
                 && (e.path == f.path || e.path.split('?').next().unwrap_or(&e.path) == clean_path)
         }) {
             f.entry_id = Some(e.id);
+            fill_finding_meta_from_entry(f, e);
         }
     }
 }
@@ -1651,12 +1682,22 @@ pub fn run_scan(
         let raw = prepared.to_raw();
         record_exchange(&mut history, &mut next_id, &method, &page, &raw, elapsed, &r);
         let page_entry_id = next_id;
-        let (host, path) = crate::http::split_url(&page);
+        let (page_scheme, host, path) = crate::http::url_parts(&page);
+        let page_method = method.trim().to_ascii_uppercase();
         findings.extend(
             passive_checks_filtered(&host, &path, page.starts_with("https"), &r.headers, &r.body, &limits.disabled_checks)
                 .into_iter()
                 .map(|mut f| {
                     f.entry_id = Some(page_entry_id);
+                    if f.scheme.is_empty() {
+                        f.scheme = page_scheme.clone();
+                    }
+                    if f.method.is_empty() {
+                        f.method = page_method.clone();
+                    }
+                    if f.original_severity.is_none() && f.severity != Severity::FalsePositive {
+                        f.original_severity = Some(f.severity);
+                    }
                     f
                 }),
         );
@@ -1673,6 +1714,15 @@ pub fn run_scan(
             );
             findings.extend(script_findings.into_iter().map(|mut f| {
                 f.entry_id = Some(page_entry_id);
+                if f.scheme.is_empty() {
+                    f.scheme = page_scheme.clone();
+                }
+                if f.method.is_empty() {
+                    f.method = page_method.clone();
+                }
+                if f.original_severity.is_none() && f.severity != Severity::FalsePositive {
+                    f.original_severity = Some(f.severity);
+                }
                 f
             }));
             for m in script_msgs {
@@ -1929,7 +1979,16 @@ pub fn run_scan(
             }
             if let Some((scheme, h, p)) = origin_of_url(origin_url) {
                 if scheme == "https" && tls_audited.insert((h.clone(), p)) {
-                    findings.extend(crate::checks::active::tls::audit_tls_origin(&h, p, opts));
+                    findings.extend(
+                        crate::checks::active::tls::audit_tls_origin(&h, p, opts)
+                            .into_iter()
+                            .map(|mut f| {
+                                if f.scheme.is_empty() {
+                                    f.scheme = "https".into();
+                                }
+                                f
+                            }),
+                    );
                 }
             }
         }
@@ -2163,6 +2222,29 @@ pub fn run_scan(
     drop(push_warning);
     if !limits.disabled_checks.is_empty() {
         findings.retain(|f| !limits.disabled_checks.contains(&f.name));
+    }
+    let (start_scheme, start_host, _) = crate::http::url_parts(start);
+    for f in &mut findings {
+        if f.method.is_empty() && !f.request.is_empty() {
+            if let Some(tok) = f
+                .request
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().next())
+                .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphabetic()))
+            {
+                f.method = tok.to_ascii_uppercase();
+            }
+        }
+        if f.scheme.is_empty()
+            && !start_scheme.is_empty()
+            && f.host.eq_ignore_ascii_case(&start_host)
+        {
+            f.scheme = start_scheme.clone();
+        }
+        if f.original_severity.is_none() && f.severity != Severity::FalsePositive {
+            f.original_severity = Some(f.severity);
+        }
     }
     ScanOutcome { findings: consolidate(findings), history, warnings }
 }
