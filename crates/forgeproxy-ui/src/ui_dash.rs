@@ -982,6 +982,64 @@ pub(crate) fn collect_filtered_findings(app: &App) -> (usize, usize, Vec<Finding
     (total_all, matched_count, filtered)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FindingAction {
+    Repeater,
+    Intruder,
+    Terminal,
+    External(crate::ui_tools::ExternalToolPick),
+}
+
+fn apply_finding_action(app: &mut App, row: &FindingRow, action: FindingAction) {
+    let task_idx = match row.home {
+        IssueHome::Task(ti) => Some(ti),
+        IssueHome::Imported => None,
+    };
+    let (method, full_url, raw_request, raw_response) =
+        actions::finding_request_context(app, &row.finding, task_idx);
+    match action {
+        FindingAction::Repeater => actions::send_to_repeater(app, &method, &full_url, &raw_request),
+        FindingAction::Intruder => actions::send_to_intruder(app, &full_url, &raw_request),
+        FindingAction::Terminal => actions::open_in_terminal(
+            app,
+            crate::tooling::tool_context(&full_url, &raw_request, &raw_response),
+        ),
+        FindingAction::External(pick) => actions::launch_external_tool(
+            app,
+            pick.index,
+            crate::tooling::tool_context(&full_url, &raw_request, &raw_response),
+            pick.with_options,
+        ),
+    }
+}
+
+fn finding_row_context_menu(
+    ui: &mut Ui,
+    tools: &[(usize, String)],
+    out: &mut Option<FindingAction>,
+) {
+    if ui.button("Send to Repeater").clicked() {
+        *out = Some(FindingAction::Repeater);
+        ui.close_menu();
+    }
+    if ui.button("Send to Intruder").clicked() {
+        *out = Some(FindingAction::Intruder);
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui
+        .button("Open in Terminal")
+        .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
+        .clicked()
+    {
+        *out = Some(FindingAction::Terminal);
+        ui.close_menu();
+    }
+    if let Some(pick) = crate::ui_tools::external_tools_menu_pick_with_options(ui, tools) {
+        *out = Some(FindingAction::External(pick));
+    }
+}
+
 /// Unified Findings workspace used by both `Dashboard > Findings` (`FindingsLayout::Stacked`)
 /// and the bottom `Findings` drawer (`FindingsLayout::SideBySide`).
 pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: FindingsLayout) {
@@ -1172,6 +1230,8 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
         }
     }
     let selected_row = filtered[sel].clone();
+    let menu_tools = crate::ui_tools::menu_external_tools(&app.settings);
+    let mut row_action: Option<(FindingRow, FindingAction)> = None;
 
     match layout {
         FindingsLayout::Stacked => {
@@ -1183,7 +1243,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                 .max_height((avail - 120.0).max(150.0))
                 .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
                 .show_inside(ui, |ui| {
-                    finding_inspector(app, ui, p, &selected_row, layout_salt);
+                    finding_inspector(app, ui, p, &selected_row, &menu_tools, layout_salt);
                 });
             egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
                 let table_h = ui.available_height().max(100.0);
@@ -1230,6 +1290,13 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                 if r.clicked() || r.secondary_clicked() {
                                     app.finding_sel = k;
                                 }
+                                let mut picked = None;
+                                r.context_menu(|ui| {
+                                    finding_row_context_menu(ui, &menu_tools, &mut picked);
+                                });
+                                if let Some(act) = picked {
+                                    row_action = Some((row.clone(), act));
+                                }
                             }
                         });
                 });
@@ -1249,7 +1316,8 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                 theme::scroll_row_into_view(ui, idx);
                             }
                             for k in range {
-                                let f = &filtered[k].finding;
+                                let row = &filtered[k];
+                                let f = &row.finding;
                                 let cells = issue_row_cells(p, f, w);
                                 let r = theme::table_row(ui, p, &cells, k == sel, k % 2 == 1);
                                 if !f.point.is_empty() {
@@ -1258,16 +1326,33 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                 if r.clicked() || r.secondary_clicked() {
                                     app.finding_sel = k;
                                 }
+                                let mut picked = None;
+                                r.context_menu(|ui| {
+                                    finding_row_context_menu(ui, &menu_tools, &mut picked);
+                                });
+                                if let Some(act) = picked {
+                                    row_action = Some((row.clone(), act));
+                                }
                             }
                         });
                 });
-                finding_inspector(app, &mut cols[1], p, &selected_row, layout_salt);
+                finding_inspector(app, &mut cols[1], p, &selected_row, &menu_tools, layout_salt);
             });
         }
     }
+    if let Some((row, act)) = row_action {
+        apply_finding_action(app, &row, act);
+    }
 }
 
-fn finding_inspector(app: &mut App, ui: &mut Ui, p: &Palette, row: &FindingRow, layout_salt: u8) {
+fn finding_inspector(
+    app: &mut App,
+    ui: &mut Ui,
+    p: &Palette,
+    row: &FindingRow,
+    menu_tools: &[(usize, String)],
+    layout_salt: u8,
+) {
     let home = row.home;
     let fi = row.index;
     let f = &row.finding;
@@ -1305,7 +1390,48 @@ fn finding_inspector(app: &mut App, ui: &mut Ui, p: &Palette, row: &FindingRow, 
                         .color(p.disabled),
                 )
                 .on_hover_text(st.cvss_vector);
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                // Prominent cross-tab action bar
+                let mut inspector_action: Option<FindingAction> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if theme::plain_button(ui, p, "Send to Repeater", true)
+                        .on_hover_text("Open this finding's request in a new Repeater tab")
+                        .clicked()
+                    {
+                        inspector_action = Some(FindingAction::Repeater);
+                    }
+                    if theme::plain_button(ui, p, "Send to Intruder", true)
+                        .on_hover_text("Load this finding's request into Intruder")
+                        .clicked()
+                    {
+                        inspector_action = Some(FindingAction::Intruder);
+                    }
+                    theme::menu_button(
+                        ui,
+                        p,
+                        ("finding_ext_tool", layout_salt, home_key, fi),
+                        "Send to External Tool",
+                        |ui| {
+                            if ui
+                                .button("Open in Terminal")
+                                .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
+                                .clicked()
+                            {
+                                inspector_action = Some(FindingAction::Terminal);
+                                theme::close_bar_popup(ui);
+                            }
+                            if let Some(pick) = crate::ui_tools::external_tools_menu_pick_with_options(ui, menu_tools) {
+                                inspector_action = Some(FindingAction::External(pick));
+                                theme::close_bar_popup(ui);
+                            }
+                        },
+                    );
+                });
+                if let Some(act) = inspector_action {
+                    apply_finding_action(app, row, act);
+                }
+                ui.add_space(6.0);
                 let fp = f.severity == Severity::FalsePositive;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -2365,5 +2491,132 @@ mod tests {
         click_at(&ctx, &mut app, undo_btn);
         assert_ne!(app.findings[0].severity, Severity::FalsePositive);
         assert_eq!(app.findings[0].status, FindingStatus::New);
+    }
+
+    #[test]
+    fn cross_tab_actions_from_scan_and_imported_findings() {
+        let (ctx, mut app) = dash_app();
+        // 1. Scan finding with captured raw HTTP POST evidence on http:// task
+        let raw_post = "POST /api/login HTTP/1.1\r\nHost: local.test:8080\r\nContent-Type: application/json\r\n\r\n{\"u\":\"a\"}";
+        let raw_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail";
+        app.tasks.push(Task {
+            id: crate::state::next_task_id(),
+            stop: None,
+            pause: None,
+            kind: TaskKind::Scan { crawl: false },
+            url: "http://local.test:8080/".into(),
+            capturing: false,
+            running: false,
+            requests: 2,
+            findings: vec![Finding {
+                cwe: 89,
+                name: "SQL Injection".into(),
+                severity: Severity::High,
+                confidence: crate::scan::Confidence::Certain,
+                host: "local.test:8080".into(),
+                path: "/api/login".into(),
+                detail: "SQL error".into(),
+                request: raw_post.into(),
+                response: raw_resp.into(),
+                ..Default::default()
+            }],
+            log: Vec::new(),
+        });
+        // 2. Imported finding with URL only (no captured raw HTTP request)
+        app.findings.push(Finding {
+            cwe: 601,
+            name: "Open Redirect".into(),
+            severity: Severity::Medium,
+            confidence: crate::scan::Confidence::Firm,
+            host: "ext.test".into(),
+            path: "/redir?to=evil".into(),
+            detail: "Redirected".into(),
+            ..Default::default()
+        });
+
+        // Verify finding_request_context for both
+        let (m1, url1, req1, resp1) = actions::finding_request_context(&app, &app.tasks[1].findings[0], Some(1));
+        assert_eq!(m1, "POST");
+        assert_eq!(url1, "http://local.test:8080/api/login");
+        assert_eq!(req1, raw_post);
+        assert_eq!(resp1, raw_resp);
+
+        let (m2, url2, req2, resp2) = actions::finding_request_context(&app, &app.findings[0], None);
+        assert_eq!(m2, "GET");
+        assert_eq!(url2, "https://ext.test/redir?to=evil");
+        assert!(req2.starts_with("GET /redir?to=evil HTTP/1.1\r\nHost: ext.test\r\n"));
+        assert!(resp2.is_empty());
+
+        // Inspector action bar exposes Send to Repeater, Send to Intruder, Send to External Tool
+        app.dash_sub = 1;
+        app.finding_sel = 0;
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let rep_btn = center(find_rect(&update, "Send to Repeater", Some(egui::accesskit::Role::Button)));
+        let _ = find_rect(&update, "Send to External Tool", Some(egui::accesskit::Role::Button));
+
+        click_at(&ctx, &mut app, rep_btn);
+        assert_eq!(app.tab, Tab::Repeater);
+        assert_eq!(app.rep().url, "http://local.test:8080/api/login");
+        assert_eq!(app.rep().request, raw_post);
+
+        // Send imported URL-only finding to Intruder via inspector button
+        app.tab = Tab::Dashboard;
+        app.dash_sub = 1;
+        app.finding_sel = 1;
+        frame(&ctx, &mut app, vec![]);
+        let update2 = frame(&ctx, &mut app, vec![]);
+        let int_btn = center(find_rect(&update2, "Send to Intruder", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, int_btn);
+        assert_eq!(app.tab, Tab::Intruder);
+        assert_eq!(app.int_target, "https://ext.test");
+        assert!(app.int_template.starts_with("GET /redir?to=evil HTTP/1.1\r\n"));
+
+        // External tool launch: edit_before_run / with_options opens Quick-Launch modal
+        app.settings.external_tools.clear();
+        app.settings.external_tools.push(crate::tokenize::ExternalTool {
+            name: "probe".into(),
+            command: "echo".into(),
+            args: "{url}".into(),
+            edit_before_run: true,
+            ..Default::default()
+        });
+        let (_, _, rows) = collect_filtered_findings(&app);
+        apply_finding_action(
+            &mut app,
+            &rows[1],
+            FindingAction::External(crate::ui_tools::ExternalToolPick {
+                index: 0,
+                with_options: false,
+            }),
+        );
+        let ql = app.quick_launch.as_ref().expect("edit_before_run tool should open Quick-Launch modal");
+        assert_eq!(ql.ctx.url, "https://ext.test/redir?to=evil");
+        assert!(ql.ctx.request.starts_with("GET /redir?to=evil HTTP/1.1\r\n"));
+
+        // Immediate launch with edit_before_run: false and with_options: false
+        app.quick_launch = None;
+        app.settings.external_tools[0].edit_before_run = false;
+        apply_finding_action(
+            &mut app,
+            &rows[0],
+            FindingAction::External(crate::ui_tools::ExternalToolPick {
+                index: 0,
+                with_options: true,
+            }),
+        );
+        assert!(app.quick_launch.is_some(), "Shift+Click / with_options forces Quick-Launch modal");
+
+        app.quick_launch = None;
+        apply_finding_action(
+            &mut app,
+            &rows[0],
+            FindingAction::External(crate::ui_tools::ExternalToolPick {
+                index: 0,
+                with_options: false,
+            }),
+        );
+        assert!(app.quick_launch.is_none(), "immediate launch skips Quick-Launch modal");
+        assert!(!app.runs.snapshot().is_empty(), "immediate launch records a tool run");
     }
 }
