@@ -552,13 +552,27 @@ impl Finding {
     /// Populate `req_highlights` and `resp_highlights` from `payload` or notable response markers
     /// when not already populated by a check.
     pub fn populate_highlights(&mut self) {
-        if self.req_highlights.is_empty() && !self.request.is_empty() && !self.payload.is_empty() {
-            if let Some(pos) = self.request.find(&self.payload) {
-                self.req_highlights.push((pos, pos + self.payload.len()));
-            } else {
-                let enc = crate::codec::url_encode(&self.payload, false);
-                if let Some(pos) = self.request.find(&enc) {
-                    self.req_highlights.push((pos, pos + enc.len()));
+        if self.req_highlights.is_empty() && !self.request.is_empty() {
+            if !self.payload.is_empty() {
+                if let Some(pos) = self.request.find(&self.payload) {
+                    self.req_highlights.push((pos, pos + self.payload.len()));
+                } else {
+                    let enc = crate::codec::url_encode(&self.payload, false);
+                    if let Some(pos) = self.request.find(&enc) {
+                        self.req_highlights.push((pos, pos + enc.len()));
+                    }
+                }
+            }
+            if self.req_highlights.is_empty() {
+                if let Some(pname) = self
+                    .point
+                    .strip_prefix("query parameter \"")
+                    .and_then(|s| s.strip_suffix('"'))
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(span) = find_query_param_span(&self.request, pname) {
+                        self.req_highlights.push(span);
+                    }
                 }
             }
         }
@@ -568,15 +582,56 @@ impl Finding {
                     self.resp_highlights.push((pos, pos + self.payload.len()));
                 }
             }
-            if self.resp_highlights.is_empty() && self.point.starts_with("cookie \"") {
-                let cname = self
+            let (hdr_end, body_start) = response_split_offsets(&self.response);
+            if self.resp_highlights.is_empty() {
+                if let Some(cname) = self
                     .point
-                    .trim_start_matches("cookie \"")
-                    .trim_end_matches('"');
-                if !cname.is_empty() {
-                    if let Some(pos) = self.response.find(cname) {
+                    .strip_prefix("cookie \"")
+                    .and_then(|s| s.strip_suffix('"'))
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(span) = find_set_cookie_span(&self.response[..hdr_end], cname) {
+                        self.resp_highlights.push(span);
+                    } else if let Some(pos) = self.response.find(cname) {
                         self.resp_highlights.push((pos, pos + cname.len()));
                     }
+                }
+            }
+            if self.resp_highlights.is_empty() {
+                if let Some(fname) = self
+                    .point
+                    .strip_prefix("response field \"")
+                    .and_then(|s| s.strip_suffix('"'))
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(span) = find_body_token_span(&self.response, body_start, fname) {
+                        self.resp_highlights.push(span);
+                    }
+                }
+            }
+            if self.resp_highlights.is_empty() && self.point == "PEM private key" {
+                let lower = self.response.to_ascii_lowercase();
+                if lower.len() == self.response.len() {
+                    if let Some(start) = lower.find("-----begin") {
+                        if self.response.is_char_boundary(start) {
+                            let end = self.response[start..]
+                                .find(['\r', '\n'])
+                                .map_or(self.response.len(), |i| start + i);
+                            if start < end {
+                                self.resp_highlights.push((start, end));
+                            }
+                        }
+                    }
+                }
+            }
+            if self.resp_highlights.is_empty() && self.point == "Content-Security-Policy" {
+                if let Some(span) = find_header_line_span(&self.response[..hdr_end], "content-security-policy:") {
+                    self.resp_highlights.push(span);
+                }
+            }
+            if self.resp_highlights.is_empty() && self.cwe == STACK_TRACE.0 && self.name == STACK_TRACE.1 {
+                if let Some(span) = find_stack_trace_span(&self.response, body_start) {
+                    self.resp_highlights.push(span);
                 }
             }
         }
@@ -668,4 +723,197 @@ pub fn consolidate(fs: Vec<Finding>) -> Vec<Finding> {
     }
     out.sort_by(|a, b| b.severity.cmp(&a.severity));
     out
+}
+
+fn response_split_offsets(raw: &str) -> (usize, usize) {
+    match (raw.find("\r\n\r\n"), raw.find("\n\n")) {
+        (Some(a), Some(b)) if a <= b => (a, a + 4),
+        (Some(_), Some(b)) => (b, b + 2),
+        (Some(a), None) => (a, a + 4),
+        (None, Some(b)) => (b, b + 2),
+        (None, None) => (raw.len(), 0),
+    }
+}
+
+fn find_query_param_span(request: &str, pname: &str) -> Option<(usize, usize)> {
+    let line_end = request.find(['\r', '\n']).unwrap_or(request.len());
+    let first_line = &request[..line_end];
+    let q_idx = first_line.find('?')?;
+    let q_start = q_idx + 1;
+    let q_end = first_line[q_start..]
+        .find(|c: char| c.is_ascii_whitespace() || c == '#')
+        .map_or(line_end, |i| q_start + i);
+    let mut cur = q_start;
+    let mut ci_match: Option<(usize, usize)> = None;
+    for seg in request[q_start..q_end].split('&') {
+        let seg_start = cur;
+        let seg_end = cur + seg.len();
+        cur = seg_end + 1;
+        if let Some((k, _)) = seg.split_once('=') {
+            if k == pname {
+                return Some((seg_start, seg_end));
+            }
+            if ci_match.is_none() && k.eq_ignore_ascii_case(pname) {
+                ci_match = Some((seg_start, seg_end));
+            }
+        }
+    }
+    ci_match
+}
+
+fn find_set_cookie_span(headers: &str, cname: &str) -> Option<(usize, usize)> {
+    let assign = format!("{cname}=");
+    let mut off = 0usize;
+    let mut fallback: Option<(usize, usize)> = None;
+    for raw_line in headers.split('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+        if trimmed.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("set-cookie:")) {
+            if let Some(pos) = line.find(&assign) {
+                return Some((off + pos, off + pos + cname.len()));
+            }
+            if fallback.is_none() {
+                if let Some(pos) = line.find(cname) {
+                    fallback = Some((off + pos, off + pos + cname.len()));
+                }
+            }
+        }
+        off += line_len + 1;
+    }
+    fallback
+}
+
+fn find_header_line_span(headers: &str, prefix_lower: &str) -> Option<(usize, usize)> {
+    let mut off = 0usize;
+    for raw_line in headers.split('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+        let lead = line.len() - trimmed.len();
+        if trimmed.get(..prefix_lower.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix_lower)) {
+            return Some((off + lead, off + line.len()));
+        }
+        off += line_len + 1;
+    }
+    None
+}
+
+fn find_body_token_span(response: &str, body_start: usize, token: &str) -> Option<(usize, usize)> {
+    let body = response.get(body_start..)?;
+    if let Some(pos) = body.find(token) {
+        return Some((body_start + pos, body_start + pos + token.len()));
+    }
+    let lower = body.to_ascii_lowercase();
+    let ltoken = token.to_ascii_lowercase();
+    if lower.len() == body.len() {
+        if let Some(pos) = lower.find(&ltoken) {
+            if body.is_char_boundary(pos) && body.is_char_boundary(pos + token.len()) {
+                return Some((body_start + pos, body_start + pos + token.len()));
+            }
+        }
+    }
+    None
+}
+
+fn find_stack_trace_span(response: &str, body_start: usize) -> Option<(usize, usize)> {
+    const TRACE_SIGNATURES: &[&str] = &[
+        "traceback (most recent call last)",
+        "exception in thread \"",
+        "stack trace:",
+        "nullreferenceexception",
+        "fatal error: uncaught",
+        "unhandled exception at",
+    ];
+    let body = response.get(body_start..)?;
+    let lower = body.to_ascii_lowercase();
+    if lower.len() == body.len() {
+        let mut earliest: Option<usize> = None;
+        for sig in TRACE_SIGNATURES {
+            if let Some(pos) = lower.find(sig) {
+                if body.is_char_boundary(pos) {
+                    earliest = Some(earliest.map_or(pos, |cur| cur.min(pos)));
+                }
+            }
+        }
+        if let Some(pos) = earliest {
+            let abs = body_start + pos;
+            let line_start = response[..abs].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = response[abs..].find(['\r', '\n']).map_or(response.len(), |i| abs + i);
+            let line = &response[line_start..line_end];
+            let lead = line.len() - line.trim_start().len();
+            let s = line_start + lead;
+            let e = s + line[lead..].trim_end().len();
+            if s < e {
+                return Some((s, e));
+            }
+        }
+    }
+    if let Some(re) = crate::regex_cache::get(r"(?m)^\s+at [\w$.<>/]+ ?\(?[^\s()]*:\d+") {
+        if let Some(m) = re.find(body) {
+            let matched = m.as_str();
+            let lead = matched.len() - matched.trim_start().len();
+            let abs = body_start + m.start() + lead;
+            let line_end = response[abs..].find(['\r', '\n']).map_or(response.len(), |i| abs + i);
+            if abs < line_end {
+                return Some((abs, line_end));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn populate_highlights_covers_passive_artifacts() {
+        let mut token_f = Finding::new(TOKEN_IN_URL, Confidence::Firm, "a.test", "/cb?next=/home&access_token=tok123&v=1", "detail");
+        token_f.point = "query parameter \"access_token\"".into();
+        token_f.request = "GET /cb?next=/home&access_token=tok123&v=1 HTTP/1.1\r\nHost: a.test\r\n\r\n".into();
+        token_f.populate_highlights();
+        assert_eq!(token_f.req_highlights.len(), 1);
+        let (rs, re) = token_f.req_highlights[0];
+        assert_eq!(&token_f.request[rs..re], "access_token=tok123");
+
+        let mut cookie_f = Finding::new(COOKIE_NO_HTTPONLY, Confidence::Certain, "a.test", "/", "detail");
+        cookie_f.point = "cookie \"sid\"".into();
+        cookie_f.response = "HTTP/1.1 200 OK\r\nX-Sid-Note: sid\r\nSet-Cookie: sid=abc; Path=/\r\n\r\nok".into();
+        cookie_f.populate_highlights();
+        assert_eq!(cookie_f.resp_highlights.len(), 1);
+        let (cs, ce) = cookie_f.resp_highlights[0];
+        assert_eq!(&cookie_f.response[cs..ce], "sid");
+        assert!(cookie_f.response[..cs].contains("Set-Cookie: "));
+
+        let mut secret_f = Finding::new(SECRET_IN_RESPONSE, Confidence::Tentative, "a.test", "/cfg", "detail");
+        secret_f.point = "response field \"api_key\"".into();
+        secret_f.response = "HTTP/1.1 200 OK\nContent-Type: application/json\n\n{\"api_key\":\"sk7Qz9Lm2Xv4Rt8Wn3Pb6Yc1\"}".into();
+        secret_f.populate_highlights();
+        assert_eq!(secret_f.resp_highlights.len(), 1);
+        let (ss, se) = secret_f.resp_highlights[0];
+        assert_eq!(&secret_f.response[ss..se], "api_key");
+
+        let mut pem_f = Finding::new(SECRET_IN_RESPONSE, Confidence::Firm, "a.test", "/key", "detail");
+        pem_f.point = "PEM private key".into();
+        pem_f.response = "HTTP/1.1 200 OK\n\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA".into();
+        pem_f.populate_highlights();
+        assert_eq!(pem_f.resp_highlights.len(), 1);
+        let (ps, pe) = pem_f.resp_highlights[0];
+        assert_eq!(&pem_f.response[ps..pe], "-----BEGIN RSA PRIVATE KEY-----");
+
+        let mut trace_sig = Finding::new(STACK_TRACE, Confidence::Firm, "a.test", "/err", "detail");
+        trace_sig.response = "HTTP/1.1 500 Internal Server Error\n\nTraceback (most recent call last):\n  File \"app.py\", line 1".into();
+        trace_sig.populate_highlights();
+        assert_eq!(trace_sig.resp_highlights.len(), 1);
+        let (ts, te) = trace_sig.resp_highlights[0];
+        assert_eq!(&trace_sig.response[ts..te], "Traceback (most recent call last):");
+
+        let mut trace_frame = Finding::new(STACK_TRACE, Confidence::Firm, "a.test", "/err", "detail");
+        trace_frame.response = "HTTP/1.1 500 Internal Server Error\n\nError: x\n    at render (app.js:10:5)\n".into();
+        trace_frame.populate_highlights();
+        assert_eq!(trace_frame.resp_highlights.len(), 1);
+        let (fs, fe) = trace_frame.resp_highlights[0];
+        assert_eq!(&trace_frame.response[fs..fe], "at render (app.js:10:5)");
+    }
 }

@@ -9,19 +9,6 @@ use crate::scan::{
     GRAPHQL_FIELD_SUGGESTIONS, GRAPHQL_INTROSPECTION, JWT_SIG_NOT_VERIFIED, JWT_WEAK_SECRET,
 };
 
-/// A JSON POST to the endpoint with the given body.
-fn post_json(url: &str, body: String, send: &mut Sender) -> crate::http::SendResult {
-    send(
-        &PreparedRequest {
-            method: "POST".into(),
-            url: url.to_string(),
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body,
-        },
-        true,
-    )
-}
-
 /// Whether a URL looks like a GraphQL endpoint: "graphql" anywhere in its path, or a path
 /// segment named `gql`. Anything else is left alone, so no other endpoint is POSTed to.
 fn looks_like_graphql(url: &str) -> bool {
@@ -93,8 +80,13 @@ pub fn graphql(start: &str, send: &mut Sender) -> Vec<Finding> {
     let mut out = Vec::new();
 
     // Introspection: the standard schema query. If the schema types come back, it is open.
-    let introspection = r#"{"query":"{__schema{types{name}}}"}"#.to_string();
-    let r = post_json(start, introspection, send);
+    let intro_req = PreparedRequest {
+        method: "POST".into(),
+        url: start.to_string(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: r#"{"query":"{__schema{types{name}}}"}"#.to_string(),
+    };
+    let r = send(&intro_req, true);
     let types = introspected_types(&r.body);
     if types > 0 {
         let mut f = Finding::new(
@@ -108,6 +100,8 @@ pub fn graphql(start: &str, send: &mut Sender) -> Vec<Finding> {
             ),
         );
         f.point = "GraphQL introspection".to_string();
+        f.request = intro_req.to_raw();
+        f.response = r.raw_response();
         out.push(f);
     } else {
         // When introspection is disabled, check whether field suggestions still expose schema names.
@@ -135,8 +129,13 @@ pub fn graphql(start: &str, send: &mut Sender) -> Vec<Finding> {
     }
 
     // Batching: a JSON array of two queries.
-    let batch = r#"[{"query":"{__typename}"},{"query":"{__typename}"}]"#.to_string();
-    let r = post_json(start, batch, send);
+    let batch_req = PreparedRequest {
+        method: "POST".into(),
+        url: start.to_string(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: r#"[{"query":"{__typename}"},{"query":"{__typename}"}]"#.to_string(),
+    };
+    let r = send(&batch_req, true);
     if batch_results(&r.body) >= 2 {
         let mut f = Finding::new(
             GRAPHQL_BATCHING,
@@ -146,6 +145,8 @@ pub fn graphql(start: &str, send: &mut Sender) -> Vec<Finding> {
             "The GraphQL endpoint ran a batch of queries sent in one request. Cap batch size and query cost.",
         );
         f.point = "GraphQL batching".to_string();
+        f.request = batch_req.to_raw();
+        f.response = r.raw_response();
         out.push(f);
     }
 
@@ -320,7 +321,15 @@ pub fn jwt_active(
     let (host, path) = crate::http::split_url(&base.url);
     let mut out = Vec::new();
 
+    let baseline_req = PreparedRequest {
+        method: base.method.clone(),
+        url: base.url.clone(),
+        headers: merged.clone(),
+        body: base.body.clone(),
+    };
+
     // 1. Offline HMAC key-hygiene check against user-supplied key list.
+    let mut weak_secret_idx = None;
     if let Some(alg) = check_hmac_key_list(&token, jwt_keys) {
         let mut f = Finding::new(
             JWT_WEAK_SECRET,
@@ -334,6 +343,11 @@ pub fn jwt_active(
             ),
         );
         f.point = loc_label.clone();
+        f.request = baseline_req.to_raw();
+        if let Some(pos) = f.request.find(&token) {
+            f.req_highlights.push((pos, pos + token.len()));
+        }
+        weak_secret_idx = Some(out.len());
         out.push(f);
     }
 
@@ -341,13 +355,10 @@ pub fn jwt_active(
     let Some(bad_tok) = invalidate_jwt_signature(&token) else {
         return out;
     };
-    let baseline_req = PreparedRequest {
-        method: base.method.clone(),
-        url: base.url.clone(),
-        headers: merged.clone(),
-        body: base.body.clone(),
-    };
     let r_base = send(&baseline_req, false);
+    if let Some(idx) = weak_secret_idx {
+        out[idx].response = r_base.raw_response();
+    }
     let base_code = crate::http::status_code(&r_base.status);
     if !matches!(base_code, Some(200..=299)) {
         return out;
@@ -490,7 +501,45 @@ mod tests {
             }
         };
         let findings = jwt_active(&base, &[], &["sample-test-key".into()], &mut srv);
-        assert!(findings.iter().any(|f| f.name == JWT_WEAK_SECRET.1));
-        assert!(findings.iter().any(|f| f.name == JWT_SIG_NOT_VERIFIED.1));
+        let weak = findings.iter().find(|f| f.name == JWT_WEAK_SECRET.1).expect("weak secret finding");
+        assert!(weak.request.contains(&tok), "weak secret request should carry valid token");
+        assert!(!weak.request.contains("url-encoded"), "unexpected request");
+        assert!(weak.response.contains(r#"{"user":"alice"}"#), "weak secret response should carry baseline response");
+        assert!(!weak.req_highlights.is_empty(), "weak secret should highlight token in request");
+        let sig = findings.iter().find(|f| f.name == JWT_SIG_NOT_VERIFIED.1).expect("unverified signature finding");
+        assert!(!sig.request.contains(&tok), "unverified signature request should carry invalidated token");
+        assert_ne!(weak.request, sig.request);
+    }
+
+    #[test]
+    fn graphql_introspection_and_batching_carry_own_exchanges() {
+        let mut srv = |req: &PreparedRequest, _: bool| {
+            let body = if req.body.contains("__schema") {
+                r#"{"data":{"__schema":{"types":[{"name":"Query"}]}}}"#.to_string()
+            } else if req.body.trim_start().starts_with('[') {
+                r#"[{"data":{"__typename":"Query"}},{"data":{"__typename":"Query"}}]"#.to_string()
+            } else if req.method == "POST" && req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("x-www-form-urlencoded")) {
+                r#"{"data":{"__typename":"Query"}}"#.to_string()
+            } else {
+                r#"{"errors":[]}"#.to_string()
+            };
+            crate::http::SendResult {
+                status: "200 OK".into(), version: "HTTP/1.1".into(), body: body.clone(), raw_body: None,
+                elapsed: Default::default(), headers: String::new(), length: body.len(), mime: "application/json".into(), error: None,
+            }
+        };
+        let findings = graphql("https://api.test/graphql", &mut srv);
+        let intro = findings.iter().find(|f| f.name == GRAPHQL_INTROSPECTION.1).expect("introspection");
+        assert!(intro.request.contains("__schema"), "{}", intro.request);
+        assert!(!intro.request.contains("x-www-form-urlencoded"), "{}", intro.request);
+        assert!(intro.response.contains("__schema"), "{}", intro.response);
+
+        let batch = findings.iter().find(|f| f.name == GRAPHQL_BATCHING.1).expect("batching");
+        assert!(batch.request.contains(r#"[{"query":"{__typename}""#), "{}", batch.request);
+        assert!(!batch.request.contains("x-www-form-urlencoded"), "{}", batch.request);
+        assert!(batch.response.contains("__typename"), "{}", batch.response);
+
+        let csrf = findings.iter().find(|f| f.name == GRAPHQL_CSRF.1).expect("csrf");
+        assert!(csrf.request.contains("x-www-form-urlencoded"), "{}", csrf.request);
     }
 }
