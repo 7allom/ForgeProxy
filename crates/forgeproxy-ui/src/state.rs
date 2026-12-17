@@ -13,21 +13,21 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
     Dashboard, Target, Proxy, Intruder, Repeater, Interactor, Sequencer,
-    Decoder, Comparer, Logger, Organizer, Automation,
+    Decoder, Comparer, Organizer, Automation,
 }
 impl Copy for Tab {}
 
 impl Tab {
-    pub const ALL: [Tab; 12] = [
+    pub const ALL: [Tab; 11] = [
         Tab::Dashboard, Tab::Target, Tab::Proxy, Tab::Intruder, Tab::Repeater, Tab::Interactor,
-        Tab::Sequencer, Tab::Decoder, Tab::Comparer, Tab::Logger, Tab::Organizer, Tab::Automation,
+        Tab::Sequencer, Tab::Decoder, Tab::Comparer, Tab::Organizer, Tab::Automation,
     ];
     pub fn label(&self) -> &'static str {
         match self {
             Tab::Dashboard => "Dashboard", Tab::Target => "Target", Tab::Proxy => "Proxy",
             Tab::Intruder => "Intruder", Tab::Repeater => "Repeater", Tab::Interactor => "Interactor",
             Tab::Sequencer => "Sequencer", Tab::Decoder => "Decoder", Tab::Comparer => "Comparer",
-            Tab::Logger => "Logger", Tab::Organizer => "Organizer", Tab::Automation => "Automation",
+            Tab::Organizer => "Organizer", Tab::Automation => "Automation",
         }
     }
 
@@ -35,7 +35,7 @@ impl Tab {
     /// so it is deliberately absent here; every other tab appears exactly once, which
     /// [`Tab::ALL`] and this list are checked against in the tests.
     pub const GROUPS: [(&'static str, &'static [Tab]); 3] = [
-        ("TRAFFIC", &[Tab::Proxy, Tab::Target, Tab::Logger]),
+        ("TRAFFIC", &[Tab::Proxy, Tab::Target]),
         ("TESTING", &[Tab::Repeater, Tab::Intruder, Tab::Interactor, Tab::Sequencer]),
         ("TOOLS", &[Tab::Decoder, Tab::Comparer, Tab::Organizer, Tab::Automation]),
     ];
@@ -54,7 +54,6 @@ impl Tab {
             Tab::Sequencer => I::Sequencer,
             Tab::Decoder => I::Decoder,
             Tab::Comparer => I::Comparer,
-            Tab::Logger => I::Logger,
             Tab::Organizer => I::Organizer,
             Tab::Automation => I::Automation,
         }
@@ -72,7 +71,7 @@ impl Tab {
     /// the tool -- so the Dashboard's card header carries no bar either.
     pub fn sub_views(&self) -> &'static [&'static str] {
         match self {
-            Tab::Target => &["Site map", "Scope", "Issues", "Discovery"],
+            Tab::Target => &["Site map", "Scope", "Definitions", "Discovery"],
             Tab::Proxy => &["Intercept", "HTTP history", "WebSockets", "Match and replace", "Proxy settings"],
             Tab::Sequencer => &["Capture", "Manual load", "Analysis"],
             Tab::Decoder => &["Transform", "JWT Inspector"],
@@ -139,7 +138,7 @@ pub enum Job {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DrawerTab {
     EventLog,
-    AllIssues,
+    Findings,
     Runs,
 }
 
@@ -650,8 +649,10 @@ pub struct App {
     // traffic filter bar (HTTP history, site map, Logger)
     /// HTTP history / Logger / site map filter ribbon and sort order.
     pub history_filter: crate::history::HistoryFilter,
-    /// Unified history/Logger filter bar mode: true edits `history_filter.expression`, false edits `search_term`.
+    /// Unified HTTP history filter bar mode: true edits `history_filter.expression`, false edits `search_term`.
     pub history_expr_mode: bool,
+    /// Single-select tool filter in Proxy > HTTP history (`None` = All tools, default `Some("Proxy")`).
+    pub history_tool_filter: Option<String>,
     /// "Search request and response": reads the messages on disk on a worker.
     pub message_search: crate::history::MessageSearch,
     /// A filter expression that reads the messages: checked against the store on a worker.
@@ -1030,6 +1031,7 @@ impl App {
             history_sel: None,
             history_filter: crate::history::HistoryFilter::default(),
             history_expr_mode: false,
+            history_tool_filter: Some("Proxy".to_string()),
             message_search: Default::default(),
             expression_search: Default::default(),
             find_in_message: false,

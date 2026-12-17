@@ -1074,14 +1074,15 @@ fn direction_color(p: &Palette, d: crate::websocket::Direction) -> egui::Color32
 }
 
 fn history(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let has = app.history.rows().iter().any(|e| e.tool == "Proxy");
-    if !has {
+    crate::ui_tools::capture_toolbar(app, ui, p);
+    ui.add_space(4.0);
+    if app.history.is_empty() {
         let (_, open) = theme::empty_state(ui, p, EmptyIcon::History, "HTTP history is empty",
             "This shows all HTTP traffic between the proxy browser and your target applications, even while intercept is off.", Some("Open browser"));
         if open { open_browser(app); }
         return;
     }
-    crate::ui_tools::traffic_view(app, ui, p, crate::ui_tools::View::ProxyHistory);
+    crate::ui_tools::traffic_view(app, ui, p);
 }
 
 fn match_replace(app: &mut App, ui: &mut Ui, p: &Palette) {

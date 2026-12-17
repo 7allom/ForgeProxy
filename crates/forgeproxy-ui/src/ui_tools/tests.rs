@@ -486,7 +486,8 @@ mod logger_tests {
     /// threads see is what this toggles.
     #[test]
     fn the_capture_switch_pauses_and_resumes_recording() {
-        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Logger).build_with_ctx();
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Proxy).build_with_ctx();
+        app.proxy_sub = 1; // HTTP history
         ctx.enable_accesskit();
         assert!(!app.capture_paused.load(Ordering::Relaxed), "recording out of the box");
 
@@ -497,6 +498,77 @@ mod logger_tests {
         click(&ctx, &mut app, "Resume capture");
         assert!(!app.capture_paused.load(Ordering::Relaxed), "and off again");
         assert!(!app.recorder().paused());
+    }
+
+    #[test]
+    fn http_history_merges_logger_with_tool_filter_and_dynamic_tool_column() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Proxy).build_with_ctx();
+        app.proxy_sub = 1; // HTTP history
+        ctx.enable_accesskit();
+
+        // Default tool filter is Proxy
+        assert_eq!(app.history_tool_filter.as_deref(), Some("Proxy"));
+
+        // Logger tab is removed from Tab::ALL, Command Palette, and Hotkeys
+        assert!(!Tab::ALL.iter().any(|t| t.label() == "Logger"));
+        assert!(!crate::ui_palette::default_commands().iter().any(|c| c.title.contains("Logger")));
+        assert!(!crate::hotkeys::ACTIONS.iter().any(|a| a.id == "go_logger"));
+
+        // Empty state offers Open browser
+        frame(&ctx, &mut app, vec![]);
+        let empty_tree = frame(&ctx, &mut app, vec![]);
+        let labels_of = |t: &Option<egui::accesskit::TreeUpdate>| -> Vec<String> {
+            t.as_ref().expect("accesskit output").nodes.iter().filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_string)).collect()
+        };
+        let empty_labels = labels_of(&empty_tree);
+        assert!(empty_labels.iter().any(|l| l == "Open browser"), "empty state shows Open browser: {empty_labels:?}");
+        assert!(empty_labels.iter().any(|l| l == "Pause capture"), "capture toggle visible in empty state");
+
+        // Push only Repeater + Scanner traffic (no Proxy entries yet)
+        let rep_entry = crate::test_utils::HttpFixture::get("api.test", "/repeater")
+            .with_response("200 OK", "ok")
+            .into_history_entry(1, "Repeater");
+        let scan_entry = crate::test_utils::HttpFixture::get("api.test", "/scanner")
+            .with_response("200 OK", "ok")
+            .into_history_entry(2, "Scanner");
+        app.history.push(rep_entry);
+        app.history.push(scan_entry);
+
+        // Tool options pin Proxy first, followed by sorted distinct tools
+        assert_eq!(
+            crate::ui_tools::history_tool_options(&app.history),
+            vec!["Proxy".to_string(), "Repeater".to_string(), "Scanner".to_string()]
+        );
+
+        // With default Tool: Proxy and 0 Proxy rows, Tool column is hidden and empty-state shortcut appears
+        frame(&ctx, &mut app, vec![]);
+        let proxy_only_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(!proxy_only_labels.iter().any(|l| l == "Tool"), "Tool column hidden for single tool: {proxy_only_labels:?}");
+        assert!(
+            proxy_only_labels.iter().any(|l| l == "Switch to All tools"),
+            "empty-state shortcut to All tools should appear: {proxy_only_labels:?}"
+        );
+
+        // Clicking the empty-state shortcut switches to All tools and shows Tool column + rows
+        click(&ctx, &mut app, "Switch to All tools");
+        assert_eq!(app.history_tool_filter, None);
+        frame(&ctx, &mut app, vec![]);
+        let all_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(all_labels.iter().any(|l| l == "Tool"), "Tool column shown for All tools: {all_labels:?}");
+        assert!(
+            all_labels.iter().any(|l| l == "Showing 2 of 2 requests"),
+            "both Repeater and Scanner rows visible under All tools: {all_labels:?}"
+        );
+
+        // Filtering by a specific tool hides other tools and hides the Tool column again
+        app.history_tool_filter = Some("Repeater".to_string());
+        frame(&ctx, &mut app, vec![]);
+        let rep_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(!rep_labels.iter().any(|l| l == "Tool"), "Tool column hidden when filtering to Repeater");
+        assert!(
+            rep_labels.iter().any(|l| l == "Showing 1 of 1 requests"),
+            "only Repeater row visible when filtering to Repeater: {rep_labels:?}"
+        );
     }
 }
 

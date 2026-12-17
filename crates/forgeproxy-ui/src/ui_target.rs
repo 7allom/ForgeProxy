@@ -900,13 +900,13 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
             });
         ui.add_space(6.0);
 
-        // Issues
-        egui::CollapsingHeader::new(bold(format!("Issues ({})", ins.issues.len()), theme::FONT_UI).color(p.strong))
+        // Findings
+        egui::CollapsingHeader::new(bold(format!("Findings ({})", ins.issues.len()), theme::FONT_UI).color(p.strong))
             .id_salt("sm_ins_issues")
             .default_open(true)
             .show(ui, |ui| {
                 if ins.issues.is_empty() {
-                    ui.label(RichText::new("No issues reported under this branch.").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.label(RichText::new("No findings reported under this branch.").size(theme::FONT_CAPTION).color(p.disabled));
                 } else {
                     for f in &ins.issues {
                         ui.horizontal(|ui| {
