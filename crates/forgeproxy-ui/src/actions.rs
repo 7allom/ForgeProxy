@@ -1690,6 +1690,50 @@ pub fn synthetic_get_request(url: &str) -> String {
     format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ForgeProxy\r\nAccept: */*\r\n\r\n")
 }
 
+/// Resolve `(method, full_url, raw_request, raw_response)` for a finding, falling back to a
+/// synthetic `GET` request when an imported finding has a target URL without captured raw HTTP.
+pub fn finding_request_context(
+    app: &App,
+    finding: &crate::scan::Finding,
+    task_idx: Option<usize>,
+) -> (String, String, String, String) {
+    let path = if finding.path.is_empty() {
+        "/"
+    } else {
+        finding.path.as_str()
+    };
+    let full_url = if finding.host.starts_with("http://") || finding.host.starts_with("https://") {
+        if finding.host.ends_with('/') && path.starts_with('/') {
+            format!("{}{}", finding.host.trim_end_matches('/'), path)
+        } else {
+            format!("{}{}", finding.host, path)
+        }
+    } else {
+        let scheme = task_idx
+            .and_then(|ti| app.tasks.get(ti))
+            .filter(|t| t.url.starts_with("http://"))
+            .map(|_| "http")
+            .unwrap_or("https");
+        if path.starts_with('/') {
+            format!("{scheme}://{}{}", finding.host, path)
+        } else {
+            format!("{scheme}://{}/{}", finding.host, path)
+        }
+    };
+    let has_req = !finding.request.trim().is_empty();
+    let method = if has_req {
+        request_method(&finding.request).unwrap_or_else(|| "GET".to_string())
+    } else {
+        "GET".to_string()
+    };
+    let raw_request = if has_req {
+        finding.request.clone()
+    } else {
+        synthetic_get_request(&full_url)
+    };
+    (method, full_url, raw_request, finding.response.clone())
+}
+
 /// Hand one message to a registered program, dispatching to the integrated console or the
 /// user's native system terminal according to `tool.launch_mode`.
 ///
