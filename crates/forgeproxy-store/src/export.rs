@@ -666,9 +666,115 @@ fn md_code_block(lang: &str, text: &str) -> String {
     format!("{fence}{lang}\n{text}\n{fence}\n")
 }
 
+/// Format `e` as a raw HTTP request string, synthesizing a minimal HTTP/1.1 request if the
+/// recorded request buffer is empty or lacks a request line.
+pub fn entry_raw_request(e: &HttpEntry) -> String {
+    let text = e.request.text();
+    let first = text.lines().next().unwrap_or("");
+    if first.split_whitespace().count() >= 3 {
+        return text.into_owned();
+    }
+    let path = if e.path.is_empty() { "/" } else { e.path.as_str() };
+    format!(
+        "{} {} HTTP/1.1\nHost: {}\nUser-Agent: {}\nAccept: */*\nConnection: close\n\n",
+        e.method,
+        path,
+        e.host,
+        crate::http::USER_AGENT
+    )
+}
+
+/// Populate missing `request`, `response`, and highlight spans on `finding` from `entry`.
+pub fn hydrate_finding_from_entry(finding: &mut Finding, entry: &HttpEntry) {
+    if finding.request.trim().is_empty() {
+        finding.request = entry_raw_request(entry);
+    }
+    if finding.response.trim().is_empty() {
+        finding.response = entry.response.text().into_owned();
+    }
+    finding.populate_highlights();
+}
+
+/// Return a copy of `finding` with empty `request`/`response` resolved from `store` via `entry_id`
+/// and highlight spans populated.
+pub fn resolve_finding_with_store(finding: &Finding, store: &crate::store::Store) -> Finding {
+    let mut out = finding.clone();
+    if out.request.trim().is_empty() || out.response.trim().is_empty() {
+        if let Some(entry) = out.entry_id.and_then(|id| store.load(id)) {
+            hydrate_finding_from_entry(&mut out, &entry);
+            return out;
+        }
+    }
+    out.populate_highlights();
+    out
+}
+
+fn hydrate_filtered_with(
+    mut filtered: Vec<Finding>,
+    mut resolve_entry: impl FnMut(usize, &mut Finding),
+) -> Vec<Finding> {
+    for f in &mut filtered {
+        if f.request.trim().is_empty() || f.response.trim().is_empty() {
+            if let Some(eid) = f.entry_id {
+                resolve_entry(eid, f);
+                continue;
+            }
+        }
+        f.populate_highlights();
+    }
+    filtered
+}
+
+fn hydrate_findings_from_store(filtered: Vec<Finding>, store: &crate::store::Store) -> Vec<Finding> {
+    hydrate_filtered_with(filtered, |eid, f| {
+        if let Some(entry) = store.load(eid) {
+            hydrate_finding_from_entry(f, &entry);
+        } else {
+            f.populate_highlights();
+        }
+    })
+}
+
+fn hydrate_findings_from_entries<E: std::ops::Deref<Target = HttpEntry>>(
+    filtered: Vec<Finding>,
+    entries: &[E],
+) -> Vec<Finding> {
+    let by_id: std::collections::HashMap<usize, &HttpEntry> =
+        entries.iter().map(|e| (e.id, &**e)).collect();
+    hydrate_filtered_with(filtered, |eid, f| {
+        if let Some(entry) = by_id.get(&eid) {
+            hydrate_finding_from_entry(f, entry);
+        } else {
+            f.populate_highlights();
+        }
+    })
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn report(findings: &[Finding], fmt: ReportFormat) -> String {
     report_with_options(findings, fmt, &ReportFilter::all(), &ReportMeta::default())
+}
+
+pub fn report_with_store(
+    findings: &[Finding],
+    store: &crate::store::Store,
+    fmt: ReportFormat,
+    filter: &ReportFilter,
+    meta: &ReportMeta,
+) -> String {
+    let resolved = hydrate_findings_from_store(filter_findings(findings, filter), store);
+    report_with_options(&resolved, fmt, &ReportFilter::all(), meta)
+}
+
+pub fn report_with_entries<E: std::ops::Deref<Target = HttpEntry>>(
+    findings: &[Finding],
+    entries: &[E],
+    fmt: ReportFormat,
+    filter: &ReportFilter,
+    meta: &ReportMeta,
+) -> String {
+    let resolved = hydrate_findings_from_entries(filter_findings(findings, filter), entries);
+    report_with_options(&resolved, fmt, &ReportFilter::all(), meta)
 }
 
 pub fn report_with_options(
@@ -1132,6 +1238,20 @@ pub fn write_report(findings: &[Finding], path: &Path) -> std::io::Result<Report
     Ok(fmt)
 }
 
+fn write_filtered_report(
+    filtered: &[Finding],
+    path: &Path,
+    meta: &ReportMeta,
+) -> std::io::Result<(ReportFormat, usize)> {
+    let fmt = ReportFormat::of_path(path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let doc = report_with_options(filtered, fmt, &ReportFilter::all(), meta);
+    crate::paths::write_private(path, doc.as_bytes())?;
+    Ok((fmt, filtered.len()))
+}
+
 /// Write filtered `findings` with executive metadata to `path`, returning `(format, written_count)`.
 pub fn write_report_with_options(
     findings: &[Finding],
@@ -1139,14 +1259,32 @@ pub fn write_report_with_options(
     filter: &ReportFilter,
     meta: &ReportMeta,
 ) -> std::io::Result<(ReportFormat, usize)> {
-    let fmt = ReportFormat::of_path(path);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
     let filtered = filter_findings(findings, filter);
-    let doc = report_with_options(&filtered, fmt, &ReportFilter::all(), meta);
-    crate::paths::write_private(path, doc.as_bytes())?;
-    Ok((fmt, filtered.len()))
+    write_filtered_report(&filtered, path, meta)
+}
+
+/// Write filtered `findings`, resolving missing request/response evidence from `store` via `entry_id`.
+pub fn write_report_with_store(
+    findings: &[Finding],
+    store: &crate::store::Store,
+    path: &Path,
+    filter: &ReportFilter,
+    meta: &ReportMeta,
+) -> std::io::Result<(ReportFormat, usize)> {
+    let resolved = hydrate_findings_from_store(filter_findings(findings, filter), store);
+    write_filtered_report(&resolved, path, meta)
+}
+
+/// Write filtered `findings`, resolving missing request/response evidence from `entries` via `entry_id`.
+pub fn write_report_with_entries<E: std::ops::Deref<Target = HttpEntry>>(
+    findings: &[Finding],
+    entries: &[E],
+    path: &Path,
+    filter: &ReportFilter,
+    meta: &ReportMeta,
+) -> std::io::Result<(ReportFormat, usize)> {
+    let resolved = hydrate_findings_from_entries(filter_findings(findings, filter), entries);
+    write_filtered_report(&resolved, path, meta)
 }
 
 #[cfg(test)]
@@ -1613,5 +1751,108 @@ mod tests {
         let json_keys = parse_baseline_keys(&json_str).expect("parse json baseline");
         let new_from_json = diff_baseline(&current, &json_keys);
         assert_eq!(new_from_json.len(), 2);
+    }
+
+    #[test]
+    fn report_with_store_resolves_passive_entry_id_across_all_formats() {
+        let rec = crate::store::Recorder::new(32);
+        let store = &rec.history;
+        let req_raw = "POST /cb?access_token=tok123 HTTP/1.1\r\nHost: shop.test\r\nCookie: sid=old\r\n\r\nuser=alice";
+        let resp_raw = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=xyz; Path=/\r\nContent-Type: application/json\r\n\r\n{\"api_key\":\"sk7Qz9Lm2Xv4Rt8Wn3Pb6Yc1\"}";
+        let entry_id = rec
+            .record(|id| HttpEntry {
+                row: EntryRow {
+                    id,
+                    tool: "Scanner".into(),
+                    method: "POST".into(),
+                    host: "shop.test".into(),
+                    path: "/cb?access_token=tok123".into(),
+                    status: "200 OK".into(),
+                    length: resp_raw.len(),
+                    mime: "application/json".into(),
+                    url: "https://shop.test/cb?access_token=tok123".into(),
+                    ..Default::default()
+                },
+                request: req_raw.into(),
+                response: resp_raw.into(),
+            })
+            .expect("recorded");
+
+        let mut cookie_f = Finding::new(
+            crate::findings::COOKIE_NO_HTTPONLY,
+            crate::findings::Confidence::Certain,
+            "shop.test",
+            "/cb",
+            "cookie without HttpOnly",
+        );
+        cookie_f.point = "cookie \"sid\"".into();
+        cookie_f.entry_id = Some(entry_id);
+
+        let mut token_f = Finding::new(
+            crate::findings::TOKEN_IN_URL,
+            crate::findings::Confidence::Firm,
+            "shop.test",
+            "/cb?access_token=tok123",
+            "token in query",
+        );
+        token_f.point = "query parameter \"access_token\"".into();
+        token_f.entry_id = Some(entry_id);
+
+        let mut missing_f = Finding::new(
+            crate::findings::HSTS_NOT_ENFORCED,
+            crate::findings::Confidence::Certain,
+            "shop.test",
+            "/",
+            "no hsts",
+        );
+        missing_f.entry_id = Some(999_999);
+
+        let fs = [cookie_f, token_f, missing_f];
+        let filter = ReportFilter::all();
+        let meta = ReportMeta::default();
+
+        let html = report_with_store(&fs, &store, ReportFormat::Html, &filter, &meta);
+        assert!(html.contains("POST /cb?access_token=tok123"), "HTML includes resolved request");
+        assert!(html.contains("Set-Cookie: "), "HTML includes resolved response");
+        assert!(html.contains("<mark>sid</mark>"), "HTML highlights cookie name");
+        assert!(html.contains("<mark>access_token=tok123</mark>"), "HTML highlights URL param");
+
+        let md = report_with_store(&fs, &store, ReportFormat::Markdown, &filter, &meta);
+        assert!(md.contains("POST /cb?access_token=tok123"));
+        assert!(md.contains("Set-Cookie: sid=xyz"));
+
+        let json: serde_json::Value =
+            serde_json::from_str(&report_with_store(&fs, &store, ReportFormat::Json, &filter, &meta)).unwrap();
+        let issues = json["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 3);
+        let c_issue = issues.iter().find(|i| i["name"] == crate::findings::COOKIE_NO_HTTPONLY.1).unwrap();
+        assert!(c_issue["request"].as_str().unwrap().contains("POST /cb?access_token=tok123"));
+        assert!(c_issue["response"].as_str().unwrap().contains("Set-Cookie: sid=xyz"));
+        assert!(!c_issue["resp_highlights"].as_array().unwrap().is_empty());
+        let t_issue = issues.iter().find(|i| i["name"] == crate::findings::TOKEN_IN_URL.1).unwrap();
+        assert!(!t_issue["req_highlights"].as_array().unwrap().is_empty());
+        let m_issue = issues.iter().find(|i| i["name"] == crate::findings::HSTS_NOT_ENFORCED.1).unwrap();
+        assert_eq!(m_issue["request"], "");
+        assert_eq!(m_issue["response"], "");
+
+        let sarif: serde_json::Value =
+            serde_json::from_str(&report_with_store(&fs, &store, ReportFormat::Sarif, &filter, &meta)).unwrap();
+        let s_res = sarif["runs"][0]["results"].as_array().unwrap();
+        assert!(s_res[0]["properties"]["request"].as_str().unwrap().contains("POST /cb?access_token=tok123"));
+        assert!(s_res[0]["properties"]["response"].as_str().unwrap().contains("Set-Cookie: sid=xyz"));
+
+        let xml = report_with_store(&fs, &store, ReportFormat::Xml, &filter, &meta);
+        assert!(xml.contains("POST /cb?access_token=tok123"));
+        assert!(xml.contains("Set-Cookie: sid=xyz"));
+
+        let dir = std::env::temp_dir().join(format!("forgeproxy-export-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_path = dir.join("out.json");
+        let (fmt, count) = write_report_with_store(&fs, &store, &out_path, &filter, &meta).unwrap();
+        assert_eq!(fmt, ReportFormat::Json);
+        assert_eq!(count, 3);
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert!(written["issues"][0]["request"].as_str().unwrap().contains("POST /cb"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

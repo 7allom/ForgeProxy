@@ -320,7 +320,7 @@ fn settle_tool_run(
     out: &mut dyn Write,
     err: &mut dyn Write,
     outcome: HeadlessOutcome,
-    setup: ToolRunSetup,
+    mut setup: ToolRunSetup,
 ) -> i32 {
     let ended = match (outcome.status, outcome.exit_code) {
         (RunStatus::Succeeded, _) => RunStatus::Succeeded.label().to_string(),
@@ -340,13 +340,13 @@ fn settle_tool_run(
     }
     let _ = writeln!(out, "{reported} reported, {added} new.");
 
-    if let Some((path, mut file)) = setup.project {
+    if let Some((ref path, ref mut file)) = setup.project {
         file.imported_findings = kept.clone();
         if let Some(mut stored) = outcome.stored_run {
             stored.imported_count = added;
             file.tool_runs.push(stored);
         }
-        match crate::project::write(&file, &path) {
+        match crate::project::write(file, path) {
             Ok(()) => {
                 let _ = writeln!(out, "Saved {path}.");
             }
@@ -357,7 +357,18 @@ fn settle_tool_run(
         }
     }
     if let Some(path) = report_path {
-        match crate::export::write_report(&kept, path) {
+        let report_res = match setup.project.as_ref() {
+            Some((_, file)) => crate::export::write_report_with_entries(
+                &kept,
+                &file.history,
+                path,
+                &crate::export::ReportFilter::all(),
+                &crate::export::ReportMeta::default(),
+            )
+            .map(|(fmt, _)| fmt),
+            None => crate::export::write_report(&kept, path),
+        };
+        match report_res {
             Ok(fmt) => {
                 let _ = writeln!(
                     out,

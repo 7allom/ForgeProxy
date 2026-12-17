@@ -512,6 +512,18 @@ pub(super) fn sub_scan_until(
         let _ = writeln!(err, "Warning: {w}");
     }
 
+    // Preserve scan-local entry_ids for --report hydration when --project is omitted.
+    let local_entry_by_fp: std::collections::HashMap<String, usize> =
+        if project.is_none() && parsed.value("--report").is_some() {
+            outcome
+                .findings
+                .iter()
+                .filter_map(|f| f.entry_id.map(|id| (crate::export::finding_fingerprint(f), id)))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+
     // Link finding entry_ids to the final SQLite entries(id) when saving to --project,
     // or clear them when no .forge store is being written.
     if let Some((_, file)) = project.as_ref() {
@@ -558,7 +570,7 @@ pub(super) fn sub_scan_until(
         let mut all = file.imported_findings.clone();
         all.extend(outcome.findings.iter().cloned());
         file.imported_findings = crate::scan::consolidate(all);
-        append_history(file, outcome.history);
+        append_history(file, std::mem::take(&mut outcome.history));
         if let Err(e) = crate::project::write(file, path) {
             return refuse(err, &format!("Couldn't save {path}: {e}"));
         }
@@ -584,7 +596,32 @@ pub(super) fn sub_scan_until(
             scope_summary,
             generated_at: String::new(),
         };
-        match crate::export::write_report_with_options(&reported_findings, Path::new(path), &report_filter, &meta) {
+        let report_res = match project.as_ref() {
+            Some((_, file)) => crate::export::write_report_with_entries(
+                &reported_findings,
+                &file.history,
+                Path::new(path),
+                &report_filter,
+                &meta,
+            ),
+            None => {
+                let by_id: std::collections::HashMap<usize, &crate::http::HttpEntry> =
+                    outcome.history.iter().map(|e| (e.id, e)).collect();
+                let mut report_findings = reported_findings.clone();
+                for f in &mut report_findings {
+                    if f.request.trim().is_empty() || f.response.trim().is_empty() {
+                        if let Some(entry) = local_entry_by_fp
+                            .get(&crate::export::finding_fingerprint(f))
+                            .and_then(|id| by_id.get(id))
+                        {
+                            crate::export::hydrate_finding_from_entry(f, entry);
+                        }
+                    }
+                }
+                crate::export::write_report_with_options(&report_findings, Path::new(path), &report_filter, &meta)
+            }
+        };
+        match report_res {
             Ok((fmt, count)) => {
                 let _ = writeln!(err, "Wrote {} issue(s) to the {} report at {path}.", count, fmt.label());
             }

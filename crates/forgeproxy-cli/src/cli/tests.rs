@@ -1498,7 +1498,13 @@ mod subcommand_tests {
         for issue in issues1 {
             let eid = issue["entry_id"].as_u64().unwrap_or_else(|| panic!("missing entry_id on issue: {issue}")) as usize;
             assert!(ids1.contains(&eid), "entry_id {eid} not found in saved history {ids1:?}");
+            assert!(!issue["request"].as_str().unwrap_or("").is_empty(), "expected resolved request on issue: {issue}");
+            assert!(!issue["response"].as_str().unwrap_or("").is_empty(), "expected resolved response on issue: {issue}");
         }
+        assert!(
+            issues1.iter().any(|i| i["name"] == crate::scan::DIRECTORY_LISTING.1 && i["response"].as_str().unwrap_or("").contains("Index of /files")),
+            "passive directory listing should resolve response evidence: {issues1:?}"
+        );
         let max_id_after_first = *ids1.iter().max().unwrap();
 
         // Second scan appending to the same project must offset entry_id past the first scan's entries.
@@ -1531,6 +1537,8 @@ mod subcommand_tests {
         assert!(!issues3.is_empty());
         for issue in issues3 {
             assert!(issue["entry_id"].is_null(), "expected null entry_id without --project: {issue}");
+            assert!(!issue["request"].as_str().unwrap_or("").is_empty(), "expected resolved request even without --project: {issue}");
+            assert!(!issue["response"].as_str().unwrap_or("").is_empty(), "expected resolved response even without --project: {issue}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
