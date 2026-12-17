@@ -1879,6 +1879,31 @@ pub const SAMPLE_FINDINGS_JSON: &str = r#"{
 /// from `ctx` or from the defaults an imported finding starts with. An entry with no title
 /// is passed over rather than failing the whole document, because one bad entry in a long
 /// report should cost that entry alone.
+fn parse_severity_including_fp(name: &str) -> Severity {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "false positive" | "false_positive" | "falsepositive" => Severity::FalsePositive,
+        _ => Severity::from_name(name),
+    }
+}
+
+fn parse_highlights_array(val: Option<&serde_json::Value>) -> Vec<(usize, usize)> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|pair| {
+                    let pair = pair.as_array()?;
+                    if pair.len() != 2 {
+                        return None;
+                    }
+                    let start = usize::try_from(pair[0].as_u64()?).ok()?;
+                    let end = usize::try_from(pair[1].as_u64()?).ok()?;
+                    Some((start, end))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1899,7 +1924,21 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
             )
         }
     };
+    Ok(parse_json_finding_items(items, ctx))
+}
 
+fn parse_forge_report_json(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, String> {
+    let doc: serde_json::Value =
+        serde_json::from_str(text.trim()).map_err(|e| format!("the output is not JSON ({e})"))?;
+    let items = doc
+        .as_object()
+        .and_then(|map| map.get("issues"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "the object has no \"issues\" list".to_string())?;
+    Ok(parse_json_finding_items(items, ctx))
+}
+
+fn parse_json_finding_items(items: &[serde_json::Value], ctx: &ToolContext) -> Vec<Finding> {
     let fallback_url = ctx.url.trim();
     let mut out = Vec::new();
     for item in items {
@@ -1916,8 +1955,47 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
         let Some(title) = text_of("title").or_else(|| text_of("name")) else {
             continue;
         };
-        let url = text_of("url").unwrap_or(fallback_url);
-        let (host, path) = crate::http::split_url(url);
+        let (scheme, host, path) = if let Some(u) = text_of("url") {
+            crate::http::url_parts(u)
+        } else if fields.contains_key("host") || fields.contains_key("path") || fields.contains_key("scheme") {
+            let s = fields
+                .get("scheme")
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let h = fields
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default();
+            let p = fields
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default();
+            if s.is_empty() && h.is_empty() && p.is_empty() && !fallback_url.is_empty() {
+                crate::http::url_parts(fallback_url)
+            } else {
+                (s, h, p)
+            }
+        } else {
+            crate::http::url_parts(fallback_url)
+        };
+        let severity = text_of("severity").map_or(Severity::Info, parse_severity_including_fp);
+        let original_severity = text_of("original_severity")
+            .map(parse_severity_including_fp)
+            .or_else(|| (severity != Severity::FalsePositive).then_some(severity));
+        let severity_override = text_of("severity_override").map(parse_severity_including_fp);
+        let request = fields
+            .get("request")
+            .and_then(|v| v.as_str())
+            .unwrap_or(ctx.request.as_str())
+            .to_string();
+        let response = fields
+            .get("response")
+            .and_then(|v| v.as_str())
+            .unwrap_or(ctx.response.as_str())
+            .to_string();
         out.push(Finding {
             // "type_index" is what documents written for ForgeProxy 1.0.x called it
             cwe: match fields.get("cwe") {
@@ -1928,9 +2006,15 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
                     .map_or(crate::findings::NO_CWE, crate::findings::cwe_from_legacy),
             },
             name: title.to_string(),
-            severity: text_of("severity").map_or(Severity::Info, Severity::from_name),
+            severity,
+            original_severity,
+            severity_override,
             confidence: text_of("confidence").map_or(Confidence::Firm, Confidence::from_name),
+            scheme,
             host,
+            method: text_of("method")
+                .map(|m| m.to_ascii_uppercase())
+                .unwrap_or_default(),
             path,
             detail: text_of("detail")
                 .or_else(|| text_of("description"))
@@ -1939,18 +2023,28 @@ pub fn parse_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding>, Str
             remediation: text_of("remediation").unwrap_or_default().to_string(),
             // a finding that names no exchange of its own belongs to the one the run was
             // started on, which is the only one it can have been about
-            request: text_of("request")
-                .unwrap_or(ctx.request.as_str())
-                .to_string(),
-            response: text_of("response")
-                .unwrap_or(ctx.response.as_str())
-                .to_string(),
+            request,
+            response,
             point: text_of("point").unwrap_or_default().to_string(),
             payload: text_of("payload").unwrap_or_default().to_string(),
-            ..Default::default()
+            status: text_of("status").map_or(
+                crate::findings::FindingStatus::New,
+                crate::findings::FindingStatus::from_name,
+            ),
+            notes: fields
+                .get("notes")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            req_highlights: parse_highlights_array(fields.get("req_highlights")),
+            resp_highlights: parse_highlights_array(fields.get("resp_highlights")),
+            entry_id: fields
+                .get("entry_id")
+                .and_then(|v| v.as_u64())
+                .and_then(|id| usize::try_from(id).ok()),
         });
     }
-    Ok(out)
+    out
 }
 
 
@@ -1990,6 +2084,10 @@ pub fn parse_findings_auto(
             }
             if obj.get("findings").and_then(|v| v.as_array()).is_some() {
                 return parse_findings(trimmed, ctx).map(|f| (FindingsFormat::ForgeJson, f));
+            }
+            if obj.get("issues").and_then(|v| v.as_array()).is_some() {
+                return parse_forge_report_json(trimmed, ctx)
+                    .map(|f| (FindingsFormat::ForgeJson, f));
             }
             if looks_like_nuclei(obj) {
                 return parse_nuclei_jsonl_findings(trimmed, ctx)
@@ -2192,34 +2290,47 @@ pub fn parse_sarif_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding
                     .filter(|s| !s.is_empty())
             });
 
-            let Some(title) = rule_short.or(msg_text).or(rule_id) else {
+            let props = res.get("properties").and_then(|v| v.as_object());
+            let prop_str = |key: &str| -> Option<&str> { props.and_then(|p| p.get(key)).and_then(|v| v.as_str()) };
+            let prop_nonempty = |key: &str| -> Option<&str> {
+                prop_str(key).map(str::trim).filter(|s| !s.is_empty())
+            };
+
+            let Some(title) = prop_nonempty("name").or(rule_short).or(msg_text).or(rule_id) else {
                 continue;
             };
 
-            let detail = msg_text
-                .or_else(|| {
+            let detail = prop_str("detail")
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    msg_text
+                        .or_else(|| {
+                            rule.and_then(|r| {
+                                r.get("fullDescription")
+                                    .and_then(|d| d.get("text"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            })
+                        })
+                        .unwrap_or_default()
+                        .to_string()
+                });
+
+            let remediation = prop_str("remediation")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| {
                     rule.and_then(|r| {
-                        r.get("fullDescription")
-                            .and_then(|d| d.get("text"))
+                        r.get("help")
+                            .and_then(|h| h.get("text").or_else(|| h.get("markdown")))
+                            .or_else(|| r.get("helpUri"))
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                     })
-                })
-                .unwrap_or_default()
-                .to_string();
-
-            let remediation = rule
-                .and_then(|r| {
-                    r.get("help")
-                        .and_then(|h| h.get("text").or_else(|| h.get("markdown")))
-                        .or_else(|| r.get("helpUri"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_default()
-                .to_string();
+                    .unwrap_or_default()
+                    .to_string()
+                });
 
             let loc_uri = res
                 .get("locations")
@@ -2232,29 +2343,79 @@ pub fn parse_sarif_findings(text: &str, ctx: &ToolContext) -> Result<Vec<Finding
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
 
-            let url = match loc_uri {
-                Some(u) if u.starts_with("http://") || u.starts_with("https://") => u,
-                _ => fallback_url,
+            let (uri_scheme, uri_host, uri_path) = match loc_uri {
+                Some(u) if u.starts_with("http://") || u.starts_with("https://") => {
+                    crate::http::url_parts(u)
+                }
+                _ => crate::http::url_parts(fallback_url),
             };
-            let (host, path) = crate::http::split_url(url);
-            let point = match loc_uri {
-                Some(u) if !u.starts_with("http://") && !u.starts_with("https://") => u.to_string(),
-                _ => String::new(),
+            let has_prop_host = prop_nonempty("host").is_some();
+            let host = prop_nonempty("host").map(str::to_string).unwrap_or(uri_host);
+            let path = if has_prop_host {
+                prop_str("path").map(|s| s.trim().to_string()).unwrap_or_default()
+            } else {
+                prop_nonempty("path").map(str::to_string).unwrap_or(uri_path)
             };
+            let scheme = match prop_str("scheme") {
+                Some(s) => s.trim().to_ascii_lowercase(),
+                None => uri_scheme,
+            };
+            let point = match prop_str("point") {
+                Some(s) => s.trim().to_string(),
+                None => match loc_uri {
+                    Some(u) if !u.starts_with("http://") && !u.starts_with("https://") => {
+                        u.to_string()
+                    }
+                    _ => String::new(),
+                },
+            };
+            let severity = prop_nonempty("severity")
+                .map(parse_severity_including_fp)
+                .unwrap_or_else(|| sarif_severity(res, rule));
+            let original_severity = prop_nonempty("original_severity")
+                .map(parse_severity_including_fp)
+                .or_else(|| (severity != Severity::FalsePositive).then_some(severity));
+            let severity_override = prop_nonempty("severity_override").map(parse_severity_including_fp);
 
             out.push(Finding {
                 cwe: sarif_cwe(res, rule),
                 name: title.to_string(),
-                severity: sarif_severity(res, rule),
-                confidence: Confidence::Firm,
+                severity,
+                original_severity,
+                severity_override,
+                confidence: prop_nonempty("confidence")
+                    .map_or(Confidence::Firm, Confidence::from_name),
+                scheme,
                 host,
+                method: prop_nonempty("method")
+                    .map(|m| m.to_ascii_uppercase())
+                    .unwrap_or_default(),
                 path,
                 detail,
                 remediation,
-                request: ctx.request.clone(),
-                response: ctx.response.clone(),
+                request: prop_str("request")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| ctx.request.clone()),
+                response: prop_str("response")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| ctx.response.clone()),
                 point,
-                ..Default::default()
+                payload: prop_str("payload")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+                status: prop_nonempty("status").map_or(
+                    crate::findings::FindingStatus::New,
+                    crate::findings::FindingStatus::from_name,
+                ),
+                notes: prop_str("notes").map(str::to_string).unwrap_or_default(),
+                req_highlights: parse_highlights_array(props.and_then(|p| p.get("req_highlights"))),
+                resp_highlights: parse_highlights_array(
+                    props.and_then(|p| p.get("resp_highlights")),
+                ),
+                entry_id: props
+                    .and_then(|p| p.get("entry_id"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|id| usize::try_from(id).ok()),
             });
         }
     }
@@ -2333,7 +2494,7 @@ pub fn parse_nuclei_jsonl_findings(text: &str, ctx: &ToolContext) -> Result<Vec<
             // Bare hostname (e.g. DNS/network Nuclei templates with `"matched-at": "example.com"`)
             std::borrow::Cow::Owned(format!("https://{raw_target}"))
         };
-        let (host, path) = crate::http::split_url(&normalized_url);
+        let (scheme, host, path) = crate::http::url_parts(&normalized_url);
 
         let cwe = info
             .and_then(|i| i.get("classification"))
@@ -2364,13 +2525,23 @@ pub fn parse_nuclei_jsonl_findings(text: &str, ctx: &ToolContext) -> Result<Vec<
         let response = str_field(obj, "response")
             .unwrap_or(ctx.response.as_str())
             .to_string();
+        let method = request
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().next())
+            .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphabetic()))
+            .map(|m| m.to_ascii_uppercase())
+            .unwrap_or_default();
 
         out.push(Finding {
             cwe,
             name: title.to_string(),
             severity,
+            original_severity: Some(severity),
             confidence: Confidence::Firm,
+            scheme,
             host,
+            method,
             path,
             detail,
             remediation,

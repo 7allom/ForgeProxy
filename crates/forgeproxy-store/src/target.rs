@@ -372,6 +372,12 @@ fn resolve_script_url(base: &str, src: &str) -> String {
 /// True when `finding` belongs to `branch_url` (same host and segment-aligned path prefix).
 pub fn finding_under_branch(finding: &crate::findings::Finding, branch_url: &str) -> bool {
     let (origin, bpath) = split_origin_path(branch_url);
+    if let Some((bscheme, _)) = origin.split_once("://") {
+        let fscheme = finding.scheme.trim();
+        if !fscheme.is_empty() && !fscheme.eq_ignore_ascii_case(bscheme) {
+            return false;
+        }
+    }
     let bhost = origin.split("://").nth(1).unwrap_or(&origin);
     let fhost = finding.host.trim().to_ascii_lowercase();
     let fhost_norm = fhost
@@ -394,6 +400,9 @@ pub fn node_issue_summary(branch_url: &str, findings: &[&crate::findings::Findin
     let mut count = 0usize;
     let mut max_sev: Option<crate::findings::Severity> = None;
     for f in findings {
+        if f.is_false_positive() {
+            continue;
+        }
         if finding_under_branch(f, branch_url) {
             count += 1;
             max_sev = Some(match max_sev {
@@ -840,5 +849,46 @@ mod tests {
         assert!(ins.scripts.iter().any(|s| s.ends_with("/api/v1/app.js")));
         assert!(ins.js_endpoints.iter().any(|u| u.ends_with("/api/v1/checkout")));
         assert!(ins.js_endpoints.iter().any(|u| u.ends_with("/api/v1/profile")));
+    }
+
+    #[test]
+    fn branch_matching_respects_scheme_and_excludes_false_positives_from_summary() {
+        let mut http_only = crate::findings::Finding::new(
+            crate::findings::CLEARTEXT_PASSWORD,
+            crate::findings::Confidence::Certain,
+            "shop.test",
+            "/login",
+            "http cleartext",
+        );
+        http_only.scheme = "http".into();
+
+        let mut fp_by_sev = crate::findings::Finding::new(
+            crate::findings::SQL_INJECTION,
+            crate::findings::Confidence::Firm,
+            "shop.test",
+            "/login",
+            "fp1",
+        );
+        fp_by_sev.scheme = "https".into();
+        fp_by_sev.set_false_positive(true);
+
+        let mut fp_by_status = crate::findings::Finding::new(
+            crate::findings::REFLECTED_XSS,
+            crate::findings::Confidence::Firm,
+            "shop.test",
+            "/login",
+            "fp2",
+        );
+        fp_by_status.scheme = "https".into();
+        fp_by_status.status = crate::findings::FindingStatus::FalsePositive;
+
+        let refs = [&http_only, &fp_by_sev, &fp_by_status];
+        assert!(finding_under_branch(&http_only, "http://shop.test/login"));
+        assert!(!finding_under_branch(&http_only, "https://shop.test/login"));
+        assert_eq!(
+            node_issue_summary("http://shop.test/login", &refs),
+            Some((1, crate::findings::Severity::High))
+        );
+        assert_eq!(node_issue_summary("https://shop.test/login", &refs), None);
     }
 }
