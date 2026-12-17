@@ -527,19 +527,27 @@ mod tests {
         let sample = parse_findings(SAMPLE_FINDINGS_JSON, &ctx).expect("the sample is valid");
         assert_eq!(sample.len(), 1, "the sample holds one finding");
         assert_eq!(sample[0].severity, Severity::Medium);
+
+        // "critical" in ForgeJSON maps to Severity::Critical
+        let crit = parse_findings(r#"[{"title":"RCE","severity":"critical"}]"#, &ctx).expect("reads");
+        assert_eq!(crit[0].severity, Severity::Critical);
     }
 
     /// Severity and confidence names are read whatever their case, and a word this build does
     /// not know falls back rather than costing the finding.
     #[test]
     fn severity_and_confidence_names_are_normalised_matrix() {
-        let severities: [(&str, Severity); 9] = [
+        let severities: [(&str, Severity); 13] = [
+            ("critical", Severity::Critical),
+            ("CRITICAL", Severity::Critical),
+            ("  Critical  ", Severity::Critical),
             ("high", Severity::High),
             ("HIGH", Severity::High),
             ("  High  ", Severity::High),
             ("medium", Severity::Medium),
             ("Medium", Severity::Medium),
             ("low", Severity::Low),
+            ("info", Severity::Info),
             ("information", Severity::Info),
             ("INFORMATION", Severity::Info),
             ("something else entirely", Severity::Info),
@@ -547,6 +555,7 @@ mod tests {
         assert_table!(severities, |idx, (name, want)| {
             assert_eq!(Severity::from_name(name), want, "case #{idx}: {name:?}");
         });
+        assert_eq!(Severity::parse("something else entirely"), None);
         let confidences: [(&str, Confidence); 6] = [
             ("certain", Confidence::Certain),
             ("CERTAIN", Confidence::Certain),
@@ -2005,6 +2014,11 @@ mod tool_json_tests {
                     "id": "info-rule",
                     "name": "Verbose Banner",
                     "properties": { "cwe": "CWE-200", "security-severity": "4.5" }
+                  },
+                  {
+                    "id": "crit-rule",
+                    "name": "Remote Code Execution",
+                    "properties": { "cwe": "CWE-78", "security-severity": "9.8" }
                   }
                 ]
               }
@@ -2028,6 +2042,16 @@ mod tool_json_tests {
                     "artifactLocation": { "uri": "src/server.rs" }
                   }
                 }]
+              },
+              {
+                "ruleId": "crit-rule",
+                "level": "error",
+                "message": { "text": "OS command execution" },
+                "locations": [{
+                  "physicalLocation": {
+                    "artifactLocation": { "uri": "https://shop.test/run" }
+                  }
+                }]
               }
             ]
           }]
@@ -2035,7 +2059,7 @@ mod tool_json_tests {
 
         let parsed = parse_findings_with_format(FindingsFormat::Sarif, valid_sarif, &ctx)
             .expect("valid SARIF parses");
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].name, "Reflected XSS");
         assert_eq!(parsed[0].severity, Severity::High);
         assert_eq!(parsed[0].cwe, 79);
@@ -2049,6 +2073,10 @@ mod tool_json_tests {
         assert_eq!(parsed[1].host, "shop.test");
         assert_eq!(parsed[1].path, "/login");
         assert_eq!(parsed[1].point, "src/server.rs");
+
+        assert_eq!(parsed[2].name, "Remote Code Execution");
+        assert_eq!(parsed[2].severity, Severity::Critical);
+        assert_eq!(parsed[2].cwe, 78);
 
         // Error & empty cases
         let bad_cases: [(&str, &str, bool); 4] = [
@@ -2078,7 +2106,7 @@ not-json-banner-line
             .expect("mixed nuclei jsonl parses");
         assert_eq!(parsed.len(), 3, "parses all valid JSONL lines while skipping non-JSON lines");
         assert_eq!(parsed[0].name, "Admin Panel Exposure");
-        assert_eq!(parsed[0].severity, Severity::High, "critical maps to High");
+        assert_eq!(parsed[0].severity, Severity::Critical, "critical maps to Critical");
         assert_eq!(parsed[0].cwe, 284);
         assert_eq!(parsed[0].host, "api.test");
         assert_eq!(parsed[0].path, "/admin");

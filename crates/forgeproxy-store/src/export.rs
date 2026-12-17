@@ -331,7 +331,7 @@ impl ReportFormat {
 /// Criteria selecting which findings enter an exported report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportFilter {
-    /// Lowest severity included (`Info` includes High/Medium/Low/Info).
+    /// Lowest severity included (`Info` includes Critical/High/Medium/Low/Info).
     pub min_severity: crate::findings::Severity,
     /// Lowest confidence included (`Tentative` includes Certain/Firm/Tentative).
     pub min_confidence: crate::findings::Confidence,
@@ -926,7 +926,7 @@ pub fn report_with_options(
                     rules.push(rule_obj);
                 }
                 let level = match f.severity {
-                    crate::findings::Severity::High => "error",
+                    crate::findings::Severity::Critical | crate::findings::Severity::High => "error",
                     crate::findings::Severity::Medium => "warning",
                     crate::findings::Severity::Low
                     | crate::findings::Severity::Info
@@ -1028,6 +1028,7 @@ pub fn report_with_options(
             }
             s.push_str("\n## Executive Summary\n\n| Severity | Issues |\n|---|---:|\n");
             for sev in [
+                crate::findings::Severity::Critical,
                 crate::findings::Severity::High,
                 crate::findings::Severity::Medium,
                 crate::findings::Severity::Low,
@@ -1149,7 +1150,7 @@ pub fn report_with_options(
 
             // Executive severity summary
             s.push_str("<h2>Executive summary</h2>\n<div class=\"summary-grid\">");
-            for sev in [crate::findings::Severity::High, crate::findings::Severity::Medium, crate::findings::Severity::Low, crate::findings::Severity::Info] {
+            for sev in [crate::findings::Severity::Critical, crate::findings::Severity::High, crate::findings::Severity::Medium, crate::findings::Severity::Low, crate::findings::Severity::Info] {
                 let n = findings.iter().filter(|f| f.severity == sev).count();
                 let (r, g, b) = sev.rgb();
                 s.push_str(&format!(
@@ -1158,7 +1159,7 @@ pub fn report_with_options(
                 ));
             }
             s.push_str("</div>\n<table><tr><th>Severity</th><th>Issues</th></tr>");
-            for sev in [crate::findings::Severity::High, crate::findings::Severity::Medium, crate::findings::Severity::Low, crate::findings::Severity::Info] {
+            for sev in [crate::findings::Severity::Critical, crate::findings::Severity::High, crate::findings::Severity::Medium, crate::findings::Severity::Low, crate::findings::Severity::Info] {
                 let n = findings.iter().filter(|f| f.severity == sev).count();
                 s.push_str(&format!("<tr><td>{}</td><td>{n}</td></tr>", sev.label()));
             }
@@ -1747,10 +1748,25 @@ mod tests {
         assert_eq!(new_only.len(), 1);
         assert_eq!(new_only[0].name, f_new.name);
 
-        let json_str = report(&[f_high], ReportFormat::Json);
+        let json_str = report(&[f_high.clone()], ReportFormat::Json);
         let json_keys = parse_baseline_keys(&json_str).expect("parse json baseline");
         let new_from_json = diff_baseline(&current, &json_keys);
         assert_eq!(new_from_json.len(), 2);
+
+        // Critical severity exports cleanly across all formats
+        let mut f_crit = f_high;
+        f_crit.severity = Severity::Critical;
+        let crit_sarif: serde_json::Value = serde_json::from_str(&report(&[f_crit.clone()], ReportFormat::Sarif)).unwrap();
+        assert_eq!(crit_sarif["runs"][0]["results"][0]["level"], "error");
+        assert_eq!(crit_sarif["runs"][0]["results"][0]["properties"]["severity"], "Critical");
+        let crit_md = report(&[f_crit.clone()], ReportFormat::Markdown);
+        assert!(crit_md.contains("| Critical | 1 |"), "{crit_md}");
+        let crit_html = report(&[f_crit.clone()], ReportFormat::Html);
+        assert!(crit_html.contains("<span>Critical</span>") && crit_html.contains("<td>Critical</td>"), "{crit_html}");
+        let crit_json: serde_json::Value = serde_json::from_str(&report(&[f_crit.clone()], ReportFormat::Json)).unwrap();
+        assert_eq!(crit_json["issues"][0]["severity"], "Critical");
+        let crit_xml = report(&[f_crit], ReportFormat::Xml);
+        assert!(crit_xml.contains("<severity>Critical</severity>"), "{crit_xml}");
     }
 
     #[test]
