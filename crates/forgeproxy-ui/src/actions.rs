@@ -1938,6 +1938,42 @@ pub fn rerun_automation(app: &mut App, id: u64) {
 pub fn take_in_findings(app: &mut App, incoming: Vec<crate::scan::Finding>) -> usize {
     let before = app.findings.len();
     app.findings = crate::scan::merge_findings(&app.findings, incoming);
+    // Preserve prior triage from scan tasks if an external import introduces a matching key.
+    let task_prior: std::collections::HashMap<crate::scan::FindingKey, crate::scan::Finding> = app
+        .tasks
+        .iter()
+        .flat_map(|t| t.findings.iter())
+        .filter(|f| {
+            f.is_false_positive()
+                || f.severity_override.is_some()
+                || f.status != crate::scan::FindingStatus::New
+                || !f.notes.trim().is_empty()
+        })
+        .map(|f| (f.dedup_key(), f.clone()))
+        .collect();
+    for f in &mut app.findings {
+        if let Some(prev) = task_prior.get(&f.dedup_key()) {
+            let has_local_triage = f.is_false_positive()
+                || f.severity_override.is_some()
+                || f.status != crate::scan::FindingStatus::New
+                || !f.notes.trim().is_empty();
+            if !has_local_triage {
+                if f.original_severity.is_none() {
+                    f.original_severity = prev.original_severity;
+                }
+                f.status = prev.status;
+                f.notes = prev.notes.clone();
+                f.severity_override = prev.severity_override;
+                if prev.is_false_positive() {
+                    f.severity = crate::scan::Severity::FalsePositive;
+                    f.status = crate::scan::FindingStatus::FalsePositive;
+                } else if let Some(ov) = prev.severity_override {
+                    f.severity = ov;
+                }
+            }
+        }
+    }
+    app.bump_findings_rev();
     app.findings.len().saturating_sub(before)
 }
 

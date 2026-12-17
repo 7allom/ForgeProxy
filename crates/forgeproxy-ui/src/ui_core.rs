@@ -427,12 +427,11 @@ fn rail_overlay(app: &mut App, ctx: &egui::Context, p: &Palette) {
         });
 }
 
-/// Count all findings across scan tasks and external tools, picking the highest-severity colour.
+/// Count deduplicated active findings across scan tasks and imports, picking the highest-severity colour.
 fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
     let mut count = 0usize;
     let mut max_sev = 0u8;
-    let all = app.tasks.iter().flat_map(|t| t.findings.iter()).chain(app.findings.iter());
-    for f in all {
+    for f in crate::ui_dash::deduped_project_findings(app) {
         if f.is_false_positive() {
             continue;
         }

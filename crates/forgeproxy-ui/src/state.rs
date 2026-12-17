@@ -144,6 +144,19 @@ pub enum FindingSourceFilter {
     Task(u64),
 }
 
+/// Sort column for the unified Findings table.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FindingSortCol {
+    Name,
+    HostPath,
+    Point,
+    #[default]
+    Severity,
+    Confidence,
+    Status,
+    Source,
+}
+
 /// Tabs of the bottom drawer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DrawerTab {
@@ -296,8 +309,8 @@ pub struct App {
     pub site_map_global_hits: crate::history::BackgroundHits,
     /// Right-pane view in Target > Site map: 0 = Requests, 1 = Branch insights (C8).
     pub site_map_panel_tab: u8,
-    /// Cached per-branch insights keyed by `(branch_url, history_rev, total_findings)`.
-    pub site_map_insights_cache: Option<(String, u64, usize, crate::target::BranchInsights)>,
+    /// Cached per-branch insights keyed by `(branch_url, history_rev, findings_rev)`.
+    pub site_map_insights_cache: Option<(String, u64, u64, crate::target::BranchInsights)>,
     /// The site map node (its `full_url`) whose requests are shown, if any.
     pub target_selected_node: Option<String>,
     /// The history id open in the site map's request/response viewer, if any.
@@ -584,7 +597,10 @@ pub struct App {
     pub tasks: Vec<Task>,
     pub task_sel: usize,
     pub task_sub: u8,
-    pub finding_sel: usize,
+    pub finding_sel: Option<crate::scan::FindingKey>,
+    pub finding_sort_col: FindingSortCol,
+    pub finding_sort_asc: bool,
+    pub findings_rev: u64,
     pub finding_source_filter: FindingSourceFilter,
     pub finding_search: String,
     pub show_new_scan: bool,
@@ -999,7 +1015,10 @@ impl App {
             tasks: default_tasks(),
             task_sel: 0,
             task_sub: 0,
-            finding_sel: 0,
+            finding_sel: None,
+            finding_sort_col: FindingSortCol::Severity,
+            finding_sort_asc: false,
+            findings_rev: 0,
             finding_source_filter: FindingSourceFilter::All,
             finding_search: String::new(),
             show_new_scan: false,
@@ -1129,6 +1148,11 @@ impl App {
             Some(t) => *t = look,
             None => self.settings.theme = look,
         }
+    }
+
+    /// Increment the findings revision counter so derived UI caches (e.g. Site Map insights) invalidate.
+    pub fn bump_findings_rev(&mut self) {
+        self.findings_rev = self.findings_rev.wrapping_add(1);
     }
 
     /// Copy the persisted former-session settings into the live `App`/proxy fields (on startup).
@@ -1654,6 +1678,7 @@ impl eframe::App for App {
                         t.pause = None;
                         t.log.push(format!("{}: {} issues found", if stopped { "Stopped" } else { "Finished" }, t.findings.len()));
                     }
+                    self.bump_findings_rev();
                 }
                 Job::InteractorPoll(res) => {
                     self.apply_interactor_poll(res);

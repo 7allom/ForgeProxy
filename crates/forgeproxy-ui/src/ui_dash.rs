@@ -49,10 +49,8 @@ fn sev_color(p: &Palette, s: Severity) -> Color32 {
 }
 
 fn non_fp_finding_count(app: &App) -> usize {
-    app.tasks
-        .iter()
-        .flat_map(|t| t.findings.iter())
-        .chain(app.findings.iter())
+    deduped_project_findings(app)
+        .into_iter()
         .filter(|f| !f.is_false_positive())
         .count()
 }
@@ -207,7 +205,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     });
                     ui.add_space(6.0);
                     let mut counts = [0usize; 6];
-                    for f in app.tasks.iter().flat_map(|t| t.findings.iter()).chain(app.findings.iter()) {
+                    for f in deduped_project_findings(app) {
                         let idx = if f.is_false_positive() {
                             5
                         } else {
@@ -278,7 +276,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     if let Some(sev) = jump_sev {
                         app.finding_source_filter = FindingSourceFilter::All;
                         app.finding_search.clear();
-                        app.finding_sel = 0;
+                        app.finding_sel = None;
                         if sev == Severity::FalsePositive {
                             app.report_filter.min_severity = Severity::Info;
                             app.report_filter.statuses = vec![FindingStatus::FalsePositive];
@@ -365,7 +363,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                     if let Some(tid) = open_task_findings {
                         app.finding_source_filter = FindingSourceFilter::Task(tid);
-                        app.finding_sel = 0;
+                        app.finding_sel = None;
                         app.dash_sub = 1;
                     }
                 });
@@ -451,7 +449,8 @@ fn tasks_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                         app.task_sel -= 1;
                     }
                     app.task_sub = 0;
-                    app.finding_sel = 0;
+                    app.finding_sel = None;
+                    app.bump_findings_rev();
                 }
             }
         });
@@ -470,7 +469,7 @@ fn tasks_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                         .clicked()
                     {
                         app.finding_source_filter = FindingSourceFilter::Task(task.id);
-                        app.finding_sel = 0;
+                        app.finding_sel = None;
                         app.dash_sub = 1;
                     }
                 }
@@ -531,7 +530,7 @@ fn tasks_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                             app.finding_search.clear();
                             app.report_filter.min_severity = sev;
                             app.report_filter.statuses.clear();
-                            app.finding_sel = 0;
+                            app.finding_sel = None;
                             app.dash_sub = 1;
                         }
                     }
@@ -659,7 +658,7 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) -> bool {
     if clicked_card {
         app.task_sel = i;
         app.task_sub = 0;
-        app.finding_sel = 0;
+        app.finding_sel = None;
     }
     remove_clicked
 }
@@ -919,9 +918,72 @@ fn matches_finding_search(row: &FindingRow, query: &str) -> bool {
         || row.source_label.to_ascii_lowercase().contains(&q)
 }
 
-/// Collect all project findings filtered by `app.finding_source_filter`, `app.finding_search`,
-/// and `app.report_filter`. Returns `(total_in_project, matched_for_export, table_rows)`.
-pub(crate) fn collect_filtered_findings(app: &App) -> (usize, usize, Vec<FindingRow>) {
+fn finding_evidence_score(f: &Finding) -> (u8, usize, bool) {
+    let conf = f.confidence.rank();
+    let ev = usize::from(!f.request.trim().is_empty()) + usize::from(!f.response.trim().is_empty());
+    (conf, ev, f.entry_id.is_some())
+}
+
+fn merge_duplicate_finding(dst: &mut Finding, incoming: Finding) {
+    let dst_score = finding_evidence_score(dst);
+    let inc_score = finding_evidence_score(&incoming);
+    if inc_score > dst_score {
+        let mut chosen = incoming;
+        if chosen.entry_id.is_none() {
+            chosen.entry_id = dst.entry_id;
+        }
+        if chosen.original_severity.is_none() {
+            chosen.original_severity = dst.original_severity;
+        }
+        if !chosen.is_false_positive() && dst.is_false_positive() {
+            chosen.status = dst.status;
+            chosen.severity = dst.severity;
+        }
+        if chosen.severity_override.is_none() && dst.severity_override.is_some() {
+            chosen.severity_override = dst.severity_override;
+            if !chosen.is_false_positive() {
+                chosen.severity = dst.severity;
+            }
+        }
+        if chosen.notes.trim().is_empty() && !dst.notes.trim().is_empty() {
+            chosen.notes = dst.notes.clone();
+        }
+        *dst = chosen;
+    } else {
+        if dst.entry_id.is_none() && incoming.entry_id.is_some() {
+            dst.entry_id = incoming.entry_id;
+        }
+        if dst.original_severity.is_none() {
+            dst.original_severity = incoming.original_severity;
+        }
+    }
+}
+
+fn deduplicate_rows(rows: Vec<FindingRow>) -> Vec<FindingRow> {
+    let mut index: std::collections::HashMap<crate::scan::FindingKey, usize> =
+        std::collections::HashMap::new();
+    let mut out: Vec<FindingRow> = Vec::new();
+    for row in rows {
+        let key = row.finding.dedup_key();
+        match index.get(&key).copied() {
+            Some(i) => {
+                if finding_evidence_score(&row.finding) > finding_evidence_score(&out[i].finding) {
+                    out[i].home = row.home;
+                    out[i].index = row.index;
+                    out[i].source_label = row.source_label;
+                }
+                merge_duplicate_finding(&mut out[i].finding, row.finding);
+            }
+            None => {
+                index.insert(key, out.len());
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
+fn gather_all_finding_rows(app: &App) -> Vec<FindingRow> {
     let mut all: Vec<FindingRow> = Vec::new();
     for (ti, t) in app.tasks.iter().enumerate() {
         let label = t.title();
@@ -942,17 +1004,161 @@ pub(crate) fn collect_filtered_findings(app: &App) -> (usize, usize, Vec<Finding
             finding: f.clone(),
         });
     }
-    let total_all = all.len();
-    let in_scope: Vec<FindingRow> = all
+    all
+}
+
+/// All project findings across scan tasks and imports, deduplicated by canonical [`FindingKey`].
+pub(crate) fn deduped_project_findings(app: &App) -> Vec<Finding> {
+    deduplicate_rows(gather_all_finding_rows(app))
         .into_iter()
-        .filter(|row| match app.finding_source_filter {
-            FindingSourceFilter::All => true,
-            FindingSourceFilter::Imported => row.home == IssueHome::Imported,
-            FindingSourceFilter::Task(tid) => match row.home {
-                IssueHome::Task(ti) => app.tasks.get(ti).is_some_and(|t| t.id == tid),
-                IssueHome::Imported => false,
-            },
-        })
+        .map(|row| row.finding)
+        .collect()
+}
+
+/// Apply `update` to every finding matching `key` across all scan tasks and `app.findings`,
+/// preventing split-brain triage across duplicate task copies.
+pub(crate) fn update_findings_by_key(
+    app: &mut App,
+    key: &crate::scan::FindingKey,
+    mut update: impl FnMut(&mut Finding),
+) {
+    let mut changed = false;
+    for t in &mut app.tasks {
+        for f in &mut t.findings {
+            if &f.dedup_key() == key {
+                update(f);
+                changed = true;
+            }
+        }
+    }
+    for f in &mut app.findings {
+        if &f.dedup_key() == key {
+            update(f);
+            changed = true;
+        }
+    }
+    if changed {
+        app.bump_findings_rev();
+    }
+}
+
+/// Sort finding rows by `col`/`asc` with deterministic `(severity desc, confidence desc, name asc)` tie-breaking.
+pub(crate) fn sort_finding_rows(
+    rows: &mut [FindingRow],
+    col: crate::state::FindingSortCol,
+    asc: bool,
+) {
+    use crate::state::FindingSortCol;
+    rows.sort_by(|a, b| {
+        let primary = match col {
+            FindingSortCol::Name => a
+                .finding
+                .name
+                .to_ascii_lowercase()
+                .cmp(&b.finding.name.to_ascii_lowercase()),
+            FindingSortCol::HostPath => a
+                .finding
+                .host
+                .to_ascii_lowercase()
+                .cmp(&b.finding.host.to_ascii_lowercase())
+                .then_with(|| {
+                    a.finding
+                        .path
+                        .to_ascii_lowercase()
+                        .cmp(&b.finding.path.to_ascii_lowercase())
+                }),
+            FindingSortCol::Point => a
+                .finding
+                .point
+                .to_ascii_lowercase()
+                .cmp(&b.finding.point.to_ascii_lowercase()),
+            FindingSortCol::Severity => a.finding.severity.cmp(&b.finding.severity),
+            FindingSortCol::Confidence => a
+                .finding
+                .confidence
+                .rank()
+                .cmp(&b.finding.confidence.rank()),
+            FindingSortCol::Status => a.finding.status.label().cmp(b.finding.status.label()),
+            FindingSortCol::Source => a
+                .source_label
+                .to_ascii_lowercase()
+                .cmp(&b.source_label.to_ascii_lowercase()),
+        };
+        let ordered = if asc { primary } else { primary.reverse() };
+        ordered
+            .then_with(|| b.finding.severity.cmp(&a.finding.severity))
+            .then_with(|| b.finding.confidence.rank().cmp(&a.finding.confidence.rank()))
+            .then_with(|| {
+                a.finding
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.finding.name.to_ascii_lowercase())
+            })
+            .then_with(|| {
+                a.finding
+                    .host
+                    .to_ascii_lowercase()
+                    .cmp(&b.finding.host.to_ascii_lowercase())
+            })
+            .then_with(|| a.finding.path.cmp(&b.finding.path))
+            .then_with(|| a.finding.point.cmp(&b.finding.point))
+    });
+}
+
+/// Toggle or switch the Findings table sort column.
+pub(crate) fn toggle_finding_sort(app: &mut App, col: crate::state::FindingSortCol) {
+    if app.finding_sort_col == col {
+        app.finding_sort_asc = !app.finding_sort_asc;
+    } else {
+        app.finding_sort_col = col;
+        app.finding_sort_asc = !matches!(
+            col,
+            crate::state::FindingSortCol::Severity | crate::state::FindingSortCol::Confidence
+        );
+    }
+}
+
+/// Open `Dashboard > Findings` focused on `target`, relaxing filters only if needed so it is visible.
+pub(crate) fn jump_to_finding(app: &mut App, target: &Finding) {
+    app.finding_source_filter = FindingSourceFilter::All;
+    app.finding_search.clear();
+    let table_filter = crate::export::ReportFilter {
+        include_false_positives: true,
+        ..app.report_filter.clone()
+    };
+    if !table_filter.matches(target) {
+        app.report_filter = crate::export::ReportFilter::all();
+    }
+    app.finding_sel = Some(target.dedup_key());
+    app.tab = Tab::Dashboard;
+    app.dash_sub = 1;
+}
+
+/// Collect deduplicated project findings filtered by `app.finding_source_filter`, `app.finding_search`,
+/// and `app.report_filter`, sorted by `app.finding_sort_col`/`app.finding_sort_asc`.
+/// Returns `(total_deduped_in_project, matched_for_export, table_rows)`.
+pub(crate) fn collect_filtered_findings(app: &App) -> (usize, usize, Vec<FindingRow>) {
+    let all = gather_all_finding_rows(app);
+    let deduped_all = deduplicate_rows(all.clone());
+    let total_all = deduped_all.len();
+    let scoped = match app.finding_source_filter {
+        FindingSourceFilter::All => deduped_all,
+        FindingSourceFilter::Imported => deduplicate_rows(
+            all.into_iter()
+                .filter(|row| row.home == IssueHome::Imported)
+                .collect(),
+        ),
+        FindingSourceFilter::Task(tid) => deduplicate_rows(
+            all.into_iter()
+                .filter(|row| match row.home {
+                    IssueHome::Task(ti) => app.tasks.get(ti).is_some_and(|t| t.id == tid),
+                    IssueHome::Imported => false,
+                })
+                .collect(),
+        ),
+    };
+    let in_scope: Vec<FindingRow> = scoped
+        .into_iter()
         .filter(|row| matches_finding_search(row, &app.finding_search))
         .collect();
     let matched_count = in_scope
@@ -966,10 +1172,11 @@ pub(crate) fn collect_filtered_findings(app: &App) -> (usize, usize, Vec<Finding
         include_false_positives: true,
         ..app.report_filter.clone()
     };
-    let filtered: Vec<FindingRow> = in_scope
+    let mut filtered: Vec<FindingRow> = in_scope
         .into_iter()
         .filter(|row| table_filter.matches(&row.finding))
         .collect();
+    sort_finding_rows(&mut filtered, app.finding_sort_col, app.finding_sort_asc);
     (total_all, matched_count, filtered)
 }
 
@@ -1227,13 +1434,18 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
         }
         return;
     }
-    let mut sel = app.finding_sel.min(filtered.len() - 1);
+    let mut sel = app
+        .finding_sel
+        .as_ref()
+        .and_then(|key| filtered.iter().position(|r| &r.finding.dedup_key() == key))
+        .unwrap_or(0);
+    app.finding_sel = Some(filtered[sel].finding.dedup_key());
     let mut scroll_to_idx: Option<usize> = None;
     let in_drawer = layout == FindingsLayout::SideBySide;
     let allow_nav = !app.has_modal_or_overlay() && (!in_drawer || ui.rect_contains_pointer(ui.max_rect()));
     if allow_nav {
         if let Some(next_idx) = theme::table_arrow_nav(ui, filtered.len(), Some(sel)) {
-            app.finding_sel = next_idx;
+            app.finding_sel = Some(filtered[next_idx].finding.dedup_key());
             sel = next_idx;
             scroll_to_idx = Some(next_idx);
         }
@@ -1266,19 +1478,24 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                     (90.0, 0.20),
                 ];
                 theme::fitted_table(ui, p, "findings_tbl_stacked", table_h, &FINDING_COLS_7, |ui, w| {
-                    theme::table_header(
+                    use crate::state::FindingSortCol;
+                    if let Some(clicked_col) = theme::sort_header(
                         ui,
                         p,
                         &[
-                            ("Finding", w[0]),
-                            ("Host / Path", w[1]),
-                            ("Point", w[2]),
-                            ("Severity", w[3]),
-                            ("Confidence", w[4]),
-                            ("Status", w[5]),
-                            ("Source", w[6]),
+                            ("Finding", w[0], FindingSortCol::Name),
+                            ("Host / Path", w[1], FindingSortCol::HostPath),
+                            ("Point", w[2], FindingSortCol::Point),
+                            ("Severity", w[3], FindingSortCol::Severity),
+                            ("Confidence", w[4], FindingSortCol::Confidence),
+                            ("Status", w[5], FindingSortCol::Status),
+                            ("Source", w[6], FindingSortCol::Source),
                         ],
-                    );
+                        Some(app.finding_sort_col),
+                        app.finding_sort_asc,
+                    ) {
+                        toggle_finding_sort(app, clicked_col);
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("findings_rows_stacked")
                         .auto_shrink([false, false])
@@ -1297,7 +1514,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                     ));
                                 }
                                 if r.clicked() || r.secondary_clicked() {
-                                    app.finding_sel = k;
+                                    app.finding_sel = Some(row.finding.dedup_key());
                                 }
                                 let mut picked = None;
                                 let entry_exists = row.finding.entry_id.is_some_and(|id| app.history.row(id).is_some());
@@ -1317,7 +1534,21 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
             const ISSUE_COLS: [(f32, f32); 4] = [(135.0, 0.40), (100.0, 0.28), (100.0, 0.32), (96.0, 0.0)];
             theme::columns(ui, 2, |cols| {
                 theme::fitted_table(&mut cols[0], p, "findings_tbl_drawer", table_h, &ISSUE_COLS, |ui, w| {
-                    theme::table_header(ui, p, &[("Finding", w[0]), ("Point", w[1]), ("Host", w[2]), ("Severity", w[3])]);
+                    use crate::state::FindingSortCol;
+                    if let Some(clicked_col) = theme::sort_header(
+                        ui,
+                        p,
+                        &[
+                            ("Finding", w[0], FindingSortCol::Name),
+                            ("Point", w[1], FindingSortCol::Point),
+                            ("Host", w[2], FindingSortCol::HostPath),
+                            ("Severity", w[3], FindingSortCol::Severity),
+                        ],
+                        Some(app.finding_sort_col),
+                        app.finding_sort_asc,
+                    ) {
+                        toggle_finding_sort(app, clicked_col);
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("findings_rows_drawer")
                         .auto_shrink([false, false])
@@ -1334,7 +1565,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                     r.clone().on_hover_text(format!("{} — {} ({}{})", f.name, f.point, f.host, f.path));
                                 }
                                 if r.clicked() || r.secondary_clicked() {
-                                    app.finding_sel = k;
+                                    app.finding_sel = Some(f.dedup_key());
                                 }
                                 let mut picked = None;
                                 let entry_exists = f.entry_id.is_some_and(|id| app.history.row(id).is_some());
@@ -1367,6 +1598,8 @@ fn finding_inspector(
     let home = row.home;
     let fi = row.index;
     let f = &row.finding;
+    let key = f.dedup_key();
+    let fp_key = key.fingerprint();
     let home_key = match home {
         IssueHome::Task(ti) => (0u8, ti),
         IssueHome::Imported => (1u8, 0),
@@ -1461,16 +1694,12 @@ fn finding_inspector(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if theme::plain_button(ui, p, if fp { "Undo false positive" } else { "Mark as false positive" }, true).clicked() {
-                        let slot = match home {
-                            IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
-                            IssueHome::Imported => app.findings.get_mut(fi),
-                        };
-                        if let Some(found) = slot {
+                        update_findings_by_key(app, &key, |found| {
                             found.set_false_positive(!fp);
-                        }
+                        });
                     }
                     let mut st = f.status;
-                    egui::ComboBox::from_id_salt(("issue_status", layout_salt, home_key, fi))
+                    egui::ComboBox::from_id_salt(("issue_status", layout_salt, &fp_key))
                         .selected_text(format!("Status: {}", st.label()))
                         .width(176.0)
                         .show_ui(ui, |ui| {
@@ -1479,20 +1708,16 @@ fn finding_inspector(
                             }
                         });
                     if st != f.status {
-                        let slot = match home {
-                            IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
-                            IssueHome::Imported => app.findings.get_mut(fi),
-                        };
-                        if let Some(found) = slot {
+                        update_findings_by_key(app, &key, |found| {
                             found.set_status(st);
-                        }
+                        });
                     }
                     let mut sev_ov = f.severity_override;
                     let sev_label = match sev_ov {
                         Some(s) => format!("Override: {}", s.label()),
                         None => "Override: Default".into(),
                     };
-                    egui::ComboBox::from_id_salt(("issue_sev_ov", layout_salt, home_key, fi))
+                    egui::ComboBox::from_id_salt(("issue_sev_ov", layout_salt, &fp_key))
                         .selected_text(sev_label)
                         .width(156.0)
                         .show_ui(ui, |ui| {
@@ -1502,13 +1727,9 @@ fn finding_inspector(
                             }
                         });
                     if sev_ov != f.severity_override {
-                        let slot = match home {
-                            IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
-                            IssueHome::Imported => app.findings.get_mut(fi),
-                        };
-                        if let Some(found) = slot {
+                        update_findings_by_key(app, &key, |found| {
                             found.set_severity_override(sev_ov);
-                        }
+                        });
                     }
                 });
                 let mut notes = f.notes.clone();
@@ -1516,19 +1737,15 @@ fn finding_inspector(
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut notes)
-                            .id_salt(("issue_notes", layout_salt, home_key, fi))
+                            .id_salt(("issue_notes", layout_salt, &fp_key))
                             .desired_width(f32::INFINITY)
                             .hint_text("Analyst notes…"),
                     )
                     .changed()
                 {
-                    let slot = match home {
-                        IssueHome::Task(ti) => app.tasks.get_mut(ti).and_then(|t| t.findings.get_mut(fi)),
-                        IssueHome::Imported => app.findings.get_mut(fi),
-                    };
-                    if let Some(found) = slot {
-                        found.notes = notes;
-                    }
+                    update_findings_by_key(app, &key, |found| {
+                        found.notes = notes.clone();
+                    });
                 }
                 ui.add_space(4.0);
                 ui.separator();
@@ -1559,7 +1776,7 @@ fn finding_inspector(
                 let ev_f: &Finding = resolved_evidence.as_ref().unwrap_or(f);
                 if !ev_f.request.is_empty() || !ev_f.response.is_empty() {
                     ui.add_space(6.0);
-                    let search_id = egui::Id::new(("evidence_search", layout_salt, home_key, fi));
+                    let search_id = egui::Id::new(("evidence_search", layout_salt, &fp_key));
                     let mut ev_query: String = ui.ctx().data(|d| d.get_temp(search_id)).unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.label(bold("Evidence", theme::FONT_UI).color(p.strong));
@@ -1571,7 +1788,7 @@ fn finding_inspector(
                             }
                             ui.add(
                                 egui::TextEdit::singleline(&mut ev_query)
-                                    .id_salt(("evidence_search_input", layout_salt, home_key, fi))
+                                    .id_salt(("evidence_search_input", layout_salt, &fp_key))
                                     .desired_width(170.0)
                                     .hint_text("Search evidence…"),
                             );
@@ -2278,7 +2495,7 @@ mod tests {
             "selected finding detail should display its insertion point: {l0:?}"
         );
 
-        app.finding_sel = 1;
+        app.finding_sel = Some(app.tasks[1].findings[1].dedup_key());
         frame(&ctx, &mut app, vec![]);
         let update1 = frame(&ctx, &mut app, vec![]);
         let l1 = labels(&update1);
@@ -2519,7 +2736,7 @@ mod tests {
         assert_eq!(app.dash_sub, 1);
         assert_eq!(app.finding_source_filter, FindingSourceFilter::All);
         assert!(app.finding_search.is_empty());
-        assert_eq!(app.finding_sel, 1);
+        assert_eq!(app.finding_sel, Some(app.findings[0].dedup_key()));
 
         // Triage on imported finding writes back to app.findings without hiding the row
         frame(&ctx, &mut app, vec![]);
@@ -2592,7 +2809,7 @@ mod tests {
 
         // Inspector action bar exposes Send to Repeater, Send to Intruder, Send to External Tool
         app.dash_sub = 1;
-        app.finding_sel = 0;
+        app.finding_sel = Some(app.tasks[1].findings[0].dedup_key());
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
         let rep_btn = center(find_rect(&update, "Send to Repeater", Some(egui::accesskit::Role::Button)));
@@ -2606,7 +2823,7 @@ mod tests {
         // Send imported URL-only finding to Intruder via inspector button
         app.tab = Tab::Dashboard;
         app.dash_sub = 1;
-        app.finding_sel = 1;
+        app.finding_sel = Some(app.findings[0].dedup_key());
         frame(&ctx, &mut app, vec![]);
         let update2 = frame(&ctx, &mut app, vec![]);
         let int_btn = center(find_rect(&update2, "Send to Intruder", Some(egui::accesskit::Role::Button)));
@@ -2720,7 +2937,7 @@ mod tests {
 
         // 2. finding_inspector shows Evidence and "Open in HTTP History" for entry_id
         app.dash_sub = 1;
-        app.finding_sel = 0;
+        app.finding_sel = Some(app.tasks[1].findings[0].dedup_key());
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
         let _ = find_rect(&update, "Request", None);
@@ -2776,7 +2993,7 @@ mod tests {
             "/go",
             "redirects",
         ));
-        app.finding_sel = 0;
+        app.finding_sel = Some(app.findings[0].dedup_key());
         frame(&ctx, &mut app, vec![]);
         let no_eid_update = frame(&ctx, &mut app, vec![]);
         let has_hist_btn = no_eid_update
@@ -2789,5 +3006,153 @@ mod tests {
                     && n.role() == egui::accesskit::Role::Button
             });
         assert!(!has_hist_btn, "Open in HTTP History button must be hidden when entry_id is None");
+    }
+
+    #[test]
+    fn cross_task_dedup_synced_triage_sorting_and_stable_selection() {
+        let (ctx, mut app) = dash_app();
+        let make_task = |url: &str, findings: Vec<Finding>| Task {
+            id: crate::state::next_task_id(),
+            stop: None,
+            pause: None,
+            kind: TaskKind::Scan { crawl: false },
+            url: url.into(),
+            capturing: false,
+            running: false,
+            requests: 1,
+            findings,
+            log: Vec::new(),
+        };
+
+        // Task 1 has Medium (Firm) and Low (Certain)
+        let mut f_med_t1 = Finding::new(
+            crate::scan::HSTS_NOT_ENFORCED,
+            crate::scan::Confidence::Firm,
+            "shop.test",
+            "/a",
+            "no hsts",
+        );
+        f_med_t1.scheme = "https".into();
+        f_med_t1.method = "GET".into();
+        let mut f_low = Finding::new(
+            crate::scan::COOKIE_NO_HTTPONLY,
+            crate::scan::Confidence::Firm,
+            "shop.test",
+            "/login",
+            "cookie",
+        );
+        f_low.scheme = "https".into();
+        f_low.method = "GET".into();
+        f_low.point = "cookie \"sid\"".into();
+        app.tasks.push(make_task("https://shop.test/", vec![f_low.clone(), f_med_t1.clone()]));
+
+        // Task 2 duplicates the host-level HSTS finding on /b with Certain confidence, plus adds Info
+        let mut f_med_t2 = f_med_t1.clone();
+        f_med_t2.path = "/b".into();
+        f_med_t2.confidence = crate::scan::Confidence::Certain;
+        let mut f_info = Finding::new(
+            crate::scan::VERSION_BANNER,
+            crate::scan::Confidence::Firm,
+            "shop.test",
+            "/b",
+            "banner",
+        );
+        f_info.scheme = "https".into();
+        app.tasks.push(make_task("https://shop.test/b", vec![f_med_t2, f_info]));
+
+        // Imported also carries the same HSTS finding
+        app.findings.push(f_med_t1.clone());
+
+        // 1. Cross-task + imported deduplication and default sort (severity desc, confidence desc, name asc)
+        let (total, matched, rows) = collect_filtered_findings(&app);
+        assert_eq!(total, 3, "3 unique findings across 2 tasks + imported");
+        assert_eq!(matched, 3);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(non_fp_finding_count(&app), 3);
+        assert_eq!(rows[0].finding.name, crate::scan::HSTS_NOT_ENFORCED.1);
+        assert_eq!(rows[0].finding.confidence, crate::scan::Confidence::Certain);
+        assert_eq!(rows[1].finding.name, crate::scan::COOKIE_NO_HTTPONLY.1);
+        assert_eq!(rows[2].finding.name, crate::scan::VERSION_BANNER.1);
+
+        // 2. Stable selection by FindingKey when a higher-severity finding arrives
+        app.dash_sub = 1;
+        app.finding_sel = Some(f_low.dedup_key());
+        frame(&ctx, &mut app, vec![]);
+        let f_crit = Finding {
+            cwe: 78,
+            name: "Command Injection".into(),
+            severity: Severity::Critical,
+            original_severity: Some(Severity::Critical),
+            confidence: crate::scan::Confidence::Certain,
+            scheme: "https".into(),
+            host: "shop.test".into(),
+            method: "POST".into(),
+            path: "/exec".into(),
+            ..Default::default()
+        };
+        crate::actions::take_in_findings(&mut app, vec![f_crit.clone()]);
+        frame(&ctx, &mut app, vec![]);
+        let update_sel = frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            app.finding_sel,
+            Some(f_low.dedup_key()),
+            "selection must remain on f_low even after Critical finding prepends at row 0"
+        );
+        let (_, _, rows_after) = collect_filtered_findings(&app);
+        assert_eq!(rows_after[0].finding.name, "Command Injection");
+        let inspector_labels: Vec<String> = update_sel
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_string))
+            .collect();
+        assert!(
+            inspector_labels.iter().any(|l| l == crate::scan::COOKIE_NO_HTTPONLY.1),
+            "inspector should still show f_low: {inspector_labels:?}"
+        );
+
+        // 3. Clickable column sorting via header click and toggle_finding_sort
+        let finding_hdr = center(find_rect(&update_sel, "Finding", None));
+        click_at(&ctx, &mut app, finding_hdr);
+        assert_eq!(app.finding_sort_col, crate::state::FindingSortCol::Name);
+        assert!(app.finding_sort_asc);
+        let (_, _, sorted_by_name_asc) = collect_filtered_findings(&app);
+        let names_asc: Vec<&str> = sorted_by_name_asc.iter().map(|r| r.finding.name.as_str()).collect();
+        assert_eq!(
+            names_asc,
+            [
+                "Command Injection",
+                crate::scan::COOKIE_NO_HTTPONLY.1,
+                crate::scan::VERSION_BANNER.1,
+                crate::scan::HSTS_NOT_ENFORCED.1,
+            ]
+        );
+        toggle_finding_sort(&mut app, crate::state::FindingSortCol::Name);
+        assert!(!app.finding_sort_asc);
+        let (_, _, sorted_by_name_desc) = collect_filtered_findings(&app);
+        assert_eq!(sorted_by_name_desc[0].finding.name, crate::scan::HSTS_NOT_ENFORCED.1);
+
+        // 4. Synced triage via UI inspector propagates across Task 1, Task 2, and app.findings
+        app.finding_sel = Some(f_med_t1.dedup_key());
+        let rev_before = app.findings_rev;
+        frame(&ctx, &mut app, vec![]);
+        let update_hsts = frame(&ctx, &mut app, vec![]);
+        let fp_btn = center(find_rect(&update_hsts, "Mark as false positive", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, fp_btn);
+        assert!(app.findings_rev > rev_before, "triage edit must bump findings_rev");
+        assert_eq!(non_fp_finding_count(&app), 3);
+        let all_hsts_copies: Vec<&Finding> = app
+            .tasks
+            .iter()
+            .flat_map(|t| t.findings.iter())
+            .chain(app.findings.iter())
+            .filter(|f| f.name == crate::scan::HSTS_NOT_ENFORCED.1)
+            .collect();
+        assert_eq!(all_hsts_copies.len(), 3);
+        assert!(
+            all_hsts_copies.iter().all(|f| f.is_false_positive()),
+            "every duplicate copy must be marked FP with zero split-brain triage"
+        );
     }
 }
