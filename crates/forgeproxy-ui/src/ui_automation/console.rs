@@ -2,7 +2,7 @@
 //! issues), resolved `$ <command> <args>` header, and ANSI SGR color rendering via
 //! `egui::text::LayoutJob`.
 
-use crate::state::{App, DrawerTab};
+use crate::state::App;
 use crate::theme::{self, Palette};
 use crate::tooling::{CombinedSegment, ConsoleStream, ToolRun};
 use eframe::egui;
@@ -521,7 +521,8 @@ pub fn extract_scope_prefix(text: &str) -> Option<String> {
     None
 }
 
-/// Jump to the imported finding described by `line` in the All issues drawer.
+/// Jump to the imported finding described by `line` in `Dashboard > Findings` (syncing
+/// source filter, search, and selection so the exact finding is selected).
 pub fn jump_to_imported_finding(app: &mut App, line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -534,10 +535,27 @@ pub fn jump_to_imported_finding(app: &mut App, line: &str) -> bool {
             || (!f.name.is_empty() && trimmed.contains(&f.name) && trimmed.contains(&f.host))
     });
     if let Some(i) = idx {
-        // Count how many task findings precede imported findings in `issues_view(task = None)`.
-        let task_findings: usize = app.tasks.iter().map(|t| t.findings.len()).sum();
-        app.finding_sel = task_findings + i;
-        app.drawer = Some(DrawerTab::Findings);
+        app.finding_source_filter = crate::state::FindingSourceFilter::All;
+        app.finding_search.clear();
+        let target = &app.findings[i];
+        let table_filter = crate::export::ReportFilter {
+            include_false_positives: true,
+            ..app.report_filter.clone()
+        };
+        if !table_filter.matches(target) {
+            app.report_filter = crate::export::ReportFilter::all();
+        }
+        let (_, _, filtered) = crate::ui_dash::collect_filtered_findings(app);
+        if let Some(pos) = filtered.iter().position(|row| {
+            matches!(row.home, crate::ui_dash::IssueHome::Imported) && row.index == i
+        }) {
+            app.finding_sel = pos;
+        } else {
+            let task_findings: usize = app.tasks.iter().map(|t| t.findings.len()).sum();
+            app.finding_sel = task_findings + i;
+        }
+        app.tab = crate::state::Tab::Dashboard;
+        app.dash_sub = 1;
         true
     } else {
         false

@@ -58,6 +58,7 @@ pub fn default_commands() -> Vec<PaletteCommand> {
     let go = |title, shortcut, hotkey, action: fn(&mut App)| cmd(title, SWITCH_TAB, shortcut, hotkey, "⇄", action, always);
     vec![
         go("Go to Dashboard", Some("Ctrl+Shift+D"), Some(Action::GoTo(Tab::Dashboard)), |a| a.tab = Tab::Dashboard),
+        go("Go to Dashboard > Findings", None, None, |a| { a.tab = Tab::Dashboard; a.dash_sub = 1; }),
         go("Go to Target", Some("Ctrl+Shift+T"), Some(Action::GoTo(Tab::Target)), |a| a.tab = Tab::Target),
         go("Go to Target > Site map", None, None, |a| { a.tab = Tab::Target; a.target_sub = 0; }),
         go("Go to Target > Scope", None, None, |a| { a.tab = Tab::Target; a.target_sub = 1; }),

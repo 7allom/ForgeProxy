@@ -963,6 +963,7 @@ pub fn audit_traffic_passively(app: &mut App) {
     app.task_sel = app.tasks.len() - 1;
     app.task_sub = 0;
     app.tab = crate::state::Tab::Dashboard;
+    app.dash_sub = 2;
     let tx = app.tx.clone();
     let scripts = app.settings.scripts.clone();
     let scope = (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone());
@@ -986,6 +987,7 @@ pub fn scan_request(app: &mut App, url: &str, raw: &str) {
     let base = crate::insertion::BaseRequest::from_raw(url, raw);
     start_scan_of(app, url.to_string(), false, Some(base), None);
     app.tab = crate::state::Tab::Dashboard;
+    app.dash_sub = 2;
 }
 
 /// "Scan this branch": crawl and audit strictly under `branch_url`, preserving any existing
@@ -996,6 +998,7 @@ pub fn scan_branch(app: &mut App, branch_url: &str) {
     branch_scope.exclude = app.target_scope.exclude.clone();
     start_scan_of(app, branch_url.to_string(), true, None, Some(branch_scope));
     app.tab = crate::state::Tab::Dashboard;
+    app.dash_sub = 2;
 }
 
 /// Open Target > Discovery pre-filled with `branch_url`.

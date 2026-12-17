@@ -821,11 +821,9 @@ mod chrome_tests {
             }
         });
 
-        // and the four are the four they are meant to be
+        // and the five are the five they are meant to be
         let with: Vec<&str> = Tab::ALL.iter().filter(|t| !t.sub_views().is_empty()).map(|t| t.label()).collect();
-        assert_eq!(with, vec!["Target", "Proxy", "Sequencer", "Decoder"], "which tools have a second level");
-        // the Dashboard's own `task_sub` belongs to a scan card inside the body, not to the tool
-        assert!(Tab::Dashboard.sub_views().is_empty(), "the Dashboard's card header carries no bar");
+        assert_eq!(with, vec!["Dashboard", "Target", "Proxy", "Sequencer", "Decoder"], "which tools have a second level");
     }
 
     /// Every tool draws under both themes. The palette is swapped underneath a live app rather
@@ -1889,6 +1887,7 @@ mod kittest_ui_tests {
                             let app = harness.state_mut();
                             app.tab = tab;
                             match tab {
+                                Tab::Dashboard => app.dash_sub = sub as u8,
                                 Tab::Target => app.target_sub = sub as u8,
                                 Tab::Proxy => app.proxy_sub = sub as u8,
                                 Tab::Sequencer => app.seq_sub = sub as u8,
@@ -1911,6 +1910,13 @@ mod kittest_ui_tests {
                                 let node = harness
                                     .query_all_by_role_and_label(egui::accesskit::Role::Button, label)
                                     .next()
+                                    .or_else(|| {
+                                        (tab == Tab::Dashboard && label == "Findings").then(|| {
+                                            harness
+                                                .query_all_by_role(egui::accesskit::Role::Button)
+                                                .find(|n| n.value().is_some_and(|l| l.starts_with("Findings (")) || format!("{n:?}").contains("\"Findings ("))
+                                        }).flatten()
+                                    })
                                     .unwrap_or_else(|| panic!("{ctx_label}: missing sub-view button {label:?}"));
                                 let r = rect_from_node(&node)
                                     .unwrap_or_else(|| panic!("{ctx_label}: sub-view {label:?} has no bounds"));
@@ -1930,7 +1936,18 @@ mod kittest_ui_tests {
 
                         // Check key internal split panes stay positive & within viewport
                         match (tab, sub) {
-                            (Tab::Dashboard, _) => {
+                            (Tab::Dashboard, 1) => {
+                                let has_findings = !harness.state().findings.is_empty()
+                                    || harness.state().tasks.iter().any(|t| !t.findings.is_empty());
+                                if has_findings {
+                                    let insp = panel_rect(&harness.ctx, "findings_inspector_panel");
+                                    assert!(
+                                        insp.width() >= 100.0 && insp.height() >= 100.0 && insp.right() <= size.x + 0.5,
+                                        "{ctx_label}: findings inspector pane degenerate ({insp:?})"
+                                    );
+                                }
+                            }
+                            (Tab::Dashboard, 2) => {
                                 let tasks = panel_rect(&harness.ctx, "tasks");
                                 assert!(
                                     tasks.width() >= 100.0 && tasks.height() >= 100.0 && tasks.right() <= size.x + 0.5,
@@ -2496,13 +2513,19 @@ mod kittest_ui_tests {
         assert_eq!(harness.state().proxy_sub, 1, "Proxy should default to HTTP history (sub-view 1)");
 
         // No redundant "Temporary project" label in the bottom status bar (top bar button chip remains)
+        let status_rect = panel_rect(&harness.ctx, "status");
         let dup_status_labels = harness
             .query_all_by_role(egui::accesskit::Role::Label)
-            .filter(|n| n.value().as_deref() == Some("Temporary project"))
+            .filter(|n| {
+                n.value().as_deref() == Some("Temporary project")
+                    && rect_from_node(n).is_some_and(|r| status_rect.contains(r.center()))
+            })
             .count();
         assert_eq!(dup_status_labels, 0, "bottom status bar should not duplicate Temporary project");
 
-        // No duplicate sidebar "Open browser" CTA (command bar + empty-state CTA = 2, not 3)
+        // Switch to Tasks sub-view: no duplicate sidebar "Open browser" CTA (command bar + empty-state CTA = 2, not 3)
+        harness.state_mut().dash_sub = 2;
+        harness.run_steps(2);
         let open_browser_btns = harness
             .query_all_by_role_and_label(egui::accesskit::Role::Button, "Open browser")
             .count();
