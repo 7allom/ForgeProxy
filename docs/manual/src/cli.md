@@ -72,8 +72,8 @@ forgeproxy scan [<url>] [options]
 | `--report <path>` | Write findings (`.sarif`, `.md`, `.json`, `.xml`, else HTML). |
 | `--baseline <path>` | Compare against a prior JSON/SARIF report and gate only new findings. |
 | `--fail-on-findings` | Exit `2` when one or more issues are reported. |
-| `--fail-on <severity>` | Exit `2` only for issues of `low`, `medium`, or `high` severity or worse. |
-| `--min-confidence <c>` | Minimum confidence (`tentative`, `firm`, `certain`) for `--report` and `--fail-on`. |
+| `--fail-on <severity>` | Exit `2` only for issues of `info`, `low`, `medium`, `high`, or `critical` severity or worse. |
+| `--min-confidence <c>` | Minimum confidence (`tentative`, `firm`, `certain`) for output, `--report`, and `--fail-on`. |
 | `--json` | Print findings as JSON instead of a table. |
 | `--interactor <server>` | Interactor relay URL for out-of-band checks. |
 | `--interactor-token <t>` | Authorization token for the Interactor relay. |

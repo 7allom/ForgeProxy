@@ -1640,4 +1640,66 @@ mod subcommand_tests {
             );
         }
     }
+
+    #[test]
+    fn fail_on_rejects_unknown_severity_and_supports_critical() {
+        for bad in ["hihg", "bogus", "false positive"] {
+            let (code, _, err) = run(sub_scan, &["http://127.0.0.1:1/", "--fail-on", bad]);
+            assert_eq!(code, EXIT_FAILED, "unknown --fail-on {bad:?} must fail");
+            assert!(err.contains("--fail-on"), "{err}");
+            assert!(err.contains("critical"), "{err}");
+        }
+
+        let origin = serve(|_path, _| (200, "<html><body>ok</body></html>".to_string()));
+        let (code_crit, _, err_crit) = run(
+            sub_scan,
+            &[&origin, "--intensity", "passive", "--fail-on", "critical"],
+        );
+        assert_eq!(code_crit, EXIT_OK, "info/low findings must not trigger --fail-on critical: {err_crit}");
+
+        let (code_info, _, err_info) = run(
+            sub_scan,
+            &[&origin, "--intensity", "passive", "--fail-on", "info"],
+        );
+        assert_eq!(code_info, EXIT_FINDINGS, "missing security headers trigger --fail-on info: {err_info}");
+    }
+
+    #[test]
+    fn min_confidence_filters_plain_and_json_stdout() {
+        let origin = serve(|_path, _| {
+            (
+                200,
+                "<html><script>var x = location.hash; document.body.innerHTML = x;</script></html>".to_string(),
+            )
+        });
+        let (code_all, json_all, _) = run(sub_scan, &[&origin, "--intensity", "passive", "--json"]);
+        assert_eq!(code_all, EXIT_OK);
+        let parsed_all: serde_json::Value = serde_json::from_str(&json_all).expect("json");
+        let all_arr = parsed_all["findings"].as_array().expect("findings array");
+        assert!(
+            all_arr.iter().any(|f| f["confidence"] == "Tentative"),
+            "expected at least one Tentative finding before filtering: {json_all}"
+        );
+
+        let (code_json, json_certain, _) = run(
+            sub_scan,
+            &[&origin, "--intensity", "passive", "--min-confidence", "certain", "--json"],
+        );
+        assert_eq!(code_json, EXIT_OK);
+        let parsed_certain: serde_json::Value = serde_json::from_str(&json_certain).expect("json");
+        let certain_arr = parsed_certain["findings"].as_array().expect("findings array");
+        assert!(!certain_arr.is_empty(), "expected Certain findings to remain");
+        assert!(
+            certain_arr.iter().all(|f| f["confidence"] == "Certain"),
+            "expected only Certain findings in --json stdout: {json_certain}"
+        );
+
+        let (code_plain, plain_certain, _) = run(
+            sub_scan,
+            &[&origin, "--intensity", "passive", "--min-confidence", "certain"],
+        );
+        assert_eq!(code_plain, EXIT_OK);
+        assert!(!plain_certain.contains("Tentative"), "plain stdout leaked Tentative: {plain_certain}");
+        assert!(!plain_certain.contains("Firm"), "plain stdout leaked Firm: {plain_certain}");
+    }
 }

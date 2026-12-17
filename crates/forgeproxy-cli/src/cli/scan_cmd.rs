@@ -44,8 +44,8 @@ Options:
   --baseline <path>      Compare against a previous JSON or SARIF report and surface/gate only
                          new findings absent from the baseline.
   --fail-on-findings     Exit 2 when the scan reports one issue or more.
-  --fail-on <severity>   Exit 2 only for issues of this severity or worse: low, medium or high.
-  --min-confidence <c>   Minimum confidence for --report and --fail-on: tentative, firm, certain.
+  --fail-on <severity>   Exit 2 only for issues of this severity or worse: info, low, medium, high or critical.
+  --min-confidence <c>   Minimum confidence for output, --report and --fail-on: tentative, firm, certain.
   --json                 Print the findings as JSON instead of a table.
   --interactor <server>  Interactor relay for out-of-band (blind) checks. Defaults to the one
                          set in settings.json.
@@ -226,6 +226,13 @@ pub(super) fn sub_scan_until(
         Some(v) => match crate::scan::Confidence::parse(v) {
             Some(c) => c,
             None => return refuse(err, &format!("--min-confidence wants tentative, firm or certain, not {v:?}.")),
+        },
+    };
+    let fail_on = match parsed.value("--fail-on") {
+        None => None,
+        Some(v) => match crate::scan::Severity::parse(v) {
+            Some(sev) => Some(sev),
+            None => return refuse(err, &format!("--fail-on wants info, low, medium, high or critical, not {v:?}.")),
         },
     };
     let baseline_keys = match parsed.value("--baseline") {
@@ -537,9 +544,9 @@ pub(super) fn sub_scan_until(
         }
     }
 
-    // Apply baseline comparison when --baseline was given so CI output/reports/gating focus on
-    // newly introduced findings.
-    let reported_findings: Vec<crate::scan::Finding> = match &baseline_keys {
+    // Apply baseline comparison and confidence threshold so stdout, --json, --report, and
+    // --fail-on all observe the same filtered finding set.
+    let mut reported_findings: Vec<crate::scan::Finding> = match &baseline_keys {
         Some(keys) => {
             let new_only = crate::export::diff_baseline(&outcome.findings, keys);
             let suppressed = outcome.findings.len().saturating_sub(new_only.len());
@@ -550,6 +557,7 @@ pub(super) fn sub_scan_until(
         }
         None => outcome.findings.clone(),
     };
+    reported_findings.retain(|f| f.confidence.rank() >= min_confidence.rank());
     let report_filter = crate::export::ReportFilter {
         min_severity: crate::scan::Severity::Info,
         min_confidence,
@@ -641,10 +649,9 @@ pub(super) fn sub_scan_until(
         EXIT_FAILED
     } else if parsed.has("--fail-on-findings") && gate_matches(crate::scan::Severity::Info) {
         EXIT_FINDINGS
-    } else if let Some(level) = parsed.value("--fail-on") {
+    } else if let Some(threshold) = fail_on {
         // informational header findings turn up on nearly every site: a CI gate names the
         // severity that should fail the build
-        let threshold = crate::scan::Severity::from_name(level);
         if gate_matches(threshold) { EXIT_FINDINGS } else { EXIT_OK }
     } else {
         EXIT_OK
