@@ -73,38 +73,58 @@ fn has_typename_data(body: &str) -> bool {
 /// When `start` looks like a GraphQL endpoint, test introspection, field suggestions,
 /// query batching, alias limits, and GET/form-encoded transport acceptance.
 pub fn graphql(start: &str, send: &mut Sender) -> Vec<Finding> {
-    if !looks_like_graphql(start) {
+    graphql_filtered(start, &std::collections::HashSet::new(), send)
+}
+
+/// GraphQL active checks honoring `disabled` check names before sending probes.
+pub fn graphql_filtered(
+    start: &str,
+    disabled: &std::collections::HashSet<String>,
+    send: &mut Sender,
+) -> Vec<Finding> {
+    let check_intro = !disabled.contains(GRAPHQL_INTROSPECTION.1);
+    let check_suggest = !disabled.contains(GRAPHQL_FIELD_SUGGESTIONS.1);
+    let check_batch = !disabled.contains(GRAPHQL_BATCHING.1);
+    let check_alias = !disabled.contains(GRAPHQL_ALIAS_LIMIT.1);
+    let check_csrf = !disabled.contains(GRAPHQL_CSRF.1);
+    if !looks_like_graphql(start)
+        || (!check_intro && !check_suggest && !check_batch && !check_alias && !check_csrf)
+    {
         return Vec::new();
     }
     let (host, path) = crate::http::split_url(start);
     let mut out = Vec::new();
 
     // Introspection: the standard schema query. If the schema types come back, it is open.
-    let intro_req = PreparedRequest {
-        method: "POST".into(),
-        url: start.to_string(),
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        body: r#"{"query":"{__schema{types{name}}}"}"#.to_string(),
-    };
-    let r = send(&intro_req, true);
-    let types = introspected_types(&r.body);
-    if types > 0 {
-        let mut f = Finding::new(
-            GRAPHQL_INTROSPECTION,
-            Confidence::Firm,
-            &host,
-            &path,
-            &format!(
-                "The GraphQL endpoint answered an introspection query with its schema ({types} types). \
-                 Disable introspection in production unless clients require it."
-            ),
-        );
-        f.point = "GraphQL introspection".to_string();
-        f.request = intro_req.to_raw();
-        f.response = r.raw_response();
-        out.push(f);
-    } else {
-        // When introspection is disabled, check whether field suggestions still expose schema names.
+    let mut intro_types = 0usize;
+    if check_intro {
+        let intro_req = PreparedRequest {
+            method: "POST".into(),
+            url: start.to_string(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"query":"{__schema{types{name}}}"}"#.to_string(),
+        };
+        let r = send(&intro_req, true);
+        intro_types = introspected_types(&r.body);
+        if intro_types > 0 {
+            let mut f = Finding::new(
+                GRAPHQL_INTROSPECTION,
+                Confidence::Firm,
+                &host,
+                &path,
+                &format!(
+                    "The GraphQL endpoint answered an introspection query with its schema ({intro_types} types). \
+                     Disable introspection in production unless clients require it."
+                ),
+            );
+            f.point = "GraphQL introspection".to_string();
+            f.request = intro_req.to_raw();
+            f.response = r.raw_response();
+            out.push(f);
+        }
+    }
+    if check_suggest && intro_types == 0 {
+        // When introspection is disabled or unavailable, check whether field suggestions still expose schema names.
         let suggest_req = PreparedRequest {
             method: "POST".into(),
             url: start.to_string(),
@@ -129,89 +149,95 @@ pub fn graphql(start: &str, send: &mut Sender) -> Vec<Finding> {
     }
 
     // Batching: a JSON array of two queries.
-    let batch_req = PreparedRequest {
-        method: "POST".into(),
-        url: start.to_string(),
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        body: r#"[{"query":"{__typename}"},{"query":"{__typename}"}]"#.to_string(),
-    };
-    let r = send(&batch_req, true);
-    if batch_results(&r.body) >= 2 {
-        let mut f = Finding::new(
-            GRAPHQL_BATCHING,
-            Confidence::Tentative,
-            &host,
-            &path,
-            "The GraphQL endpoint ran a batch of queries sent in one request. Cap batch size and query cost.",
-        );
-        f.point = "GraphQL batching".to_string();
-        f.request = batch_req.to_raw();
-        f.response = r.raw_response();
-        out.push(f);
+    if check_batch {
+        let batch_req = PreparedRequest {
+            method: "POST".into(),
+            url: start.to_string(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"[{"query":"{__typename}"},{"query":"{__typename}"}]"#.to_string(),
+        };
+        let r = send(&batch_req, true);
+        if batch_results(&r.body) >= 2 {
+            let mut f = Finding::new(
+                GRAPHQL_BATCHING,
+                Confidence::Tentative,
+                &host,
+                &path,
+                "The GraphQL endpoint ran a batch of queries sent in one request. Cap batch size and query cost.",
+            );
+            f.point = "GraphQL batching".to_string();
+            f.request = batch_req.to_raw();
+            f.response = r.raw_response();
+            out.push(f);
+        }
     }
 
     // Alias amplification: 15 aliased __typename fields in one document.
-    let aliases: String = (0..15).map(|i| format!("a{i}:__typename")).collect::<Vec<_>>().join(" ");
-    let alias_req = PreparedRequest {
-        method: "POST".into(),
-        url: start.to_string(),
-        headers: vec![("Content-Type".into(), "application/json".into())],
-        body: format!(r#"{{"query":"{{{aliases}}}"}}"#),
-    };
-    let ra = send(&alias_req, true);
-    if alias_results(&ra.body) >= 15 {
-        let mut f = Finding::new(
-            GRAPHQL_ALIAS_LIMIT,
-            Confidence::Tentative,
-            &host,
-            &path,
-            "The GraphQL endpoint resolved 15 aliased fields in a single operation without a limit. \
-             Enforce query cost, alias count, and nesting depth limits.",
-        );
-        f.point = "GraphQL aliases".to_string();
-        f.request = alias_req.to_raw();
-        f.response = ra.raw_response();
-        out.push(f);
+    if check_alias {
+        let aliases: String = (0..15).map(|i| format!("a{i}:__typename")).collect::<Vec<_>>().join(" ");
+        let alias_req = PreparedRequest {
+            method: "POST".into(),
+            url: start.to_string(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: format!(r#"{{"query":"{{{aliases}}}"}}"#),
+        };
+        let ra = send(&alias_req, true);
+        if alias_results(&ra.body) >= 15 {
+            let mut f = Finding::new(
+                GRAPHQL_ALIAS_LIMIT,
+                Confidence::Tentative,
+                &host,
+                &path,
+                "The GraphQL endpoint resolved 15 aliased fields in a single operation without a limit. \
+                 Enforce query cost, alias count, and nesting depth limits.",
+            );
+            f.point = "GraphQL aliases".to_string();
+            f.request = alias_req.to_raw();
+            f.response = ra.raw_response();
+            out.push(f);
+        }
     }
 
     // GET and urlencoded POST acceptance (cross-site request transport surface).
-    let sep = if start.contains('?') { '&' } else { '?' };
-    let get_req = PreparedRequest {
-        method: "GET".into(),
-        url: format!("{start}{sep}query=%7B__typename%7D"),
-        headers: Vec::new(),
-        body: String::new(),
-    };
-    let rg = send(&get_req, true);
-    let form_req = PreparedRequest {
-        method: "POST".into(),
-        url: start.to_string(),
-        headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
-        body: "query=%7B__typename%7D".to_string(),
-    };
-    let rf = send(&form_req, true);
-    if has_typename_data(&rg.body) || has_typename_data(&rf.body) {
-        let via = match (has_typename_data(&rg.body), has_typename_data(&rf.body)) {
-            (true, true) => "GET query parameters and form-encoded POST bodies",
-            (true, false) => "GET query parameters",
-            (false, true) => "form-encoded POST bodies",
-            (false, false) => unreachable!(),
+    if check_csrf {
+        let sep = if start.contains('?') { '&' } else { '?' };
+        let get_req = PreparedRequest {
+            method: "GET".into(),
+            url: format!("{start}{sep}query=%7B__typename%7D"),
+            headers: Vec::new(),
+            body: String::new(),
         };
-        let (ev_req, ev_resp) = if has_typename_data(&rf.body) { (&form_req, &rf) } else { (&get_req, &rg) };
-        let mut f = Finding::new(
-            GRAPHQL_CSRF,
-            Confidence::Firm,
-            &host,
-            &path,
-            &format!(
-                "The GraphQL endpoint executes queries sent via {via}. Restrict mutations and state-changing \
-                 operations to application/json POST requests with anti-CSRF protection."
-            ),
-        );
-        f.point = "GraphQL transport".to_string();
-        f.request = ev_req.to_raw();
-        f.response = ev_resp.raw_response();
-        out.push(f);
+        let rg = send(&get_req, true);
+        let form_req = PreparedRequest {
+            method: "POST".into(),
+            url: start.to_string(),
+            headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
+            body: "query=%7B__typename%7D".to_string(),
+        };
+        let rf = send(&form_req, true);
+        if has_typename_data(&rg.body) || has_typename_data(&rf.body) {
+            let via = match (has_typename_data(&rg.body), has_typename_data(&rf.body)) {
+                (true, true) => "GET query parameters and form-encoded POST bodies",
+                (true, false) => "GET query parameters",
+                (false, true) => "form-encoded POST bodies",
+                (false, false) => unreachable!(),
+            };
+            let (ev_req, ev_resp) = if has_typename_data(&rf.body) { (&form_req, &rf) } else { (&get_req, &rg) };
+            let mut f = Finding::new(
+                GRAPHQL_CSRF,
+                Confidence::Firm,
+                &host,
+                &path,
+                &format!(
+                    "The GraphQL endpoint executes queries sent via {via}. Restrict mutations and state-changing \
+                     operations to application/json POST requests with anti-CSRF protection."
+                ),
+            );
+            f.point = "GraphQL transport".to_string();
+            f.request = ev_req.to_raw();
+            f.response = ev_resp.raw_response();
+            out.push(f);
+        }
     }
     out
 }
@@ -283,6 +309,22 @@ pub fn jwt_active(
     jwt_keys: &[String],
     send: &mut Sender,
 ) -> Vec<Finding> {
+    jwt_active_filtered(base, extra_headers, jwt_keys, &std::collections::HashSet::new(), send)
+}
+
+/// Active JWT audit honoring `disabled` check names before sending probes.
+pub fn jwt_active_filtered(
+    base: &BaseRequest,
+    extra_headers: &[(String, String)],
+    jwt_keys: &[String],
+    disabled: &std::collections::HashSet<String>,
+    send: &mut Sender,
+) -> Vec<Finding> {
+    let check_weak = !disabled.contains(JWT_WEAK_SECRET.1);
+    let check_sig = !disabled.contains(JWT_SIG_NOT_VERIFIED.1);
+    if !check_weak && !check_sig {
+        return Vec::new();
+    }
     let mut merged = base.headers.clone();
     for (k, v) in extra_headers {
         if !merged.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
@@ -330,25 +372,31 @@ pub fn jwt_active(
 
     // 1. Offline HMAC key-hygiene check against user-supplied key list.
     let mut weak_secret_idx = None;
-    if let Some(alg) = check_hmac_key_list(&token, jwt_keys) {
-        let mut f = Finding::new(
-            JWT_WEAK_SECRET,
-            Confidence::Certain,
-            &host,
-            &path,
-            &format!(
-                "The {alg} web token carried in {loc_label} verified against a candidate key from \
-                 the configured key list. Rotate the signing key to a high-entropy random secret \
-                 or migrate to asymmetric signing."
-            ),
-        );
-        f.point = loc_label.clone();
-        f.request = baseline_req.to_raw();
-        if let Some(pos) = f.request.find(&token) {
-            f.req_highlights.push((pos, pos + token.len()));
+    if check_weak {
+        if let Some(alg) = check_hmac_key_list(&token, jwt_keys) {
+            let mut f = Finding::new(
+                JWT_WEAK_SECRET,
+                Confidence::Certain,
+                &host,
+                &path,
+                &format!(
+                    "The {alg} web token carried in {loc_label} verified against a candidate key from \
+                     the configured key list. Rotate the signing key to a high-entropy random secret \
+                     or migrate to asymmetric signing."
+                ),
+            );
+            f.point = loc_label.clone();
+            f.request = baseline_req.to_raw();
+            if let Some(pos) = f.request.find(&token) {
+                f.req_highlights.push((pos, pos + token.len()));
+            }
+            weak_secret_idx = Some(out.len());
+            out.push(f);
         }
-        weak_secret_idx = Some(out.len());
-        out.push(f);
+    }
+
+    if !check_sig {
+        return out;
     }
 
     // 2. Signature enforcement check: compare valid baseline vs missing token vs invalid signature.
@@ -541,5 +589,98 @@ mod tests {
 
         let csrf = findings.iter().find(|f| f.name == GRAPHQL_CSRF.1).expect("csrf");
         assert!(csrf.request.contains("x-www-form-urlencoded"), "{}", csrf.request);
+    }
+
+    #[test]
+    fn disabled_graphql_and_jwt_checks_send_zero_probes() {
+        let mut gql_calls = 0usize;
+        let mut gql_srv = |_: &PreparedRequest, _: bool| {
+            gql_calls += 1;
+            crate::http::SendResult {
+                status: "200 OK".into(),
+                version: "HTTP/1.1".into(),
+                body: r#"{"errors":[]}"#.into(),
+                raw_body: None,
+                elapsed: Default::default(),
+                headers: String::new(),
+                length: 13,
+                mime: "application/json".into(),
+                error: None,
+            }
+        };
+        let all_gql: std::collections::HashSet<String> = [
+            GRAPHQL_INTROSPECTION.1,
+            GRAPHQL_FIELD_SUGGESTIONS.1,
+            GRAPHQL_BATCHING.1,
+            GRAPHQL_ALIAS_LIMIT.1,
+            GRAPHQL_CSRF.1,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert!(graphql_filtered("https://api.test/graphql", &all_gql, &mut gql_srv).is_empty());
+        assert_eq!(gql_calls, 0, "all GraphQL checks disabled -> 0 requests");
+
+        // Disabling only batching and CSRF still runs introspection/alias without batching/CSRF requests
+        let mut partial_gql = std::collections::HashSet::new();
+        partial_gql.insert(GRAPHQL_BATCHING.1.to_string());
+        partial_gql.insert(GRAPHQL_CSRF.1.to_string());
+        let mut seen_bodies = Vec::new();
+        let mut partial_srv = |req: &PreparedRequest, _: bool| {
+            seen_bodies.push((req.method.clone(), req.body.clone()));
+            crate::http::SendResult {
+                status: "200 OK".into(),
+                version: "HTTP/1.1".into(),
+                body: r#"{"errors":[]}"#.into(),
+                raw_body: None,
+                elapsed: Default::default(),
+                headers: String::new(),
+                length: 13,
+                mime: "application/json".into(),
+                error: None,
+            }
+        };
+        let _ = graphql_filtered("https://api.test/graphql", &partial_gql, &mut partial_srv);
+        assert!(!seen_bodies.iter().any(|(_, b)| b.trim_start().starts_with('[')));
+        assert!(!seen_bodies.iter().any(|(m, b)| m == "GET" || b.contains("__typename%7D")));
+
+        // JWT: disabling JWT_SIG_NOT_VERIFIED sends 0 network requests even when JWT_WEAK_SECRET is enabled
+        let h = crate::codec::base64_encode(br#"{"alg":"HS256","typ":"JWT"}"#, true, false);
+        let p = crate::codec::base64_encode(br#"{"sub":"42"}"#, true, false);
+        let signing = format!("{h}.{p}");
+        let sig_bytes = crate::decoder_ops::hmac_raw(crate::decoder_ops::Hash::Sha256, b"sample-test-key", signing.as_bytes());
+        let tok = format!("{signing}.{}", crate::codec::base64_encode(&sig_bytes, true, false));
+        let base = BaseRequest {
+            method: "GET".into(),
+            url: "https://api.test/me".into(),
+            headers: vec![("Authorization".into(), format!("Bearer {tok}"))],
+            body: String::new(),
+            custom_points: Vec::new(),
+        };
+        let jwt_calls = std::cell::Cell::new(0usize);
+        let mut jwt_srv = |_: &PreparedRequest, _: bool| {
+            jwt_calls.set(jwt_calls.get() + 1);
+            crate::http::SendResult {
+                status: "200 OK".into(),
+                version: "HTTP/1.1".into(),
+                body: String::new(),
+                raw_body: None,
+                elapsed: Default::default(),
+                headers: String::new(),
+                length: 0,
+                mime: "application/json".into(),
+                error: None,
+            }
+        };
+        let mut no_sig = std::collections::HashSet::new();
+        no_sig.insert(JWT_SIG_NOT_VERIFIED.1.to_string());
+        let found = jwt_active_filtered(&base, &[], &["sample-test-key".into()], &no_sig, &mut jwt_srv);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, JWT_WEAK_SECRET.1);
+        assert_eq!(jwt_calls.get(), 0, "JWT_SIG_NOT_VERIFIED disabled -> 0 network requests");
+
+        no_sig.insert(JWT_WEAK_SECRET.1.to_string());
+        assert!(jwt_active_filtered(&base, &[], &["sample-test-key".into()], &no_sig, &mut jwt_srv).is_empty());
+        assert_eq!(jwt_calls.get(), 0);
     }
 }

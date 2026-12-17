@@ -201,15 +201,37 @@ pub fn audit_websocket_origin(
     base: &crate::insertion::BaseRequest,
     opts: &crate::http::SendOptions,
 ) -> Vec<Finding> {
-    let is_ws_req = base.url.starts_with("ws://")
+    if !is_ws_request(base) {
+        return Vec::new();
+    }
+    audit_websocket_origin_inner(base, opts)
+}
+
+/// WebSocket origin audit honoring `disabled` check names before opening any connection.
+pub fn audit_websocket_origin_filtered(
+    base: &crate::insertion::BaseRequest,
+    opts: &crate::http::SendOptions,
+    disabled: &std::collections::HashSet<String>,
+) -> Vec<Finding> {
+    if disabled.contains(crate::scan::CSWSH.1) || !is_ws_request(base) {
+        return Vec::new();
+    }
+    audit_websocket_origin_inner(base, opts)
+}
+
+fn is_ws_request(base: &crate::insertion::BaseRequest) -> bool {
+    base.url.starts_with("ws://")
         || base.url.starts_with("wss://")
         || base
             .headers
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.to_ascii_lowercase().contains("websocket"));
-    if !is_ws_req {
-        return Vec::new();
-    }
+            .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.to_ascii_lowercase().contains("websocket"))
+}
+
+fn audit_websocket_origin_inner(
+    base: &crate::insertion::BaseRequest,
+    opts: &crate::http::SendOptions,
+) -> Vec<Finding> {
     let ws_url = if base.url.starts_with("https://") {
         format!("wss://{}", &base.url["https://".len()..])
     } else if base.url.starts_with("http://") {
