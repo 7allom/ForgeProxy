@@ -2066,7 +2066,9 @@ fn sarif_severity(
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         });
     if let Some(score) = sec_score {
-        return if score >= 7.0 {
+        return if score >= 9.0 {
+            Severity::Critical
+        } else if score >= 7.0 {
             Severity::High
         } else if score >= 4.0 {
             Severity::Medium
@@ -2306,13 +2308,7 @@ pub fn parse_nuclei_jsonl_findings(text: &str, ctx: &ToolContext) -> Result<Vec<
 
         let severity = info
             .and_then(|i| str_field(i, "severity"))
-            .map(|s| {
-                if s.eq_ignore_ascii_case("critical") {
-                    Severity::High
-                } else {
-                    Severity::from_name(s)
-                }
-            })
+            .map(Severity::from_name)
             .unwrap_or(Severity::Info);
 
         let raw_target = str_field(obj, "matched-at")

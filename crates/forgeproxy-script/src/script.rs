@@ -1964,6 +1964,33 @@ mod tests {
     }
 
     #[test]
+    fn script_report_and_report_cwe_preserve_critical_severity() {
+        let mut passive = UserScript::template(5, ScriptKind::PassiveCheck);
+        passive.enabled = true;
+        passive.permissions.report_findings = true;
+        passive.source = r#"
+            fn check_passive(exchange) {
+                report("Critical leak", "critical", "Certain", "Found critical secret");
+                report_cwe(89, "Critical SQLi", "CRITICAL", "Firm", "Found SQLi");
+            }
+        "#
+        .into();
+
+        let (findings, _) = run_passive_checks(
+            &[passive],
+            "inside.test",
+            "/api",
+            true,
+            &[],
+            "",
+            true,
+        );
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].severity, Severity::Critical);
+        assert_eq!(findings[1].severity, Severity::Critical);
+    }
+
+    #[test]
     fn all_five_starter_templates_work_end_to_end() {
         for (idx, kind) in ScriptKind::ALL.iter().enumerate() {
             let mut s = UserScript::template((idx + 1) as u64, *kind);

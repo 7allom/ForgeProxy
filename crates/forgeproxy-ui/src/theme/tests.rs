@@ -112,7 +112,7 @@ mod tests {
     fn severities_are_legible_on_a_selected_row_in_both_themes() {
         let mut bad: Vec<String> = Vec::new();
         for (theme, p) in [("dark", &DARK_WORKSTATION), ("light", &LIGHT_WORKSTATION)] {
-            for (what, fg) in [("high", p.high), ("medium", p.medium), ("low", p.low), ("info", p.info)] {
+            for (what, fg) in [("critical", p.critical), ("high", p.high), ("medium", p.medium), ("low", p.low), ("info", p.info)] {
                 let r = contrast(fg, p.selection);
                 if r < 3.0 {
                     bad.push(format!("{theme}: {what} on a selected row is {r:.2}:1 (needs 3.0)"));
@@ -161,11 +161,12 @@ mod tests {
             }
 
             // badges, methods, severities and syntax: a word at a time, on panel and canvas
-            let accents: [(&str, Color32); 16] = [
+            let accents: [(&str, Color32); 17] = [
                 ("badge_info", p.badge_info),
                 ("success", p.success),
                 ("warning", p.warning),
                 ("error", p.error),
+                ("critical severity", p.critical),
                 ("high severity", p.high),
                 ("medium severity", p.medium),
                 ("low severity", p.low),
@@ -403,6 +404,7 @@ mod tests {
                 ("get", p.get),
                 ("post", p.post),
                 ("other_method", p.other_method),
+                ("critical", p.critical),
                 ("high", p.high),
                 ("medium", p.medium),
                 ("low", p.low),

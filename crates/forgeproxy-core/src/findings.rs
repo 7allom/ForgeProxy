@@ -3,7 +3,7 @@
 //! Every issue the scanner can report is classified by its CWE number
 //! (<https://cwe.mitre.org>), the public weakness taxonomy most scanners and reports share.
 
-/// How serious a finding is, from false positive up to high.
+/// How serious a finding is, from false positive up to critical.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -13,11 +13,13 @@ pub enum Severity {
     Low,
     Medium,
     High,
+    Critical,
 }
 
 impl Severity {
     pub fn label(&self) -> &'static str {
         match self {
+            Severity::Critical => "Critical",
             Severity::High => "High",
             Severity::Medium => "Medium",
             Severity::Low => "Low",
@@ -26,21 +28,29 @@ impl Severity {
         }
     }
 
+    /// Parse a severity name strictly (`None` for unrecognized values).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "critical" => Some(Severity::Critical),
+            "high" => Some(Severity::High),
+            "medium" => Some(Severity::Medium),
+            "low" => Some(Severity::Low),
+            "info" | "information" => Some(Severity::Info),
+            _ => None,
+        }
+    }
+
     /// A severity by the name a program writes in a findings document, however it is cased.
     /// Anything else is taken as informational rather than refused, so one unfamiliar word
     /// does not cost the whole finding.
     pub fn from_name(name: &str) -> Self {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "high" => Severity::High,
-            "medium" => Severity::Medium,
-            "low" => Severity::Low,
-            _ => Severity::Info,
-        }
+        Self::parse(name).unwrap_or(Severity::Info)
     }
 
     /// Printable/report RGB tuple for each severity (matching `LIGHT_WORKSTATION` tokens).
     pub fn rgb(&self) -> (u8, u8, u8) {
         match self {
+            Severity::Critical => (0x86, 0x19, 0x8F),
             Severity::High => (0xAE, 0x25, 0x31),
             Severity::Medium => (0x85, 0x5C, 0x00),
             Severity::Low => (0x2A, 0x60, 0x98),
@@ -915,5 +925,31 @@ mod tests {
         assert_eq!(trace_frame.resp_highlights.len(), 1);
         let (fs, fe) = trace_frame.resp_highlights[0];
         assert_eq!(&trace_frame.response[fs..fe], "at render (app.js:10:5)");
+    }
+
+    #[test]
+    fn severity_parse_from_name_and_ordering() {
+        assert_eq!(Severity::parse("critical"), Some(Severity::Critical));
+        assert_eq!(Severity::parse("  CRITICAL "), Some(Severity::Critical));
+        assert_eq!(Severity::parse("high"), Some(Severity::High));
+        assert_eq!(Severity::parse("medium"), Some(Severity::Medium));
+        assert_eq!(Severity::parse("low"), Some(Severity::Low));
+        assert_eq!(Severity::parse("info"), Some(Severity::Info));
+        assert_eq!(Severity::parse("Information"), Some(Severity::Info));
+        assert_eq!(Severity::parse("hihg"), None);
+        assert_eq!(Severity::parse("false positive"), None);
+        assert_eq!(Severity::parse(""), None);
+
+        assert_eq!(Severity::from_name("critical"), Severity::Critical);
+        assert_eq!(Severity::from_name("unknown"), Severity::Info);
+        assert_eq!(Severity::Critical.label(), "Critical");
+        assert_eq!(Severity::Critical.rgb(), (0x86, 0x19, 0x8F));
+        assert!(
+            Severity::FalsePositive < Severity::Info
+                && Severity::Info < Severity::Low
+                && Severity::Low < Severity::Medium
+                && Severity::Medium < Severity::High
+                && Severity::High < Severity::Critical
+        );
     }
 }

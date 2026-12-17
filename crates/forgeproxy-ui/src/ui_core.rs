@@ -438,6 +438,7 @@ fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
         }
         count += 1;
         let rank = match f.severity {
+            crate::scan::Severity::Critical => 4,
             crate::scan::Severity::High => 3,
             crate::scan::Severity::Medium => 2,
             crate::scan::Severity::Low => 1,
@@ -448,6 +449,7 @@ fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
         }
     }
     let col = match max_sev {
+        4 => p.critical,
         3 => p.high,
         2 => p.medium,
         1 => p.low,

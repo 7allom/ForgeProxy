@@ -207,6 +207,13 @@ pub fn standards(cwe: u32, severity: Severity) -> IssueStandards {
             root_cause: "Context-Aware Output Encoding",
         },
         _ => match severity {
+            Severity::Critical => IssueStandards {
+                cvss_score: 9.8,
+                cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                owasp_top10: "A05:2021 Security Misconfiguration",
+                asvs: "V1.1.1",
+                root_cause: "General Application Hardening",
+            },
             Severity::High => IssueStandards {
                 cvss_score: 7.5,
                 cvss_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",

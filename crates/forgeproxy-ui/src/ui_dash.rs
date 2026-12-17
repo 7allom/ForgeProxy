@@ -39,6 +39,7 @@ pub(crate) struct FindingRow {
 
 fn sev_color(p: &Palette, s: Severity) -> Color32 {
     match s {
+        Severity::Critical => p.critical,
         Severity::High => p.high,
         Severity::Medium => p.medium,
         Severity::Low => p.low,
@@ -205,14 +206,15 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                         );
                     });
                     ui.add_space(6.0);
-                    let mut counts = [0usize; 5];
+                    let mut counts = [0usize; 6];
                     for f in app.tasks.iter().flat_map(|t| t.findings.iter()).chain(app.findings.iter()) {
                         let idx = match f.severity {
-                            Severity::High => 0,
-                            Severity::Medium => 1,
-                            Severity::Low => 2,
-                            Severity::Info => 3,
-                            Severity::FalsePositive => 4,
+                            Severity::Critical => 0,
+                            Severity::High => 1,
+                            Severity::Medium => 2,
+                            Severity::Low => 3,
+                            Severity::Info => 4,
+                            Severity::FalsePositive => 5,
                         };
                         counts[idx] += 1;
                     }
@@ -224,6 +226,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
                             for (idx, s) in [
+                                Severity::Critical,
                                 Severity::High,
                                 Severity::Medium,
                                 Severity::Low,
@@ -611,7 +614,7 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) -> bool {
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        for (short, s) in [("H", Severity::High), ("M", Severity::Medium), ("L", Severity::Low), ("I", Severity::Info)] {
+                        for (short, s) in [("C", Severity::Critical), ("H", Severity::High), ("M", Severity::Medium), ("L", Severity::Low), ("I", Severity::Info)] {
                             let n = t.findings.iter().filter(|f| f.severity == s).count();
                             ui.label(RichText::new(format!("{short}:{n}")).size(theme::FONT_CAPTION).monospace().color(sev_color(p, s)))
                                 .on_hover_text(format!("{}: {n}", s.label()));
@@ -818,7 +821,10 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: 
         (true, _, _) => p.medium,
         (false, _, _) => p.strong,
     };
+    let crit_n = task.findings.iter().filter(|f| f.severity == Severity::Critical).count();
     let high_n = task.findings.iter().filter(|f| f.severity == Severity::High).count();
+    let crit_high_n = crit_n + high_n;
+    let crit_high_col = if crit_n > 0 { p.critical } else if high_n > 0 { p.high } else { p.disabled };
     let mut clicked_sev: Option<Severity> = None;
     details_card(ui, p, "scan_task_details", &[
         ("Task configuration", vec![("Task type", kind.to_string()), ("Scope", task.url.clone()), ("Configuration", config)]),
@@ -829,7 +835,7 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: 
             ui.spacing_mut().item_spacing.x = 8.0;
             kpi_tile(ui, p, "Requests", &task.requests.to_string(), p.strong);
             kpi_tile(ui, p, "Findings", &task.findings.len().to_string(), p.strong);
-            kpi_tile(ui, p, "High severity", &high_n.to_string(), if high_n > 0 { p.high } else { p.disabled });
+            kpi_tile(ui, p, "Critical / High", &crit_high_n.to_string(), crit_high_col);
             kpi_tile(ui, p, "Status", state, state_col);
         });
         ui.add_space(10.0);
@@ -840,7 +846,7 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: 
         ui.add_space(6.0);
         let max = task.findings.len().max(1) as f32;
         egui::Grid::new("scan_sev_bars").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
-            for s in [Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
+            for s in [Severity::Critical, Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
                 let n = task.findings.iter().filter(|f| f.severity == s).count();
                 let lbl = ui
                     .add(egui::Label::new(RichText::new(s.label()).color(p.text)).sense(egui::Sense::click()))
@@ -1134,7 +1140,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
             .width(92.0)
             .selected_text(app.report_filter.min_severity.label())
             .show_ui(ui, |ui| {
-                for sev in [Severity::Info, Severity::Low, Severity::Medium, Severity::High] {
+                for sev in [Severity::Info, Severity::Low, Severity::Medium, Severity::High, Severity::Critical] {
                     ui.selectable_value(&mut app.report_filter.min_severity, sev, sev.label());
                 }
             });
@@ -1496,7 +1502,7 @@ fn finding_inspector(
                         .width(156.0)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut sev_ov, None, "Default");
-                            for s in [Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
+                            for s in [Severity::Critical, Severity::High, Severity::Medium, Severity::Low, Severity::Info] {
                                 ui.selectable_value(&mut sev_ov, Some(s), s.label());
                             }
                         });

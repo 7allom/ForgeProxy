@@ -184,6 +184,7 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
 
 fn sev_color(p: &Palette, s: crate::scan::Severity) -> egui::Color32 {
     match s {
+        crate::scan::Severity::Critical => p.critical,
         crate::scan::Severity::High => p.high,
         crate::scan::Severity::Medium => p.medium,
         crate::scan::Severity::Low => p.low,
