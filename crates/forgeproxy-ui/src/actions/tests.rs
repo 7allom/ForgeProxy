@@ -482,7 +482,6 @@ mod tests {
             (Tab::Dashboard, 6, Some("Scan this request")),
             (Tab::Proxy, 7, None),
             (Tab::Target, 7, None),
-            (Tab::Logger, 7, None),
         ];
 
         assert_table!(cases, |idx, (tab, expected_len, hidden_label)| {

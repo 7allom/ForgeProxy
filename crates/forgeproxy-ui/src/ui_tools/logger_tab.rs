@@ -1,18 +1,29 @@
 use super::*;
 
-// ---- Logger (picture-22) ------------------------------------------------
-pub fn logger(app: &mut App, ui: &mut Ui, p: &Palette) {
+// ---- HTTP history capture bar & unified traffic view ---------------------
+
+/// Capture switch and storage limits strip shown at the top of Proxy > HTTP history.
+/// `app.capture_paused` is shared across the proxy listener and all background tools.
+pub fn capture_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
     let paused = app.capture_paused.load(std::sync::atomic::Ordering::Relaxed);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        if theme::plain_button(ui, p, if paused { "Resume capture" } else { "Pause capture" }, true).clicked() {
+        let toggle_tip = if paused {
+            "Resume recording HTTP traffic from all tools (Proxy, Repeater, Intruder, Scanner, Sequencer)"
+        } else {
+            "Pause recording HTTP traffic from all tools (Proxy, Repeater, Intruder, Scanner, Sequencer)"
+        };
+        if theme::plain_button(ui, p, if paused { "Resume capture" } else { "Pause capture" }, true)
+            .on_hover_text(toggle_tip)
+            .clicked()
+        {
             app.capture_paused.store(!paused, std::sync::atomic::Ordering::Relaxed);
         }
         let mib = |n: u64| n >> 20;
         let kept = app.settings.max_entries;
         let (badge, col) = if paused { ("Capture paused", p.warning) } else { ("Capturing", p.success) };
         let limits = format!(
-            "Keeps up to {kept} requests ({}). Proxy bodies up to {} MiB ({} MiB buffered); tools read up to {} KiB.",
+            "Controls recording across all tools (Proxy, Repeater, Intruder, Scanner, Sequencer). Keeps up to {kept} requests ({}). Proxy bodies up to {} MiB ({} MiB buffered); tools read up to {} KiB.",
             if app.settings.pause_when_full { "pauses when full" } else { "rolling buffer" },
             mib(crate::proxy::MAX_REQUEST_BODY),
             mib(crate::proxy::MAX_BUFFERED),
@@ -21,17 +32,23 @@ pub fn logger(app: &mut App, ui: &mut Ui, p: &Palette) {
         theme::status_badge(ui, p, badge, col).on_hover_text(&limits);
         theme::icon_help(ui, p).on_hover_text(limits);
     });
-    ui.add_space(4.0);
-    if app.history.is_empty() {
-        let _ = theme::empty_state(ui, p, EmptyIcon::Logger, "Logger is empty",
-            "HTTP requests sent by Proxy, Repeater, Intruder, Scanner, and Sequencer appear here.", None);
-    } else {
-        traffic_view(app, ui, p, View::Logger);
-    }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum View { Logger, ProxyHistory }
+/// Distinct tool names for the `Tool:` dropdown: `"Proxy"` pinned first, followed by sorted
+/// distinct non-Proxy tool names present in `history`.
+pub fn history_tool_options(history: &crate::store::History) -> Vec<String> {
+    let mut others = std::collections::BTreeSet::new();
+    for e in history.rows().iter() {
+        let t = e.tool.trim();
+        if !t.is_empty() && t != "Proxy" {
+            others.insert(t.to_string());
+        }
+    }
+    let mut out = Vec::with_capacity(1 + others.len());
+    out.push("Proxy".to_string());
+    out.extend(others);
+    out
+}
 
 #[derive(Clone, Copy)]
 enum ExportFormat {
@@ -125,6 +142,8 @@ struct TrafficKey {
     hits: (usize, usize),
     /// Invalidates the cache whenever user TrafficFilter scripts change.
     script_revision: u64,
+    /// Single-select tool filter (`None` = All tools).
+    tool_filter: Option<String>,
 }
 
 #[derive(Clone)]
@@ -137,8 +156,8 @@ struct TrafficRows {
 /// The rows the table shows, how many entries the view holds before filtering, and whether a
 /// search of the messages is still reading: from the cache when nothing it was built from has
 /// changed, else rebuilt and cached.
-fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>, usize, bool) {
-    let id = egui::Id::new(("traffic_rows", view as u8));
+fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>, usize, bool) {
+    let id = egui::Id::new("traffic_rows");
     let (hits, searching) = filter_hits(app, ctx);
     let all = app.history.rows();
     let key = TrafficKey {
@@ -154,11 +173,18 @@ fn traffic_rows(app: &App, ctx: &egui::Context, view: View) -> (std::sync::Arc<V
             hits.expression.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
         ),
         script_revision: app.script_revision,
+        tool_filter: app.history_tool_filter.clone(),
     };
     if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
         return (c.rows, c.in_view, searching);
     }
-    let in_view: Vec<&std::sync::Arc<crate::http::EntryRow>> = all.iter().filter(|e| view != View::ProxyHistory || e.tool == "Proxy").collect();
+    let in_view: Vec<&std::sync::Arc<crate::http::EntryRow>> = all
+        .iter()
+        .filter(|e| match &app.history_tool_filter {
+            Some(tool) => e.tool == *tool,
+            None => true,
+        })
+        .collect();
     let use_script_filters = crate::script::has_active_traffic_filters(&app.settings.scripts);
     let mut rows: Vec<std::sync::Arc<crate::http::EntryRow>> = in_view
         .iter()
@@ -197,17 +223,34 @@ pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHit
     (crate::history::FilterHits { messages: messages.map(|h| h.hits), expression: expression.map(|h| h.hits) }, searching)
 }
 
-/// Recorded traffic: all tools (Logger) or Proxy only (HTTP history), with filter ribbon,
-/// sortable table, and resizable request/response inspector pane.
-pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
-    let (hist, in_view_len, searching) = traffic_rows(app, ui.ctx(), view);
+/// Recorded HTTP traffic in Proxy > HTTP history, with a single-select `Tool:` filter,
+/// filter ribbon, sortable table, and resizable request/response inspector pane.
+pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let (hist, in_view_len, searching) = traffic_rows(app, ui.ctx());
     let hist: &[std::sync::Arc<crate::http::EntryRow>] = &hist;
     let history_handle = app.history.clone();
+    let tool_options = history_tool_options(&app.history);
+    let mut tool_filter = app.history_tool_filter.clone();
     crate::ui_proxy::filter_ribbon_with_trailing(app, ui, p, hist.len(), in_view_len, searching, |ui| {
-        if view == View::ProxyHistory {
-            export_dropdown(ui, hist, &history_handle);
-        }
+        export_dropdown(ui, hist, &history_handle);
+        let selected_tool = tool_filter.as_deref().unwrap_or("All tools");
+        egui::ComboBox::from_id_salt("history_tool_filter")
+            .selected_text(selected_tool)
+            .width(104.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(tool_filter.is_none(), "All tools").clicked() {
+                    tool_filter = None;
+                }
+                for name in &tool_options {
+                    let is_sel = tool_filter.as_deref() == Some(name.as_str());
+                    if ui.selectable_label(is_sel, name).clicked() {
+                        tool_filter = Some(name.clone());
+                    }
+                }
+            });
+        ui.label(RichText::new("Tool:").size(theme::FONT_CAPTION).color(p.disabled));
     });
+    app.history_tool_filter = tool_filter;
     if crate::script::has_active_traffic_filters(&app.settings.scripts) {
         let names: Vec<&str> = app
             .settings
@@ -228,10 +271,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
         });
     }
     ui.add_space(4.0);
-    let source_tab = match view {
-        View::ProxyHistory => Tab::Proxy,
-        View::Logger => Tab::Logger,
-    };
+    let source_tab = Tab::Proxy;
     let mut menu_pick: Option<(std::sync::Arc<crate::http::EntryRow>, String, crate::ui_proxy::RowAction)> = None;
     let sel_id = app.history_sel;
     let mut clicked = None;
@@ -242,8 +282,8 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
 
     let avail = ui.available_height();
     if let Some(e) = selected {
-        let view_tag = match view { View::ProxyHistory => "hist", View::Logger => "log" };
-        egui::TopBottomPanel::bottom(egui::Id::new(("traffic_detail", view as u8)))
+        let view_tag = "hist";
+        egui::TopBottomPanel::bottom(egui::Id::new("traffic_detail"))
             .resizable(true)
             .default_height(300.0)
             .min_height(140.0)
@@ -275,7 +315,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                             }
                             if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() { actions::send_to(app, &e, actions::SendTo::Repeater); }
                             if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() { actions::send_to(app, &e, actions::SendTo::Intruder); }
-                            theme::menu_button(ui, p, ("tv_send_to", view as u8), "Send to", |ui| {
+                            theme::menu_button(ui, p, "tv_send_to", "Send to", |ui| {
                                 if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); theme::close_bar_popup(ui); }
                                 if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); theme::close_bar_popup(ui); }
                                 if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); theme::close_bar_popup(ui); }
@@ -299,7 +339,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                     });
                 });
                 ui.add_space(4.0);
-                crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, if view == View::ProxyHistory { "traffic_ann_hist" } else { "traffic_ann_log" });
+                crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, "traffic_ann_hist");
                 ui.add_space(4.0);
                 let name = format!("{} #{}", actions::history_name(&e), e.id);
                 // Inspector sits outside any ScrollArea as a sibling right panel
@@ -308,7 +348,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                 // Bound the message columns inside an auto_shrink([false, false]) ScrollArea so
                 // closing the Inspector (or dragging the splitter) never drifts the panel height.
                 egui::ScrollArea::vertical()
-                    .id_salt(("traffic_detail_scroll", view as u8))
+                    .id_salt("traffic_detail_scroll")
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -325,7 +365,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                         } else {
                             let min_w = (w * 0.25).max(80.0).min(w);
                             let max_w = (w * 0.75).max(min_w).min(w);
-                            let resp_v = egui::SidePanel::right(egui::Id::new(("tv_resp_split", view as u8)))
+                            let resp_v = egui::SidePanel::right(egui::Id::new("tv_resp_split"))
                                 .resizable(true)
                                 .default_width((w / 2.0).clamp(min_w, max_w))
                                 .width_range(min_w..=max_w)
@@ -352,20 +392,38 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
             });
     }
 
+    let show_tool_col = app.history_tool_filter.is_none();
     egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
         let table_h = ui.available_height().max(100.0);
-        theme::fitted_table(ui, p, ("traffic_table", view as u8), table_h, &HISTORY_COLS, |ui, w| {
+        let col_spec: &[(f32, f32)] = if show_tool_col { &HISTORY_COLS } else { &HISTORY_COLS_NO_TOOL };
+        theme::fitted_table(ui, p, ("traffic_table", show_tool_col), table_h, col_spec, |ui, w| {
             use crate::history::HistorySortColumn as C;
-            let cols: &[(&str, f32, C)] = &[("#", w[0], C::Id), ("Time", w[1], C::Time), ("Tool", w[2], C::Tool), ("Method", w[3], C::Method), ("Host", w[4], C::Host),
-                ("Path", w[5], C::Path), ("Operation", w[6], C::Operation), ("Status code", w[7], C::Status),
-                ("Length", w[8], C::Length), ("MIME type", w[9], C::Mime), ("Proto", w[10], C::Protocol), ("Note", w[11], C::Note)];
-            if let Some(col) = theme::sort_header(ui, p, cols, app.history_filter.sort_column, app.history_filter.sort_ascending) {
+            let sort_click = if show_tool_col {
+                let cols: &[(&str, f32, C)] = &[("#", w[0], C::Id), ("Time", w[1], C::Time), ("Tool", w[2], C::Tool), ("Method", w[3], C::Method), ("Host", w[4], C::Host),
+                    ("Path", w[5], C::Path), ("Operation", w[6], C::Operation), ("Status code", w[7], C::Status),
+                    ("Length", w[8], C::Length), ("MIME type", w[9], C::Mime), ("Proto", w[10], C::Protocol), ("Note", w[11], C::Note)];
+                theme::sort_header(ui, p, cols, app.history_filter.sort_column, app.history_filter.sort_ascending)
+            } else {
+                let cols: &[(&str, f32, C)] = &[("#", w[0], C::Id), ("Time", w[1], C::Time), ("Method", w[2], C::Method), ("Host", w[3], C::Host),
+                    ("Path", w[4], C::Path), ("Operation", w[5], C::Operation), ("Status code", w[6], C::Status),
+                    ("Length", w[7], C::Length), ("MIME type", w[8], C::Mime), ("Proto", w[9], C::Protocol), ("Note", w[10], C::Note)];
+                theme::sort_header(ui, p, cols, app.history_filter.sort_column, app.history_filter.sort_ascending)
+            };
+            if let Some(col) = sort_click {
                 app.history_filter.click_column(col);
             }
             if hist.is_empty() {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
+                        if let Some(ref selected_tool) = app.history_tool_filter {
+                            if theme::compact_button(ui, p, "Switch to All tools", true)
+                                .on_hover_text(format!("Currently filtered to {selected_tool}; show requests from every tool"))
+                                .clicked()
+                            {
+                                app.history_tool_filter = None;
+                            }
+                        }
                         if !app.history_filter.is_default_filter() && theme::compact_button(ui, p, "Reset filters", true).clicked() {
                             app.history_filter.reset_filter();
                         }
@@ -390,25 +448,30 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                     close_detail = true;
                 }
             }
-            egui::ScrollArea::vertical().id_salt(("traffic", view as u8)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, hist.len(), |ui, range| {
+            egui::ScrollArea::vertical().id_salt("traffic").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, hist.len(), |ui, range| {
                 if let Some(idx) = scroll_to_idx {
                     theme::scroll_row_into_view(ui, idx);
                 }
                 for (i, e) in hist.iter().enumerate().skip(range.start).take(range.len()) {
                     let selected = sel_id == Some(e.id);
                     let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
-                    let (row, cells) = theme::table_row_cells(ui, p, ("tr_row", view as u8, e.id), w, theme::ROW_HEIGHT, selected, i % 2 == 1, tint);
+                    let (row, cells) = theme::table_row_cells(ui, p, ("tr_row", show_tool_col, e.id), w, theme::ROW_HEIGHT, selected, i % 2 == 1, tint);
                     let fg = if selected { p.selection_text } else { p.text };
                     theme::cell_text_right(ui, cells[0], &e.id.to_string(), fg);
                     theme::cell_text_right(ui, cells[1], &crate::history::time_of_day(e.time), if selected { p.selection_text } else { p.disabled });
-                    theme::cell_text(ui, cells[2], &e.tool, fg);
-                    theme::cell_text(ui, cells[3], &e.method, method_color(p, &e.method));
-                    theme::cell_text(ui, cells[4], &e.host, fg);
-                    theme::cell_text(ui, cells[5], &e.path, fg);
-                    theme::cell_text(ui, cells[6], &e.graphql, p.badge_info);
-                    theme::cell_text(ui, cells[7], &e.status, crate::ui_core::status_color(p, &e.status));
-                    theme::cell_text_right(ui, cells[8], &e.length.to_string(), fg);
-                    theme::cell_text(ui, cells[9], &e.mime, fg);
+                    let off = if show_tool_col {
+                        theme::cell_text(ui, cells[2], &e.tool, fg);
+                        1
+                    } else {
+                        0
+                    };
+                    theme::cell_text(ui, cells[2 + off], &e.method, method_color(p, &e.method));
+                    theme::cell_text(ui, cells[3 + off], &e.host, fg);
+                    theme::cell_text(ui, cells[4 + off], &e.path, fg);
+                    theme::cell_text(ui, cells[5 + off], &e.graphql, p.badge_info);
+                    theme::cell_text(ui, cells[6 + off], &e.status, crate::ui_core::status_color(p, &e.status));
+                    theme::cell_text_right(ui, cells[7 + off], &e.length.to_string(), fg);
+                    theme::cell_text(ui, cells[8 + off], &e.mime, fg);
                     let proto_short = e.protocol_short();
                     let proto_col = if selected {
                         p.selection_text
@@ -417,8 +480,8 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
                     } else {
                         p.disabled
                     };
-                    theme::cell_text(ui, cells[10], proto_short, proto_col);
-                    theme::cell_text(ui, cells[11], &e.note_summary(), fg);
+                    theme::cell_text(ui, cells[9 + off], proto_short, proto_col);
+                    theme::cell_text(ui, cells[10 + off], &e.note_summary(), fg);
                     if row.clicked() { clicked = Some((e.id, true)); }
                     if row.secondary_clicked() { clicked = Some((e.id, false)); }
                     let prefix = actions::scope_prefix(e);
@@ -439,10 +502,15 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette, view: View) {
     }
 }
 
-/// HTTP history columns: Host, Path, MIME, and Note share spare width cleanly while keeping
-/// minimums within the default 1162px budget (Status at [7], MIME at [9], Proto at [10]).
+/// HTTP history columns (All tools): includes the `Tool` column at index 2.
 pub(super) const HISTORY_COLS: [(f32, f32); 12] = [
     (46.0, 0.0), (68.0, 0.0), (66.0, 0.0), (60.0, 0.0), (136.0, 0.15),
+    (124.0, 0.50), (92.0, 0.0), (170.0, 0.0), (60.0, 0.0), (150.0, 0.15), (46.0, 0.0), (90.0, 0.20),
+];
+
+/// HTTP history columns (single tool selected): omits the redundant `Tool` column.
+const HISTORY_COLS_NO_TOOL: [(f32, f32); 11] = [
+    (46.0, 0.0), (68.0, 0.0), (60.0, 0.0), (136.0, 0.15),
     (124.0, 0.50), (92.0, 0.0), (170.0, 0.0), (60.0, 0.0), (150.0, 0.15), (46.0, 0.0), (90.0, 0.20),
 ];
 

@@ -48,8 +48,6 @@ pub enum ToolIcon {
     Proxy,
     /// A reticle: ring, four cardinal ticks and a centre dot.
     Target,
-    /// Three stream lines with a status dot on the first.
-    Logger,
     /// A three-quarter replay arrow turning clockwise.
     Repeater,
     /// A target diamond with an impact bolt inside.
@@ -71,11 +69,10 @@ pub enum ToolIcon {
 #[cfg(test)]
 impl ToolIcon {
     /// Every glyph, for the tests that check each one is drawn and fits its box.
-    pub const ALL: [ToolIcon; 12] = [
+    pub const ALL: [ToolIcon; 11] = [
         ToolIcon::Dashboard,
         ToolIcon::Proxy,
         ToolIcon::Target,
-        ToolIcon::Logger,
         ToolIcon::Repeater,
         ToolIcon::Intruder,
         ToolIcon::Interactor,
@@ -150,12 +147,6 @@ pub fn paint_tool_icon(painter: &egui::Painter, centre: egui::Pos2, icon: ToolIc
             bar(0.0, 7.0, 4.0, 9.0);
             bar(12.0, 7.0, 16.0, 9.0);
             painter.circle_filled(at(8.0, 8.0), 1.5, col);
-        }
-        ToolIcon::Logger => {
-            painter.circle_filled(at(3.0, 4.0), 2.0, col);
-            bar(7.0, 3.0, 15.0, 5.0);
-            bar(1.0, 7.0, 15.0, 9.0);
-            bar(1.0, 11.0, 11.0, 13.0);
         }
         ToolIcon::Repeater => {
             // three quarters of a turn, clockwise from three o'clock round to twelve, with the

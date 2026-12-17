@@ -23,7 +23,7 @@ pub(super) fn storage_limits(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.radio_value(&mut s.pause_when_full, false, "Evict oldest")
                 .on_hover_text("Keep recording; the oldest entries are dropped as new ones arrive.");
             ui.radio_value(&mut s.pause_when_full, true, "Pause capture")
-                .on_hover_text("Stop recording and keep what is already there. Resume from the Logger.");
+                .on_hover_text("Stop recording and keep what is already there. Resume from Proxy > HTTP history.");
         });
         ui.end_row();
 

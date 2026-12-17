@@ -53,7 +53,7 @@ impl ConsoleTab {
             ConsoleTab::Combined => "Combined",
             ConsoleTab::Stdout => "Standard output",
             ConsoleTab::Stderr => "Standard error",
-            ConsoleTab::Imported => "Imported issues",
+            ConsoleTab::Imported => "Imported findings",
         }
     }
 
@@ -62,7 +62,7 @@ impl ConsoleTab {
             ConsoleTab::Combined => "Combined",
             ConsoleTab::Stdout => "Stdout",
             ConsoleTab::Stderr => "Stderr",
-            ConsoleTab::Imported => "Issues",
+            ConsoleTab::Imported => "Findings",
         }
     }
 }
@@ -537,7 +537,7 @@ pub fn jump_to_imported_finding(app: &mut App, line: &str) -> bool {
         // Count how many task findings precede imported findings in `issues_view(task = None)`.
         let task_findings: usize = app.tasks.iter().map(|t| t.findings.len()).sum();
         app.finding_sel = task_findings + i;
-        app.drawer = Some(DrawerTab::AllIssues);
+        app.drawer = Some(DrawerTab::Findings);
         true
     } else {
         false
@@ -770,7 +770,7 @@ pub(super) fn output_pane(
             ConsoleTab::Combined => "No output recorded yet.",
             ConsoleTab::Stdout => "Nothing on standard output yet.",
             ConsoleTab::Stderr => "Nothing on standard error.",
-            ConsoleTab::Imported => "No issues were imported by this run.",
+            ConsoleTab::Imported => "No findings were imported by this run.",
         };
         let dark_mode = ui.visuals().dark_mode;
         egui::ScrollArea::vertical()
@@ -797,7 +797,7 @@ pub(super) fn output_pane(
                                             .monospace()
                                             .color(p.ed_text),
                                     )
-                                    .on_hover_text("Click to inspect this finding in All issues");
+                                    .on_hover_text("Click to inspect this finding in Findings");
                                 if resp.clicked() {
                                     jump_line = Some(line.clone());
                                 }

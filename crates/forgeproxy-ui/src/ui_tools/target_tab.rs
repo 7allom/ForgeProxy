@@ -365,8 +365,8 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 2, right: 2, top: 8, bottom: 6 }))
         .show_separator_line(false)
         .show_inside(ui, |ui| {
-            theme::section_title(ui, p, "Issue definitions",
-                "This listing contains the definitions of all issues that can be detected by the scanner.");
+            theme::section_title(ui, p, "Finding definitions",
+                "This listing contains the definitions of all findings that can be detected by the scanner.");
         });
     let defs = issue_defs::ISSUE_DEFS;
     // The three columns need 480px between them, plus the well's own padding. The listing is

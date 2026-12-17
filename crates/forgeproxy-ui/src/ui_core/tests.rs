@@ -448,7 +448,7 @@ mod chrome_tests {
             let seen = labels(&frame(&ctx, &mut app));
             assert!(!seen.is_empty(), "case #{idx} ({}): the tab drew nothing", tab.label());
             // the chrome is there whichever tool is open
-            for want in ["Event log", "All issues"] {
+            for want in ["Event log", "Findings"] {
                 assert!(seen.iter().any(|l| l == want), "case #{idx} ({}): the status bar kept {want:?}", tab.label());
             }
         });
@@ -518,7 +518,7 @@ mod chrome_tests {
         app.target_sub = 2;
         frame(&ctx, &mut app);
         let seen = labels(&frame(&ctx, &mut app));
-        assert!(seen.iter().any(|l| l == "Issue definitions"), "the header is drawn: {seen:?}");
+        assert!(seen.iter().any(|l| l == "Finding definitions"), "the header is drawn: {seen:?}");
         assert!(
             !seen.iter().any(|l| l.starts_with("This listing contains")),
             "and its sentence is behind the ? rather than a second line: {seen:?}"
@@ -1028,19 +1028,10 @@ mod chrome_tests {
         let cases = [
             Case {
                 name: "Proxy HTTP history",
-                panel_id: || egui::Id::new(("traffic_detail", crate::ui_tools::View::ProxyHistory as u8)),
+                panel_id: || egui::Id::new("traffic_detail"),
                 open: |app| {
                     app.tab = Tab::Proxy;
                     app.proxy_sub = 1;
-                    with_traffic(app);
-                    app.history_sel = Some(1);
-                },
-            },
-            Case {
-                name: "Logger",
-                panel_id: || egui::Id::new(("traffic_detail", crate::ui_tools::View::Logger as u8)),
-                open: |app| {
-                    app.tab = Tab::Logger;
                     with_traffic(app);
                     app.history_sel = Some(1);
                 },
@@ -1158,7 +1149,7 @@ mod chrome_tests {
             app.inspector.show_inspector = false;
             frame(&ctx, &mut app);
             frame(&ctx, &mut app);
-            let id = egui::Id::new(("traffic_detail", crate::ui_tools::View::ProxyHistory as u8));
+            let id = egui::Id::new("traffic_detail");
             let r = panel_rect_id(&ctx, id);
             let before = r.height();
             let grip = egui::pos2(r.center().x, r.top());
@@ -2159,14 +2150,14 @@ mod kittest_ui_tests {
             assert!(drawer.height() >= 100.0 && drawer.width() > 0.0, "{vp_name}: drawer has positive size {drawer:?}");
             assert!(drawer.bottom() <= status.top() + 0.5, "{vp_name}: drawer sits above status bar");
 
-            // Click the "All issues" tab inside the drawer
-            let drawer_all_issues = harness
-                .query_all_by_role_and_label(egui::accesskit::Role::Button, "All issues")
+            // Click the "Findings" tab inside the drawer
+            let drawer_findings = harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Button, "Findings")
                 .find(|n| rect_from_node(n).is_some_and(|r| drawer.contains(r.center())))
-                .unwrap_or_else(|| panic!("{vp_name}: All issues tab missing in drawer"));
-            drawer_all_issues.simulate_click();
+                .unwrap_or_else(|| panic!("{vp_name}: Findings tab missing in drawer"));
+            drawer_findings.simulate_click();
             harness.run_steps(2);
-            assert_eq!(harness.state().drawer, Some(DrawerTab::AllIssues), "{vp_name}: switched drawer tab");
+            assert_eq!(harness.state().drawer, Some(DrawerTab::Findings), "{vp_name}: switched drawer tab");
 
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Close").simulate_click();
             harness.run_steps(2);
@@ -2356,16 +2347,17 @@ mod kittest_ui_tests {
             .with_response("200 OK", r#"{"ok":true}"#)
             .into_history_entry(1, "Proxy");
 
-        // 1. Logger exposes a single search/expression input with an Expr toggle
-        let mut harness = build_harness(Tab::Logger, ThemeMode::DarkWorkstation, WIDE);
+        // 1. Proxy > HTTP history exposes a single search/expression input with an Expr toggle
+        let mut harness = build_harness(Tab::Proxy, ThemeMode::DarkWorkstation, WIDE);
+        harness.state_mut().proxy_sub = 1;
         harness.state_mut().history.push(entry.clone());
         harness.run_steps(2);
-        let logger_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
-        assert_eq!(logger_inputs, 1, "Logger should expose a single search input, found {logger_inputs}");
+        let history_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
+        assert_eq!(history_inputs, 1, "HTTP history should expose a single search input, found {history_inputs}");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Expr").simulate_click();
         harness.run_steps(2);
-        let logger_expr_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
-        assert_eq!(logger_expr_inputs, 1, "Logger in Expr mode should expose a single input, found {logger_expr_inputs}");
+        let history_expr_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
+        assert_eq!(history_expr_inputs, 1, "HTTP history in Expr mode should expose a single input, found {history_expr_inputs}");
         assert!(harness.query_by_role_and_label(egui::accesskit::Role::Button, ".* Regex").is_none());
 
         // 2. Site Map exposes a single unified search/expression input
@@ -2397,18 +2389,23 @@ mod kittest_ui_tests {
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let count_rect = rect_from_node(&harness.get_by_label("Showing 1 of 1 requests"))
                 .unwrap_or_else(|| panic!("{size:?}: count label missing"));
-            let export_rect = rect_from_node(&harness.get_by_role(egui::accesskit::Role::ComboBox))
-                .unwrap_or_else(|| panic!("{size:?}: Export dropdown missing"));
+            let combos: Vec<egui::Rect> = harness
+                .query_all_by_role(egui::accesskit::Role::ComboBox)
+                .filter_map(|n| rect_from_node(&n))
+                .collect();
+            assert!(combos.len() >= 2, "{size:?}: expected Tool and Export dropdowns, found {}", combos.len());
             assert!(viewport.contains_rect(count_rect), "{size:?}: count label {count_rect:?} clipped outside viewport");
-            assert!(viewport.contains_rect(export_rect), "{size:?}: Export dropdown {export_rect:?} clipped outside viewport");
             assert!(
                 count_rect.height() <= 24.0,
                 "{size:?}: count label {count_rect:?} wrapped/crushed vertically instead of staying single-line"
             );
-            assert!(
-                !count_rect.intersects(export_rect),
-                "{size:?}: count label {count_rect:?} overlaps Export dropdown {export_rect:?}"
-            );
+            for combo_rect in combos {
+                assert!(viewport.contains_rect(combo_rect), "{size:?}: dropdown {combo_rect:?} clipped outside viewport");
+                assert!(
+                    !count_rect.intersects(combo_rect),
+                    "{size:?}: count label {count_rect:?} overlaps dropdown {combo_rect:?}"
+                );
+            }
         }
     }
 

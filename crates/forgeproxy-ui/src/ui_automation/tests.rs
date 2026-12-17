@@ -751,7 +751,7 @@ mod tests {
             "Combined",
             "Standard output",
             "Standard error",
-            "Imported issues",
+            "Imported findings",
             "Run",
         ] {
             assert!(seen.iter().any(|l| l == want), "expected {want:?} in Automation UI: {seen:?}");
@@ -822,7 +822,7 @@ mod tests {
         };
         let tab_rect = rect_of("Combined");
         let copy_rect = rect_of("Copy");
-        let issues_rect = rect_of("Imported issues");
+        let issues_rect = rect_of("Imported findings");
         assert!(
             (copy_rect.center().y - tab_rect.center().y).abs() <= 4.0,
             "Copy ({copy_rect:?}) wrapped off the console tab row ({tab_rect:?})"

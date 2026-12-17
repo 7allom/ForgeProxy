@@ -108,7 +108,6 @@ fn tool_body(app: &mut App, ui: &mut Ui, p: &Palette) {
         Tab::Sequencer => crate::ui_sequencer::sequencer(app, ui, p),
         Tab::Decoder => crate::ui_tools::decoder(app, ui, p),
         Tab::Comparer => crate::ui_comparer::comparer(app, ui, p),
-        Tab::Logger => crate::ui_tools::logger(app, ui, p),
         Tab::Organizer => crate::ui_organizer::organizer(app, ui, p),
         Tab::Automation => crate::ui_automation::automation(app, ui, p),
     }
@@ -321,6 +320,7 @@ fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
     let badge_for = |tab: Tab| -> Option<theme::RailBadge> {
         match tab {
             Tab::Dashboard if scan_running => Some(theme::RailBadge::Dot(p.accent)),
+            Tab::Dashboard if issue_count > 0 => Some(theme::RailBadge::Count(issue_count, issue_col)),
             Tab::Proxy if held_count > 0 => Some(theme::RailBadge::Count(held_count, p.warning)),
             Tab::Proxy if proxy_armed => Some(theme::RailBadge::Dot(p.warning)),
             Tab::Target if issue_count > 0 => Some(theme::RailBadge::Count(issue_count, issue_col)),
@@ -473,8 +473,8 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         if event_count > 0 { p.badge_info } else { p.disabled },
                     ),
                     (
-                        DrawerTab::AllIssues,
-                        "All issues",
+                        DrawerTab::Findings,
+                        "Findings",
                         issue_count,
                         if issue_count > 0 { issue_col } else { p.disabled },
                     ),
@@ -613,7 +613,7 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     p,
                     &[
                         (DrawerTab::EventLog, "Event log"),
-                        (DrawerTab::AllIssues, "All issues"),
+                        (DrawerTab::Findings, "Findings"),
                         (DrawerTab::Runs, "Runs"),
                     ],
                     &mut tab,
@@ -641,7 +641,7 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
             ui.add_space(4.0);
             match tab {
                 DrawerTab::EventLog => event_log(app, ui, p),
-                DrawerTab::AllIssues => crate::ui_dash::issues_view(app, ui, p, None),
+                DrawerTab::Findings => crate::ui_dash::issues_view(app, ui, p, None),
                 DrawerTab::Runs => crate::ui_automation::console_drawer(app, ui, p),
             }
         });

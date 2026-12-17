@@ -94,7 +94,7 @@ pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
                 live_task(app, ui, p, &task, &items)
             }
             TaskKind::Scan { .. } => {
-                sub_tabs(ui, p, &["Summary", "Issues", "Event log"], &mut app.task_sub);
+                sub_tabs(ui, p, &["Summary", "Findings", "Scan log"], &mut app.task_sub);
                 ui.add_space(8.0);
                 match app.task_sub {
                     1 => issues_view(app, ui, p, Some(i)),
@@ -415,20 +415,20 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: 
     let mut clicked_sev: Option<Severity> = None;
     details_card(ui, p, "scan_task_details", &[
         ("Task configuration", vec![("Task type", kind.to_string()), ("Scope", task.url.clone()), ("Configuration", config)]),
-        ("Task progress", vec![("Status", state.to_string()), ("Requests made", task.requests.to_string()), ("Issues found", task.findings.len().to_string())]),
+        ("Task progress", vec![("Status", state.to_string()), ("Requests made", task.requests.to_string()), ("Findings", task.findings.len().to_string())]),
     ], |ui| { if task.running && !paused { ui.spinner(); } });
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { right: 10, ..Default::default() })).show_inside(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             kpi_tile(ui, p, "Requests", &task.requests.to_string(), p.strong);
-            kpi_tile(ui, p, "Issues", &task.findings.len().to_string(), p.strong);
+            kpi_tile(ui, p, "Findings", &task.findings.len().to_string(), p.strong);
             kpi_tile(ui, p, "High severity", &high_n.to_string(), if high_n > 0 { p.high } else { p.disabled });
             kpi_tile(ui, p, "Status", state, state_col);
         });
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(bold("Issues by severity", theme::FONT_UI).color(p.strong));
-            ui.label(RichText::new("Click a bar to filter Issues").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.label(bold("Findings by severity", theme::FONT_UI).color(p.strong));
+            ui.label(RichText::new("Click a bar to filter Findings").size(theme::FONT_CAPTION).color(p.disabled));
         });
         ui.add_space(6.0);
         let max = task.findings.len().max(1) as f32;
@@ -438,12 +438,12 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: 
                 let lbl = ui
                     .add(egui::Label::new(RichText::new(s.label()).color(p.text)).sense(egui::Sense::click()))
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("Filter Issues to {} and above", s.label()));
+                    .on_hover_text(format!("Filter Findings to {} and above", s.label()));
                 let bar_w = (ui.available_width() - 56.0).clamp(40.0, 360.0);
                 let (r, bar_resp) = ui.allocate_exact_size(egui::vec2(bar_w, 12.0), egui::Sense::click());
                 let bar_resp = bar_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("{}: {n} — click to view in Issues", s.label()));
+                    .on_hover_text(format!("{}: {n} — click to view in Findings", s.label()));
                 let hovered = bar_resp.hovered() || lbl.hovered();
                 ui.painter().rect_filled(r, egui::CornerRadius::same(p.corner), if hovered { p.hover } else { p.deep });
                 let w = r.width() * (n as f32 / max);
@@ -534,7 +534,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
         ] {
             let label = fmt.label();
             if theme::plain_button(ui, p, label, matched_count > 0)
-                .on_hover_text(format!("Export {matched_count} matching issue(s) as {label}"))
+                .on_hover_text(format!("Export {matched_count} matching finding(s) as {label}"))
                 .clicked()
             {
                 let findings: Vec<Finding> = list.iter().map(|x| x.2.clone()).collect();
@@ -607,7 +607,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
     }
     ui.add_space(6.0);
     if list.is_empty() {
-        let _ = theme::empty_state(ui, p, EmptyIcon::SiteMap, "No issues yet", "Issues found by your scans will display here.", None);
+        let _ = theme::empty_state(ui, p, EmptyIcon::SiteMap, "No findings yet", "Findings from scans and external tools will display here.", None);
         return;
     }
     if filtered.is_empty() {
@@ -615,8 +615,8 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
             ui,
             p,
             EmptyIcon::SiteMap,
-            "No matching issues",
-            &format!("All {total_count} issue(s) are hidden by the active severity, confidence, or status filter."),
+            "No matching findings",
+            &format!("All {total_count} finding(s) are hidden by the active severity, confidence, or status filter."),
             Some("Reset filters"),
         );
         if reset {
@@ -639,7 +639,7 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
     const ISSUE_COLS: [(f32, f32); 4] = [(135.0, 0.40), (100.0, 0.28), (100.0, 0.32), (96.0, 0.0)];
     theme::columns(ui, 2, |cols| {
         theme::fitted_table(&mut cols[0], p, ("issues_tbl", task), table_h, &ISSUE_COLS, |ui, w| {
-            theme::table_header(ui, p, &[("Issue", w[0]), ("Point", w[1]), ("Host", w[2]), ("Severity", w[3])]);
+            theme::table_header(ui, p, &[("Finding", w[0]), ("Point", w[1]), ("Host", w[2]), ("Severity", w[3])]);
             egui::ScrollArea::vertical().id_salt(("issues", task)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, filtered.len(), |ui, range| {
                 if let Some(idx) = scroll_to_idx {
                     theme::scroll_row_into_view(ui, idx);
@@ -767,11 +767,11 @@ pub(crate) fn issues_view(app: &mut App, ui: &mut Ui, p: &Palette, task: Option<
                 }
                 ui.add_space(4.0);
                 ui.separator();
-                ui.label(bold("Issue detail", theme::FONT_UI).color(p.strong));
+                ui.label(bold("Finding detail", theme::FONT_UI).color(p.strong));
                 ui.add(egui::Label::new(RichText::new(&f.detail).color(p.text)).wrap());
                 if let Some(w) = crate::cwe_catalog::lookup(f.cwe) {
                     ui.add_space(6.0);
-                    ui.label(bold("Issue background", theme::FONT_UI).color(p.strong));
+                    ui.label(bold("Background", theme::FONT_UI).color(p.strong));
                     ui.add(egui::Label::new(RichText::new(&w.description).color(p.text)).wrap());
                 }
                 let remediation = if f.remediation.trim().is_empty() {
@@ -1087,7 +1087,7 @@ fn report_meta_for(app: &App, task: Option<usize>) -> crate::export::ReportMeta 
         title: if task.is_some() {
             format!("Scan report — {target}")
         } else {
-            format!("{} — Issue report", app.project_name)
+            format!("{} — Findings report", app.project_name)
         },
         target,
         intensity: String::new(),
@@ -1115,7 +1115,7 @@ fn export_report_to_with_options(
     meta: &crate::export::ReportMeta,
 ) -> String {
     match crate::export::write_report_with_options(findings, path, filter, meta) {
-        Ok((_, n)) => format!("Saved {n} issues to {}", path.display()),
+        Ok((_, n)) => format!("Saved {n} findings to {}", path.display()),
         Err(e) => format!("Couldn't save the report: {e}"),
     }
 }
@@ -1170,7 +1170,7 @@ fn export_report(
 ) -> Option<String> {
     let ext = fmt.extension();
     let path = rfd::FileDialog::new()
-        .set_title("Save the issue report")
+        .set_title("Save the findings report")
         .add_filter(fmt.label(), &[ext])
         .add_filter("All files", &["*"])
         .set_directory(crate::paths::documents_dir())
@@ -1405,7 +1405,7 @@ mod tests {
         // two exports, two names: the second must not disturb the first
         let first = dir.join("audit-one.html");
         let msg = export_report_to(&findings, &first);
-        assert!(msg.contains("2 issues"), "the message counts them: {msg}");
+        assert!(msg.contains("2 findings"), "the message counts them: {msg}");
         assert!(msg.contains("audit-one.html"), "the message names the file: {msg}");
         let html = std::fs::read_to_string(&first).expect("the first report");
         assert!(html.starts_with("<!doctype html"), "the path's extension chose HTML: {}", &html[..40.min(html.len())]);
@@ -1549,8 +1549,8 @@ mod tests {
     #[test]
     fn issues_import_button_is_enabled_when_empty_and_merges_findings() {
         let (ctx, mut app) = dash_app();
-        // Open All issues drawer when there are 0 findings
-        app.drawer = Some(crate::state::DrawerTab::AllIssues);
+        // Open Findings drawer when there are 0 findings
+        app.drawer = Some(crate::state::DrawerTab::Findings);
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
         let import_node = update
