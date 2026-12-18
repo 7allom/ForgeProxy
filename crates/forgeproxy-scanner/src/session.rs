@@ -9,7 +9,9 @@
 use crate::http::SendResult;
 use crate::insertion::PreparedRequest;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// Which tool is making a request, so session rules can target any combination of tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,8 +301,22 @@ impl LoginMacro {
         jar: &mut CookieJar,
         opts: &crate::http::SendOptions,
     ) -> Result<HashMap<String, String>, String> {
+        self.run_with_stop(jar, opts, None)
+    }
+
+    /// Execute every step in order, checking `stop` between steps so a cancelled tool exits
+    /// promptly without issuing additional network requests.
+    pub fn run_with_stop(
+        &self,
+        jar: &mut CookieJar,
+        opts: &crate::http::SendOptions,
+        stop: Option<&AtomicBool>,
+    ) -> Result<HashMap<String, String>, String> {
         let mut vars: HashMap<String, String> = HashMap::new();
         for (idx, step) in self.steps.iter().enumerate() {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Err(format!("Macro '{}' cancelled before step {}.", self.name, idx + 1));
+            }
             let method = if step.method.trim().is_empty() { "GET" } else { step.method.trim() };
             let url = substitute_vars(&step.url, &vars);
             let body = substitute_vars(&step.body, &vars);
@@ -694,6 +710,51 @@ pub fn format_header_lines(headers: &[(String, String)]) -> String {
 
 // ---- Project-level session manager & thread-safe runtime -----------------------------------
 
+/// Coordination state for an in-flight login macro refresh so concurrent workers can deduplicate
+/// refreshes without holding the `SessionManager` mutex across blocking network I/O.
+#[derive(Debug)]
+struct RefreshState {
+    done: bool,
+    result: Result<(), String>,
+}
+
+type RefreshWaiter = Arc<(Mutex<RefreshState>, Condvar)>;
+
+#[derive(Debug, Default)]
+struct RefreshSlot(Option<(u64, RefreshWaiter)>);
+
+impl Clone for RefreshSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl CookieJar {
+    /// Merge the delta between `before` and `after` into `self` without clobbering unrelated
+    /// cookies added concurrently while a login macro ran outside the session mutex.
+    fn merge_diff(&mut self, before: &CookieJar, after: &CookieJar) {
+        let same_key = |a: &CookieEntry, b: &CookieEntry| {
+            a.domain.eq_ignore_ascii_case(&b.domain) && a.path == b.path && a.name == b.name
+        };
+        for old in &before.entries {
+            if !after.entries.iter().any(|cur| same_key(old, cur)) {
+                self.entries.retain(|e| !same_key(e, old));
+            }
+        }
+        for cur in &after.entries {
+            let unchanged = before.entries.iter().any(|old| old == cur);
+            if unchanged {
+                continue;
+            }
+            if let Some(existing) = self.entries.iter_mut().find(|e| same_key(e, cur)) {
+                *existing = cur.clone();
+            } else {
+                self.entries.push(cur.clone());
+            }
+        }
+    }
+}
+
 /// All session state persisted with a project: cookie jar, recorded login macros, session rules,
 /// secondary user identities, and extracted macro variables.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -708,6 +769,10 @@ pub struct SessionManager {
     /// session do not trigger duplicate login macro runs.
     #[serde(skip)]
     generation: u64,
+    /// Active in-flight macro refresh, used by [`on_response_shared`] to deduplicate concurrent
+    /// refresh attempts without holding the `SessionManager` mutex across network I/O.
+    #[serde(skip)]
+    refresh_in_flight: RefreshSlot,
 }
 
 impl PartialEq for SessionManager {
@@ -861,6 +926,164 @@ impl SessionManager {
 /// Shared handle used by background worker threads (Scanner, Repeater, Intruder) to coordinate
 /// cookie-jar updates and macro re-authentication safely.
 pub type SharedSession = Arc<Mutex<SessionManager>>;
+
+enum RefreshDecision {
+    NoRetry,
+    AlreadyRefreshed,
+    Wait(RefreshWaiter),
+    Run {
+        login_macro: LoginMacro,
+        before_jar: CookieJar,
+        waiter: RefreshWaiter,
+    },
+}
+
+struct RefreshGuard<'a> {
+    session: &'a SharedSession,
+    waiter: RefreshWaiter,
+    completed: bool,
+}
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        {
+            let mut mgr = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.refresh_in_flight.0.as_ref().is_some_and(|(_, w)| Arc::ptr_eq(w, &self.waiter)) {
+                mgr.refresh_in_flight.0 = None;
+            }
+        }
+        let (lock, cvar) = &*self.waiter;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.done = true;
+        st.result = Err("Session refresh aborted.".into());
+        cvar.notify_all();
+    }
+}
+
+/// Process a response against a [`SharedSession`] without holding the `SessionManager` mutex
+/// across blocking [`LoginMacro::run_with_stop`] network I/O.
+///
+/// - Unrelated workers can lock `session` freely (for `prepare_request`, `has_active_rule`, or
+///   non-expired `on_response` calls) while a login macro is executing over the network.
+/// - Concurrent workers that observe expiry for the same `sent_gen` deduplicate onto the single
+///   in-flight macro refresh rather than firing duplicate logins.
+/// - Respects `stop` both before/between macro steps and while waiting on an in-flight refresh.
+pub fn on_response_shared(
+    session: &SharedSession,
+    tool: SessionTool,
+    url: &str,
+    resp: &SendResult,
+    sent_gen: u64,
+    opts: &crate::http::SendOptions,
+    stop: Option<&AtomicBool>,
+) -> Result<bool, String> {
+    let decision = {
+        let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        let mgr = &mut *guard;
+        let mut macro_to_run: Option<String> = None;
+        for rule in &mgr.rules {
+            if !rule.applies_to(tool, url) {
+                continue;
+            }
+            if rule.use_cookie_jar {
+                mgr.cookie_jar.ingest_set_cookie(url, &resp.headers);
+            }
+            if macro_to_run.is_none() && !rule.macro_name.trim().is_empty() && rule.is_logged_out(resp) {
+                macro_to_run = Some(rule.macro_name.clone());
+            }
+        }
+        match macro_to_run {
+            None => RefreshDecision::NoRetry,
+            Some(_) if mgr.generation != sent_gen => RefreshDecision::AlreadyRefreshed,
+            Some(_) if stop.is_some_and(|s| s.load(Ordering::Relaxed)) => RefreshDecision::NoRetry,
+            Some(mname) => {
+                if let Some((_, waiter)) = &mgr.refresh_in_flight.0 {
+                    RefreshDecision::Wait(Arc::clone(waiter))
+                } else {
+                    let Some(login_macro) = mgr.macros.iter().find(|m| m.name == mname).cloned() else {
+                        return Err(format!("Session rule referenced missing login macro '{mname}'"));
+                    };
+                    let waiter: RefreshWaiter = Arc::new((
+                        Mutex::new(RefreshState { done: false, result: Ok(()) }),
+                        Condvar::new(),
+                    ));
+                    mgr.refresh_in_flight.0 = Some((sent_gen, Arc::clone(&waiter)));
+                    RefreshDecision::Run {
+                        login_macro,
+                        before_jar: mgr.cookie_jar.clone(),
+                        waiter,
+                    }
+                }
+            }
+        }
+    };
+
+    match decision {
+        RefreshDecision::NoRetry => Ok(false),
+        RefreshDecision::AlreadyRefreshed => Ok(true),
+        RefreshDecision::Wait(waiter) => {
+            let (lock, cvar) = &*waiter;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.done {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                        return Ok(false);
+                    }
+                    return match &st.result {
+                        Ok(()) => Ok(true),
+                        Err(e) => Err(e.clone()),
+                    };
+                }
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Ok(false);
+                }
+                let (next_st, _) = cvar
+                    .wait_timeout(st, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = next_st;
+            }
+        }
+        RefreshDecision::Run { login_macro, before_jar, waiter } => {
+            let mut guard = RefreshGuard {
+                session,
+                waiter: Arc::clone(&waiter),
+                completed: false,
+            };
+            let mut working_jar = before_jar.clone();
+            let run_res = login_macro.run_with_stop(&mut working_jar, opts, stop);
+            let notify_res = {
+                let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                if mgr.refresh_in_flight.0.as_ref().is_some_and(|(_, w)| Arc::ptr_eq(w, &waiter)) {
+                    mgr.refresh_in_flight.0 = None;
+                }
+                match run_res {
+                    Ok(new_vars) => {
+                        mgr.cookie_jar.merge_diff(&before_jar, &working_jar);
+                        mgr.vars.extend(new_vars);
+                        mgr.generation = mgr.generation.wrapping_add(1);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            guard.completed = true;
+            {
+                let (lock, cvar) = &*waiter;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.done = true;
+                st.result = notify_res.clone();
+                cvar.notify_all();
+            }
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Ok(false);
+            }
+            notify_res.map(|()| true)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1201,5 +1424,268 @@ mod tests {
         let replayed = resolved[0].apply_to(&req);
         assert_eq!(replayed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie")).unwrap().1, "sid=bob_isolated");
         assert_eq!(replayed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).unwrap().1, "Bearer bob_jwt_99");
+    }
+
+    #[test]
+    fn on_response_shared_releases_mutex_during_macro_io_and_deduplicates_concurrent_refreshes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let login_hits = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hits_srv = Arc::clone(&login_hits);
+
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(2) {
+                let Ok(rh) = stream.try_clone() else { continue };
+                let mut reader = BufReader::new(rh);
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let hit = hits_srv.fetch_add(1, Ordering::SeqCst);
+                if hit == 0 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                let body = r#"{"token":"fresh_tok_42"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: sid=fresh_sid; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut stream = stream;
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut drain = [0u8; 64];
+                while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+                break;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut mgr = SessionManager::default();
+        mgr.cookie_jar.ingest_set_cookie(&format!("{base}/"), "Set-Cookie: sid=stale_sid; Path=/\n");
+        mgr.macros.push(LoginMacro {
+            name: "ReAuth".into(),
+            steps: vec![MacroStep {
+                method: "POST".into(),
+                url: format!("{base}/login"),
+                headers: Vec::new(),
+                body: String::new(),
+                extractors: vec![MacroExtractor {
+                    var_name: "tok".into(),
+                    target: ExtractorTarget::JsonPointer,
+                    pattern: "/token".into(),
+                }],
+            }],
+        });
+        mgr.rules.push(SessionRule {
+            name: "Auth".into(),
+            enabled: true,
+            host_pattern: "*".into(),
+            macro_name: "ReAuth".into(),
+            apply_scanner: true,
+            apply_repeater: true,
+            apply_intruder: true,
+            use_cookie_jar: true,
+            invalid_status_codes: vec![401],
+            invalid_location_contains: String::new(),
+            invalid_body_contains: String::new(),
+            inject_header_name: "Authorization".into(),
+            inject_header_template: "Bearer {{tok}}".into(),
+        });
+
+        let shared: SharedSession = Arc::new(Mutex::new(mgr));
+        let sent_gen = {
+            let mut h = Vec::new();
+            shared.lock().unwrap().prepare_request(SessionTool::Intruder, &format!("{base}/api"), &mut h)
+        };
+        let expired = SendResult {
+            status: "401 Unauthorized".into(),
+            version: "HTTP/1.1".into(),
+            headers: String::new(),
+            body: String::new(),
+            raw_body: None,
+            length: 0,
+            mime: String::new(),
+            elapsed: Duration::from_millis(1),
+            error: None,
+        };
+
+        // Worker 1 starts refreshing and blocks on the test server's /login gate.
+        let s1 = Arc::clone(&shared);
+        let u1 = format!("{base}/api");
+        let r1 = expired.clone();
+        let w1 = std::thread::spawn(move || {
+            on_response_shared(&s1, SessionTool::Intruder, &u1, &r1, sent_gen, &crate::http::SendOptions::default(), None)
+        });
+
+        // Wait until Worker 1 is actively inside the blocking /login HTTP request.
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("worker 1 should reach /login");
+
+        // Prove the SessionManager mutex is NOT held during LoginMacro::run network I/O,
+        // and that concurrent cookie updates from unrelated workers are preserved.
+        {
+            let mut guard = shared
+                .try_lock()
+                .expect("SessionManager mutex must be unlocked while LoginMacro::run performs network I/O");
+            let mut hdrs = Vec::new();
+            guard.prepare_request(SessionTool::Repeater, &format!("{base}/other"), &mut hdrs);
+            guard.cookie_jar.ingest_set_cookie(&format!("{base}/"), "Set-Cookie: concurrent=kept; Path=/\n");
+        }
+
+        // Worker 2 observes the same stale generation while Worker 1 is still in flight; it must
+        // deduplicate onto Worker 1's refresh rather than firing a second /login request.
+        let s2 = Arc::clone(&shared);
+        let u2 = format!("{base}/api");
+        let r2 = expired;
+        let w2 = std::thread::spawn(move || {
+            on_response_shared(&s2, SessionTool::Intruder, &u2, &r2, sent_gen, &crate::http::SendOptions::default(), None)
+        });
+
+        // Wait briefly for Worker 2 to enter the Condvar wait, then verify mutex is still free.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            shared.try_lock().is_ok(),
+            "SessionManager mutex must remain unlocked while Worker 2 waits on the in-flight refresh"
+        );
+
+        // Release /login so both workers complete.
+        let _ = release_tx.send(());
+        assert_eq!(w1.join().unwrap().unwrap(), true);
+        assert_eq!(w2.join().unwrap().unwrap(), true);
+        let _ = srv.join();
+
+        assert_eq!(
+            login_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent workers observing the same stale generation must run the login macro only once"
+        );
+
+        let mut after_hdrs = Vec::new();
+        let new_gen = shared
+            .lock()
+            .unwrap()
+            .prepare_request(SessionTool::Intruder, &format!("{base}/api"), &mut after_hdrs);
+        assert_eq!(new_gen, sent_gen + 1);
+        let cookie = after_hdrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(cookie.contains("sid=fresh_sid"), "refreshed session cookie missing: {cookie}");
+        assert!(cookie.contains("concurrent=kept"), "concurrently ingested cookie was lost: {cookie}");
+        let auth = after_hdrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert_eq!(auth, "Bearer fresh_tok_42");
+    }
+
+    #[test]
+    fn on_response_shared_respects_stop_for_waiting_follower() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let Ok(rh) = stream.try_clone() else { return };
+                let mut reader = BufReader::new(rh);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                }
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut mgr = SessionManager::default();
+        mgr.macros.push(LoginMacro {
+            name: "SlowLogin".into(),
+            steps: vec![MacroStep {
+                method: "GET".into(),
+                url: format!("{base}/slow-login"),
+                headers: Vec::new(),
+                body: String::new(),
+                extractors: Vec::new(),
+            }],
+        });
+        mgr.rules.push(SessionRule {
+            name: "Auth".into(),
+            enabled: true,
+            host_pattern: "*".into(),
+            macro_name: "SlowLogin".into(),
+            apply_scanner: true,
+            apply_repeater: true,
+            apply_intruder: true,
+            use_cookie_jar: true,
+            invalid_status_codes: vec![401],
+            invalid_location_contains: String::new(),
+            invalid_body_contains: String::new(),
+            inject_header_name: String::new(),
+            inject_header_template: String::new(),
+        });
+
+        let shared: SharedSession = Arc::new(Mutex::new(mgr));
+        let stop = Arc::new(AtomicBool::new(false));
+        let expired = SendResult {
+            status: "401 Unauthorized".into(),
+            version: "HTTP/1.1".into(),
+            headers: String::new(),
+            body: String::new(),
+            raw_body: None,
+            length: 0,
+            mime: String::new(),
+            elapsed: Duration::from_millis(1),
+            error: None,
+        };
+
+        let s1 = Arc::clone(&shared);
+        let u1 = format!("{base}/api");
+        let r1 = expired.clone();
+        let stop1 = Arc::clone(&stop);
+        let w1 = std::thread::spawn(move || {
+            on_response_shared(&s1, SessionTool::Scanner, &u1, &r1, 0, &crate::http::SendOptions::default(), Some(&stop1))
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("leader should reach /slow-login");
+
+        let s2 = Arc::clone(&shared);
+        let u2 = format!("{base}/api");
+        let stop2 = Arc::clone(&stop);
+        let w2 = std::thread::spawn(move || {
+            on_response_shared(&s2, SessionTool::Scanner, &u2, &expired, 0, &crate::http::SendOptions::default(), Some(&stop2))
+        });
+
+        // Trigger stop while leader is still blocked on the network: follower must return Ok(false)
+        // promptly without waiting for release_tx.
+        std::thread::sleep(Duration::from_millis(30));
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(w2.join().unwrap().unwrap(), false, "waiting follower should exit promptly on stop");
+
+        // Now release leader so the test thread cleans up cleanly.
+        let _ = release_tx.send(());
+        assert_eq!(w1.join().unwrap().unwrap(), false, "stopped leader should not request retry");
+        let _ = srv.join();
     }
 }

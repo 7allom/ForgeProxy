@@ -1231,4 +1231,129 @@ mod tests {
             "GraphQL probe hit the wire: {recorded:?}"
         );
     }
+
+    #[test]
+    fn streaming_scan_omits_in_memory_history_while_preserving_sink_and_entry_ids() {
+        let (origin, _seen, shutdown) = spawn_recording_server(true);
+        let url = format!("{origin}/search?q=1");
+
+        let limits = ScanLimits {
+            depth: 0,
+            max_pages: 5,
+            intensity: crate::checks::Intensity::Standard,
+            ..Default::default()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+
+        // Streaming mode: sink receives full exchanges, outcome.history stays empty,
+        // and findings still receive valid scan-local entry_id / scheme / method.
+        let mut streamed_count = 0usize;
+        let mut saw_body_in_sink = false;
+        let streaming_ctx = ScanContext {
+            stream_history: true,
+            ..Default::default()
+        };
+        let streamed = run_scan(
+            &url,
+            false,
+            limits.clone(),
+            None,
+            &crate::http::SendOptions::default(),
+            &streaming_ctx,
+            &stop,
+            &mut |_method, _u, _req, _elapsed, r| {
+                streamed_count += 1;
+                if !r.body.is_empty() {
+                    saw_body_in_sink = true;
+                }
+            },
+        );
+        assert!(streamed_count > 0, "sink should receive streamed exchanges");
+        assert!(saw_body_in_sink, "sink should receive full response bodies");
+        assert!(
+            streamed.history.is_empty(),
+            "streaming run_scan must not retain full HttpEntry bodies in outcome.history (got {})",
+            streamed.history.len()
+        );
+        assert!(
+            streamed.findings.iter().any(|f| f.name == REFLECTED_XSS.1),
+            "active findings should still be reported in streaming mode"
+        );
+        for f in &streamed.findings {
+            let eid = f.entry_id.expect("finding should still link to a scan-local entry_id");
+            assert!(
+                (1..=streamed_count).contains(&eid),
+                "entry_id {eid} should be within 1..={streamed_count}"
+            );
+            assert!(!f.scheme.is_empty(), "scheme should be populated from exchange metadata");
+            assert!(!f.method.is_empty(), "method should be populated from exchange metadata");
+        }
+
+        // Non-streaming mode (default, used for CLI --report hydration): outcome.history is retained.
+        let retained = run_scan(
+            &url,
+            false,
+            limits,
+            None,
+            &crate::http::SendOptions::default(),
+            &ScanContext::default(),
+            &stop,
+            &mut |_, _, _, _, _| {},
+        );
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            !retained.history.is_empty(),
+            "non-streaming run_scan must retain outcome.history for CLI --report hydration"
+        );
+        assert!(
+            retained.history.iter().any(|e| !e.response.text().is_empty()),
+            "non-streaming history should keep response bodies"
+        );
+    }
+
+    #[test]
+    fn auth_candidates_bound_count_bytes_and_strip_unused_buffers() {
+        let mut candidates = Vec::new();
+        let mut used_bytes = 0usize;
+
+        let req = crate::insertion::PreparedRequest {
+            method: "GET".into(),
+            url: "http://example.test/api/account".into(),
+            headers: vec![("Authorization".into(), "Bearer tok".into())],
+            body: String::new(),
+        };
+        let resp = crate::http::SendResult {
+            status: "200 OK".into(),
+            version: "HTTP/1.1".into(),
+            headers: "X-Large: header-data\n".repeat(128),
+            body: "x".repeat(1024),
+            raw_body: Some(vec![0xff; 4096]),
+            length: 4096,
+            mime: "application/json".into(),
+            elapsed: std::time::Duration::from_millis(5),
+            error: None,
+        };
+
+        // First candidate fits and strips unused headers & raw_body.
+        assert!(try_push_auth_candidate(&mut candidates, &mut used_bytes, 10, 3000, req.clone(), &resp, false));
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].primary_resp.headers.is_empty(), "headers should be stripped");
+        assert!(candidates[0].primary_resp.raw_body.is_none(), "raw_body should be dropped");
+
+        // Second candidate fits (~2700 bytes total <= 3000).
+        assert!(try_push_auth_candidate(&mut candidates, &mut used_bytes, 10, 3000, req.clone(), &resp, false));
+        assert_eq!(candidates.len(), 2);
+
+        // Third candidate exceeds the 3000-byte budget and is rejected.
+        assert!(!try_push_auth_candidate(&mut candidates, &mut used_bytes, 10, 3000, req.clone(), &resp, false));
+        assert_eq!(candidates.len(), 2);
+        assert!(used_bytes <= 3000);
+
+        // Count cap is also enforced even when byte budget has room.
+        let mut small_candidates = Vec::new();
+        let mut small_bytes = 0usize;
+        assert!(try_push_auth_candidate(&mut small_candidates, &mut small_bytes, 1, 100_000, req.clone(), &resp, false));
+        assert!(!try_push_auth_candidate(&mut small_candidates, &mut small_bytes, 1, 100_000, req, &resp, false));
+        assert_eq!(small_candidates.len(), 1);
+    }
 }

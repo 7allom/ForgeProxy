@@ -962,8 +962,7 @@ fn attempt_login(
     net: &ScanNet<'_>,
     has_explicit_scope: bool,
     in_scope: &dyn Fn(&str) -> bool,
-    history: &mut Vec<crate::http::HttpEntry>,
-    next_id: &mut usize,
+    history: &mut ScanHistory,
     sink: &mut ScanSink<'_>,
     findings: &mut Vec<Finding>,
 ) -> LoginOutcome {
@@ -1028,7 +1027,7 @@ fn attempt_login(
             body: cur_body.clone(),
         }
         .to_raw();
-        record_exchange(history, next_id, &cur_method, &cur_url, &raw, elapsed, &resp);
+        history.record(&cur_method, &cur_url, &raw, elapsed, &resp);
         sink(&cur_method, &cur_url, &raw, elapsed, &resp);
         if hop == 0 {
             first_status = resp.status.clone();
@@ -1180,11 +1179,10 @@ pub fn test_login(target_url: &str, login: &Login, opts: &crate::http::SendOptio
     if let Some(err) = pre.error {
         return Err(format!("Could not fetch {page}: {err}"));
     }
-    let mut history = Vec::new();
-    let mut next_id = 0usize;
+    let mut history = ScanHistory::new(false);
     let mut findings = Vec::new();
     let mut sink = |_: &str, _: &str, _: &str, _: std::time::Duration, _: &crate::http::SendResult| {};
-    match attempt_login(&page, &pre, login, &net, false, &|_| true, &mut history, &mut next_id, &mut sink, &mut findings) {
+    match attempt_login(&page, &pre, login, &net, false, &|_| true, &mut history, &mut sink, &mut findings) {
         LoginOutcome::NoForm => Err(format!("No login form found at {page} ({}).", pre.status)),
         LoginOutcome::Failed { action, reason } => Err(format!("Submitted to {action}, but login failed: {reason}.")),
         LoginOutcome::Succeeded { action, final_status, cookie_count, .. } => {
@@ -1215,46 +1213,187 @@ fn get_raw(url: &str, cookie_header: &[(String, String)]) -> String {
     crate::insertion::PreparedRequest { method: "GET".into(), url: url.to_string(), headers: cookie_header.to_vec(), body: String::new() }.to_raw()
 }
 
-/// Append one exchange to a scan's history, with the monotonic id the history table expects.
-fn record_exchange(
-    history: &mut Vec<crate::http::HttpEntry>,
-    next_id: &mut usize,
-    method: &str,
-    url: &str,
-    request: &str,
-    elapsed: std::time::Duration,
-    r: &crate::http::SendResult,
-) {
-    *next_id += 1;
-    let (host, path) = crate::http::split_url(url);
-    history.push(crate::http::HttpEntry {
-        row: crate::http::EntryRow {
-            id: *next_id,
-            tool: "Scanner".into(),
-            method: method.into(),
-            host,
-            path,
-            status: r.status.clone(),
-            length: r.length,
-            mime: r.mime.clone(),
-            url: url.to_string(),
-            truncated: false,
-            time: crate::http::now_ms(),
-            elapsed_ms: elapsed.as_millis() as u64,
-            graphql: String::new(),
-            ..Default::default()
+/// Upper bound on authenticated endpoints retained for multi-identity replay so large crawls
+/// stay within the workbench RAM budget.
+const MAX_AUTH_CANDIDATES: usize = 200;
+/// Total request/response byte budget across all retained `auth_candidates`.
+const MAX_AUTH_CANDIDATES_BYTES: usize = 4 * 1024 * 1024;
+
+/// Compact an authenticated exchange for multi-identity replay by dropping unused response
+/// headers and binary `raw_body` buffers, and return the candidate plus its approximate RAM size.
+fn compact_auth_candidate(
+    req: crate::insertion::PreparedRequest,
+    resp: &crate::http::SendResult,
+    explicit_target: bool,
+) -> (crate::session::AccessCheckCandidate, usize) {
+    let primary_resp = crate::http::SendResult {
+        status: resp.status.clone(),
+        version: resp.version.clone(),
+        headers: String::new(),
+        body: resp.body.clone(),
+        raw_body: None,
+        length: resp.length,
+        mime: resp.mime.clone(),
+        elapsed: resp.elapsed,
+        error: resp.error.clone(),
+    };
+    let approx_bytes = req.url.len()
+        + req.body.len()
+        + primary_resp.body.len()
+        + primary_resp.status.len()
+        + primary_resp.mime.len()
+        + 256;
+    (
+        crate::session::AccessCheckCandidate {
+            req,
+            primary_resp,
+            explicit_target,
         },
-        request: request.into(),
-        response: r.recorded_response(),
-    });
+        approx_bytes,
+    )
 }
 
-/// Normalize CRLF to LF and trim outer whitespace for request/response matching.
-fn normalize_http_text(s: &str) -> String {
-    s.replace("\r\n", "\n").trim().to_string()
+/// Push a compacted candidate into `candidates` if both count and byte budgets permit.
+fn try_push_auth_candidate(
+    candidates: &mut Vec<crate::session::AccessCheckCandidate>,
+    used_bytes: &mut usize,
+    max_count: usize,
+    max_bytes: usize,
+    req: crate::insertion::PreparedRequest,
+    resp: &crate::http::SendResult,
+    explicit_target: bool,
+) -> bool {
+    if candidates.len() >= max_count {
+        return false;
+    }
+    let (candidate, approx_bytes) = compact_auth_candidate(req, resp, explicit_target);
+    if used_bytes.saturating_add(approx_bytes) > max_bytes {
+        return false;
+    }
+    *used_bytes = used_bytes.saturating_add(approx_bytes);
+    candidates.push(candidate);
+    true
 }
 
-fn fill_finding_meta_from_entry(f: &mut Finding, e: &crate::http::HttpEntry) {
+/// Lightweight per-exchange metadata kept in RAM so findings can still be linked to their
+/// scan-local `entry_id` and `scheme`/`method` when `ScanContext::stream_history` is enabled
+/// and full request/response bodies are not retained in `ScanOutcome::history`.
+struct ExchangeMeta {
+    id: usize,
+    method: String,
+    host: String,
+    path: String,
+    url: String,
+    req_first_line: String,
+    req_hash: u64,
+    req_norm_len: usize,
+    resp_hash: u64,
+    resp_norm_len: usize,
+}
+
+struct ScanHistory {
+    retain_full: bool,
+    entries: Vec<crate::http::HttpEntry>,
+    meta: Vec<ExchangeMeta>,
+    next_id: usize,
+}
+
+impl ScanHistory {
+    fn new(retain_full: bool) -> Self {
+        Self {
+            retain_full,
+            entries: Vec::new(),
+            meta: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    fn meta_len(&self) -> usize {
+        self.meta.len()
+    }
+
+    /// Record one exchange, advancing the monotonic scan-local id. Full request/response bodies
+    /// are pushed to `entries` only when `retain_full` is true.
+    fn record(
+        &mut self,
+        method: &str,
+        url: &str,
+        request: &str,
+        elapsed: std::time::Duration,
+        r: &crate::http::SendResult,
+    ) -> usize {
+        self.next_id += 1;
+        let id = self.next_id;
+        let (host, path) = crate::http::split_url(url);
+        let (req_hash, req_norm_len) = hash_normalized_http(request);
+        let req_first_line = request.trim().lines().next().unwrap_or("").trim().to_string();
+        let (resp_hash, resp_norm_len, full_resp) = if self.retain_full {
+            let msg = r.recorded_response();
+            let (h, l) = hash_normalized_http(&msg.text());
+            (h, l, Some(msg))
+        } else {
+            let raw_resp = r.raw_response();
+            let (h, l) = hash_normalized_http(&raw_resp);
+            (h, l, None)
+        };
+        self.meta.push(ExchangeMeta {
+            id,
+            method: method.into(),
+            host: host.clone(),
+            path: path.clone(),
+            url: url.to_string(),
+            req_first_line,
+            req_hash,
+            req_norm_len,
+            resp_hash,
+            resp_norm_len,
+        });
+        if let Some(response) = full_resp {
+            self.entries.push(crate::http::HttpEntry {
+                row: crate::http::EntryRow {
+                    id,
+                    tool: "Scanner".into(),
+                    method: method.into(),
+                    host,
+                    path,
+                    status: r.status.clone(),
+                    length: r.length,
+                    mime: r.mime.clone(),
+                    url: url.to_string(),
+                    truncated: false,
+                    time: crate::http::now_ms(),
+                    elapsed_ms: elapsed.as_millis() as u64,
+                    graphql: String::new(),
+                    ..Default::default()
+                },
+                request: request.into(),
+                response,
+            });
+        }
+        id
+    }
+}
+
+/// Hash HTTP text after trimming outer whitespace and normalizing CRLF to LF without allocating.
+fn hash_normalized_http(s: &str) -> (u64, usize) {
+    use std::hash::{Hash, Hasher};
+    let bytes = s.trim().as_bytes();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
+        bytes[i].hash(&mut hasher);
+        len += 1;
+        i += 1;
+    }
+    (hasher.finish(), len)
+}
+
+fn fill_finding_meta_from_entry(f: &mut Finding, e: &ExchangeMeta) {
     if f.scheme.is_empty() {
         let s = crate::http::url_parts(&e.url).0;
         if !s.is_empty() {
@@ -1269,9 +1408,9 @@ fn fill_finding_meta_from_entry(f: &mut Finding, e: &crate::http::HttpEntry) {
     }
 }
 
-/// Link active/OAST findings whose `entry_id` is `None` back to the recorded `HttpEntry`
+/// Link active/OAST findings whose `entry_id` is `None` back to the recorded exchange
 /// in `entries` that produced them, and populate missing `scheme`/`method` metadata.
-fn attach_entry_ids(findings: &mut [Finding], entries: &[crate::http::HttpEntry]) {
+fn attach_entry_ids(findings: &mut [Finding], entries: &[ExchangeMeta]) {
     if entries.is_empty() {
         return;
     }
@@ -1282,17 +1421,16 @@ fn attach_entry_ids(findings: &mut [Finding], entries: &[crate::http::HttpEntry]
             }
             continue;
         }
-        let req_norm = (!f.request.is_empty()).then(|| normalize_http_text(&f.request));
-        if let Some(ref rn) = req_norm {
-            if let Some(e) = entries.iter().rev().find(|e| normalize_http_text(&e.request.text()) == *rn) {
+        if !f.request.is_empty() {
+            let (rn_hash, rn_len) = hash_normalized_http(&f.request);
+            if let Some(e) = entries.iter().rev().find(|e| e.req_hash == rn_hash && e.req_norm_len == rn_len) {
                 f.entry_id = Some(e.id);
                 fill_finding_meta_from_entry(f, e);
                 continue;
             }
-            if let Some(first_line) = rn.lines().next().filter(|l| !l.is_empty()) {
+            if let Some(first_line) = f.request.trim().lines().next().map(str::trim).filter(|l| !l.is_empty()) {
                 if let Some(e) = entries.iter().rev().find(|e| {
-                    e.host.eq_ignore_ascii_case(&f.host)
-                        && e.request.text().lines().next().map(str::trim) == Some(first_line.trim())
+                    e.host.eq_ignore_ascii_case(&f.host) && e.req_first_line == first_line
                 }) {
                     f.entry_id = Some(e.id);
                     fill_finding_meta_from_entry(f, e);
@@ -1301,10 +1439,11 @@ fn attach_entry_ids(findings: &mut [Finding], entries: &[crate::http::HttpEntry]
             }
         }
         if !f.response.is_empty() {
-            let resp_norm = normalize_http_text(&f.response);
+            let (resp_hash, resp_len) = hash_normalized_http(&f.response);
             if let Some(e) = entries.iter().rev().find(|e| {
                 e.host.eq_ignore_ascii_case(&f.host)
-                    && normalize_http_text(&e.response.text()) == resp_norm
+                    && e.resp_hash == resp_hash
+                    && e.resp_norm_len == resp_len
             }) {
                 f.entry_id = Some(e.id);
                 fill_finding_meta_from_entry(f, e);
@@ -1382,6 +1521,9 @@ pub struct ScanContext<'a> {
     pub browser_max_pages: usize,
     /// User-authored Rhai scripts (passive and active checks) enabled for this scan.
     pub scripts: Vec<crate::script::UserScript>,
+    /// When true, exchanges are streamed via `sink` (for example into SQLite) and `ScanOutcome::history`
+    /// is left empty instead of retaining full request/response bodies in RAM.
+    pub stream_history: bool,
 }
 
 // The scan engine's inputs are distinct runtime concerns -- where to start, how far to go, the
@@ -1401,8 +1543,7 @@ pub fn run_scan(
     use std::sync::atomic::Ordering;
     let mut findings = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let mut history = Vec::new();
-    let mut next_id = 0usize;
+    let mut history = ScanHistory::new(!ctx.stream_history);
     // One client for the whole crawl and the marker probe; falls back to a per-request client
     // only if it cannot be built, so a scan never fails for want of connection pooling.
     let agent = crate::http::agent(crate::rules::AUDIT_FOLLOW_REDIRECTS, opts).ok();
@@ -1415,7 +1556,15 @@ pub fn run_scan(
         }
     };
     let mut auth_candidates: Vec<crate::session::AccessCheckCandidate> = Vec::new();
+    let mut auth_candidates_bytes = 0usize;
     let mut auth_candidate_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let check_missing_authz = !limits.disabled_checks.contains(MISSING_AUTHORIZATION.1);
+    let check_bac = !limits.disabled_checks.contains(BROKEN_ACCESS_CONTROL.1);
+    let collect_auth_candidates = (check_missing_authz || check_bac)
+        && ctx
+            .session
+            .as_ref()
+            .is_some_and(|s| s.lock().unwrap_or_else(|e| e.into_inner()).has_enabled_identities());
     // every request the scan makes goes through one pool: paced, retried, and held back when
     // the target says it is overloaded
     let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings { concurrency: 1, ..limits.pool.clone() });
@@ -1461,9 +1610,9 @@ pub fn run_scan(
         let pre = pool.send(stop, || scan_send(&agent, "GET", &target_login_url, &carried(&cookie_header), "", opts));
         let elapsed = sent_at.elapsed();
         let raw = get_raw(&target_login_url, &carried(&cookie_header));
-        record_exchange(&mut history, &mut next_id, "GET", &target_login_url, &raw, elapsed, &pre);
+        history.record("GET", &target_login_url, &raw, elapsed, &pre);
         sink("GET", &target_login_url, &raw, elapsed, &pre);
-        match attempt_login(&target_login_url, &pre, login, &net, has_explicit_scope, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
+        match attempt_login(&target_login_url, &pre, login, &net, has_explicit_scope, &in_scope, &mut history, sink, &mut findings) {
             LoginOutcome::Succeeded { cookies, .. } => {
                 cookie_header = cookies;
                 logged_in = true;
@@ -1652,11 +1801,15 @@ pub fn run_scan(
         let mut r = send_crawl(!inspect_redirects, &headers);
         if session_active && !stop.load(Ordering::Relaxed) {
             if let Some(sess) = ctx.session.as_ref() {
-                let retry = match sess
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .on_response(crate::session::SessionTool::Scanner, &page, &r, sent_gen, opts)
-                {
+                let retry = match crate::session::on_response_shared(
+                    sess,
+                    crate::session::SessionTool::Scanner,
+                    &page,
+                    &r,
+                    sent_gen,
+                    opts,
+                    Some(stop),
+                ) {
                     Ok(v) => v,
                     Err(e) => {
                         push_warning(e);
@@ -1680,8 +1833,7 @@ pub fn run_scan(
         let elapsed = r.elapsed;
         let prepared = crate::insertion::PreparedRequest { method: method.clone(), url: page.clone(), headers, body };
         let raw = prepared.to_raw();
-        record_exchange(&mut history, &mut next_id, &method, &page, &raw, elapsed, &r);
-        let page_entry_id = next_id;
+        let page_entry_id = history.record(&method, &page, &raw, elapsed, &r);
         let (page_scheme, host, path) = crate::http::url_parts(&page);
         let page_method = method.trim().to_ascii_uppercase();
         findings.extend(
@@ -1731,19 +1883,23 @@ pub fn run_scan(
         }
         sink(&method, &page, &raw, elapsed, &r);
         if active
+            && collect_auth_candidates
             && r.error.is_none()
             && matches!(crate::http::status_code(&r.status), Some(200..=299))
             && crate::session::has_primary_auth(&prepared.headers)
             && !is_logout_link(&page)
-            && auth_candidates.len() < limits.max_pages
         {
             let key = (prepared.method.clone(), prepared.url.split('#').next().unwrap_or(&prepared.url).to_string());
             if auth_candidate_keys.insert(key) {
-                auth_candidates.push(crate::session::AccessCheckCandidate {
-                    req: prepared,
-                    primary_resp: r.clone(),
-                    explicit_target: ctx.base.is_some() && page == start,
-                });
+                try_push_auth_candidate(
+                    &mut auth_candidates,
+                    &mut auth_candidates_bytes,
+                    limits.max_pages.min(MAX_AUTH_CANDIDATES),
+                    MAX_AUTH_CANDIDATES_BYTES,
+                    prepared,
+                    &r,
+                    ctx.base.is_some() && page == start,
+                );
             }
         }
         // a session the site refreshes, or a cookie it sets on the way, rides on what follows
@@ -1773,7 +1929,7 @@ pub fn run_scan(
         // Still anonymous: this page may be the one holding the login form.
         if wants_login && !logged_in && login_failed_msg.is_none() {
             let login = ctx.login.as_ref().expect("checked by wants_login");
-            match attempt_login(&page, &r, login, &net, has_explicit_scope, &in_scope, &mut history, &mut next_id, sink, &mut findings) {
+            match attempt_login(&page, &r, login, &net, has_explicit_scope, &in_scope, &mut history, sink, &mut findings) {
                 LoginOutcome::Succeeded { cookies, .. } => {
                     cookie_header = cookies;
                     logged_in = true;
@@ -1811,7 +1967,6 @@ pub fn run_scan(
                         has_explicit_scope,
                         &in_scope,
                         &mut history,
-                        &mut next_id,
                         sink,
                         &mut findings,
                     ) {
@@ -1916,7 +2071,7 @@ pub fn run_scan(
         let (host, path) = crate::http::split_url(start);
         let base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
         let active_findings_start = findings.len();
-        let active_history_start = history.len();
+        let active_history_start = history.meta_len();
         let mut session_warnings: Vec<String> = Vec::new();
         let mut send = |p: &crate::insertion::PreparedRequest, follow: bool| -> crate::http::SendResult {
             wait_if_paused(limits.pause.as_ref(), stop);
@@ -1947,11 +2102,15 @@ pub fn run_scan(
             });
             if session_active && !stop.load(Ordering::Relaxed) {
                 if let Some(sess) = ctx.session.as_ref() {
-                    let retry = match sess
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .on_response(crate::session::SessionTool::Scanner, &p.url, &r, sent_gen, opts)
-                    {
+                    let retry = match crate::session::on_response_shared(
+                        sess,
+                        crate::session::SessionTool::Scanner,
+                        &p.url,
+                        &r,
+                        sent_gen,
+                        opts,
+                        Some(stop),
+                    ) {
                         Ok(v) => v,
                         Err(e) => {
                             if !session_warnings.contains(&e) {
@@ -1973,7 +2132,7 @@ pub fn run_scan(
             }
             let elapsed = r.elapsed;
             let raw = crate::insertion::PreparedRequest { headers: hdrs, ..p.clone() }.to_raw();
-            record_exchange(&mut history, &mut next_id, &p.method, &p.url, &raw, elapsed, &r);
+            history.record(&p.method, &p.url, &raw, elapsed, &r);
             sink(&p.method, &p.url, &raw, elapsed, &r);
             r
         };
@@ -2102,7 +2261,7 @@ pub fn run_scan(
             ));
         }
         drop(send);
-        attach_entry_ids(&mut findings[active_findings_start..], &history[active_history_start..]);
+        attach_entry_ids(&mut findings[active_findings_start..], &history.meta[active_history_start..]);
         for w in session_warnings {
             push_warning(w);
         }
@@ -2157,14 +2316,14 @@ pub fn run_scan(
                 },
             );
             let script_findings_start = findings.len();
-            let script_history_start = history.len();
+            let script_history_start = history.meta_len();
             findings.extend(script_findings);
             for (m, u, hdrs, b, res) in sent_log.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 let raw = crate::insertion::PreparedRequest { method: m.clone(), url: u.clone(), headers: hdrs, body: b }.to_raw();
-                record_exchange(&mut history, &mut next_id, &m, &u, &raw, res.elapsed, &res);
+                history.record(&m, &u, &raw, res.elapsed, &res);
                 sink(&m, &u, &raw, res.elapsed, &res);
             }
-            attach_entry_ids(&mut findings[script_findings_start..], &history[script_history_start..]);
+            attach_entry_ids(&mut findings[script_findings_start..], &history.meta[script_history_start..]);
             for msg in script_msgs {
                 push_warning(msg);
             }
@@ -2173,8 +2332,6 @@ pub fn run_scan(
         // Multi-identity request replay & response comparison (roadmap B3 / C3):
         // replay authenticated endpoints as each configured secondary or anonymous identity and
         // compare status + body similarity against the primary response.
-        let check_missing_authz = !limits.disabled_checks.contains(MISSING_AUTHORIZATION.1);
-        let check_bac = !limits.disabled_checks.contains(BROKEN_ACCESS_CONTROL.1);
         if !stop.load(Ordering::Relaxed) && !auth_candidates.is_empty() && (check_missing_authz || check_bac) {
             if let Some(sess) = ctx.session.as_ref() {
                 let snapshot = {
@@ -2244,8 +2401,7 @@ pub fn run_scan(
                                     (req, resp)
                                 };
                                 let raw = replay_req.to_raw();
-                                record_exchange(&mut history, &mut next_id, &replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
-                                let replay_entry_id = next_id;
+                                let replay_entry_id = history.record(&replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
                                 sink(&replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
                                 if let Some(mut f) = crate::session::compare_identity_replay(
                                     candidate,
@@ -2286,14 +2442,14 @@ pub fn run_scan(
                     mgr.prepare_request(crate::session::SessionTool::Scanner, start, &mut oast_headers);
                 }
             }
-            let oast_history_start = history.len();
+            let oast_history_start = history.meta_len();
             for ex in oast.plant(start, &targets, &oast_headers, &net) {
-                record_exchange(&mut history, &mut next_id, &ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
+                history.record(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
                 sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
             }
             let oast_findings_start = findings.len();
             findings.extend(oast.collect_with_stop(limits.oast_settle, opts, stop));
-            attach_entry_ids(&mut findings[oast_findings_start..], &history[oast_history_start..]);
+            attach_entry_ids(&mut findings[oast_findings_start..], &history.meta[oast_history_start..]);
         }
     }
 
@@ -2313,7 +2469,7 @@ pub fn run_scan(
     let (start_scheme, start_host, _) = crate::http::url_parts(start);
     for f in &mut findings {
         if (f.scheme.is_empty() || f.method.is_empty()) && f.entry_id.is_some() {
-            if let Some(e) = f.entry_id.and_then(|eid| history.iter().find(|e| e.id == eid)) {
+            if let Some(e) = f.entry_id.and_then(|eid| history.meta.iter().find(|e| e.id == eid)) {
                 fill_finding_meta_from_entry(f, e);
             }
         }
@@ -2338,7 +2494,7 @@ pub fn run_scan(
             f.original_severity = Some(f.severity);
         }
     }
-    ScanOutcome { findings: consolidate(findings), history, warnings }
+    ScanOutcome { findings: consolidate(findings), history: history.entries, warnings }
 }
 
 
