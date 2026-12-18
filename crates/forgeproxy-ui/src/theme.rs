@@ -1533,12 +1533,6 @@ pub fn status_pill(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egu
     status_pill_inner(ui, p, text, None, colour, true)
 }
 
-/// Like [`status_pill`], showing a compact trailing count when `count > 0` while keeping the
-/// accessible button name stable as `text`.
-pub fn status_pill_count(ui: &mut Ui, p: &Palette, text: &str, count: usize, colour: Color32) -> egui::Response {
-    status_pill_inner(ui, p, text, (count > 0).then_some(count), colour, true)
-}
-
 /// Non-interactive status badge (no click sense or hover highlight), for passive state readouts.
 pub fn status_badge(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egui::Response {
     status_pill_inner(ui, p, text, None, colour, false)
