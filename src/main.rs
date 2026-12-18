@@ -7,7 +7,7 @@ use forgeproxy_tools::tooling;
 use forgeproxy_ui::state::{App, Tab};
 
 /// The window icon: the bundled logo when it decodes, otherwise a drawn fallback in the
-/// theme's own colours — a cyan square on dark slate.
+/// theme's own colours — a cobalt square on neutral charcoal.
 fn window_icon() -> egui::IconData {
     // the shipped logo, embedded so a moved binary still finds it
     if let Some((rgba, width, height)) = forgeproxy_ui::theme::decode_logo_rgba() {
@@ -16,14 +16,14 @@ fn window_icon() -> egui::IconData {
     fallback_icon()
 }
 
-/// A 32x32 icon drawn in code, in the theme's own colours: the dark canvas, a one-pixel
-/// border a shade above it, and the cyan accent as a square at the centre. Used only when the
-/// bundled logo cannot be decoded, so it needs no outside asset of its own.
+/// A 32x32 icon drawn in code, in the theme's own colours: the neutral charcoal canvas, a
+/// one-pixel border a shade above it, and the cobalt accent as a square at the centre. Used only
+/// when the bundled logo cannot be decoded, so it needs no outside asset of its own.
 fn fallback_icon() -> egui::IconData {
     const N: usize = 32;
-    const CANVAS: [u8; 3] = [0x18, 0x1C, 0x24];
-    const EDGE: [u8; 3] = [0x33, 0x3B, 0x49];
-    const ACCENT: [u8; 3] = [0x38, 0xBD, 0xF8];
+    const CANVAS: [u8; 3] = [0x12, 0x12, 0x15];
+    const EDGE: [u8; 3] = [0x2C, 0x2C, 0x33];
+    const ACCENT: [u8; 3] = [0x4F, 0x7D, 0xF3];
     let mut rgba = Vec::with_capacity(N * N * 4);
     for y in 0..N {
         for x in 0..N {

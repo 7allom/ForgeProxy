@@ -334,15 +334,18 @@ mod tests {
             );
         }
 
-        // Light Workstation: strong < text < deep < panel < header < hover <= bg_input
+        // Light Workstation: neutral gray chrome below pure white reading wells, with `header`
+        // intentionally slightly darker than `panel` so controls stand out against `#FFFFFF` inputs:
+        // strong < text < hover < deep < header < panel < bg_input
         let l = &LIGHT_WORKSTATION;
         let light_ladder = [
             ("strong", l.strong),
             ("text", l.text),
-            ("deep", l.deep),
-            ("panel", l.panel),
-            ("header", l.header),
             ("hover", l.hover),
+            ("deep", l.deep),
+            ("header", l.header),
+            ("panel", l.panel),
+            ("bg_input", l.bg_input),
         ];
         for pair in light_ladder.windows(2) {
             let (a_name, a) = pair[0];
@@ -354,12 +357,6 @@ mod tests {
                 luminance(b)
             );
         }
-        assert!(
-            luminance(l.hover) <= luminance(l.bg_input),
-            "light reading well ({:.4}) should be at least as bright as hover ({:.4})",
-            luminance(l.bg_input),
-            luminance(l.hover)
-        );
 
         // Focus ring is visibly legible on both inputs and panels in both themes
         for (name, p) in [("dark", d), ("light", l)] {
