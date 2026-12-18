@@ -142,7 +142,7 @@ mod tests {
         let url = format!("{}/app", mocks.target);
 
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
+        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _, _| {});
 
         // the target was actually sent unique correlation tokens, one per probe
         let seen = mocks.seen.lock().unwrap().clone();
@@ -191,7 +191,7 @@ mod tests {
         let url = format!("{}/app", mocks.target);
 
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let outcome = run_scan(&url, false, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
+        let outcome = run_scan(&url, false, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _, _| {});
 
         assert!(mocks.seen.lock().unwrap().is_empty(), "no canary is sent when no relay is set");
         assert!(
@@ -471,7 +471,7 @@ mod tests {
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let outcome = run_scan(&target.base, true, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
+        let outcome = run_scan(&target.base, true, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _, _| {});
 
         let xss: Vec<&Finding> = outcome.findings.iter().filter(|f| f.cwe == REFLECTED_XSS.0).collect();
         assert!(!xss.is_empty(), "the crawled page's reflected parameter is reported: {:?}",
@@ -498,7 +498,7 @@ mod tests {
         };
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
-        run_scan(&target.base, true, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
+        run_scan(&target.base, true, limits, None, &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _, _| {});
 
         let reqs = target.requests();
         let hits = |needle: &str| reqs.iter().filter(|r| r.contains(needle)).count();
@@ -538,7 +538,7 @@ mod tests {
         let ctx = ScanContext { base: Some(crate::insertion::BaseRequest::from_raw(&url, &raw)), ..Default::default() };
         let limits = ScanLimits { depth: 0, intensity: crate::checks::Intensity::Standard, ..Default::default() };
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let out = run_scan(&url, false, limits, None, &crate::http::SendOptions::default(), &ctx, &stop, &mut |_, _, _, _, _| {});
+        let out = run_scan(&url, false, limits, None, &crate::http::SendOptions::default(), &ctx, &stop, &mut |_, _, _, _, _, _| {});
         let first = &out.history[0];
         assert_eq!(first.method, "POST", "the captured request is what is sent first");
         assert!(first.request.text().ends_with("{\"q\":\"shoe\"}"), "{:?}", first.request);
@@ -546,7 +546,7 @@ mod tests {
         assert!(xss.point.contains('q'), "at the JSON field: {}", xss.point);
 
         // a GET of the same URL never reaches it
-        let plain = run_scan(&url, false, ScanLimits { depth: 0, intensity: crate::checks::Intensity::Standard, ..Default::default() }, None, &crate::http::SendOptions::default(), &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
+        let plain = run_scan(&url, false, ScanLimits { depth: 0, intensity: crate::checks::Intensity::Standard, ..Default::default() }, None, &crate::http::SendOptions::default(), &ScanContext::default(), &stop, &mut |_, _, _, _, _, _| {});
         assert!(!plain.findings.iter().any(|f| f.name == REFLECTED_XSS.1));
     }
 
@@ -576,7 +576,7 @@ mod tests {
         let limits = ScanLimits { depth: 0, intensity: crate::checks::Intensity::PassiveOnly, ..Default::default() };
         let stop = std::sync::atomic::AtomicBool::new(false);
         let started = std::time::Instant::now();
-        let out = run_scan(&base, false, limits, None, &crate::http::SendOptions::default(), &ScanContext::default(), &stop, &mut |_, _, _, _, _| {});
+        let out = run_scan(&base, false, limits, None, &crate::http::SendOptions::default(), &ScanContext::default(), &stop, &mut |_, _, _, _, _, _| {});
         assert!(started.elapsed() >= std::time::Duration::from_millis(900), "it waited the second it was asked to");
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "and asked again once");
         assert!(out.history.iter().any(|e| e.status.starts_with("200")), "the page it then got is what was audited");
@@ -597,7 +597,7 @@ mod tests {
             let opts = crate::http::SendOptions::default();
             let stop = std::sync::atomic::AtomicBool::new(false);
             let ctx = ScanContext { scope, login: None, ..Default::default() };
-            run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+            run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _, _| {});
             // how many times /s was asked for: once per crawl, many more if it was audited
             target.requests().iter().filter(|r| r.starts_with("GET /s?")).count()
         };
@@ -638,7 +638,7 @@ mod tests {
             login: Some(Login { username: "agent".into(), password: "secret".into(), ..Default::default() }),
             ..Default::default()
         };
-        let outcome = run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        let outcome = run_scan(&target.base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _, _| {});
 
         let reqs = target.requests();
         assert!(
@@ -683,7 +683,7 @@ mod tests {
             login: Some(Login { username: "agent".into(), password: "secret".into(), ..Default::default() }),
             ..Default::default()
         };
-        let outcome = run_scan(&base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        let outcome = run_scan(&base, true, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _, _| {});
 
         assert_eq!(outcome.warnings.len(), 1, "exactly one warning: {:?}", outcome.warnings);
         let w = &outcome.warnings[0];
@@ -730,7 +730,7 @@ mod tests {
             login: Some(Login { username: "agent".into(), password: "wrong".into(), ..Default::default() }),
             ..Default::default()
         };
-        let outcome = run_scan(&base, false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        let outcome = run_scan(&base, false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _, _| {});
         assert!(
             outcome.warnings.iter().any(|w| w.contains("appears to have failed") && w.contains("401")),
             "expected failed-login warning: {:?}",
@@ -788,7 +788,7 @@ mod tests {
         };
         let stop = std::sync::atomic::AtomicBool::new(false);
         let ctx = ScanContext { login: Some(login), ..Default::default() };
-        let outcome = run_scan(&format!("{base}/app"), false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        let outcome = run_scan(&format!("{base}/app"), false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _, _| {});
         assert!(outcome.warnings.is_empty(), "no warnings expected: {:?}", outcome.warnings);
         assert!(
             outcome.history.iter().any(|e| e.row.path == "/app" && e.response.text().contains("Welcome dashboard")),
@@ -934,7 +934,7 @@ mod tests {
         };
         let limits = ScanLimits { depth: 0, max_pages: 1, intensity: crate::checks::Intensity::PassiveOnly, ..ScanLimits::default() };
         let stop = std::sync::atomic::AtomicBool::new(false);
-        run_scan(&base, false, limits, None, &crate::http::SendOptions::default(), &ctx, &stop, &mut |_, _, _, _, _| {});
+        run_scan(&base, false, limits, None, &crate::http::SendOptions::default(), &ctx, &stop, &mut |_, _, _, _, _, _| {});
         let heads = heads.lock().unwrap();
         assert!(!heads.is_empty());
         for h in heads.iter() {
@@ -1157,7 +1157,7 @@ mod tests {
             &crate::http::SendOptions::default(),
             &ctx,
             &stop,
-            &mut |_, _, _, _, _| {},
+            &mut |_, _, _, _, _, _| {},
         );
         shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 
@@ -1205,7 +1205,7 @@ mod tests {
             &crate::http::SendOptions::default(),
             &ScanContext::default(),
             &stop,
-            &mut |_, _, _, _, _| {},
+            &mut |_, _, _, _, _, _| {},
         );
         shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
 
@@ -1266,7 +1266,7 @@ mod tests {
             &crate::http::SendOptions::default(),
             &streaming_ctx,
             &stop,
-            &mut |_method, _u, _req, _elapsed, r| {
+            &mut |_method, _u, _req, _elapsed, r, _eligible| {
                 streamed_count += 1;
                 if !r.body.is_empty() {
                     saw_body_in_sink = true;
@@ -1303,7 +1303,7 @@ mod tests {
             &crate::http::SendOptions::default(),
             &ScanContext::default(),
             &stop,
-            &mut |_, _, _, _, _| {},
+            &mut |_, _, _, _, _, _| {},
         );
         shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(
@@ -1457,7 +1457,7 @@ mod tests {
         let opts = crate::http::SendOptions::default();
         let stop = std::sync::atomic::AtomicBool::new(false);
         let start = format!("http://127.0.0.1:{port}/");
-        let _ = run_scan(&start, false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        let _ = run_scan(&start, false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _, _| {});
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = srv.join();
 
@@ -1489,7 +1489,7 @@ mod tests {
         };
         let url = format!("{}/app", mocks.target);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ctx, &stop, &mut |_, _, _, _, _, _| {});
         assert!(
             outcome.history.iter().any(|e| {
                 e.url.contains("/seeded")
@@ -1498,5 +1498,107 @@ mod tests {
             }),
             "OAST plant should probe insertion points from seed_targets"
         );
+    }
+
+    #[test]
+    fn scan_crawler_and_active_probes_filter_site_map_eligibility() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicBool;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_bg = shutdown.clone();
+        let spa_shell = format!(
+            "<!doctype html><html><head><title>App</title></head><body>\
+             <a href=\"/real-page\">Real</a>\
+             <a href=\"/missing-404\">Missing</a>\
+             <a href=\"/soft-404-route\">Soft404</a>\
+             <!-- {} --></body></html>",
+            "x".repeat(200)
+        );
+        let spa_bg = spa_shell.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, ct, body) = match path {
+                            "/" => ("200 OK", "text/html", spa_bg.as_str()),
+                            "/real-page" => ("200 OK", "text/html", "<html><body><h1>Real Distinct Endpoint</h1><p>Unique content here.</p></body></html>"),
+                            "/missing-404" => ("404 Not Found", "text/plain", "Not Found"),
+                            "/soft-404-route" => ("200 OK", "text/html", spa_bg.as_str()),
+                            "/.env" => ("200 OK", "text/plain", "DB_PASSWORD=supersecret\nAPI_KEY=token123\n"),
+                            "/.git/HEAD" | "/.git/config" | "/.svn/entries" | "/.hg/requires" => ("404 Not Found", "text/plain", "Not Found"),
+                            _ => ("200 OK", "text/html", spa_bg.as_str()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                        let _ = sock.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/");
+        let limits = ScanLimits {
+            depth: 1,
+            max_pages: 10,
+            intensity: crate::checks::Intensity::Standard,
+            ..ScanLimits::default()
+        };
+        let stop = AtomicBool::new(false);
+        let outcome = run_scan(
+            &url,
+            true,
+            limits,
+            None,
+            &crate::http::SendOptions::default(),
+            &ScanContext::default(),
+            &stop,
+            &mut |_, _, _, _, _, _| {},
+        );
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+
+        let eligible_paths: Vec<&str> = outcome
+            .history
+            .iter()
+            .filter(|e| e.row.site_map_eligible == Some(true))
+            .map(|e| e.path.as_str())
+            .collect();
+        let all_paths: Vec<&str> = outcome.history.iter().map(|e| e.path.as_str()).collect();
+
+        // All exchanges are still recorded in HTTP history.
+        assert!(all_paths.contains(&"/missing-404"), "404 crawl still recorded in history: {all_paths:?}");
+        assert!(all_paths.contains(&"/soft-404-route"), "soft-404 crawl still recorded in history: {all_paths:?}");
+        assert!(all_paths.contains(&"/.git/HEAD"), "failed active probe still recorded in history: {all_paths:?}");
+        assert!(all_paths.contains(&"/.env"), "confirmed exposed file recorded in history: {all_paths:?}");
+
+        // Site Map eligibility keeps real pages + confirmed exposed file, and excludes 404/soft-404/failed probes.
+        assert!(eligible_paths.contains(&"/"), "root page eligible: {eligible_paths:?}");
+        assert!(eligible_paths.contains(&"/real-page"), "real crawled page eligible: {eligible_paths:?}");
+        assert!(eligible_paths.contains(&"/.env"), "confirmed exposed file /.env promoted to eligible: {eligible_paths:?}");
+        assert!(!outcome.promoted_entry_ids.is_empty(), "confirmed /.env finding must be in promoted_entry_ids");
+        assert!(!eligible_paths.contains(&"/missing-404"), "404 crawled page excluded: {eligible_paths:?}");
+        assert!(!eligible_paths.contains(&"/soft-404-route"), "soft-404 fallback crawled page excluded: {eligible_paths:?}");
+        assert!(!eligible_paths.contains(&"/.git/HEAD"), "failed active probe /.git/HEAD excluded: {eligible_paths:?}");
+        assert!(!eligible_paths.contains(&"/.env.local"), "soft-404 active probe /.env.local excluded: {eligible_paths:?}");
     }
 }

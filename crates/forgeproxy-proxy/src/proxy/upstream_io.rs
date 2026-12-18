@@ -542,6 +542,7 @@ pub(super) fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpSt
                     // the connection failed: there was nothing to time
                     elapsed_ms: 0,
                     graphql: String::new(),
+                    site_map_eligible: Some(true),
                     ..Default::default()
                 },
                 request: format!("CONNECT {target} HTTP/1.1\nHost: {target}").into(),
@@ -570,6 +571,7 @@ pub(super) fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpSt
             // the tunnel stays open after this: what it carries is not one exchange to time
             elapsed_ms: 0,
             graphql: String::new(),
+            site_map_eligible: Some(true),
             ..Default::default()
         },
         request: format!("CONNECT {target} HTTP/1.1\nHost: {target}").into(),

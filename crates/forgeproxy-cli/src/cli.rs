@@ -492,11 +492,13 @@ impl ProjectSession {
     }
 
     fn site_map(&self) -> crate::target::SiteMap {
-        let mut sm = crate::target::SiteMap::default();
-        for row in self.store.rows().iter() {
-            sm.insert_url(&row.url, row.id, &row.method, Some(&row.status));
-        }
-        sm
+        let confirmed_ids = crate::target::confirmed_finding_entry_ids(
+            self.file
+                .imported_findings
+                .iter()
+                .chain(self.file.tasks.iter().flat_map(|t| t.findings.iter())),
+        );
+        crate::target::SiteMap::rebuild_from_store(&self.store, &confirmed_ids)
     }
 
     fn save(&mut self) -> Result<(), String> {

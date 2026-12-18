@@ -1033,8 +1033,17 @@ fn start_scan_of(
             ..Default::default()
         };
         let mut local_to_store: Vec<usize> = Vec::new();
-        let mut outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r| {
-            let store_id = record_bg_full(&rec, "Scanner", method, u, request.to_string(), elapsed, r);
+        let mut outcome = scan::run_scan(&url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r, site_map_eligible| {
+            let store_id = crate::store::record_bg_full_with_eligibility(
+                &rec,
+                "Scanner",
+                method,
+                u,
+                request.to_string(),
+                elapsed,
+                r,
+                Some(site_map_eligible),
+            );
             local_to_store.push(store_id);
             requests += 1;
             let _ = tx.send(Job::ScanProgress { task, requests, line: format!("{method} {u} — {}", r.status) });
@@ -1042,6 +1051,15 @@ fn start_scan_of(
                 stop_clock.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         });
+        for local_id in &outcome.promoted_entry_ids {
+            if let Some(store_id) = local_id
+                .checked_sub(1)
+                .and_then(|idx| local_to_store.get(idx).copied())
+                .filter(|&id| id > 0)
+            {
+                let _ = rec.history.set_site_map_eligible(store_id, Some(true));
+            }
+        }
         for f in &mut outcome.findings {
             f.entry_id = f.entry_id.and_then(|local_id| {
                 local_id
@@ -1243,166 +1261,25 @@ pub fn raw_request(e: &HttpEntry) -> String {
     format!("{} {} HTTP/1.1\nHost: {}\nUser-Agent: {}\nAccept: */*\nConnection: close\n\n", e.method, path, e.host, http::USER_AGENT)
 }
 
-/// Compact response fingerprint kept per origin for Site Map soft-404 / fallback deduplication.
-#[derive(Clone, Debug)]
-pub struct ResponseSample {
-    pub status: u16,
-    pub length: usize,
-    pub mime: String,
-    pub body_sample: String,
-}
+pub use crate::target::ResponseSample;
 
-const SITE_MAP_MAX_BASELINES_PER_ORIGIN: usize = 16;
-const SITE_MAP_SAMPLE_BYTES: usize = 4096;
-
-/// Extract up to `SITE_MAP_SAMPLE_BYTES` of the HTTP response body (after headers) at a UTF-8 boundary.
-fn response_body_sample(raw_response: &str) -> String {
-    let body = raw_response
-        .split_once("\r\n\r\n")
-        .or_else(|| raw_response.split_once("\n\n"))
-        .map_or(raw_response, |(_, b)| b);
-    if body.len() <= SITE_MAP_SAMPLE_BYTES {
-        return body.to_string();
-    }
-    let mut end = SITE_MAP_SAMPLE_BYTES;
-    while end > 0 && !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    body[..end].to_string()
-}
-
-fn normalized_mime(mime: &str) -> String {
-    mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
-}
-
-fn record_site_map_baseline(app: &mut App, origin: &str, id: usize, status: u16, length: usize, mime: &str) {
-    let min_len = if status == 404 { 32 } else { 128 };
-    if length < min_len {
-        return;
-    }
-    let norm_mime = normalized_mime(mime);
-    let list = app.project.site_map_baselines.entry(origin.to_string()).or_default();
-    if list.len() >= SITE_MAP_MAX_BASELINES_PER_ORIGIN {
-        return;
-    }
-    let tol_match = list.iter().any(|s| {
-        s.status == status
-            && s.mime == norm_mime
-            && s.length.abs_diff(length) <= (s.length / 20).max(64)
-    });
-    if tol_match {
-        return;
-    }
-    let Some(entry) = app.global.history.load(id) else {
-        return;
-    };
-    let body_sample = response_body_sample(&entry.response.text());
-    if body_sample.len() < min_len {
-        return;
-    }
-    list.push(ResponseSample { status, length, mime: norm_mime, body_sample });
-}
-
-/// Returns `true` when a previously unseen path returns a response nearly identical (status,
-/// MIME, length, and >=94% body similarity) to an earlier baseline response on the same origin.
-fn is_duplicate_fallback_response(app: &App, origin: &str, id: usize, status: u16, length: usize, mime: &str) -> bool {
-    let min_len = if status == 404 { 32 } else { 128 };
-    if length < min_len {
-        return false;
-    }
-    let Some(samples) = app.site_map_baselines.get(origin) else {
-        return false;
-    };
-    let norm_mime = normalized_mime(mime);
-    let candidates: Vec<&ResponseSample> = samples
-        .iter()
-        .filter(|s| {
-            s.status == status
-                && s.mime == norm_mime
-                && s.length.abs_diff(length) <= (s.length / 20).max(64)
-        })
-        .collect();
-    if candidates.is_empty() {
-        return false;
-    }
-    let Some(entry) = app.global.history.load(id) else {
-        return false;
-    };
-    let cand_body = response_body_sample(&entry.response.text());
-    if cand_body.len() < min_len {
-        return false;
-    }
-    candidates
-        .iter()
-        .any(|s| crate::checks::active::body_similarity(&s.body_sample, &cand_body) >= 0.94)
-}
-
-/// File any history entries recorded since the last call into `app.site_map`. Runs on the UI
-/// thread (background threads record straight into the shared history, which has no `App`), so
-/// it works incrementally from a cursor; a shrunken history (a project load or clear) rebuilds
-/// the map from scratch.
+/// File any eligible history entries recorded since the last call into `app.site_map`. Runs on
+/// the UI thread (background threads record straight into the shared history, which has no `App`),
+/// so it works incrementally from a cursor; a shrunken history or project load/reset rebuilds the
+/// map from scratch.
 pub fn sync_site_map(app: &mut App) {
-    struct SyncRow {
-        url: String,
-        id: usize,
-        method: String,
-        status: String,
-        status_code: Option<u16>,
-        length: usize,
-        mime: String,
-    }
-    let (rebuild, min_id, snapshot) = {
-        let hist = app.global.history.rows();
-        let first_id = hist.front().map(|e| e.id).unwrap_or(0);
-        let last_id = hist.back().map(|e| e.id).unwrap_or(0);
-        // `site_map_cursor` tracks the last indexed HttpEntry::id so ring-buffer eviction
-        // (where `hist.len()` stays constant) still indexes newly arriving entries, while a
-        // project reset/load (cursor == 0 or last_id < cursor) triggers a clean rebuild.
-        let rebuild = app.project.site_map_cursor == 0 || last_id < app.project.site_map_cursor;
-        let to_row = |e: &std::sync::Arc<http::EntryRow>| SyncRow {
-            url: entry_url(e),
-            id: e.id,
-            method: e.method.clone(),
-            status: e.status.clone(),
-            status_code: e.status_code(),
-            length: e.length,
-            mime: e.mime.clone(),
-        };
-        let snap: Vec<SyncRow> = if rebuild {
-            hist.iter().map(to_row).collect()
-        } else if last_id > app.project.site_map_cursor {
-            // ids are strictly monotonic, so binary search directly to the first unseen entry
-            let start = hist.partition_point(|e| e.id <= app.project.site_map_cursor);
-            hist.range(start..).map(to_row).collect()
-        } else {
-            Vec::new()
-        };
-        app.project.site_map_cursor = last_id;
-        (rebuild, first_id, snap)
-    };
-    if rebuild {
-        app.site_map = crate::target::SiteMap::default();
-        app.site_map_baselines.clear();
-    } else if min_id > 1 {
-        app.site_map.prune_before(min_id);
-    }
-    for row in snapshot {
-        let origin = crate::target::origin_for(&row.url);
-        let node_url = crate::target::node_url_for(&row.url);
-        let is_root = node_url == origin;
-        let already_known = app.site_map.contains_url(&row.url);
-        if !is_root && !already_known {
-            if let Some(code) = row.status_code {
-                if is_duplicate_fallback_response(app, &origin, row.id, code, row.length, &row.mime) {
-                    continue;
-                }
-            }
-        }
-        app.site_map.insert_url(&row.url, row.id, &row.method, Some(&row.status));
-        if let Some(code) = row.status_code {
-            record_site_map_baseline(app, &origin, row.id, code, row.length, &row.mime);
-        }
-    }
+    let confirmed_ids = crate::target::confirmed_finding_entry_ids(
+        app.project
+            .findings
+            .iter()
+            .chain(app.project.tasks.iter().flat_map(|t| t.findings.iter())),
+    );
+    app.project.site_map.sync_from_store(
+        &app.global.history,
+        &mut app.project.site_map_cursor,
+        &mut app.project.site_map_baselines,
+        &confirmed_ids,
+    );
 }
 
 /// A recorded entry as a runnable `curl` command (for "Copy as cURL").

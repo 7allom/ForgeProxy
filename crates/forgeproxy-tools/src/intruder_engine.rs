@@ -293,7 +293,16 @@ pub fn run_attack(
                     } else {
                         raw.into_bytes().into()
                     };
-                    store::record_bg_full_message(rec, "Intruder", &parts.method, &full, logged_msg, r.elapsed, &r)
+                    store::record_bg_full_message_with_eligibility(
+                        rec,
+                        "Intruder",
+                        &parts.method,
+                        &full,
+                        logged_msg,
+                        r.elapsed,
+                        &r,
+                        Some(false),
+                    )
                 } else {
                     0
                 };

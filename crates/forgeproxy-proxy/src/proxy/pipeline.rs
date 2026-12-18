@@ -659,6 +659,7 @@ pub(super) fn record_completed(
             elapsed_ms,
             graphql,
             protocol,
+            site_map_eligible: Some(true),
             ..Default::default()
         },
         request: resp.recorded_request,

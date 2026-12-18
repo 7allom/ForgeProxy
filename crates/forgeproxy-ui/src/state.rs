@@ -1997,6 +1997,9 @@ impl eframe::App for App {
                         t.log.push(format!("{}: {} issues found", if stopped { "Stopped" } else { "Finished" }, t.findings.len()));
                     }
                     self.bump_findings_rev();
+                    // Rebuild the Site Map on the next sync so any active-scanner probes
+                    // promoted to eligible by confirmed findings appear immediately.
+                    self.project.site_map_cursor = 0;
                 }
                 Job::InteractorPoll(res) => {
                     self.apply_interactor_poll(res);

@@ -494,7 +494,7 @@ pub(super) fn sub_scan_until(
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
     }
     let mut any_ok = false;
-    let mut outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, _request, _elapsed, r| {
+    let mut outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, _request, _elapsed, r, _eligible| {
         if r.error.is_none() {
             any_ok = true;
         }

@@ -2135,6 +2135,22 @@ mod subcommand_tests {
 
         let reloaded = crate::project::read_all(project.to_str().unwrap()).unwrap();
         assert!(reloaded.history.len() > 1, "discovered traffic must be saved into --project");
+
+        // Verify CLI ProjectSession::site_map() filters Intruder & speculative probes consistently.
+        let session = ProjectSession::open(project.to_str().unwrap(), "disc-test").unwrap();
+        let mut intruder_entry = crate::test_utils::HttpFixture::get("127.0.0.1", "/intruder-noise")
+            .with_response("200 OK", "noise")
+            .into_history_entry(900, "Intruder");
+        intruder_entry.row.site_map_eligible = Some(false);
+        session.store.push(intruder_entry);
+        let mut probe_entry = crate::test_utils::HttpFixture::get("127.0.0.1", "/.env")
+            .with_response("404 Not Found", "not found")
+            .into_history_entry(901, "Scanner");
+        probe_entry.row.site_map_eligible = Some(false);
+        session.store.push(probe_entry);
+        let sm = session.site_map();
+        assert!(!sm.contains_url("http://127.0.0.1/intruder-noise"), "CLI SiteMap must exclude Intruder");
+        assert!(!sm.contains_url("http://127.0.0.1/.env"), "CLI SiteMap must exclude speculative probes");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
