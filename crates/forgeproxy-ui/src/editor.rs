@@ -410,14 +410,51 @@ pub use crate::viewer::MessageViewMode;
 /// Pretty or Hex rendering; None in Raw, where it's the message itself).
 pub struct MessageView {
     pub out: egui::text_edit::TextEditOutput,
-    shown: Option<String>,
+    shown: Option<std::sync::Arc<String>>,
 }
 
 impl MessageView {
     /// Text as currently rendered in this view (Pretty/Hex formatting, or `raw` in Raw mode).
     pub fn shown_text<'a>(&'a self, raw: &'a str) -> &'a str {
-        self.shown.as_deref().unwrap_or(raw)
+        self.shown.as_deref().map(String::as_str).unwrap_or(raw)
     }
+}
+
+/// Fast hash of the syntax/editor colors in `Palette`, used to key cached `LayoutJob`/`Galley`
+/// entries so Dark <-> Light theme switches invalidate immediately.
+pub fn palette_syntax_hash(p: &Palette) -> u64 {
+    egui::util::hash([
+        p.panel,
+        p.text,
+        p.disabled,
+        p.accent,
+        p.ed_text,
+        p.ed_first_line,
+        p.ed_header_name,
+        p.ed_header_value,
+        p.ed_param_name,
+        p.ed_param_value,
+        p.syn_key,
+        p.syn_string,
+        p.syn_number,
+        p.syn_literal,
+        p.ed_lozenge,
+        p.find_match,
+        p.find_current,
+        p.jwt_header,
+        p.jwt_payload,
+        p.jwt_sig,
+    ])
+}
+
+/// Fast byte-scan equivalent of `text.lines().count()`.
+#[inline]
+fn fast_line_count(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let newlines = text.as_bytes().iter().filter(|&&b| b == b'\n').count();
+    newlines + usize::from(!text.ends_with('\n'))
 }
 
 /// The view mode of the message view `id` (kept for the session, per view).
@@ -437,6 +474,10 @@ pub fn view_mode(ctx: &egui::Context, id: &str) -> MessageViewMode {
         return mode;
     }
     ctx.data(|d| d.get_temp(egui::Id::new(DEFAULT_VIEW_KEY))).unwrap_or_default()
+}
+
+pub fn has_view_mode(ctx: &egui::Context, id: &str) -> bool {
+    ctx.data(|d| d.get_temp::<MessageViewMode>(egui::Id::new(id).with("view_mode")).is_some())
 }
 
 pub fn set_view_mode(ctx: &egui::Context, id: &str, mode: MessageViewMode) {
@@ -603,7 +644,7 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
             }
             // hide byte/line figure on narrow split panes so it never collides with the mode switch
             if room >= 250.0 {
-                let lines = text.lines().count();
+                let lines = fast_line_count(text);
                 ui.label(
                     egui::RichText::new(format!("{} B · {lines} ln", text.len()))
                         .size(crate::theme::FONT_CAPTION)
@@ -711,39 +752,136 @@ type LineNumCache = egui::util::cache::FrameCache<std::sync::Arc<String>, LineNu
 #[derive(Default)]
 struct HexComputer;
 
-impl egui::cache::ComputerMut<(&[u8],), String> for HexComputer {
-    fn compute(&mut self, (bytes,): (&[u8],)) -> String {
-        crate::viewer::hex_dump(bytes)
+impl egui::cache::ComputerMut<(&[u8],), std::sync::Arc<String>> for HexComputer {
+    fn compute(&mut self, (bytes,): (&[u8],)) -> std::sync::Arc<String> {
+        std::sync::Arc::new(crate::viewer::hex_dump(bytes))
     }
 }
 
 /// Hex dump renderings, cached once per message rather than recomputed every frame.
-type HexCache = egui::cache::FrameCache<String, HexComputer>;
+type HexCache = egui::cache::FrameCache<std::sync::Arc<String>, HexComputer>;
 
 #[derive(Default)]
 struct PrettyComputer;
 
-impl egui::cache::ComputerMut<(&str,), (String, crate::viewer::BodyKind)> for PrettyComputer {
-    fn compute(&mut self, (s,): (&str,)) -> (String, crate::viewer::BodyKind) {
-        crate::viewer::pretty_message(s)
+impl egui::cache::ComputerMut<(&str,), (std::sync::Arc<String>, crate::viewer::BodyKind)> for PrettyComputer {
+    fn compute(&mut self, (s,): (&str,)) -> (std::sync::Arc<String>, crate::viewer::BodyKind) {
+        let (pretty, kind) = crate::viewer::pretty_message(s);
+        (std::sync::Arc::new(pretty), kind)
     }
 }
 
 /// Pretty renderings, computed once per message rather than every frame.
-type PrettyCache = egui::cache::FrameCache<(String, crate::viewer::BodyKind), PrettyComputer>;
+type PrettyCache = egui::cache::FrameCache<(std::sync::Arc<String>, crate::viewer::BodyKind), PrettyComputer>;
 
 #[derive(Default)]
 struct GraphQlComputer;
 
-impl egui::cache::ComputerMut<(&str,), Option<String>> for GraphQlComputer {
-    fn compute(&mut self, (s,): (&str,)) -> Option<String> {
-        crate::graphql::formatted(s)
+impl egui::cache::ComputerMut<(&str,), Option<std::sync::Arc<String>>> for GraphQlComputer {
+    fn compute(&mut self, (s,): (&str,)) -> Option<std::sync::Arc<String>> {
+        crate::graphql::formatted(s).map(std::sync::Arc::new)
     }
 }
 
 /// GraphQL renderings, on the same footing as the Pretty ones: worked out once per message
 /// rather than once per frame, because a table of them is redrawn continuously.
-type GraphQlCache = egui::cache::FrameCache<Option<String>, GraphQlComputer>;
+type GraphQlCache = egui::cache::FrameCache<Option<std::sync::Arc<String>>, GraphQlComputer>;
+
+#[derive(Default)]
+struct FindMatchesComputer;
+
+impl egui::cache::ComputerMut<(&str, &str, bool, bool), (std::sync::Arc<Vec<std::ops::Range<usize>>>, Option<String>)>
+    for FindMatchesComputer
+{
+    fn compute(&mut self, (text, query, case_sensitive, use_regex): (&str, &str, bool, bool)) -> (std::sync::Arc<Vec<std::ops::Range<usize>>>, Option<String>) {
+        let (matches, err) = find_matches_with(text, query, case_sensitive, use_regex);
+        (std::sync::Arc::new(matches), err)
+    }
+}
+
+/// Cached find-in-message matches so leaving the Find bar open does not re-scan every frame.
+type FindMatchesCache =
+    egui::cache::FrameCache<(std::sync::Arc<Vec<std::ops::Range<usize>>>, Option<String>), FindMatchesComputer>;
+
+/// Per-pane cached laid-out `Galley`, avoiding syntax highlighting and glyph shaping on steady frames.
+#[derive(Clone)]
+struct CachedGalley {
+    key: GalleyCacheKey,
+    galley: std::sync::Arc<egui::Galley>,
+    rebuilds: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GalleyCacheKey {
+    text_len: usize,
+    text_hash: u64,
+    style: u8,
+    palette_hash: u64,
+    font_size_bits: u32,
+    wrap_width_bits: u32,
+    ppp_bits: u32,
+    find_key: Option<(u64, usize, bool, bool)>,
+}
+
+/// Generic per-widget cached `Galley` helper for syntax-highlighted text editors (Rhai, JWT, JSON).
+pub fn cached_highlighted_galley(
+    ui: &Ui,
+    cache_salt: impl std::hash::Hash,
+    s: &str,
+    palette_hash: u64,
+    font_size: f32,
+    wrap_width: f32,
+    build: impl FnOnce() -> egui::text::LayoutJob,
+) -> std::sync::Arc<egui::Galley> {
+    let cache_id = egui::Id::new(("highlighted_galley", cache_salt));
+    let key = GalleyCacheKey {
+        text_len: s.len(),
+        text_hash: egui::util::hash(s),
+        style: 0,
+        palette_hash,
+        font_size_bits: font_size.to_bits(),
+        wrap_width_bits: wrap_width.to_bits(),
+        ppp_bits: ui.ctx().pixels_per_point().to_bits(),
+        find_key: None,
+    };
+    if let Some(entry) = ui.ctx().data(|d| d.get_temp::<CachedGalley>(cache_id)) {
+        if entry.key == key {
+            return entry.galley;
+        }
+    }
+    let mut job = build();
+    job.wrap.max_width = wrap_width;
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let prev_rebuilds = ui
+        .ctx()
+        .data(|d| d.get_temp::<CachedGalley>(cache_id))
+        .map_or(0, |e| e.rebuilds);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedGalley {
+                key,
+                galley: std::sync::Arc::clone(&galley),
+                rebuilds: prev_rebuilds.saturating_add(1),
+            },
+        );
+    });
+    galley
+}
+
+#[cfg(test)]
+pub(crate) fn editor_galley_rebuilds(ctx: &egui::Context, pane_id: &str) -> u64 {
+    let cache_id = egui::Id::new(("editor_galley", pane_id));
+    ctx.data(|d| d.get_temp::<CachedGalley>(cache_id))
+        .map_or(0, |e| e.rebuilds)
+}
+
+#[cfg(test)]
+pub(crate) fn highlighted_galley_rebuilds(ctx: &egui::Context, cache_salt: impl std::hash::Hash) -> u64 {
+    let cache_id = egui::Id::new(("highlighted_galley", cache_salt));
+    ctx.data(|d| d.get_temp::<CachedGalley>(cache_id))
+        .map_or(0, |e| e.rebuilds)
+}
 
 /// "Large message" note with its "Show full message" button; true when the whole message
 /// should be shown (it's under `limit`, or the button was pressed for this message).
@@ -1145,12 +1283,14 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
         ctx.data_mut(|d| d.remove::<egui::Id>(find_request_id()));
         (find.open, find.focus_field, find.reveal) = (true, true, true);
     }
-    let mut cached_matches: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut cached_matches: std::sync::Arc<Vec<std::ops::Range<usize>>> = std::sync::Arc::new(Vec::new());
     let mut cached_sig: (usize, u64) = (0, 0);
     if find.open {
         let shown: &str = match &buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
         let shown_sig = (shown.len(), egui::util::hash(shown));
-        let (matches, regex_err) = find_matches_with(shown, &find.query, find.case_sensitive, find.use_regex);
+        let (matches, regex_err) = ui
+            .ctx()
+            .memory_mut(|m| m.caches.cache::<FindMatchesCache>().get((shown, find.query.as_str(), find.case_sensitive, find.use_regex)));
         let (new_find, action) = find_bar(ui, p, id, find, matches.len(), regex_err.as_deref(), editable);
         find = new_find;
         if let (Some(act), Buffer::Edit(text_mut)) = (action, &mut buf) {
@@ -1171,7 +1311,7 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
                     find.reveal = true;
                 }
             }
-            cached_matches = find_matches_with(text_mut, &find.query, find.case_sensitive, find.use_regex).0;
+            cached_matches = std::sync::Arc::new(find_matches_with(text_mut, &find.query, find.case_sensitive, find.use_regex).0);
             if let Some(after) = next_after {
                 find.current = cached_matches.iter().position(|r| r.start >= after).unwrap_or(0);
             } else {
@@ -1183,7 +1323,6 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
             cached_sig = shown_sig;
         }
     }
-    let cached_matches = std::sync::Arc::new(cached_matches);
     let marking = (find.open && !find.query.is_empty()).then(|| {
         (
             find.query.clone(),
@@ -1197,8 +1336,33 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
     let soft_wrap = !matches!(style, Style::Hex) && wrap_enabled(ui.ctx(), id);
     let scroll_bar_w = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_inner_margin + 14.0;
     let wrap_limit = (ui.available_width() - scroll_bar_w).max(60.0);
+    let pal_hash = palette_syntax_hash(&pal);
+    let style_tag: u8 = match style {
+        Style::Http { positions: false } => 0,
+        Style::Http { positions: true } => 1,
+        Style::Pretty(kind) => 10 + (kind as u8),
+        Style::Hex => 2,
+    };
+    let galley_cache_id = egui::Id::new(("editor_galley", id));
 
     let mut layouter = move |ui: &Ui, s: &str, _wrap: f32| {
+        let wrap_max = if soft_wrap { wrap_limit } else { f32::INFINITY };
+        let find_key = marking.as_ref().map(|(q, cur, cs, re, _, _)| (egui::util::hash(q), *cur, *cs, *re));
+        let key = GalleyCacheKey {
+            text_len: s.len(),
+            text_hash: egui::util::hash(s),
+            style: style_tag,
+            palette_hash: pal_hash,
+            font_size_bits: size.to_bits(),
+            wrap_width_bits: wrap_max.to_bits(),
+            ppp_bits: ui.ctx().pixels_per_point().to_bits(),
+            find_key,
+        };
+        if let Some(entry) = ui.ctx().data(|d| d.get_temp::<CachedGalley>(galley_cache_id)) {
+            if entry.key == key {
+                return entry.galley;
+            }
+        }
         let mut job = match style {
             Style::Http { positions } => highlight(&pal, s, positions),
             Style::Pretty(kind) => crate::viewer::pretty_job(&pal, s, kind, size),
@@ -1217,8 +1381,23 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
         }
         // Soft-wrap only when the operator toggled Wrap for this pane; default is no wrap so
         // lines stay aligned with the line-number gutter and tokens never break mid-line.
-        job.wrap.max_width = if soft_wrap { wrap_limit } else { f32::INFINITY };
-        ui.fonts(|f| f.layout_job(job))
+        job.wrap.max_width = wrap_max;
+        let galley = ui.fonts(|f| f.layout_job(job));
+        let prev_rebuilds = ui
+            .ctx()
+            .data(|d| d.get_temp::<CachedGalley>(galley_cache_id))
+            .map_or(0, |e| e.rebuilds);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                galley_cache_id,
+                CachedGalley {
+                    key,
+                    galley: std::sync::Arc::clone(&galley),
+                    rebuilds: prev_rebuilds.saturating_add(1),
+                },
+            );
+        });
+        galley
     };
     let gutter = !matches!(style, Style::Hex) && !soft_wrap;
     let text_now: &str = match &buf { Buffer::Edit(t) => t.as_str(), Buffer::View(t) => t };
@@ -1232,7 +1411,7 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
         let ch_w = ui.fonts(|f| f.glyph_width(&FontId::monospace(size), '0'));
         (ch_w * 80.0).max(ui.available_width())
     };
-    let lines = text_now.lines().count().max(1) + usize::from(text_now.ends_with('\n'));
+    let lines = text_now.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
     let digits = lines.to_string().len().max(3);
     let mut out = None;
     // the message's vertical scroll offset, reported each frame so the gutter can follow it
@@ -1679,5 +1858,46 @@ mod tests {
         });
         assert!(rows_wrapped > rows_unwrapped, "Wrap should split long line into multiple visual rows ({rows_unwrapped} -> {rows_wrapped})");
         assert!(ctx.data(|d| d.get_temp::<FindState>(find_state_id("demo_pane:Raw"))).is_some_and(|f| f.open));
+    }
+
+    #[test]
+    fn editor_and_highlighted_galley_caches_reuse_layout_on_steady_frames() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let dark = crate::theme::palette(crate::theme::ThemeMode::DarkWorkstation);
+        let light = crate::theme::palette(crate::theme::ThemeMode::LightWorkstation);
+        let msg = "GET /api/items?limit=10 HTTP/1.1\nHost: api.test\n\n";
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 260.0));
+
+        let draw = |p: &Palette, text: &str| {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = message_view(ui, p, "cache_pane", text, 180.0);
+                    let pal_hash = palette_syntax_hash(p);
+                    let _ = cached_highlighted_galley(ui, "rhai_test_salt", text, pal_hash, 12.0, f32::INFINITY, || {
+                        highlight(p, text, false)
+                    });
+                });
+            });
+        };
+
+        draw(&dark, msg);
+        assert_eq!(editor_galley_rebuilds(&ctx, "cache_pane:Raw"), 1);
+        assert_eq!(highlighted_galley_rebuilds(&ctx, "rhai_test_salt"), 1);
+
+        // Steady second frame with identical inputs must hit the cache (no rebuild).
+        draw(&dark, msg);
+        assert_eq!(editor_galley_rebuilds(&ctx, "cache_pane:Raw"), 1);
+        assert_eq!(highlighted_galley_rebuilds(&ctx, "rhai_test_salt"), 1);
+
+        // Theme switch invalidates both caches immediately.
+        draw(&light, msg);
+        assert_eq!(editor_galley_rebuilds(&ctx, "cache_pane:Raw"), 2);
+        assert_eq!(highlighted_galley_rebuilds(&ctx, "rhai_test_salt"), 2);
+
+        // Text edit invalidates both caches immediately.
+        draw(&light, "POST /api/items HTTP/1.1\nHost: api.test\n\n");
+        assert_eq!(editor_galley_rebuilds(&ctx, "cache_pane:Raw"), 3);
+        assert_eq!(highlighted_galley_rebuilds(&ctx, "rhai_test_salt"), 3);
     }
 }

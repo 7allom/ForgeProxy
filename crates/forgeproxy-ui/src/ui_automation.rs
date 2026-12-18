@@ -821,9 +821,18 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .min_scrolled_height(editor_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let pal_hash = crate::editor::palette_syntax_hash(p);
+                        let script_id = script.id;
                         let mut layouter = |ui: &Ui, s: &str, _wrap: f32| {
-                            let job = rhai_highlight_job(p, s, font_size);
-                            ui.fonts(|f| f.layout_job(job))
+                            crate::editor::cached_highlighted_galley(
+                                ui,
+                                ("rhai_script", script_id),
+                                s,
+                                pal_hash,
+                                font_size,
+                                f32::INFINITY,
+                                || rhai_highlight_job(p, s, font_size),
+                            )
                         };
                         let te = egui::TextEdit::multiline(&mut script.source)
                             .id_salt(("script_source", script.id))

@@ -66,6 +66,32 @@ fn interactor_row_label(hit: &crate::interactor::InteractorInteraction) -> Strin
     format!("Interaction #{} ({} {})", hit.id, hit.interaction_type, hit.payload)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct InteractorRowsCacheKey {
+    project_epoch: u64,
+    interactions_len: usize,
+    last_id: Option<usize>,
+    comments_hash: u64,
+    session_sig: (Option<String>, usize),
+    protocol: Option<String>,
+    search: String,
+    sort_col: Option<crate::interactor::InteractorSortColumn>,
+    sort_asc: bool,
+}
+
+#[derive(Clone)]
+struct InteractorRowsCache {
+    key: InteractorRowsCacheKey,
+    rows: std::sync::Arc<Vec<usize>>,
+    rebuilds: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn interactor_rows_cache_rebuilds(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp::<InteractorRowsCache>(egui::Id::new("interactor_rows_cache")))
+        .map_or(0, |c| c.rebuilds)
+}
+
 pub fn interactor(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the poll timer belongs to this tab: it runs while the tab is drawing and no longer
     actions::interactor_auto_poll_tick(app, ui.ctx());
@@ -80,7 +106,57 @@ pub fn interactor(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(8.0);
     interactor_toolbar(app, ui, p);
     ui.add_space(5.0);
-    let rows = crate::interactor::rows(&app.interactor_interactions, app.interactor_session.as_ref(), &app.interactor_view);
+    let cache_id = egui::Id::new("interactor_rows_cache");
+    let comments_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for hit in &app.interactor_interactions {
+            hit.comment.hash(&mut h);
+        }
+        h.finish()
+    };
+    let key = InteractorRowsCacheKey {
+        project_epoch: app.global.project_epoch,
+        interactions_len: app.interactor_interactions.len(),
+        last_id: app.interactor_interactions.last().map(|h| h.id),
+        comments_hash,
+        session_sig: (
+            app.interactor_session.as_ref().map(|s| s.correlation_id.clone()),
+            app.interactor_session.as_ref().map_or(0, |s| s.payloads.len()),
+        ),
+        protocol: app.interactor_view.protocol.clone(),
+        search: app.interactor_view.search.clone(),
+        sort_col: app.interactor_view.sort_column,
+        sort_asc: app.interactor_view.sort_ascending,
+    };
+    let rows: std::sync::Arc<Vec<usize>> = if let Some(hit) = ui
+        .ctx()
+        .data(|d| d.get_temp::<InteractorRowsCache>(cache_id))
+        .filter(|c| c.key == key)
+    {
+        hit.rows
+    } else {
+        let built = std::sync::Arc::new(crate::interactor::rows(
+            &app.interactor_interactions,
+            app.interactor_session.as_ref(),
+            &app.interactor_view,
+        ));
+        let prev_rebuilds = ui
+            .ctx()
+            .data(|d| d.get_temp::<InteractorRowsCache>(cache_id))
+            .map_or(0, |c| c.rebuilds);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                InteractorRowsCache {
+                    key,
+                    rows: std::sync::Arc::clone(&built),
+                    rebuilds: prev_rebuilds.saturating_add(1),
+                },
+            );
+        });
+        built
+    };
     interactor_filter_bar(app, ui, p, rows.len());
     ui.add_space(6.0);
     if app.interactor_interactions.is_empty() {
@@ -435,8 +511,6 @@ fn interactor_table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], act
     use crate::interactor::InteractorSortColumn as C;
     let height = ui.available_height().max(120.0);
     let sel = app.interactor_sel;
-    let hits = app.interactor_interactions.clone();
-    let session = app.interactor_session.clone();
     let (sort_col, ascending) = (app.interactor_view.sort_column, app.interactor_view.sort_ascending);
     let mut sort_click = None;
     let mut clicked = None;
@@ -461,58 +535,74 @@ fn interactor_table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], act
         }
         egui::ScrollArea::vertical().id_salt("interactor_rows").auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
             for (nth, &i) in rows.iter().enumerate().skip(range.start).take(range.len()) {
-                let hit = &hits[i];
-                let selected = sel == Some(hit.id);
+                let (hit_id, hit_ts, hit_type, hit_payload, hit_label, hit_ip, hit_comment, hit_row_lbl, hit_url, hit_req, hit_resp) = {
+                    let hit = &app.project.interactor_interactions[i];
+                    let session = app.project.interactor_session.as_ref();
+                    let comment = if hit.comment.trim().is_empty() { hit.summary() } else { hit.comment.clone() };
+                    (
+                        hit.id,
+                        interactor_time_text(&hit.timestamp),
+                        hit.interaction_type.clone(),
+                        hit.payload.clone(),
+                        crate::interactor::label_of(session, hit),
+                        hit.client_ip.clone(),
+                        comment,
+                        interactor_row_label(hit),
+                        actions::interactor_interaction_url(hit),
+                        hit.raw_request.clone(),
+                        hit.raw_response.clone(),
+                    )
+                };
+                let selected = sel == Some(hit_id);
                 let (row, cells) =
-                    theme::table_row_cells(ui, p, ("interactor_row", hit.id), w, theme::ROW_HEIGHT, selected, nth % 2 == 1, None);
+                    theme::table_row_cells(ui, p, ("interactor_row", hit_id), w, theme::ROW_HEIGHT, selected, nth % 2 == 1, None);
                 let fg = if selected { p.selection_text } else { p.text };
-                let comment = if hit.comment.trim().is_empty() { hit.summary() } else { hit.comment.clone() };
-                theme::cell_text(ui, cells[0], &hit.id.to_string(), fg);
-                theme::cell_text(ui, cells[1], &interactor_time_text(&hit.timestamp), fg);
-                theme::cell_text(ui, cells[2], &hit.interaction_type,
-                    if selected { p.selection_text } else { crate::ui_core::protocol_color(p, &hit.interaction_type) });
-                theme::cell_text(ui, cells[3], &hit.payload, fg);
-                theme::cell_text(ui, cells[4], &crate::interactor::label_of(session.as_ref(), hit), fg);
-                theme::cell_text(ui, cells[5], &hit.client_ip, fg);
-                theme::cell_text(ui, cells[6], &comment, fg);
+                theme::cell_text(ui, cells[0], &hit_id.to_string(), fg);
+                theme::cell_text(ui, cells[1], &hit_ts, fg);
+                theme::cell_text(ui, cells[2], &hit_type,
+                    if selected { p.selection_text } else { crate::ui_core::protocol_color(p, &hit_type) });
+                theme::cell_text(ui, cells[3], &hit_payload, fg);
+                theme::cell_text(ui, cells[4], &hit_label, fg);
+                theme::cell_text(ui, cells[5], &hit_ip, fg);
+                theme::cell_text(ui, cells[6], &hit_comment, fg);
                 row.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, interactor_row_label(hit))
+                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, hit_row_lbl.clone())
                 });
                 if row.clicked() {
-                    clicked = Some(hit.id);
+                    clicked = Some(hit_id);
                 }
-                let has_req = !hit.raw_request.trim().is_empty();
+                let has_req = !hit_req.trim().is_empty();
                 row.context_menu(|ui| {
                     if ui.button("Copy payload").clicked() {
-                        ui.ctx().copy_text(hit.payload.clone());
+                        ui.ctx().copy_text(hit_payload.clone());
                         ui.close_menu();
                     }
                     if ui.add_enabled(has_req, egui::Button::new("Copy raw request")).clicked() {
-                        ui.ctx().copy_text(hit.raw_request.clone());
+                        ui.ctx().copy_text(hit_req.clone());
                         ui.close_menu();
                     }
                     ui.separator();
                     // the tools that work on a request need one: a lookup carries none
                     if ui.add_enabled(has_req, egui::Button::new("Send to Repeater")).clicked() {
-                        *action = Some(InteractorRowAction::Repeater(hit.id));
+                        *action = Some(InteractorRowAction::Repeater(hit_id));
                         ui.close_menu();
                     }
                     if ui.add_enabled(has_req, egui::Button::new("Send to Organizer")).clicked() {
-                        *action = Some(InteractorRowAction::Organizer(hit.id));
+                        *action = Some(InteractorRowAction::Organizer(hit_id));
                         ui.close_menu();
                     }
                     // the Decoder takes the transcript when there is one and the payload
                     // otherwise, so it is worth offering either way
                     if ui.button("Send to Decoder").clicked() {
-                        *action = Some(InteractorRowAction::Decoder(hit.id));
+                        *action = Some(InteractorRowAction::Decoder(hit_id));
                         ui.close_menu();
                     }
                     // and the programs the user registered, on the address the interaction
                     // stands for with whatever transcript came with it
-                    append_external_tools_menu(ui, app, &actions::interactor_interaction_url(hit), &hit.raw_request, &hit.raw_response);
+                    append_external_tools_menu(ui, app, &hit_url, &hit_req, &hit_resp);
                     ui.separator();
                     if ui.button("Remove").clicked() {
-                        *action = Some(InteractorRowAction::Remove(hit.id));
+                        *action = Some(InteractorRowAction::Remove(hit_id));
                         ui.close_menu();
                     }
                 });

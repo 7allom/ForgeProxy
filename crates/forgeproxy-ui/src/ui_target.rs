@@ -418,18 +418,20 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// Whether the site map's expression keeps a request: always without one (or with one that
 /// doesn't parse yet); from the row, or from what the worker reading the messages has found.
-fn site_map_keeps(app: &App, ctx: &egui::Context) -> impl Fn(&crate::http::EntryRow) -> bool {
+fn site_map_keeps(app: &App, ctx: &egui::Context) -> (impl Fn(&crate::http::EntryRow) -> bool, Option<usize>) {
     let src = app.site_map_expression.trim().to_string();
     let parsed = (!src.is_empty()).then(|| crate::filter::compiled(&src).ok()).flatten();
     let hits = parsed.as_ref().filter(|e| e.needs_messages()).map(|e| {
         let repaint = ctx.clone();
         app.site_map_expression_search.expression_hits(&src, e.clone(), &app.global.history, move || repaint.request_repaint()).hits
     });
-    move |row: &crate::http::EntryRow| match (&parsed, &hits) {
+    let hits_len = hits.as_ref().map(|h| h.len());
+    let pred = move |row: &crate::http::EntryRow| match (&parsed, &hits) {
         (None, _) => true,
         (Some(_), Some(hits)) => hits.contains(&row.id),
         (Some(e), None) => e.matches_row(row),
-    }
+    };
+    (pred, hits_len)
 }
 
 /// Site map request columns, as (minimum width, share of the spare width): #, Time, Method,
@@ -442,21 +444,77 @@ pub(crate) const SITE_MAP_COLS: [(f32, f32); 9] = [
     (100.0, 0.0), (170.0, 0.0), (64.0, 0.0), (86.0, 0.25),
 ];
 
+#[derive(Clone)]
+struct SiteMapFindingsCache {
+    project_epoch: u64,
+    findings_rev: u64,
+    findings: std::sync::Arc<Vec<crate::scan::Finding>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct SiteMapRowsCacheKey {
+    project_epoch: u64,
+    history_rev: u64,
+    site_map_cursor: usize,
+    selected_node: Option<String>,
+    scope: crate::scope::TargetScope,
+    scope_only: bool,
+    search: String,
+    expression: String,
+    expr_search_messages: bool,
+    expr_hits_len: Option<usize>,
+    global_q: String,
+    global_hits_len: Option<usize>,
+    sort_col: Option<crate::history::HistorySortColumn>,
+    sort_asc: bool,
+}
+
+#[derive(Clone)]
+struct SiteMapRowsCache {
+    key: SiteMapRowsCacheKey,
+    rows: std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>,
+    rebuilds: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn site_map_rows_cache_rebuilds(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp::<SiteMapRowsCache>(egui::Id::new("site_map_rows_cache")))
+        .map_or(0, |c| c.rebuilds)
+}
+
 pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
-    // the rows only: a request or response is read from the store when it is opened
-    let all = app.global.history.rows().clone();
     let mut pick_node: Option<String> = None;
     let mut menu: Option<NodeAction> = None;
 
     filter_bar(app, ui, p);
     // the panels below take `app` mutably, so the filter reads from copies taken here; the
-    // rules are a handful of short strings, beside the history snapshot already cloned above
+    // rules are a handful of short strings
     let scope = app.target_scope.clone();
     // likewise the registered programs the node menus offer: the tree is drawn from `app`
     let menu_tools = crate::ui_tools::menu_external_tools(&app.global.settings);
-    let all_findings_owned: Vec<crate::scan::Finding> =
-        crate::ui_dash::deduped_project_findings(app);
-    let all_findings_refs: Vec<&crate::scan::Finding> = all_findings_owned.iter().collect();
+    let findings_cache_id = egui::Id::new("site_map_findings_cache");
+    let all_findings_arc: std::sync::Arc<Vec<crate::scan::Finding>> =
+        if let Some(hit) = ui
+            .ctx()
+            .data(|d| d.get_temp::<SiteMapFindingsCache>(findings_cache_id))
+            .filter(|c| c.project_epoch == app.global.project_epoch && c.findings_rev == app.findings_rev)
+        {
+            hit.findings
+        } else {
+            let built = std::sync::Arc::new(crate::ui_dash::deduped_project_findings(app));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    findings_cache_id,
+                    SiteMapFindingsCache {
+                        project_epoch: app.global.project_epoch,
+                        findings_rev: app.findings_rev,
+                        findings: std::sync::Arc::clone(&built),
+                    },
+                );
+            });
+            built
+        };
+    let all_findings_refs: Vec<&crate::scan::Finding> = all_findings_arc.iter().collect();
 
     // the tree gives way as the window narrows: it keeps at most 60% of whatever width there
     // is, so the requests beside it always have room, and the splitter cannot be dragged past
@@ -488,7 +546,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
 
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
-        let expression_keeps = site_map_keeps(app, ui.ctx());
+        let (expression_keeps, expr_hits_len) = site_map_keeps(app, ui.ctx());
         let global_q = app.site_map_global_search.trim().to_string();
         let (global_hits, global_searching) = if !global_q.is_empty() {
             let mut hf = crate::history::HistoryFilter::default();
@@ -502,48 +560,116 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         } else {
             (None, false)
         };
-        // the requests filed under the selected branch (or across all traffic when searching globally)
-        let by_id: std::collections::HashMap<usize, &std::sync::Arc<crate::http::EntryRow>> =
-            all.iter().map(|e| (e.id, e)).collect();
-        let ids = app
-            .target_selected_node
-            .as_ref()
-            .map(|n| app.site_map.collect_history_ids(n))
-            .unwrap_or_default();
-        let rows: Vec<std::sync::Arc<crate::http::EntryRow>> = if !global_q.is_empty() {
-            let qlow = global_q.to_ascii_lowercase();
-            all.iter()
-                .filter(|e| {
-                    let meta_hit = e.host.to_ascii_lowercase().contains(&qlow)
-                        || e.path.to_ascii_lowercase().contains(&qlow)
-                        || e.method.to_ascii_lowercase().contains(&qlow)
-                        || e.status.to_ascii_lowercase().contains(&qlow)
-                        || e.comment.to_ascii_lowercase().contains(&qlow)
-                        || e.tags.iter().any(|t| t.to_ascii_lowercase().contains(&qlow));
-                    let body_hit = global_hits.as_ref().is_some_and(|h| h.contains(&e.id));
-                    (meta_hit || body_hit) && filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e)
-                })
-                .cloned()
-                .collect()
-        } else {
-            ids.iter()
-                .filter_map(|id| by_id.get(id).copied())
-                .filter(|e| filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e))
-                .cloned()
-                .collect()
+        let history_rev = app.global.history.revision();
+        let sort_id = egui::Id::new("site_map_sort");
+        let mut sort_state: (Option<crate::history::HistorySortColumn>, bool) =
+            ui.ctx().data(|d| d.get_temp(sort_id)).unwrap_or((None, true));
+        let rows_cache_id = egui::Id::new("site_map_rows_cache");
+        let rows_key = SiteMapRowsCacheKey {
+            project_epoch: app.global.project_epoch,
+            history_rev,
+            site_map_cursor: app.site_map_cursor,
+            selected_node: app.target_selected_node.clone(),
+            scope: scope.clone(),
+            scope_only: app.site_map_scope_only,
+            search: app.site_map_search.clone(),
+            expression: app.site_map_expression.clone(),
+            expr_search_messages: app.site_map_search_messages,
+            expr_hits_len,
+            global_q: global_q.clone(),
+            global_hits_len: global_hits.as_ref().map(|h| h.len()),
+            sort_col: sort_state.0,
+            sort_asc: sort_state.1,
         };
+        let rows_arc: std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>> =
+            if let Some(hit) = ui
+                .ctx()
+                .data(|d| d.get_temp::<SiteMapRowsCache>(rows_cache_id))
+                .filter(|c| c.key == rows_key)
+            {
+                hit.rows
+            } else {
+                let all = app.global.history.rows();
+                let mut built: Vec<std::sync::Arc<crate::http::EntryRow>> = if !global_q.is_empty() {
+                    let qlow = global_q.to_ascii_lowercase();
+                    all.iter()
+                        .filter(|e| {
+                            let meta_hit = e.host.to_ascii_lowercase().contains(&qlow)
+                                || e.path.to_ascii_lowercase().contains(&qlow)
+                                || e.method.to_ascii_lowercase().contains(&qlow)
+                                || e.status.to_ascii_lowercase().contains(&qlow)
+                                || e.comment.to_ascii_lowercase().contains(&qlow)
+                                || e.tags.iter().any(|t| t.to_ascii_lowercase().contains(&qlow));
+                            let body_hit = global_hits.as_ref().is_some_and(|h| h.contains(&e.id));
+                            (meta_hit || body_hit) && filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e)
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    let ids = app
+                        .target_selected_node
+                        .as_ref()
+                        .map(|n| app.site_map.collect_history_ids(n))
+                        .unwrap_or_default();
+                    let by_id: std::collections::HashMap<usize, &std::sync::Arc<crate::http::EntryRow>> =
+                        all.iter().map(|e| (e.id, e)).collect();
+                    ids.iter()
+                        .filter_map(|id| by_id.get(id).copied())
+                        .filter(|e| filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e))
+                        .cloned()
+                        .collect()
+                };
+                if let Some(col) = sort_state.0 {
+                    let asc = sort_state.1;
+                    built.sort_by(|a, b| {
+                        use crate::history::HistorySortColumn as C;
+                        let status_num = |s: &str| s.split_whitespace().next().and_then(|t| t.parse::<u16>().ok()).unwrap_or(0);
+                        let ord = match col {
+                            C::Id => a.id.cmp(&b.id),
+                            C::Time => a.time.cmp(&b.time),
+                            C::Method => a.method.cmp(&b.method),
+                            C::Host => a.host.cmp(&b.host),
+                            C::Path => a.path.cmp(&b.path),
+                            C::Operation => a.graphql.cmp(&b.graphql),
+                            C::Status => status_num(&a.status).cmp(&status_num(&b.status)).then_with(|| a.status.cmp(&b.status)),
+                            C::Length => a.length.cmp(&b.length),
+                            C::Note => a.note_summary().cmp(&b.note_summary()),
+                            _ => a.id.cmp(&b.id),
+                        }
+                        .then_with(|| a.id.cmp(&b.id));
+                        if asc { ord } else { ord.reverse() }
+                    });
+                }
+                let arc = std::sync::Arc::new(built);
+                let prev_rebuilds = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<SiteMapRowsCache>(rows_cache_id))
+                    .map_or(0, |c| c.rebuilds);
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        rows_cache_id,
+                        SiteMapRowsCache {
+                            key: rows_key,
+                            rows: std::sync::Arc::clone(&arc),
+                            rebuilds: prev_rebuilds.saturating_add(1),
+                        },
+                    );
+                });
+                arc
+            };
+        let rows: &[std::sync::Arc<crate::http::EntryRow>] = &rows_arc;
 
         // Branch insights header & cached computation when a node is selected (C8)
         let branch_insights = if let Some(branch_url) = app.target_selected_node.clone() {
-            let rev = app.global.history.revision();
             let f_rev = app.findings_rev;
             let cache_hit = app
                 .site_map_insights_cache
                 .as_ref()
-                .is_some_and(|(u, r, fr, _)| u == &branch_url && *r == rev && *fr == f_rev);
+                .is_some_and(|(u, r, fr, _)| u == &branch_url && *r == history_rev && *fr == f_rev);
             if !cache_hit {
+                let ids = app.site_map.collect_history_ids(&branch_url);
                 let ins = crate::target::collect_branch_insights(&branch_url, &ids, &app.global.history, &all_findings_refs);
-                app.site_map_insights_cache = Some((branch_url, rev, f_rev, ins));
+                app.site_map_insights_cache = Some((branch_url, history_rev, f_rev, ins));
             }
             app.site_map_insights_cache.as_ref().map(|(_, _, _, ins)| ins.clone())
         } else {
@@ -553,7 +679,6 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         // the detail viewer for the selected row, pinned to the bottom
         let detail = app
             .target_selected_history_id
-            .filter(|id| by_id.contains_key(id))
             .and_then(|id| app.global.history.load(id));
         if let Some(e) = detail {
             let container_h = ui.max_rect().height().max(0.0);
@@ -695,31 +820,6 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
             // as tall as the space the viewer below has left, never taller
             let table_h = ui.available_height().max(0.0);
-            let sort_id = egui::Id::new("site_map_sort");
-            let mut sort_state: (Option<crate::history::HistorySortColumn>, bool) =
-                ui.ctx().data(|d| d.get_temp(sort_id)).unwrap_or((None, true));
-            let mut rows = rows;
-            if let Some(col) = sort_state.0 {
-                let asc = sort_state.1;
-                rows.sort_by(|a, b| {
-                    use crate::history::HistorySortColumn as C;
-                    let status_num = |s: &str| s.split_whitespace().next().and_then(|t| t.parse::<u16>().ok()).unwrap_or(0);
-                    let ord = match col {
-                        C::Id => a.id.cmp(&b.id),
-                        C::Time => a.time.cmp(&b.time),
-                        C::Method => a.method.cmp(&b.method),
-                        C::Host => a.host.cmp(&b.host),
-                        C::Path => a.path.cmp(&b.path),
-                        C::Operation => a.graphql.cmp(&b.graphql),
-                        C::Status => status_num(&a.status).cmp(&status_num(&b.status)).then_with(|| a.status.cmp(&b.status)),
-                        C::Length => a.length.cmp(&b.length),
-                        C::Note => a.note_summary().cmp(&b.note_summary()),
-                        _ => a.id.cmp(&b.id),
-                    }
-                    .then_with(|| a.id.cmp(&b.id));
-                    if asc { ord } else { ord.reverse() }
-                });
-            }
             theme::fitted_table(ui, p, "site_map_table", table_h, &SITE_MAP_COLS, |ui, w| {
                 use crate::history::{time_of_day, HistorySortColumn as C};
                 let cols: &[(&str, f32, C)] = &[

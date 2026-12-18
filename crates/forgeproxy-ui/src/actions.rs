@@ -282,6 +282,22 @@ pub fn ws_replay_disconnect(app: &mut App) {
     app.ws_rep_status = "Disconnected".into();
 }
 
+/// Validate a WebSocket Replay binary draft (must parse as non-empty valid hex bytes).
+pub fn ws_replay_hex_error(draft: &str) -> Option<String> {
+    match crate::ui_tools::parse_hex_input(draft) {
+        Ok(bytes) if bytes.is_empty() => Some("Enter at least one hex byte (e.g. 01 ff)".into()),
+        Ok(_) => None,
+        Err(err) => Some(err),
+    }
+}
+
+/// Whether WebSocket Replay's composer draft is ready to send over the live socket.
+pub fn ws_replay_can_send(app: &App) -> bool {
+    app.ws_rep_connected
+        && !app.ws_rep_draft.is_empty()
+        && (!app.ws_rep_binary || ws_replay_hex_error(&app.ws_rep_draft).is_none())
+}
+
 /// Send one text or binary frame over the live WebSocket Replay connection (C12).
 pub fn ws_replay_send_draft(app: &mut App) {
     let Some(handle) = app.ws_rep_handle.clone() else {
@@ -289,7 +305,17 @@ pub fn ws_replay_send_draft(app: &mut App) {
         return;
     };
     let (opcode, payload) = if app.ws_rep_binary {
-        (crate::websocket::Opcode::Binary, crate::codec::hex_decode(&app.ws_rep_draft))
+        match crate::ui_tools::parse_hex_input(&app.ws_rep_draft) {
+            Ok(bytes) if !bytes.is_empty() => (crate::websocket::Opcode::Binary, bytes),
+            Ok(_) => {
+                app.ws_rep_status = "Enter at least one hex byte".into();
+                return;
+            }
+            Err(err) => {
+                app.ws_rep_status = err;
+                return;
+            }
+        }
     } else {
         (crate::websocket::Opcode::Text, app.ws_rep_draft.as_bytes().to_vec())
     };
@@ -469,6 +495,73 @@ pub fn intruder_apply_config(app: &mut App, cfg: intruder::AttackConfig) {
     app.int_grep_match = cfg.grep_match;
     app.int_grep_extract = cfg.grep_extract;
     app.int_compare_baseline = cfg.compare_baseline;
+}
+
+/// Cached wrapper around [`attack_problem`] for per-frame UI callers (`intruder_tab`, command
+/// palette). Avoids re-reading wordlist files from disk or re-running Rhai generator scripts at
+/// 60 Hz while still invalidating immediately on any input/script edit and periodically checking
+/// wordlist file metadata (every 500 ms).
+pub fn attack_problem_cached(app: &App) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.int_target.hash(&mut h);
+    app.int_template.hash(&mut h);
+    std::mem::discriminant(&app.int_attack).hash(&mut h);
+    format!("{:?}", app.int_source_a).hash(&mut h);
+    app.int_payloads.hash(&mut h);
+    format!("{:?}", app.int_source_b).hash(&mut h);
+    app.int_payloads_b.hash(&mut h);
+    app.int_extra_sets.len().hash(&mut h);
+    for cfg in &app.int_extra_sets {
+        format!("{:?}", cfg.source).hash(&mut h);
+        cfg.list.hash(&mut h);
+    }
+    app.global.script_revision.hash(&mut h);
+    let sig = h.finish();
+
+    const FILE_STAT_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+    let now = std::time::Instant::now();
+
+    let mut cache = app.int_problem_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let sig_same = cache.checked_at.is_some() && cache.input_sig == sig;
+    if sig_same {
+        let within_ttl = cache.checked_at.is_some_and(|t| now.duration_since(t) < FILE_STAT_TTL);
+        if within_ttl || cache.file_sigs.is_empty() {
+            return cache.result.clone();
+        }
+        let files_unchanged = cache.file_sigs.iter().all(|(path, prev)| {
+            let cur = std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+            &cur == prev
+        });
+        if files_unchanged {
+            cache.checked_at = Some(now);
+            return cache.result.clone();
+        }
+    }
+
+    let mut file_sigs = Vec::new();
+    let mut collect_file = |src: &intruder::InputSource| {
+        if let intruder::InputSource::File { path } = src {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let meta = std::fs::metadata(trimmed).ok().map(|m| (m.len(), m.modified().ok()));
+                file_sigs.push((trimmed.to_string(), meta));
+            }
+        }
+    };
+    collect_file(&app.int_source_a);
+    collect_file(&app.int_source_b);
+    for cfg in &app.int_extra_sets {
+        collect_file(&cfg.source);
+    }
+
+    let result = attack_problem(app);
+    cache.input_sig = sig;
+    cache.file_sigs = file_sigs;
+    cache.checked_at = Some(now);
+    cache.result = result.clone();
+    cache.evaluations = cache.evaluations.saturating_add(1);
+    result
 }
 
 /// Why the Intruder attack can't start yet, or None when it can.
@@ -982,6 +1075,7 @@ pub fn send_text_to_decoder(app: &mut App, text: String) {
         app.jwt_input = text.trim().to_string();
     }
     app.dec_raw = vec![text.as_bytes().to_vec()];
+    app.dec_error = None;
     app.dec_hex_input = crate::ui_tools::format_hex_bytes(text.as_bytes());
     app.dec_hex_error = None;
     app.dec_blocks = vec![DecBlock { text, hex: false, label: None }];

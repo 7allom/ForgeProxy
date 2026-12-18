@@ -234,6 +234,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     let history_handle = app.global.history.clone();
     let tool_options = history_tool_options(&app.global.history);
     let mut tool_filter = app.history_tool_filter.clone();
+    let mut tool_changed = false;
     crate::ui_proxy::filter_ribbon_with_trailing(app, ui, p, hist.len(), in_view_len, searching, |ui| {
         export_dropdown(ui, hist, &history_handle);
         let selected_tool = tool_filter.as_deref().unwrap_or("All tools");
@@ -243,17 +244,21 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
             .show_ui(ui, |ui| {
                 if ui.selectable_label(tool_filter.is_none(), "All tools").clicked() {
                     tool_filter = None;
+                    tool_changed = true;
                 }
                 for name in &tool_options {
                     let is_sel = tool_filter.as_deref() == Some(name.as_str());
                     if ui.selectable_label(is_sel, name).clicked() {
                         tool_filter = Some(name.clone());
+                        tool_changed = true;
                     }
                 }
             });
         ui.label(RichText::new("Tool:").size(theme::FONT_CAPTION).color(p.disabled));
     });
-    app.history_tool_filter = tool_filter;
+    if tool_changed {
+        app.history_tool_filter = tool_filter;
+    }
     if crate::script::has_active_traffic_filters(&app.global.settings.scripts) {
         let names: Vec<&str> = app
             .global

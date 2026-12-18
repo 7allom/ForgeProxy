@@ -25,7 +25,8 @@ pub struct ConsoleState {
     pub search_query: String,
     pub focus_search: bool,
     pub cache_key: Option<ConsoleCacheKey>,
-    pub cached_job: Option<egui::text::LayoutJob>,
+    pub cached_job: Option<std::sync::Arc<egui::text::LayoutJob>>,
+    pub cached_galley: Option<(u32, u32, std::sync::Arc<egui::Galley>)>,
     pub match_count: usize,
     /// Monotonic counter incremented whenever the cached `LayoutJob` is rebuilt.
     pub rebuild_count: u64,
@@ -475,13 +476,14 @@ pub fn cached_layout_job<'a>(
         };
         let (final_job, matches) = filter_and_highlight_job(&base_job, &active_query, p);
         state.cache_key = Some(key);
-        state.cached_job = Some(final_job);
+        state.cached_job = Some(std::sync::Arc::new(final_job));
+        state.cached_galley = None;
         state.match_count = matches;
         state.rebuild_count = state.rebuild_count.saturating_add(1);
     }
     let job = state
         .cached_job
-        .as_ref()
+        .as_deref()
         .unwrap_or_else(|| unreachable!("cached_job was just populated"));
     (job, state.match_count)
 }
@@ -543,6 +545,30 @@ pub fn jump_to_imported_finding(app: &mut App, line: &str) -> bool {
     }
 }
 
+fn has_active_console_text(run: &ToolRun, tab: ConsoleTab) -> bool {
+    match tab {
+        ConsoleTab::Combined => {
+            if !run.combined_segments.is_empty() {
+                run.combined_segments.iter().any(|s| !s.text.trim().is_empty())
+            } else {
+                !run.stdout.trim().is_empty() || !run.stderr.trim().is_empty()
+            }
+        }
+        ConsoleTab::Stdout => !run.stdout.trim().is_empty(),
+        ConsoleTab::Stderr => !run.stderr.trim().is_empty(),
+        ConsoleTab::Imported => run.imported.iter().any(|l| !l.trim().is_empty()),
+    }
+}
+
+fn active_console_text_for_copy(run: &ToolRun, tab: ConsoleTab) -> String {
+    match tab {
+        ConsoleTab::Combined => strip_ansi(&run.combined_text()),
+        ConsoleTab::Stdout => strip_ansi(&run.stdout),
+        ConsoleTab::Stderr => strip_ansi(&run.stderr),
+        ConsoleTab::Imported => run.imported.join("\n"),
+    }
+}
+
 pub(super) fn output_pane(
     app: &mut App,
     ui: &mut Ui,
@@ -552,18 +578,6 @@ pub(super) fn output_pane(
     id_salt_prefix: &str,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    let active_text = run.map(|r| match app.automation_console {
-        ConsoleTab::Combined => r.combined_text(),
-        ConsoleTab::Stdout => r.stdout.clone(),
-        ConsoleTab::Stderr => r.stderr.clone(),
-        ConsoleTab::Imported => {
-            if r.imported.is_empty() {
-                String::new()
-            } else {
-                r.imported.join("\n")
-            }
-        }
-    });
     let header_resp = ui.horizontal(|ui| {
         ui.set_min_height(theme::TOOLBAR_H);
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -614,19 +628,13 @@ pub(super) fn output_pane(
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let has_text = active_text
-                .as_deref()
-                .is_some_and(|t| !t.trim().is_empty());
+            let has_text = run.is_some_and(|r| has_active_console_text(r, app.automation_console));
             if theme::compact_button(ui, p, "Copy", has_text)
                 .on_hover_text("Copy active console output to clipboard")
                 .clicked()
             {
-                if let Some(ref t) = active_text {
-                    let plain = if app.automation_console == ConsoleTab::Imported {
-                        t.clone()
-                    } else {
-                        strip_ansi(t)
-                    };
+                if let Some(r) = run {
+                    let plain = active_console_text_for_copy(r, app.automation_console);
                     ui.ctx().copy_text(plain);
                     theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied console output");
                 }
@@ -715,7 +723,7 @@ pub(super) fn output_pane(
             theme::chrome_divider(ui, p);
         }
 
-        let text = active_text.unwrap_or_default();
+        let has_console_text = has_active_console_text(run, app.automation_console);
         let header_lines: Vec<&str> = if !run.command_lines.is_empty() {
             run.command_lines.iter().map(String::as_str).collect()
         } else if !run.command_line.is_empty() {
@@ -780,7 +788,7 @@ pub(super) fn output_pane(
                 egui::Frame::new()
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        if text.trim().is_empty() {
+                        if !has_console_text {
                             ui.label(
                                 RichText::new(empty)
                                     .size(theme::FONT_CAPTION)
@@ -819,22 +827,38 @@ pub(super) fn output_pane(
                                         .color(p.disabled),
                                 );
                             } else {
-                                let job_clone = job.clone();
-                                let plain = job_clone.text.clone();
-                                let mut read_only_ref: &str = plain.as_str();
-                                let mut layouter = |ui: &Ui, _buf: &str, wrap_width: f32| {
-                                    let mut j = job_clone.clone();
-                                    j.wrap.max_width = wrap_width;
-                                    ui.fonts(|f| f.layout_job(j))
-                                };
-                                let out = egui::TextEdit::multiline(&mut read_only_ref)
-                                    .id_source((id_salt_prefix, "console_text", run.id, app.automation_console as u8))
-                                    .frame(false)
-                                    .desired_width(f32::INFINITY)
-                                    .layouter(&mut layouter)
-                                    .show(ui);
-                                let selected = crate::editor::prepare_context_menu(&out, &plain);
-                                out.response.context_menu(|ui| {
+                                let job_arc = app
+                                    .automation_console_state
+                                    .cached_job
+                                    .as_ref()
+                                    .map(std::sync::Arc::clone);
+                                if let Some(job_arc) = job_arc {
+                                    let plain: &str = job_arc.text.as_str();
+                                    let mut read_only_ref: &str = plain;
+                                    let console_tab_id = app.automation_console as u8;
+                                    let cached_galley = &mut app.automation_console_state.cached_galley;
+                                    let mut layouter = |ui: &Ui, _buf: &str, wrap_width: f32| {
+                                        let w_bits = wrap_width.to_bits();
+                                        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+                                        if let Some((cw, cp, ref g)) = *cached_galley {
+                                            if cw == w_bits && cp == ppp_bits {
+                                                return std::sync::Arc::clone(g);
+                                            }
+                                        }
+                                        let mut j = (*job_arc).clone();
+                                        j.wrap.max_width = wrap_width;
+                                        let g = ui.fonts(|f| f.layout_job(j));
+                                        *cached_galley = Some((w_bits, ppp_bits, std::sync::Arc::clone(&g)));
+                                        g
+                                    };
+                                    let out = egui::TextEdit::multiline(&mut read_only_ref)
+                                        .id_source((id_salt_prefix, "console_text", run.id, console_tab_id))
+                                        .frame(false)
+                                        .desired_width(f32::INFINITY)
+                                        .layouter(&mut layouter)
+                                        .show(ui);
+                                    let selected = crate::editor::prepare_context_menu(&out, plain);
+                                    out.response.context_menu(|ui| {
                                     let sel_text = selected.as_deref().unwrap_or("");
                                     let url_candidate = extract_first_url(sel_text);
                                     let scope_candidate = extract_scope_prefix(sel_text);
@@ -873,6 +897,7 @@ pub(super) fn output_pane(
                                         ui.close_menu();
                                     }
                                 });
+                                }
                             }
                         }
                     });

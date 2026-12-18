@@ -1364,4 +1364,62 @@ mod tests {
             (crate::state::MAX_IN_MEMORY_INT_RESULTS + 5, 0)
         );
     }
+
+    #[test]
+    fn attack_problem_cached_avoids_repeated_file_reads_and_invalidates_on_edit() {
+        let dir = std::env::temp_dir().join(format!("fp_atk_cache_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let wl = dir.join("words.txt");
+        std::fs::write(&wl, "alpha\nbeta\n").expect("write wordlist");
+
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        app.int_target = "https://target.test".into();
+        app.int_template = "GET /items/§1§ HTTP/1.1\nHost: target.test\n\n".into();
+        app.int_source_a = crate::intruder::InputSource::File { path: wl.to_string_lossy().into_owned() };
+
+        assert!(attack_problem_cached(&app).is_none());
+        let evals_after_first = app.int_problem_cache.lock().unwrap().evaluations;
+        assert_eq!(evals_after_first, 1);
+
+        // Repeated per-frame calls must hit the cache without re-evaluating.
+        for _ in 0..5 {
+            assert!(attack_problem_cached(&app).is_none());
+        }
+        assert_eq!(app.int_problem_cache.lock().unwrap().evaluations, 1);
+
+        // Editing target or bumping script_revision invalidates immediately.
+        app.int_target = "not-a-url".into();
+        assert!(attack_problem_cached(&app).is_some());
+        assert_eq!(app.int_problem_cache.lock().unwrap().evaluations, 2);
+
+        app.int_target = "https://target.test".into();
+        app.global.script_revision += 1;
+        assert!(attack_problem_cached(&app).is_none());
+        assert_eq!(app.int_problem_cache.lock().unwrap().evaluations, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws_replay_hex_validation_and_can_send_matrix() {
+        assert!(ws_replay_hex_error("01 ff 0a").is_none());
+        assert!(ws_replay_hex_error("deadbeef").is_none());
+        assert!(ws_replay_hex_error("").is_some());
+        assert!(ws_replay_hex_error("   ").is_some());
+        assert!(ws_replay_hex_error("0a1").is_some());
+        assert!(ws_replay_hex_error("zz").is_some());
+
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        app.ws_rep_connected = true;
+        app.ws_rep_binary = true;
+        app.ws_rep_draft = "not-hex".into();
+        assert!(!ws_replay_can_send(&app), "invalid hex must disable Send in binary mode");
+
+        app.ws_rep_draft = "de ad be ef".into();
+        assert!(ws_replay_can_send(&app), "valid hex enables Send in binary mode");
+
+        app.ws_rep_binary = false;
+        app.ws_rep_draft = "hello".into();
+        assert!(ws_replay_can_send(&app), "plain text enables Send in text mode");
+    }
 }

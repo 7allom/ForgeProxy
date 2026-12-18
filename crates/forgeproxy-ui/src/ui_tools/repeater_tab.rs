@@ -148,8 +148,7 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(6.0);
     {
         let tab = &mut app.project.repeater_tabs[i];
-        let resp = tab.response.clone();
-        crate::ui_inspector::inspector_panel_editable(ui, p, &mut app.global.inspector, "repeater", &tab_id.to_string(), &mut tab.request, resp.as_deref());
+        crate::ui_inspector::inspector_panel_editable(ui, p, &mut app.global.inspector, "repeater", &tab_id.to_string(), &mut tab.request, tab.response.as_deref());
     }
     let width = ui.available_width().max(0.0);
     const GAP: i8 = 6;
@@ -213,10 +212,16 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
         let h = (ui.available_height() - 2.0).max(40.0);
         let view_id = format!("rep_resp:{tab_id}");
-        editor::set_view_mode(ui.ctx(), &view_id, app.repeater_tabs[i].view_mode);
+        if app.repeater_tabs[i].view_mode != crate::view_mode::MessageViewMode::Raw
+            && !editor::has_view_mode(ui.ctx(), &view_id)
+        {
+            editor::set_view_mode(ui.ctx(), &view_id, app.repeater_tabs[i].view_mode);
+        }
         let text = tab_resp.as_deref().unwrap_or("");
         let out = editor::message_view(ui, p, &view_id, text, h);
-        app.repeater_tabs[i].view_mode = editor::view_mode(ui.ctx(), &view_id);
+        if editor::has_view_mode(ui.ctx(), &view_id) {
+            app.repeater_tabs[i].view_mode = editor::view_mode(ui.ctx(), &view_id);
+        }
         let what = format!("Repeater tab {tab_title} response");
         attach_view_context_menu(&out, text, app, Tab::Repeater, &tab_url, &tab_req, tab_resp.as_deref(), &what);
     };
@@ -712,9 +717,29 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                     app.ws_rep_draft = app.ws_rep_draft.replace('§', "");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_send = app.ws_rep_connected && !app.ws_rep_draft.is_empty();
-                    if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H)).clicked() {
+                    let hex_err = if app.ws_rep_binary && !app.ws_rep_draft.is_empty() {
+                        actions::ws_replay_hex_error(&app.ws_rep_draft)
+                    } else {
+                        None
+                    };
+                    let can_send = actions::ws_replay_can_send(app);
+                    let disabled_tip = if !app.ws_rep_connected {
+                        "Connect WebSocket first"
+                    } else if app.ws_rep_draft.is_empty() {
+                        "Enter a message first"
+                    } else if let Some(ref err) = hex_err {
+                        err.as_str()
+                    } else {
+                        "Cannot send"
+                    };
+                    if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
+                        .on_disabled_hover_text(disabled_tip)
+                        .clicked()
+                    {
                         actions::ws_replay_send_draft(app);
+                    }
+                    if let Some(err) = hex_err {
+                        ui.label(RichText::new(err).size(theme::FONT_CAPTION).color(p.error));
                     }
                 });
             });

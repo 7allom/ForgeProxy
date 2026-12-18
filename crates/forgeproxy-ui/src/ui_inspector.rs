@@ -282,6 +282,17 @@ impl egui::util::cache::ComputerMut<&str, Option<std::sync::Arc<Pairs>>> for Jso
 
 type JsonBodyCache = egui::util::cache::FrameCache<Option<std::sync::Arc<Pairs>>, JsonBodyComputer>;
 
+#[derive(Default)]
+struct GraphQlRowsComputer;
+
+impl egui::util::cache::ComputerMut<&str, std::sync::Arc<Pairs>> for GraphQlRowsComputer {
+    fn compute(&mut self, raw_request: &str) -> std::sync::Arc<Pairs> {
+        std::sync::Arc::new(crate::graphql::inspector_rows(raw_request))
+    }
+}
+
+type GraphQlRowsCache = egui::util::cache::FrameCache<std::sync::Arc<Pairs>, GraphQlRowsComputer>;
+
 /// Split a raw HTTP message into `(head, Option<(separator, body)>)`, recognising mixed CRLF/LF.
 fn split_head_body_preserving<'a>(raw: &'a str) -> (&'a str, Option<(&'a str, &'a str)>) {
     let mut best: Option<(usize, &'static str)> = None;
@@ -485,7 +496,7 @@ fn inspector_panel_inner(
                 if let Some(body) = &req.body {
                     rows.section(ui, "Body parameters", "Body", body, true);
                 }
-                let graphql = crate::graphql::inspector_rows(req_capped);
+                let graphql = ui.ctx().memory_mut(|m| m.caches.cache::<GraphQlRowsCache>().get(req_capped));
                 if !graphql.is_empty() {
                     rows.section(ui, "GraphQL", "GraphQL", &graphql, true);
                 }
