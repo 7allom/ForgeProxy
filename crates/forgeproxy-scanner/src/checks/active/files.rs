@@ -37,6 +37,21 @@ const PROBES: &[Probe] = &[
 /// Probe backup and temporary copies of a discovered file URL (e.g. `index.php.bak`, `config.json~`,
 /// `app.js.orig`, `settings.yml.old`), guarded by a per-directory soft-404 baseline.
 pub fn backup_copies(url: &str, in_scope: &dyn Fn(&str) -> bool, send: &mut Sender) -> Vec<Finding> {
+    let never_stop = std::sync::atomic::AtomicBool::new(false);
+    backup_copies_with_stop(url, in_scope, &never_stop, send)
+}
+
+/// Same as [`backup_copies`], checking `stop` before every probe so cancelled scans exit promptly.
+pub fn backup_copies_with_stop(
+    url: &str,
+    in_scope: &dyn Fn(&str) -> bool,
+    stop: &std::sync::atomic::AtomicBool,
+    send: &mut Sender,
+) -> Vec<Finding> {
+    use std::sync::atomic::Ordering;
+    if stop.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     let origin = origin(url);
     let path = url[origin.len()..].split(['?', '#']).next().unwrap_or("");
     let Some(filename) = path.rsplit('/').next().filter(|f| !f.is_empty() && f.contains('.')) else {
@@ -52,6 +67,9 @@ pub fn backup_copies(url: &str, in_scope: &dyn Fn(&str) -> bool, send: &mut Send
 
     let mut out = Vec::new();
     for suffix in [".bak", "~", ".orig", ".old"] {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         let candidate = format!("{origin}{path}{suffix}");
         if !in_scope(&candidate) {
             continue;
@@ -118,13 +136,31 @@ pub fn probe_bases(url: &str) -> Vec<String> {
 /// file only counts when its signature matches and its body is not the same page a request for
 /// a file that cannot exist gets back (a soft 404 of any content type).
 pub fn exposed_files_scoped(start: &str, in_scope: &dyn Fn(&str) -> bool, send: &mut Sender) -> Vec<Finding> {
+    let never_stop = std::sync::atomic::AtomicBool::new(false);
+    exposed_files_scoped_with_stop(start, in_scope, &never_stop, send)
+}
+
+/// Same as [`exposed_files_scoped`], checking `stop` before every directory baseline and probe.
+pub fn exposed_files_scoped_with_stop(
+    start: &str,
+    in_scope: &dyn Fn(&str) -> bool,
+    stop: &std::sync::atomic::AtomicBool,
+    send: &mut Sender,
+) -> Vec<Finding> {
+    use std::sync::atomic::Ordering;
     let get = |url: &str| PreparedRequest { method: "GET".into(), url: url.to_string(), headers: Vec::new(), body: String::new() };
     let mut out = Vec::new();
     for base in probe_bases(start) {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         // what this directory answers for a name that is certainly not there
         let missing = format!("{base}/{}.txt", crate::insertion::nonce());
         let soft = in_scope(&missing).then(|| send(&get(&missing), false)).filter(|r| r.status.starts_with("200")).map(|r| r.body);
         for probe in PROBES {
+            if stop.load(Ordering::Relaxed) {
+                return out;
+            }
             let url = format!("{base}{}", probe.path);
             if !in_scope(&url) {
                 continue;
@@ -192,5 +228,50 @@ mod tests {
             error: None,
         };
         assert!(exposed_files("https://a.test/", &mut srv).is_empty());
+    }
+
+    #[test]
+    fn file_checks_with_stop_abort_immediately() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let stop = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let mut srv = |_: &PreparedRequest, _f: bool| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            stop.store(true, Ordering::SeqCst);
+            crate::http::SendResult {
+                status: "404 Not Found".into(),
+                version: "HTTP/1.1".into(),
+                body: String::new(),
+                raw_body: None,
+                elapsed: Default::default(),
+                headers: String::new(),
+                length: 0,
+                mime: String::new(),
+                error: None,
+            }
+        };
+        let _ = exposed_files_scoped_with_stop("https://a.test/app/sub/index.php", &|_| true, &stop, &mut srv);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "exposed_files should stop right after stop is raised");
+
+        let stop2 = AtomicBool::new(false);
+        let calls2 = AtomicUsize::new(0);
+        let mut srv2 = |_: &PreparedRequest, _f: bool| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            stop2.store(true, Ordering::SeqCst);
+            crate::http::SendResult {
+                status: "404 Not Found".into(),
+                version: "HTTP/1.1".into(),
+                body: String::new(),
+                raw_body: None,
+                elapsed: Default::default(),
+                headers: String::new(),
+                length: 0,
+                mime: String::new(),
+                error: None,
+            }
+        };
+        let _ = backup_copies_with_stop("https://a.test/config.php", &|_| true, &stop2, &mut srv2);
+        assert_eq!(calls2.load(Ordering::SeqCst), 1, "backup_copies should stop right after stop is raised");
     }
 }

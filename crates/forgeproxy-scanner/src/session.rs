@@ -312,8 +312,24 @@ impl LoginMacro {
         opts: &crate::http::SendOptions,
         stop: Option<&AtomicBool>,
     ) -> Result<HashMap<String, String>, String> {
+        self.run_with_stop_and_pause(jar, opts, stop, None)
+    }
+
+    /// Execute every step in order, honoring both `pause` and `stop` between steps.
+    pub fn run_with_stop_and_pause(
+        &self,
+        jar: &mut CookieJar,
+        opts: &crate::http::SendOptions,
+        stop: Option<&AtomicBool>,
+        pause: Option<&AtomicBool>,
+    ) -> Result<HashMap<String, String>, String> {
         let mut vars: HashMap<String, String> = HashMap::new();
         for (idx, step) in self.steps.iter().enumerate() {
+            if let Some(p) = pause {
+                while p.load(Ordering::Relaxed) && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                 return Err(format!("Macro '{}' cancelled before step {}.", self.name, idx + 1));
             }
@@ -886,9 +902,28 @@ impl SessionManager {
     /// Prepare all enabled [`UserIdentity`] entries for multi-user replay. Identities backed by a
     /// [`LoginMacro`] run into their own isolated [`CookieJar`] so primary cookies are untouched.
     pub fn resolve_identities(&self, opts: &crate::http::SendOptions) -> (Vec<ResolvedIdentity>, Vec<String>) {
+        self.resolve_identities_with_stop(opts, None, None)
+    }
+
+    /// Same as [`Self::resolve_identities`], honoring `stop` and `pause` between identities and
+    /// macro steps so cancelled or paused scans do not keep running background logins.
+    pub fn resolve_identities_with_stop(
+        &self,
+        opts: &crate::http::SendOptions,
+        stop: Option<&AtomicBool>,
+        pause: Option<&AtomicBool>,
+    ) -> (Vec<ResolvedIdentity>, Vec<String>) {
         let mut resolved = Vec::new();
         let mut warnings = Vec::new();
         for id in self.identities.iter().filter(|i| i.enabled) {
+            if let Some(p) = pause {
+                while p.load(Ordering::Relaxed) && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
             let mname = id.macro_name.trim();
             if mname.is_empty() {
                 resolved.push(ResolvedIdentity {
@@ -906,7 +941,7 @@ impl SessionManager {
                 continue;
             };
             let mut isolated_jar = CookieJar::default();
-            match m.run(&mut isolated_jar, opts) {
+            match m.run_with_stop_and_pause(&mut isolated_jar, opts, stop, pause) {
                 Ok(vars) => {
                     resolved.push(ResolvedIdentity {
                         identity: id.clone(),
@@ -915,6 +950,9 @@ impl SessionManager {
                     });
                 }
                 Err(e) => {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                        break;
+                    }
                     warnings.push(format!("User identity '{}' login macro failed: {e}", id.name));
                 }
             }
@@ -1687,5 +1725,45 @@ mod tests {
         let _ = release_tx.send(());
         assert_eq!(w1.join().unwrap().unwrap(), false, "stopped leader should not request retry");
         let _ = srv.join();
+    }
+
+    #[test]
+    fn resolve_identities_with_stop_honors_stop_and_pause() {
+        let mut mgr = SessionManager::default();
+        mgr.macros.push(LoginMacro {
+            name: "UserLogin".into(),
+            steps: vec![MacroStep {
+                method: "GET".into(),
+                url: "http://127.0.0.1:1/unreachable".into(),
+                headers: Vec::new(),
+                body: String::new(),
+                extractors: Vec::new(),
+            }],
+        });
+        mgr.identities.push(UserIdentity {
+            name: "UserA".into(),
+            enabled: true,
+            role: "user".into(),
+            macro_name: "UserLogin".into(),
+            ..Default::default()
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(true));
+        let stop2 = Arc::clone(&stop);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            stop2.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let (resolved, warnings) = mgr.resolve_identities_with_stop(
+            &crate::http::SendOptions::default(),
+            Some(&stop),
+            Some(&pause),
+        );
+        stopper.join().unwrap();
+        assert!(resolved.is_empty(), "stopped resolution should not resolve identities");
+        assert!(warnings.is_empty(), "stopped resolution should exit cleanly without warnings: {warnings:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
