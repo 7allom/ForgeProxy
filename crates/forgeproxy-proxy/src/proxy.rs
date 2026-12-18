@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub enum Decision {
@@ -65,6 +65,116 @@ pub fn next_held_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Immutable runtime configuration snapshot for the MITM proxy.
+/// Workers grab a single `Arc<ProxyConfig>` per exchange via [`Shared::config`] instead of
+/// fanning out across separate mutexes and atomics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProxyConfig {
+    /// How much of one body is kept in history, in bytes. The client always gets all of it.
+    pub body_limit: usize,
+    /// Hold outgoing HTTP requests while master `intercept` is on (default true).
+    pub intercept_requests: bool,
+    /// Hold incoming HTTP responses while master `intercept` is on (default false).
+    pub intercept_responses: bool,
+    /// Response rule: skip media/binary MIME types (images, fonts, audio, video, octet-stream).
+    pub intercept_response_skip_media: bool,
+    /// Hold WebSocket client→server messages while master `intercept` is on (default false).
+    pub intercept_ws_c2s: bool,
+    /// Hold WebSocket server→client messages while master `intercept` is on (default false).
+    pub intercept_ws_s2c: bool,
+    /// "Intercept requests based on the following rules": off holds every request.
+    pub use_rules: bool,
+    /// "Automatically update Content-Length header" on forwarded requests/responses.
+    pub fix_length: bool,
+    /// "Intercept HTTPS": decrypt CONNECT tunnels (needs `tls`).
+    pub decrypt_https: bool,
+    /// "Only in scope": Intercept holds only requests inside `scope`.
+    pub intercept_only_in_scope: bool,
+    /// Read timeout for browser and target connections, in seconds.
+    pub read_timeout_secs: u64,
+    /// Check real servers' certificates (`upstream_tls`) or accept any.
+    pub verify_upstream_tls: bool,
+    /// Negotiate HTTP/2 (`h2`) via TLS ALPN on both browser and upstream legs.
+    pub enable_http2: bool,
+    /// Active HTTP Match & Replace rules.
+    pub rules: Vec<Rule>,
+    /// Target > Scope filter.
+    pub scope: crate::scope::TargetScope,
+    /// Host patterns whose HTTPS is tunnelled unopened even with "Intercept HTTPS" on.
+    pub tls_passthrough: Vec<String>,
+    /// File extensions Intercept lets through when `use_rules` is on.
+    pub skip_extensions: Vec<String>,
+    /// Upstream proxy routing configuration.
+    pub upstream_proxy: crate::upstream::UpstreamProxyConfig,
+    /// Per-host Basic/Bearer/Digest/NTLM/API-Key credentials.
+    pub platform_auth: Vec<crate::auth::PlatformAuthRule>,
+    /// Per-host client TLS certificates (mTLS).
+    pub client_certs: Vec<crate::auth::ClientCertRule>,
+    /// Embedded sandboxed Rhai traffic hooks.
+    pub scripts: Vec<crate::script::UserScript>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        let proto = crate::upstream::ProtocolSettings::default();
+        ProxyConfig {
+            body_limit: rules::DEFAULT_BODY_LIMIT_KIB * 1024,
+            intercept_requests: true,
+            intercept_responses: false,
+            intercept_response_skip_media: true,
+            intercept_ws_c2s: false,
+            intercept_ws_s2c: false,
+            use_rules: true,
+            fix_length: true,
+            decrypt_https: true,
+            intercept_only_in_scope: false,
+            read_timeout_secs: 120,
+            verify_upstream_tls: proto.verify_upstream_tls,
+            enable_http2: proto.enable_http2,
+            rules: Vec::new(),
+            scope: crate::scope::TargetScope::default(),
+            tls_passthrough: Vec::new(),
+            skip_extensions: rules::default_skip_extensions(),
+            upstream_proxy: crate::upstream::UpstreamProxyConfig::default(),
+            platform_auth: Vec::new(),
+            client_certs: Vec::new(),
+            scripts: Vec::new(),
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn read_timeout(&self) -> Duration {
+        Duration::from_secs(self.read_timeout_secs.max(1))
+    }
+
+    pub fn from_headless(settings: &HeadlessProxyConfig, rules: Vec<Rule>, decrypt_https: bool) -> Self {
+        ProxyConfig {
+            body_limit: settings.max_body_kib.saturating_mul(1024),
+            intercept_requests: settings.intercept_requests,
+            intercept_responses: settings.intercept_responses,
+            intercept_response_skip_media: settings.intercept_response_skip_media,
+            intercept_ws_c2s: settings.intercept_ws_c2s,
+            intercept_ws_s2c: settings.intercept_ws_s2c,
+            use_rules: settings.intercept_rules,
+            fix_length: settings.fix_length,
+            decrypt_https,
+            intercept_only_in_scope: false,
+            read_timeout_secs: settings.proxy_read_timeout_secs,
+            verify_upstream_tls: settings.verify_upstream_tls,
+            enable_http2: settings.enable_http2,
+            rules,
+            scope: crate::scope::TargetScope::default(),
+            tls_passthrough: Vec::new(),
+            skip_extensions: rules::default_skip_extensions(),
+            upstream_proxy: settings.upstream_proxy.clone(),
+            platform_auth: settings.platform_auth.clone(),
+            client_certs: settings.client_certs.clone(),
+            scripts: settings.scripts.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Shared {
     pub history: History,
@@ -72,60 +182,16 @@ pub struct Shared {
     /// Logger's capture switch, shared with the rest of the app: while it is set the proxy
     /// forwards traffic as usual and records none of it.
     pub capture_paused: Arc<AtomicBool>,
-    /// Settings > Proxy > Storage and limits (kept current by the UI each frame).
+    /// Settings > Proxy > Storage and limits (shared with `Recorder`).
     pub entry_limit: Arc<std::sync::atomic::AtomicUsize>,
-    /// How much of one body is kept in history, in bytes (Settings > Proxy > Storage and
-    /// limits, kept current by the UI each frame). The client always gets all of it.
-    pub body_limit: Arc<std::sync::atomic::AtomicUsize>,
     pub pause_when_full: Arc<AtomicBool>,
     pub intercept: Arc<AtomicBool>,
-    /// Hold outgoing HTTP requests while master `intercept` is on (default true).
-    pub intercept_requests: Arc<AtomicBool>,
-    /// Hold incoming HTTP responses while master `intercept` is on (default false).
-    pub intercept_responses: Arc<AtomicBool>,
-    /// Response rule: skip media/binary MIME types (images, fonts, audio, video, octet-stream).
-    pub intercept_response_skip_media: Arc<AtomicBool>,
-    /// Hold WebSocket client→server messages while master `intercept` is on (default false).
-    pub intercept_ws_c2s: Arc<AtomicBool>,
-    /// Hold WebSocket server→client messages while master `intercept` is on (default false).
-    pub intercept_ws_s2c: Arc<AtomicBool>,
     pub held: Arc<Mutex<Vec<Held>>>,
-    pub rules: Arc<Mutex<Vec<Rule>>>,
     pub events: Events,
     pub running: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
-    /// "Intercept requests based on the following rules": off holds every request.
-    pub use_rules: Arc<AtomicBool>,
-    /// "Automatically update Content-Length header" on forwarded requests.
-    pub fix_length: Arc<AtomicBool>,
-    /// "Intercept HTTPS": decrypt CONNECT tunnels (needs `tls`).
-    pub decrypt_https: Arc<AtomicBool>,
-    /// "Only in scope": Intercept holds only requests inside `scope`.
-    pub intercept_only_in_scope: Arc<AtomicBool>,
-    /// The proxy's copy of Target > Scope (kept current by the UI each frame).
-    pub scope: Arc<Mutex<crate::scope::TargetScope>>,
-    /// Host patterns whose HTTPS is tunnelled unopened even with "Intercept HTTPS" on
-    /// (kept current by the UI each frame).
-    pub tls_passthrough: Arc<Mutex<Vec<String>>>,
-    /// File extensions Intercept lets through (kept current by the UI each frame).
-    pub skip_extensions: Arc<Mutex<Vec<String>>>,
-    /// Read timeout for browser and target connections, in seconds (kept current by the UI).
-    pub read_timeout_secs: Arc<std::sync::atomic::AtomicU64>,
-    /// Settings > Network > Connections: every connection to a target goes through this
-    /// proxy when it's on (kept current by the UI).
-    pub upstream_proxy: Arc<Mutex<crate::upstream::UpstreamProxyConfig>>,
-    /// Settings > Network > Connections: per-host Basic/Bearer/Digest/NTLM credentials.
-    pub platform_auth: Arc<Mutex<Vec<crate::auth::PlatformAuthRule>>>,
-    /// Settings > Network > TLS / Protocols: per-host client TLS certificates (mTLS).
-    pub client_certs: Arc<Mutex<Vec<crate::auth::ClientCertRule>>>,
-    /// Settings > Network > TLS / Protocols: check real servers' certificates (`upstream_tls`)
-    /// or accept any (kept current by the UI).
-    pub verify_upstream_tls: Arc<AtomicBool>,
-    /// Settings > Network > TLS / Protocols: negotiate HTTP/2 (`h2`) via TLS ALPN on both
-    /// browser and upstream legs.
-    pub enable_http2: Arc<AtomicBool>,
-    /// Embedded sandboxed Rhai traffic hooks synced from Automation > Scripts.
-    pub scripts: Arc<Mutex<Vec<crate::script::UserScript>>>,
+    /// Immutable runtime configuration snapshot swapped atomically when settings change.
+    pub config: Arc<RwLock<Arc<ProxyConfig>>>,
     /// Per-host certificates from the root CA; None when no CA is loaded.
     pub tls: Arc<Mutex<Option<Arc<crate::ca::TlsConfigCache>>>>,
     /// How the proxy verifies real servers when it intercepts HTTPS.
@@ -368,6 +434,7 @@ impl Shared {
         tls: Option<Arc<crate::ca::TlsConfigCache>>,
         ws_messages: crate::websocket::MessageLog,
     ) -> Self {
+        let cfg = ProxyConfig::from_headless(settings, rules, tls.is_some());
         Shared {
             history,
             next_id,
@@ -376,33 +443,13 @@ impl Shared {
             ws_live: Arc::new(Mutex::new(Vec::new())),
             capture_paused: Arc::new(AtomicBool::new(false)),
             entry_limit: Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_entries.max(1))),
-            body_limit: Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_body_kib.saturating_mul(1024))),
             pause_when_full: Arc::new(AtomicBool::new(settings.pause_when_full)),
             intercept: Arc::new(AtomicBool::new(false)),
-            intercept_requests: Arc::new(AtomicBool::new(settings.intercept_requests)),
-            intercept_responses: Arc::new(AtomicBool::new(settings.intercept_responses)),
-            intercept_response_skip_media: Arc::new(AtomicBool::new(settings.intercept_response_skip_media)),
-            intercept_ws_c2s: Arc::new(AtomicBool::new(settings.intercept_ws_c2s)),
-            intercept_ws_s2c: Arc::new(AtomicBool::new(settings.intercept_ws_s2c)),
             held: Arc::new(Mutex::new(Vec::new())),
-            rules: Arc::new(Mutex::new(rules)),
             events: Arc::new(Mutex::new(Default::default())),
             running: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
-            use_rules: Arc::new(AtomicBool::new(settings.intercept_rules)),
-            fix_length: Arc::new(AtomicBool::new(settings.fix_length)),
-            decrypt_https: Arc::new(AtomicBool::new(tls.is_some())),
-            intercept_only_in_scope: Arc::new(AtomicBool::new(false)),
-            scope: Arc::new(Mutex::new(crate::scope::TargetScope::default())),
-            tls_passthrough: Arc::new(Mutex::new(Vec::new())),
-            skip_extensions: Arc::new(Mutex::new(crate::rules::default_skip_extensions())),
-            read_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(settings.proxy_read_timeout_secs)),
-            upstream_proxy: Arc::new(Mutex::new(settings.upstream_proxy.clone())),
-            platform_auth: Arc::new(Mutex::new(settings.platform_auth.clone())),
-            client_certs: Arc::new(Mutex::new(settings.client_certs.clone())),
-            verify_upstream_tls: Arc::new(AtomicBool::new(settings.verify_upstream_tls)),
-            enable_http2: Arc::new(AtomicBool::new(settings.enable_http2)),
-            scripts: Arc::new(Mutex::new(settings.scripts.clone())),
+            config: Arc::new(RwLock::new(Arc::new(cfg))),
             tls: Arc::new(Mutex::new(tls)),
             upstream_tls: upstream_client_config(),
         }
@@ -687,42 +734,64 @@ fn header_has_token(head: &str, name: &str, token: &str) -> bool {
 }
 
 impl Shared {
+    /// Load the current immutable configuration snapshot in a single read-lock acquisition.
+    pub fn config(&self) -> Arc<ProxyConfig> {
+        Arc::clone(&*self.config.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Replace the active configuration snapshot if it differs from the current one.
+    pub fn set_config(&self, cfg: ProxyConfig) {
+        {
+            let cur = self.config.read().unwrap_or_else(|e| e.into_inner());
+            if **cur == cfg {
+                return;
+            }
+        }
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
+    }
+
+    /// Mutate a cloned copy of the active configuration snapshot and swap it in atomically.
+    pub fn update_config(&self, f: impl FnOnce(&mut ProxyConfig)) {
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = (**guard).clone();
+        f(&mut next);
+        if **guard != next {
+            *guard = Arc::new(next);
+        }
+    }
+
     fn read_timeout(&self) -> Duration {
-        Duration::from_secs(self.read_timeout_secs.load(Ordering::SeqCst).max(1))
+        self.config().read_timeout()
     }
 
     /// The upstream proxy route for `host` (None: direct; Err: switched on or rule matched but unusable).
-    fn route_for(&self, host: &str) -> Result<Option<crate::upstream::Route>, String> {
-        self.upstream_proxy.lock().unwrap_or_else(|e| e.into_inner()).route_for(host)
+    fn route_for(&self, cfg: &ProxyConfig, host: &str) -> Result<Option<crate::upstream::Route>, String> {
+        cfg.upstream_proxy.route_for(host)
     }
 
     /// A connection to the target, directly or through the upstream proxy.
-    fn connect_target(&self, host: &str, port: u16) -> Result<TcpStream, String> {
-        let route = self.route_for(host)?;
-        crate::upstream::connect(route.as_ref(), host, port, self.read_timeout()).map_err(|e| e.to_string())
-    }
-
-    /// TLS settings for connections to real servers: verifying, or accepting any certificate.
-    fn target_tls(&self) -> Arc<rustls::ClientConfig> {
-        if self.verify_upstream_tls.load(Ordering::SeqCst) { self.upstream_tls.clone() } else { crate::upstream::insecure_client_config() }
+    fn connect_target(&self, cfg: &ProxyConfig, host: &str, port: u16) -> Result<TcpStream, String> {
+        let route = self.route_for(cfg, host)?;
+        crate::upstream::connect(route.as_ref(), host, port, cfg.read_timeout()).map_err(|e| e.to_string())
     }
 
     /// TLS settings for `host`, attaching any matching per-host client certificate (mTLS)
-    /// and offering ALPN `h2` when HTTP/2 is enabled.
-    fn target_tls_for(&self, host: &str) -> Result<Arc<rustls::ClientConfig>, String> {
-        let certs = self.client_certs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let verify = self.verify_upstream_tls.load(Ordering::SeqCst);
-        let h2 = self.enable_http2.load(Ordering::SeqCst);
-        if crate::auth::matching_cert(&certs, host).is_some() {
-            let alpn: &[&[u8]] = if h2 { &[b"h2", b"http/1.1"] } else { &[b"http/1.1"] };
-            crate::upstream::client_tls_config_with_alpn(verify, &certs, host, alpn)
-        } else if h2 {
-            let mut cfg = (*self.target_tls()).clone();
-            cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            Ok(Arc::new(cfg))
-        } else {
-            Ok(self.target_tls())
+    /// and offering ALPN `h2` when HTTP/2 is enabled. Uses the global ALPN/mTLS cache unless
+    /// a custom `upstream_tls` root store was injected (e.g. in tests).
+    fn target_tls_for(&self, cfg: &ProxyConfig, host: &str) -> Result<Arc<rustls::ClientConfig>, String> {
+        let alpn: &[&[u8]] = if cfg.enable_http2 { &[b"h2", b"http/1.1"] } else { &[b"http/1.1"] };
+        if cfg.verify_upstream_tls
+            && crate::auth::matching_cert(&cfg.client_certs, host).is_none()
+            && !Arc::ptr_eq(&self.upstream_tls, &upstream_client_config())
+        {
+            if cfg.enable_http2 {
+                let mut custom = (*self.upstream_tls).clone();
+                custom.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                return Ok(Arc::new(custom));
+            }
+            return Ok(Arc::clone(&self.upstream_tls));
         }
+        crate::upstream::client_tls_config_with_alpn(cfg.verify_upstream_tls, &cfg.client_certs, host, alpn)
     }
 }
 

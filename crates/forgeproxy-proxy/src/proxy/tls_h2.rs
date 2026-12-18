@@ -89,7 +89,7 @@ fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni:
         log_error(&sh.events, format!("Invisible TLS to {dest_host}:{dest_port} requires a loaded root CA."));
         return;
     };
-    let enable_h2 = sh.enable_http2.load(Ordering::SeqCst);
+    let enable_h2 = sh.config().enable_http2;
     let cfg = match cache.get_server_config_alpn(&cert_host, enable_h2) {
         Ok(c) => c,
         Err(e) => {
@@ -169,11 +169,12 @@ pub(super) fn handle_with(sh: Shared, client: TcpStream, opts: &ListenerOptions,
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
     if method.eq_ignore_ascii_case("CONNECT") {
-        let tls = sh.tls.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|_| sh.decrypt_https.load(Ordering::SeqCst));
+        let cfg = sh.config();
+        let tls = sh.tls.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|_| cfg.decrypt_https);
         match tls {
             Some(cache) => {
                 let (host, _) = split_authority(&target);
-                if should_passthrough_tls(&host, &sh.tls_passthrough.lock().unwrap_or_else(|e| e.into_inner())) {
+                if should_passthrough_tls(&host, &cfg.tls_passthrough) {
                     // no certificate, no handshake: the same opaque tunnel as with interception off
                     log(&sh.events, format!("TLS passthrough enabled for {host}; tunneling opaque TCP"));
                     tunnel(sh, reader, client_w, target, stop);
@@ -228,7 +229,7 @@ pub(super) fn split_authority(target: &str) -> (String, u16) {
 /// closes.
 fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String, cache: Arc<crate::ca::TlsConfigCache>, stop: Arc<AtomicBool>) {
     let (host, port) = split_authority(&target);
-    let enable_h2 = sh.enable_http2.load(Ordering::SeqCst);
+    let enable_h2 = sh.config().enable_http2;
     let cfg = match cache.get_server_config_alpn(&host, enable_h2) {
         Ok(c) => c,
         Err(e) => {
@@ -358,10 +359,10 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
         let text_body = std::str::from_utf8(&req.body).ok().map(String::from);
         let placeholder = format!("[binary request body: {} bytes, forwarded unchanged; edits here are ignored]", req.body.len());
 
+        let cfg = sh.config();
         let req_url_for_scope = at.url(&path);
-        let in_scope = sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(&req_url_for_scope);
-        let rules_all = sh.rules.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let rules_now = rewrite::filter_for_target(&rules_all, &at.host, in_scope);
+        let in_scope = cfg.scope.is_in_scope(&req_url_for_scope);
+        let rules_now = rewrite::filter_for_target(&cfg.rules, &at.host, in_scope);
 
         let (headers_text, body_text, req_warnings) = match &text_body {
             Some(t) => rewrite::apply_collecting(&rules_now, true, &headers_text, t),
@@ -373,7 +374,7 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
         for w in &req_warnings {
             log_warning(&sh.events, format!("Match & Replace: {w} on {method} {}", at.url(&path)));
         }
-        let scripts_now = sh.scripts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let scripts_now = &cfg.scripts;
         let (headers_text, body_text) = if scripts_now.is_empty() {
             (headers_text, body_text)
         } else {
@@ -476,6 +477,7 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
         let sent_at = std::time::Instant::now();
         let (mut status, resp_head, resp_body, mut mime, mut remainder) = match send_upstream_authed(
             sh,
+            &cfg,
             &send_at,
             &wire,
             &method,
@@ -519,7 +521,7 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
         // If upstream returned a streamed/large body, read up to body_limit into memory for H2 framing.
         let mut resp_body = resp_body;
         let truncated = if let Some(rem) = remainder.take() {
-            let cap = sh.body_limit.load(Ordering::Relaxed).max(MAX_BUFFERED as usize);
+            let cap = cfg.body_limit.max(MAX_BUFFERED as usize);
             let mut extra = Vec::new();
             let _ = rem.take(cap.saturating_sub(resp_body.len()) as u64).read_to_end(&mut extra);
             resp_body.extend_from_slice(&extra);
@@ -652,7 +654,7 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
         } else {
             format!("HTTP/2 {}\r\n{}\r\n\r\n", status, kept_resp.join("\r\n"))
         };
-        let limit = sh.body_limit.load(Ordering::Relaxed).max(1);
+        let limit = cfg.body_limit.max(1);
         let length = resp_body.len();
         let (shown_head, shown_body) = recorded_response(&final_head, &resp_body, truncated, length, limit);
         let url = if host == at.host && edited_port.is_none() {

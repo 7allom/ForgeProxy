@@ -171,11 +171,8 @@ fn read_response(mut r: impl Read + Send + 'static, at: &Target, idle: Duration,
 
 /// Send `wire` upstream, applying any matching per-host platform authentication (Basic,
 /// Bearer, Digest, or NTLMv2).
-pub(super) fn send_upstream_authed(sh: &Shared, at: &Target, wire: &[u8], method: &str, path: &str, head_request: bool) -> Result<Upstream, String> {
-    let auth_rule = {
-        let rules = sh.platform_auth.lock().unwrap_or_else(|e| e.into_inner());
-        crate::auth::matching_auth_for(&rules, &at.host, path).cloned()
-    };
+pub(super) fn send_upstream_authed(sh: &Shared, cfg: &ProxyConfig, at: &Target, wire: &[u8], method: &str, path: &str, head_request: bool) -> Result<Upstream, String> {
+    let auth_rule = crate::auth::matching_auth_for(&cfg.platform_auth, &at.host, path).cloned();
     let wire_owned;
     let first_wire: &[u8] = if let Some((hdr_name, hdr_val)) = auth_rule.as_ref().and_then(crate::auth::preemptive_header_entry) {
         let only_if_absent = auth_rule.as_ref().is_none_or(|r| !r.overwrite_existing);
@@ -188,7 +185,7 @@ pub(super) fn send_upstream_authed(sh: &Shared, at: &Target, wire: &[u8], method
     } else {
         wire
     };
-    let res = send_upstream(sh, at, first_wire, head_request)?;
+    let res = send_upstream(sh, cfg, at, first_wire, head_request)?;
     let Some(rule) = auth_rule else { return Ok(res) };
     let Upstream::Complete(ref raw_resp) = res else { return Ok(res) };
     let parsed = crate::codec::HttpResponse::parse(raw_resp);
@@ -229,13 +226,13 @@ pub(super) fn send_upstream_authed(sh: &Shared, at: &Target, wire: &[u8], method
                 let Some(retry_wire) = crate::auth::set_wire_header(wire, "Authorization", &hdr, false) else {
                     return Ok(cur);
                 };
-                cur = send_upstream(sh, at, &retry_wire, head_request)?;
+                cur = send_upstream(sh, cfg, at, &retry_wire, head_request)?;
             }
             Ok(cur)
         }
         crate::auth::AuthScheme::Ntlm => {
             if challenges.iter().any(|c| c.to_ascii_lowercase().starts_with("ntlm")) {
-                if let Ok(ntlm_resp) = send_upstream_ntlm(sh, at, wire, &rule, head_request) {
+                if let Ok(ntlm_resp) = send_upstream_ntlm(sh, cfg, at, wire, &rule, head_request) {
                     return Ok(ntlm_resp);
                 }
             }
@@ -246,13 +243,13 @@ pub(super) fn send_upstream_authed(sh: &Shared, at: &Target, wire: &[u8], method
 }
 
 /// Perform NTLMv2 Type 1 -> Type 2 -> Type 3 over a single persistent upstream connection.
-fn send_upstream_ntlm(sh: &Shared, at: &Target, wire: &[u8], rule: &crate::auth::PlatformAuthRule, head_request: bool) -> Result<Upstream, String> {
-    let idle = sh.read_timeout();
-    let tcp = sh.connect_target(&at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
+fn send_upstream_ntlm(sh: &Shared, cfg: &ProxyConfig, at: &Target, wire: &[u8], rule: &crate::auth::PlatformAuthRule, head_request: bool) -> Result<Upstream, String> {
+    let idle = cfg.read_timeout();
+    let tcp = sh.connect_target(cfg, &at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
     let _ = tcp.set_read_timeout(Some(idle));
     let _ = tcp.set_write_timeout(Some(idle));
     if at.https {
-        let tls_cfg = sh.target_tls_for(&at.host)?;
+        let tls_cfg = sh.target_tls_for(cfg, &at.host)?;
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
         let conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
         let tls = rustls::StreamOwned::new(conn, tcp);
@@ -294,12 +291,12 @@ fn ntlm_on_stream<S: Read + Write + Send + 'static>(
 }
 
 /// Send `wire` to the target and read its response (the request says Connection: close).
-pub(super) fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request: bool) -> Result<Upstream, String> {
-    let idle = sh.read_timeout();
+pub(super) fn send_upstream(sh: &Shared, cfg: &ProxyConfig, at: &Target, wire: &[u8], head_request: bool) -> Result<Upstream, String> {
+    let idle = cfg.read_timeout();
     // plain HTTP through an HTTP upstream proxy is forwarded to it with an absolute URL, the
     // way browsers do (many proxies refuse CONNECT to ports other than 443); everything
     // else goes through a tunnel (CONNECT or SOCKS5) or directly
-    let route = sh.route_for(&at.host).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
+    let route = sh.route_for(cfg, &at.host).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
     if let Some(r) = route.as_ref().filter(|r| !at.https && r.kind == crate::upstream::UpstreamProxyType::HttpConnect) {
         let proxy = crate::upstream::authority(&r.host, r.port);
         let mut tcp = crate::upstream::connect_tcp_timeout(&r.host, r.port, idle)
@@ -311,9 +308,9 @@ pub(super) fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request:
         poll_reads(&tcp)?;
         return read_response(tcp, at, idle, head_request);
     }
-    let tcp = sh.connect_target(&at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
+    let tcp = sh.connect_target(cfg, &at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
     if at.https {
-        let tls_cfg = sh.target_tls_for(&at.host)?;
+        let tls_cfg = sh.target_tls_for(cfg, &at.host)?;
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
         let mut conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
         let mut tcp = tcp;
@@ -332,7 +329,7 @@ pub(super) fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request:
                 .unwrap_or_else(|| {
                     if at.port == 443 { at.host.clone() } else { crate::upstream::authority(&at.host, at.port) }
                 });
-            let max_body = sh.body_limit.load(Ordering::Relaxed).max(MAX_BUFFERED as usize);
+            let max_body = cfg.body_limit.max(MAX_BUFFERED as usize);
             let resp = crate::h2::exchange_client_stream(
                 &mut tls,
                 &method,
@@ -484,11 +481,12 @@ fn copy_until_stop(from: &mut TcpStream, to: &mut TcpStream, stop: &AtomicBool) 
 
 /// HTTPS: relay bytes both ways without reading them.
 pub(super) fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String, stop: Arc<AtomicBool>) {
+    let cfg = sh.config();
     let (h, port) = split_authority(&target);
     let host = h.clone();
     let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
     let url = if port == 443 { format!("https://{url_host}/") } else { format!("https://{url_host}:{port}/") };
-    let upstream = match sh.connect_target(&h, port) {
+    let upstream = match sh.connect_target(&cfg, &h, port) {
         Ok(u) => u,
         Err(e) => {
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
@@ -545,7 +543,7 @@ pub(super) fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpSt
     });
     let early = reader.buffer().to_vec();
     let mut client_r = reader.into_inner();
-    let write_to = sh.read_timeout();
+    let write_to = cfg.read_timeout();
     let _ = client_r.set_read_timeout(Some(TUNNEL_POLL));
     let _ = client.set_write_timeout(Some(write_to));
     let (Ok(mut up_r), Ok(mut up_w)) = (upstream.try_clone(), upstream.try_clone()) else { return };
@@ -614,10 +612,15 @@ pub(super) fn split_target(target: &str) -> Option<(String, u16, String)> {
 /// rule allows it (unless rules are off) and, with "Only in scope", the URL is in scope.
 /// Anything else is forwarded straight away (and still recorded).
 pub(super) fn should_hold(sh: &Shared, path: &str, url: &str) -> bool {
+    let cfg = sh.config();
+    should_hold_with(sh, &cfg, path, url)
+}
+
+pub(super) fn should_hold_with(sh: &Shared, cfg: &ProxyConfig, path: &str, url: &str) -> bool {
     sh.intercept.load(Ordering::SeqCst)
-        && sh.intercept_requests.load(Ordering::SeqCst)
-        && (!sh.use_rules.load(Ordering::SeqCst) || rules::would_intercept(path, &sh.skip_extensions.lock().unwrap_or_else(|e| e.into_inner())))
-        && (!sh.intercept_only_in_scope.load(Ordering::SeqCst) || sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(url))
+        && cfg.intercept_requests
+        && (!cfg.use_rules || rules::would_intercept(path, &cfg.skip_extensions))
+        && (!cfg.intercept_only_in_scope || cfg.scope.is_in_scope(url))
 }
 
 /// Media and binary MIME types skipped by response interception when its rule is active.
@@ -632,21 +635,27 @@ fn is_media_mime(mime: &str) -> bool {
 
 /// Does Intercept hold this HTTP response automatically?
 pub(super) fn should_hold_response(sh: &Shared, mime: &str, url: &str) -> bool {
+    let cfg = sh.config();
+    should_hold_response_with(sh, &cfg, mime, url)
+}
+
+pub(super) fn should_hold_response_with(sh: &Shared, cfg: &ProxyConfig, mime: &str, url: &str) -> bool {
     sh.intercept.load(Ordering::SeqCst)
-        && sh.intercept_responses.load(Ordering::SeqCst)
-        && (!sh.intercept_response_skip_media.load(Ordering::SeqCst) || !is_media_mime(mime))
-        && (!sh.intercept_only_in_scope.load(Ordering::SeqCst) || sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(url))
+        && cfg.intercept_responses
+        && (!cfg.intercept_response_skip_media || !is_media_mime(mime))
+        && (!cfg.intercept_only_in_scope || cfg.scope.is_in_scope(url))
 }
 
 /// Does Intercept hold WebSocket messages moving in `dir` on `url`?
 pub(super) fn should_hold_ws(sh: &Shared, dir: crate::websocket::Direction, url: &str) -> bool {
+    let cfg = sh.config();
     let dir_on = match dir {
-        crate::websocket::Direction::ClientToServer => sh.intercept_ws_c2s.load(Ordering::SeqCst),
-        crate::websocket::Direction::ServerToClient => sh.intercept_ws_s2c.load(Ordering::SeqCst),
+        crate::websocket::Direction::ClientToServer => cfg.intercept_ws_c2s,
+        crate::websocket::Direction::ServerToClient => cfg.intercept_ws_s2c,
     };
     sh.intercept.load(Ordering::SeqCst)
         && dir_on
-        && (!sh.intercept_only_in_scope.load(Ordering::SeqCst) || sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(url))
+        && (!cfg.intercept_only_in_scope || cfg.scope.is_in_scope(url))
 }
 
 /// Queue an item for Intercept and block until the user decides (or the listener stops).

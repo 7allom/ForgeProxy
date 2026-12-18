@@ -2515,7 +2515,8 @@ fn report_meta_for(app: &App, task: Option<usize>) -> crate::export::ReportMeta 
         .map(|t| t.title())
         .unwrap_or_else(|| app.project_name.clone());
     let scope_summary = {
-        let sc = app.proxy.scope.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = app.proxy.config();
+        let sc = &cfg.scope;
         if sc.include.is_empty() {
             "Default (same-origin)".into()
         } else {

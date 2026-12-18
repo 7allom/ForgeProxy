@@ -210,14 +210,14 @@ mod tests {
     fn decrypt_https_and_interactor_default_server_sync_with_user_settings() {
         let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
         assert!(app.settings.decrypt_https, "decrypt_https defaults to true");
-        app.proxy.decrypt_https.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.proxy.update_config(|c| c.decrypt_https = false);
         app.collect_user_settings();
         assert!(!app.settings.decrypt_https, "collect_user_settings persists decrypt_https=false");
 
         app.settings.interactor_default_server = "relay.internal.example".into();
-        app.proxy.decrypt_https.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.proxy.update_config(|c| c.decrypt_https = true);
         app.apply_user_settings();
-        assert!(!app.proxy.decrypt_https.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!app.proxy.config().decrypt_https);
         assert_eq!(app.interactor_server, "relay.internal.example");
 
         // Older settings.json without decrypt_https still defaults to true.

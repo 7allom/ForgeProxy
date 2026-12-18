@@ -80,10 +80,11 @@ pub(super) fn is_timeout(e: &std::io::Error) -> bool {
 /// holds requests, and a handshake is the start of a connection rather than one request to
 /// forward or drop. Somebody watching a queue that never fills is told so in the event log.
 pub(super) fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufReader<S>, head: &str, path: &str, at: &Target, stop: &AtomicBool) {
+    let cfg = sh.config();
     let url = at.url(path);
     let started = crate::http::now_ms();
     let ws_intercept_any = sh.intercept.load(Ordering::SeqCst)
-        && (sh.intercept_ws_c2s.load(Ordering::SeqCst) || sh.intercept_ws_s2c.load(Ordering::SeqCst));
+        && (cfg.intercept_ws_c2s || cfg.intercept_ws_s2c);
     if sh.intercept.load(Ordering::SeqCst) && !ws_intercept_any {
         log(&sh.events, format!("Upgrade to {url} was forwarded without being held: enable WebSocket interception to hold messages."));
     }
@@ -109,7 +110,7 @@ pub(super) fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io:
     }
     wire.extend_from_slice(b"\r\n");
 
-    let upstream = match sh.connect_target(&at.host, at.port) {
+    let upstream = match sh.connect_target(&cfg, &at.host, at.port) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("Could not reach {}: {e}", at.host);
@@ -120,10 +121,10 @@ pub(super) fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io:
             return;
         }
     };
-    let _ = upstream.set_read_timeout(Some(sh.read_timeout()));
-    let _ = upstream.set_write_timeout(Some(sh.read_timeout()));
+    let _ = upstream.set_read_timeout(Some(cfg.read_timeout()));
+    let _ = upstream.set_write_timeout(Some(cfg.read_timeout()));
     if at.https {
-        let Ok(tls_cfg) = sh.target_tls_for(&at.host) else { return };
+        let Ok(tls_cfg) = sh.target_tls_for(&cfg, &at.host) else { return };
         let Ok(name) = rustls_pki_types::ServerName::try_from(at.host.clone()) else { return };
         let Ok(conn) = rustls::ClientConnection::new(tls_cfg, name) else { return };
         relay_handshake(sh, io, &mut BufReader::new(rustls::StreamOwned::new(conn, upstream)), &wire, head, path, at, &url, started, stop);
@@ -725,10 +726,10 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
     }
     lines.push("Connection: close".into());
     let headers_text = lines.join("\n");
+    let cfg = sh.config();
     let req_url_for_scope = at.url(&path);
-    let in_scope = sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(&req_url_for_scope);
-    let rules_all = sh.rules.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let rules_now = rewrite::filter_for_target(&rules_all, &at.host, in_scope);
+    let in_scope = cfg.scope.is_in_scope(&req_url_for_scope);
+    let rules_now = rewrite::filter_for_target(&cfg.rules, &at.host, in_scope);
     let (headers_text, body_text, req_warnings) = match &text_body {
         Some(t) => rewrite::apply_collecting(&rules_now, true, &headers_text, t),
         None => {
@@ -739,7 +740,7 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
     for w in &req_warnings {
         log_warning(&sh.events, format!("Match & Replace: {w} on {method} {}", at.url(&path)));
     }
-    let scripts_now = sh.scripts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let scripts_now = &cfg.scripts;
     let (headers_text, body_text) = if scripts_now.is_empty() {
         (headers_text, body_text)
     } else {
@@ -807,7 +808,7 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
                 // the body may have been edited too. The wire gets a corrected Content-Length
                 // below; this keeps the recorded request saying the same thing. A body that
                 // isn't text is forwarded byte for byte, and `raw` holds only a note about it.
-                if sh.fix_length.load(Ordering::SeqCst) && text_body.is_some() {
+                if cfg.fix_length && text_body.is_some() {
                     raw = crate::http::sync_content_length(raw);
                 }
             }
@@ -832,7 +833,7 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
         (None, None) => (raw.as_str(), ""),
     };
     let body_bytes: Vec<u8> = if text_body.is_some() { rbody.as_bytes().to_vec() } else { body.clone() };
-    let fix_length = sh.fix_length.load(Ordering::SeqCst);
+    let fix_length = cfg.fix_length;
     let mut head_lines = rhead.lines().map(|l| l.trim_end_matches('\r'));
     let request_line = strip_controls(head_lines.next().unwrap_or(""));
     let mut out_head = vec![request_line];
@@ -874,7 +875,7 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
     #[allow(clippy::type_complexity)]
     let sent_at = std::time::Instant::now();
     let (mut status, resp_head, resp_body, mut mime, remainder, resp_latin1): (String, String, Vec<u8>, String, Option<Box<dyn Read + Send>>, bool) =
-        match send_upstream_authed(sh, at, &wire, &method, &path, method.eq_ignore_ascii_case("HEAD")) {
+        match send_upstream_authed(sh, &cfg, at, &wire, &method, &path, method.eq_ignore_ascii_case("HEAD")) {
             Ok(Upstream::Complete(text)) => {
                 // de-chunk first: history, the rules and the client all get the plain body,
                 // framed by Content-Length
@@ -1021,7 +1022,7 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
                 if resp_text.is_some() {
                     resp_body = ebody.as_bytes().to_vec();
                 }
-                let fix_len = sh.fix_length.load(Ordering::SeqCst);
+                let fix_len = cfg.fix_length;
                 kept_resp = elines
                     .filter(|l| !(fix_len && resp_text.is_some() && l.to_ascii_lowercase().starts_with("content-length:")))
                     .filter_map(sanitize_header_line)
@@ -1057,14 +1058,14 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
     let written = client.write_all(&crate::codec::encode_header_text(&final_head, resp_latin1)).is_ok()
         && client.write_all(&resp_body).is_ok() && client.flush().is_ok();
     let streamed = match remainder {
-        Some(r) if written => stream_rest(r, client, sh.read_timeout()),
+        Some(r) if written => stream_rest(r, client, cfg.read_timeout()),
         _ => 0,
     };
     let length = resp_body.len() + streamed as usize;
 
     // what history keeps: the body decoded the way the tools' own responses are, so it can be
     // read, searched and audited; at most the Settings body limit of it
-    let limit = sh.body_limit.load(Ordering::Relaxed).max(1);
+    let limit = cfg.body_limit.max(1);
     let (shown_head, shown_body) = recorded_response(&final_head, &resp_body, truncated, length, limit);
     // `at.url` spells the authority the socket went to; an edited Host header replaces it
     let url = if host == at.host && edited_port.is_none() {

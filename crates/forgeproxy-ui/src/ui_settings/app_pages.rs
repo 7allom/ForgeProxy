@@ -301,12 +301,12 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     let have = app.ca.is_some();
     ui.add_space(4.0);
-    let mut on = app.proxy.decrypt_https.load(Ordering::SeqCst);
+    let mut on = app.proxy.config().decrypt_https;
     let cb = ui.add_enabled(have, egui::Checkbox::new(&mut on, "Intercept HTTPS (decrypt with this root CA)"))
         .on_hover_text("On: decrypt HTTPS for HTTP history, Intercept, and match-and-replace. Off: pass HTTPS through unopened.")
         .on_disabled_hover_text("Needs a root CA certificate");
     if cb.changed() {
-        app.proxy.decrypt_https.store(on, Ordering::SeqCst);
+        app.proxy.update_config(|c| c.decrypt_https = on);
         crate::proxy::log(&app.proxy.events, if on { "HTTPS interception turned on" } else { "HTTPS interception turned off" });
     }
     let note = if on && have {

@@ -778,7 +778,6 @@ pub struct App {
     pub cli_proxy_host: Option<String>,
     pub cli_proxy_port: Option<String>,
     pub cli_theme: Option<ThemeMode>,
-    pub last_resolved_rules_key: Option<Vec<crate::rewrite::Rule>>,
 
     // screenshot driver
     pub shot_path: Option<String>,
@@ -822,7 +821,7 @@ impl App {
         let next_id = Arc::new(Mutex::new(0usize));
         let capture_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let entry_limit = Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_entries));
-        let body_limit = Arc::new(std::sync::atomic::AtomicUsize::new(settings.max_body_kib.saturating_mul(1024)));
+        let body_limit = settings.max_body_kib.saturating_mul(1024);
         let pause_when_full = Arc::new(std::sync::atomic::AtomicBool::new(settings.pause_when_full));
         let events: crate::proxy::Events = Arc::new(Mutex::new(Default::default()));
         let ws_messages: crate::websocket::MessageLog = Arc::new(Mutex::new(Vec::new()));
@@ -861,34 +860,18 @@ impl App {
                 ws_live: Arc::new(Mutex::new(Vec::new())),
                 capture_paused: capture_paused.clone(),
                 entry_limit: entry_limit.clone(),
-                body_limit,
                 pause_when_full: pause_when_full.clone(),
                 intercept: Arc::new(std::sync::atomic::AtomicBool::new(rules::INTERCEPT_AT_STARTUP)),
-                intercept_requests: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                intercept_responses: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                intercept_response_skip_media: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                intercept_ws_c2s: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                intercept_ws_s2c: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 held: Arc::new(Mutex::new(Vec::new())),
-                rules: Arc::new(Mutex::new(rewrite::defaults())),
                 events: events.clone(),
                 running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                use_rules: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                fix_length: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                // on out of the box: the launched browser trusts the root CA by its SPKI pin
-                decrypt_https: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                intercept_only_in_scope: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                scope: Arc::new(Mutex::new(crate::scope::TargetScope::default())),
-                tls_passthrough: Arc::new(Mutex::new(Vec::new())),
-                skip_extensions: Arc::new(Mutex::new(rules::default_skip_extensions())),
-                read_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(DEFAULT_PROXY_READ_TIMEOUT)),
-                upstream_proxy: Arc::new(Mutex::new(UpstreamProxyConfig::default())),
-                platform_auth: Arc::new(Mutex::new(Vec::new())),
-                client_certs: Arc::new(Mutex::new(Vec::new())),
-                verify_upstream_tls: Arc::new(std::sync::atomic::AtomicBool::new(ProtocolSettings::default().verify_upstream_tls)),
-                enable_http2: Arc::new(std::sync::atomic::AtomicBool::new(ProtocolSettings::default().enable_http2)),
-                scripts: Arc::new(Mutex::new(Vec::new())),
+                config: Arc::new(std::sync::RwLock::new(Arc::new(crate::proxy::ProxyConfig {
+                    body_limit,
+                    rules: rewrite::defaults(),
+                    read_timeout_secs: DEFAULT_PROXY_READ_TIMEOUT,
+                    ..crate::proxy::ProxyConfig::default()
+                }))),
                 tls: Arc::new(Mutex::new(None)),
                 upstream_tls: crate::proxy::upstream_client_config(),
             },
@@ -1161,7 +1144,6 @@ impl App {
             cli_proxy_host: None,
             cli_proxy_port: None,
             cli_theme,
-            last_resolved_rules_key: None,
             shot_path,
             frame: 0,
             shot_requested: false,
@@ -1251,14 +1233,16 @@ impl App {
         self.rep_follow = s.rep_follow;
         self.rep_unpack = s.rep_unpack;
         self.sequencer_threads = s.sequencer_threads;
-        self.proxy.decrypt_https.store(s.decrypt_https, std::sync::atomic::Ordering::SeqCst);
-        self.proxy.use_rules.store(s.intercept_rules, std::sync::atomic::Ordering::SeqCst);
-        self.proxy.intercept_requests.store(s.intercept_requests, std::sync::atomic::Ordering::SeqCst);
-        self.proxy.intercept_responses.store(s.intercept_responses, std::sync::atomic::Ordering::SeqCst);
-        self.proxy.intercept_response_skip_media.store(s.intercept_response_skip_media, std::sync::atomic::Ordering::SeqCst);
-        self.proxy.intercept_ws_c2s.store(s.intercept_ws_c2s, std::sync::atomic::Ordering::SeqCst);
-        self.proxy.intercept_ws_s2c.store(s.intercept_ws_s2c, std::sync::atomic::Ordering::SeqCst);
-        self.proxy.fix_length.store(s.fix_length, std::sync::atomic::Ordering::SeqCst);
+        self.proxy.update_config(|c| {
+            c.decrypt_https = s.decrypt_https;
+            c.use_rules = s.intercept_rules;
+            c.intercept_requests = s.intercept_requests;
+            c.intercept_responses = s.intercept_responses;
+            c.intercept_response_skip_media = s.intercept_response_skip_media;
+            c.intercept_ws_c2s = s.intercept_ws_c2s;
+            c.intercept_ws_s2c = s.intercept_ws_s2c;
+            c.fix_length = s.fix_length;
+        });
         if !s.interactor_default_server.trim().is_empty() {
             self.interactor_server = s.interactor_default_server.trim().to_string();
         }
@@ -1286,14 +1270,15 @@ impl App {
         self.settings.rep_follow = self.rep_follow;
         self.settings.rep_unpack = self.rep_unpack;
         self.settings.sequencer_threads = self.sequencer_threads;
-        self.settings.decrypt_https = self.proxy.decrypt_https.load(std::sync::atomic::Ordering::SeqCst);
-        self.settings.intercept_rules = self.proxy.use_rules.load(std::sync::atomic::Ordering::SeqCst);
-        self.settings.intercept_requests = self.proxy.intercept_requests.load(std::sync::atomic::Ordering::SeqCst);
-        self.settings.intercept_responses = self.proxy.intercept_responses.load(std::sync::atomic::Ordering::SeqCst);
-        self.settings.intercept_response_skip_media = self.proxy.intercept_response_skip_media.load(std::sync::atomic::Ordering::SeqCst);
-        self.settings.intercept_ws_c2s = self.proxy.intercept_ws_c2s.load(std::sync::atomic::Ordering::SeqCst);
-        self.settings.intercept_ws_s2c = self.proxy.intercept_ws_s2c.load(std::sync::atomic::Ordering::SeqCst);
-        self.settings.fix_length = self.proxy.fix_length.load(std::sync::atomic::Ordering::SeqCst);
+        let pcfg = self.proxy.config();
+        self.settings.decrypt_https = pcfg.decrypt_https;
+        self.settings.intercept_rules = pcfg.use_rules;
+        self.settings.intercept_requests = pcfg.intercept_requests;
+        self.settings.intercept_responses = pcfg.intercept_responses;
+        self.settings.intercept_response_skip_media = pcfg.intercept_response_skip_media;
+        self.settings.intercept_ws_c2s = pcfg.intercept_ws_c2s;
+        self.settings.intercept_ws_s2c = pcfg.intercept_ws_s2c;
+        self.settings.fix_length = pcfg.fix_length;
         self.settings.ca_export_dir = self.ca_export_dir.clone();
     }
 
@@ -1848,52 +1833,43 @@ impl eframe::App for App {
             self.int_results.sort_by_key(|r| r.request);
         }
 
-        // keep the proxy's copies of the match-and-replace rules, the scope and the
-        // "Only in scope" switch current
-        let rules_changed = match &self.last_resolved_rules_key {
-            Some(r) => r != &self.mr_rules,
-            None => true,
-        };
-        if rules_changed {
-            *self.proxy.rules.lock().unwrap_or_else(|e| e.into_inner()) = self.mr_rules.clone();
-            self.last_resolved_rules_key = Some(self.mr_rules.clone());
-        }
-        {
-            let mut scope = self.proxy.scope.lock().unwrap_or_else(|e| e.into_inner());
-            if *scope != self.target_scope { *scope = self.target_scope.clone(); }
-        }
-        self.proxy.intercept_only_in_scope.store(self.intercept_only_in_scope, std::sync::atomic::Ordering::SeqCst);
-        {
-            let mut list = self.proxy.tls_passthrough.lock().unwrap_or_else(|e| e.into_inner());
-            if *list != self.tls_passthrough { *list = self.tls_passthrough.clone(); }
-        }
-        {
-            let mut list = self.proxy.skip_extensions.lock().unwrap_or_else(|e| e.into_inner());
-            if *list != self.skip_extensions { *list = self.skip_extensions.clone(); }
-        }
+        // Keep the proxy's immutable config snapshot current in a single check/swap instead of
+        // locking ~7 separate mutexes and storing atomics every frame.
         let eff = self.eff();
-        self.proxy.read_timeout_secs.store(eff.proxy_read_timeout_secs, std::sync::atomic::Ordering::SeqCst);
+        let body_limit = self.settings.max_body_kib.saturating_mul(1024);
         // the storage budget reaches the senders already running through the same shared values
         self.entry_limit.store(self.settings.max_entries.max(1), std::sync::atomic::Ordering::Relaxed);
-        self.proxy.body_limit.store(self.settings.max_body_kib.saturating_mul(1024), std::sync::atomic::Ordering::Relaxed);
         self.pause_when_full.store(self.settings.pause_when_full, std::sync::atomic::Ordering::Relaxed);
-        self.proxy.verify_upstream_tls.store(eff.protocol.verify_upstream_tls, std::sync::atomic::Ordering::SeqCst);
-        self.proxy.enable_http2.store(eff.protocol.enable_http2, std::sync::atomic::Ordering::SeqCst);
-        {
-            let mut up = self.proxy.upstream_proxy.lock().unwrap_or_else(|e| e.into_inner());
-            if *up != eff.upstream_proxy { *up = eff.upstream_proxy.clone(); }
-        }
-        {
-            let mut auth = self.proxy.platform_auth.lock().unwrap_or_else(|e| e.into_inner());
-            if *auth != eff.platform_auth { *auth = eff.platform_auth.clone(); }
-        }
-        {
-            let mut certs = self.proxy.client_certs.lock().unwrap_or_else(|e| e.into_inner());
-            if *certs != eff.client_certs { *certs = eff.client_certs.clone(); }
-        }
-        {
-            let mut scripts = self.proxy.scripts.lock().unwrap_or_else(|e| e.into_inner());
-            if *scripts != self.settings.scripts { *scripts = self.settings.scripts.clone(); }
+        let cur_cfg = self.proxy.config();
+        let cfg_dirty = cur_cfg.body_limit != body_limit
+            || cur_cfg.intercept_only_in_scope != self.intercept_only_in_scope
+            || cur_cfg.read_timeout_secs != eff.proxy_read_timeout_secs
+            || cur_cfg.verify_upstream_tls != eff.protocol.verify_upstream_tls
+            || cur_cfg.enable_http2 != eff.protocol.enable_http2
+            || cur_cfg.rules != self.mr_rules
+            || cur_cfg.scope != self.target_scope
+            || cur_cfg.tls_passthrough != self.tls_passthrough
+            || cur_cfg.skip_extensions != self.skip_extensions
+            || cur_cfg.upstream_proxy != eff.upstream_proxy
+            || cur_cfg.platform_auth != eff.platform_auth
+            || cur_cfg.client_certs != eff.client_certs
+            || cur_cfg.scripts != self.settings.scripts;
+        if cfg_dirty {
+            let mut next = (*cur_cfg).clone();
+            next.body_limit = body_limit;
+            next.intercept_only_in_scope = self.intercept_only_in_scope;
+            next.read_timeout_secs = eff.proxy_read_timeout_secs;
+            next.verify_upstream_tls = eff.protocol.verify_upstream_tls;
+            next.enable_http2 = eff.protocol.enable_http2;
+            next.rules = self.mr_rules.clone();
+            next.scope = self.target_scope.clone();
+            next.tls_passthrough = self.tls_passthrough.clone();
+            next.skip_extensions = self.skip_extensions.clone();
+            next.upstream_proxy = eff.upstream_proxy.clone();
+            next.platform_auth = eff.platform_auth.clone();
+            next.client_certs = eff.client_certs.clone();
+            next.scripts = self.settings.scripts.clone();
+            self.proxy.set_config(next);
         }
         // findings a background run parsed reach the issue store here, on the one thread
         // that may touch it

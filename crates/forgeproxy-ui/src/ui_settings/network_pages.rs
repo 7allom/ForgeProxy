@@ -558,7 +558,7 @@ pub(super) fn skip_extensions(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.label(RichText::new("already listed").size(theme::FONT_CAPTION).color(p.disabled));
         }
     });
-    if !app.proxy.use_rules.load(Ordering::SeqCst) {
+    if !app.proxy.config().use_rules {
         ui.label(RichText::new("Request interception rules are off, so this list is currently inactive.").size(theme::FONT_CAPTION).color(p.disabled));
     }
     if add {

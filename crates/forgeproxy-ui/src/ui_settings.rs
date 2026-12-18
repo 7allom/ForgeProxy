@@ -453,39 +453,40 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
     match (page, title) {
         (SettingsPage::Proxy, "Proxy listeners") => proxy_listeners(app, ui, p),
         (SettingsPage::Proxy, "Request interception rules") => {
-            let mut req_on = app.proxy.intercept_requests.load(Ordering::SeqCst);
+            let cfg = app.proxy.config();
+            let mut req_on = cfg.intercept_requests;
             if ui.checkbox(&mut req_on, "Intercept HTTP requests").changed() {
-                app.proxy.intercept_requests.store(req_on, Ordering::SeqCst);
+                app.proxy.update_config(|c| c.intercept_requests = req_on);
             }
-            let mut rules = app.proxy.use_rules.load(Ordering::SeqCst);
+            let mut rules = cfg.use_rules;
             if ui.checkbox(&mut rules, "Skip extensions listed under Skipped file extensions below").changed() {
-                app.proxy.use_rules.store(rules, Ordering::SeqCst);
+                app.proxy.update_config(|c| c.use_rules = rules);
             }
             if !rules {
                 ui.label(RichText::new("Rules off: Intercept holds every request.").size(theme::FONT_CAPTION).color(p.disabled));
             }
             ui.add_space(4.0);
-            let mut resp_on = app.proxy.intercept_responses.load(Ordering::SeqCst);
+            let mut resp_on = cfg.intercept_responses;
             if ui.checkbox(&mut resp_on, "Intercept HTTP responses").on_hover_text("Hold responses from servers before they reach the browser").changed() {
-                app.proxy.intercept_responses.store(resp_on, Ordering::SeqCst);
+                app.proxy.update_config(|c| c.intercept_responses = resp_on);
             }
-            let mut skip_media = app.proxy.intercept_response_skip_media.load(Ordering::SeqCst);
+            let mut skip_media = cfg.intercept_response_skip_media;
             if ui.checkbox(&mut skip_media, "Skip media/binary responses (images, fonts, audio, video, octet-stream)").changed() {
-                app.proxy.intercept_response_skip_media.store(skip_media, Ordering::SeqCst);
+                app.proxy.update_config(|c| c.intercept_response_skip_media = skip_media);
             }
             ui.add_space(4.0);
-            let mut ws_c2s = app.proxy.intercept_ws_c2s.load(Ordering::SeqCst);
+            let mut ws_c2s = cfg.intercept_ws_c2s;
             if ui.checkbox(&mut ws_c2s, "Intercept WebSocket client -> server messages").changed() {
-                app.proxy.intercept_ws_c2s.store(ws_c2s, Ordering::SeqCst);
+                app.proxy.update_config(|c| c.intercept_ws_c2s = ws_c2s);
             }
-            let mut ws_s2c = app.proxy.intercept_ws_s2c.load(Ordering::SeqCst);
+            let mut ws_s2c = cfg.intercept_ws_s2c;
             if ui.checkbox(&mut ws_s2c, "Intercept WebSocket server -> client messages").changed() {
-                app.proxy.intercept_ws_s2c.store(ws_s2c, Ordering::SeqCst);
+                app.proxy.update_config(|c| c.intercept_ws_s2c = ws_s2c);
             }
             ui.add_space(4.0);
-            let mut fix = app.proxy.fix_length.load(Ordering::SeqCst);
+            let mut fix = cfg.fix_length;
             if ui.checkbox(&mut fix, "Automatically update Content-Length header").on_hover_text("Recalculate Content-Length from the body of each forwarded request or response").changed() {
-                app.proxy.fix_length.store(fix, Ordering::SeqCst);
+                app.proxy.update_config(|c| c.fix_length = fix);
             }
         }
         (SettingsPage::Proxy, "HTTP match and replace rules") => ui_proxy::rules_editor(app, ui, p, "mr_settings", true),
