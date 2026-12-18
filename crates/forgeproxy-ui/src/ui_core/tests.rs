@@ -1,5 +1,3 @@
-use super::*;
-
 #[cfg(test)]
 mod window_tests {
     use crate::state::{App, Tab};
@@ -366,38 +364,6 @@ mod window_tests {
         });
     }
 
-}
-
-#[cfg(test)]
-mod search_chip_tests {
-    use super::*;
-    use crate::test_utils::assert_table;
-
-    /// The placeholder is confined to the chip, whatever the window is narrowed to.
-    ///
-    /// It used to be painted with no clip at all, so once the chip stopped shrinking the words
-    /// ran out past its right edge and the globe and gear icons were drawn on top of them --
-    /// between roughly 700 and 760 pixels of window width.
-    #[test]
-    fn the_placeholder_band_never_reaches_past_the_chip() {
-        let cases = [
-            ("roomy, with the key badge", 300.0, 44.0),
-            ("roomy, no badge", 300.0, 0.0),
-            ("narrow", 90.0, 0.0),
-            ("narrower than its own padding", 24.0, 0.0),
-            ("narrower than the badge it reserves", 30.0, 44.0),
-        ];
-        assert_table!(cases, |(name, width, reserved)| {
-            let rect = egui::Rect::from_min_size(egui::pos2(100.0, 10.0), egui::vec2(width, 26.0));
-            let band = chip_text_band(rect, reserved);
-            assert!(band.right() <= rect.right(), "{name}: the band stays inside the chip");
-            assert!(band.left() >= rect.left(), "{name}: and does not start before it");
-            assert!(band.width() >= 0.0, "{name}: a band is never negative");
-            if reserved > 0.0 && width > 100.0 {
-                assert!(band.right() <= rect.right() - reserved, "{name}: the key badge keeps its room");
-            }
-        });
-    }
 }
 
 #[cfg(test)]

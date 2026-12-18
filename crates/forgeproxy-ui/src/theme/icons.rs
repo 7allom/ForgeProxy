@@ -211,26 +211,47 @@ pub fn decode_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba.into_raw(), w, h))
 }
 
-/// Paint the bundled ForgeProxy logo in the command bar, uploading its texture once per context.
+/// Paint a clean, minimal vector anvil/hammer silhouette in cobalt (`p.accent`) and `p.strong`
+/// for the small 22x22 command-bar mark. The detailed `logo.png` / `LOGO_ICON_PNG` remains
+/// untouched for the window icon, About view, and README.
 pub fn paint_app_logo(ui: &mut egui::Ui, rect: egui::Rect, p: &Palette) {
-    let tex_id = egui::Id::new("forgeproxy_app_logo_tex");
-    let handle: Option<egui::TextureHandle> = ui
-        .ctx()
-        .data(|d| d.get_temp::<egui::TextureHandle>(tex_id))
-        .or_else(|| {
-            let (rgba, w, h) = decode_logo_rgba()?;
-            let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-            let h = ui.ctx().load_texture("forgeproxy_app_logo", color_img, egui::TextureOptions::LINEAR);
-            ui.ctx().data_mut(|d| d.insert_temp(tex_id, h.clone()));
-            Some(h)
-        });
-    if let Some(tex) = handle {
-        egui::Image::new(&tex)
-            .corner_radius(egui::CornerRadius::same(CORNER))
-            .paint_at(ui, rect);
-    } else {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(CORNER), p.header);
-    }
+    let painter = ui.painter();
+    let ox = rect.left();
+    let oy = rect.top();
+    let sx = rect.width() / 22.0;
+    let sy = rect.height() / 22.0;
+    let pt = |x: f32, y: f32| egui::pos2(ox + x * sx, oy + y * sy);
+    let r = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(pt(x0, y0), pt(x1, y1));
+
+    // Hammer handle & head above the anvil (strong contrast in both themes)
+    painter.line_segment(
+        [pt(10.0, 5.4), pt(17.8, 2.5)],
+        Stroke::new((1.9 * sx.min(sy)).max(1.2), p.strong),
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![pt(6.2, 4.0), pt(9.0, 2.4), pt(11.8, 7.2), pt(9.0, 8.8)],
+        p.strong,
+        Stroke::NONE,
+    ));
+
+    // Minimal anvil silhouette in cobalt
+    // Horn (left taper)
+    painter.add(egui::Shape::convex_polygon(
+        vec![pt(1.6, 11.4), pt(6.5, 10.2), pt(6.5, 13.4)],
+        p.accent,
+        Stroke::NONE,
+    ));
+    // Face
+    painter.rect_filled(r(6.2, 10.2, 18.8, 13.4), egui::CornerRadius::same(1), p.accent);
+    // Waist
+    painter.rect_filled(r(8.4, 13.0, 14.8, 16.6), 0.0, p.accent);
+    // Base flare & plinth
+    painter.add(egui::Shape::convex_polygon(
+        vec![pt(5.5, 18.5), pt(7.8, 16.0), pt(15.4, 16.0), pt(17.7, 18.5)],
+        p.accent,
+        Stroke::NONE,
+    ));
+    painter.rect_filled(r(5.0, 18.0, 18.2, 19.8), egui::CornerRadius::same(1), p.accent);
 }
 
 /// A magnifier, for the command bar's search affordance.
