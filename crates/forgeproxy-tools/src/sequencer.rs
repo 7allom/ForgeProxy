@@ -1361,6 +1361,7 @@ mod tests {
             let _ = l.set_nonblocking(true);
             while !stop_srv_bg.load(Ordering::SeqCst) {
                 if let Ok((mut s, _)) = l.accept() {
+                    let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
                     let mut buf = [0u8; 1024];
                     let n = s.read(&mut buf).unwrap_or(0);
