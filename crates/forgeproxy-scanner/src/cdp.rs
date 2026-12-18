@@ -44,6 +44,13 @@ pub struct CdpCrawlConfig {
     pub form_login: Option<crate::scan::Login>,
     pub initial_cookies: Vec<(String, String)>,
     pub verify_runtime_dom: bool,
+    /// Upstream proxy configuration propagated to headless Chromium (`--proxy-server`).
+    pub upstream: crate::upstream::UpstreamProxyConfig,
+    /// Whether headless Chromium should verify TLS certificates; when `false`, passes
+    /// `--ignore-certificate-errors` so self-signed HTTPS targets can be crawled.
+    pub verify_tls: bool,
+    /// Optional pause flag shared with the parent scan; checked between steps and navigations.
+    pub pause: Option<Arc<AtomicBool>>,
 }
 
 impl Default for CdpCrawlConfig {
@@ -58,6 +65,9 @@ impl Default for CdpCrawlConfig {
             form_login: None,
             initial_cookies: Vec::new(),
             verify_runtime_dom: true,
+            upstream: crate::upstream::UpstreamProxyConfig::default(),
+            verify_tls: false,
+            pause: None,
         }
     }
 }
@@ -101,6 +111,15 @@ pub struct CdpClient {
 impl CdpClient {
     /// Connect to a CDP WebSocket target URL (`ws://127.0.0.1:<port>/devtools/page/...`).
     pub fn connect(ws_url: &str, timeout: Duration) -> Result<Self, String> {
+        let never_stop = AtomicBool::new(false);
+        Self::connect_with_stop(ws_url, timeout, &never_stop)
+    }
+
+    /// Connect to a CDP WebSocket target URL, aborting promptly if `stop` is raised.
+    pub fn connect_with_stop(ws_url: &str, timeout: Duration, stop: &AtomicBool) -> Result<Self, String> {
+        if stop.load(Ordering::Relaxed) {
+            return Err("CDP WebSocket connect cancelled".into());
+        }
         let state = Arc::new((
             Mutex::new(CdpInbox {
                 connected: false,
@@ -163,11 +182,16 @@ impl CdpClient {
             let (lock, cv) = &*state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !guard.connected && guard.closed.is_none() {
+                if stop.load(Ordering::Relaxed) {
+                    handle.close();
+                    return Err("CDP WebSocket connect cancelled".into());
+                }
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     handle.close();
                     return Err("Timed out waiting for CDP WebSocket handshake".into());
                 };
-                let (g, _) = cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                let step = rem.min(Duration::from_millis(50));
+                let (g, _) = cv.wait_timeout(guard, step).unwrap_or_else(|e| e.into_inner());
                 guard = g;
             }
             if !guard.connected {
@@ -181,6 +205,16 @@ impl CdpClient {
 
     /// Send a CDP method call and wait for its matching JSON-RPC result.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let never_stop = AtomicBool::new(false);
+        self.call_with_stop(method, params, &never_stop)
+    }
+
+    /// Send a CDP method call and wait for its matching JSON-RPC result, waking within 50 ms if
+    /// `stop` is raised so cancelled scans never block for the full RPC timeout.
+    pub fn call_with_stop(&self, method: &str, params: Value, stop: &AtomicBool) -> Result<Value, String> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(format!("CDP command {method} cancelled"));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
         self.handle.send(Opcode::Text, payload.into_bytes(), method.to_string())?;
@@ -191,26 +225,37 @@ impl CdpClient {
             if let Some(res) = guard.responses.remove(&id) {
                 return res;
             }
+            if stop.load(Ordering::Relaxed) {
+                return Err(format!("CDP command {method} cancelled"));
+            }
             if let Some(reason) = &guard.closed {
                 return Err(format!("CDP connection closed while waiting for {method}: {reason}"));
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(format!("CDP command {method} timed out"));
             };
-            let (g, _) = cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+            let step = rem.min(Duration::from_millis(50));
+            let (g, _) = cv.wait_timeout(guard, step).unwrap_or_else(|e| e.into_inner());
             guard = g;
         }
     }
 
     /// Evaluate a JavaScript expression in the active page and return its JSON value.
     pub fn eval_value(&self, expression: &str) -> Result<Value, String> {
-        let res = self.call(
+        let never_stop = AtomicBool::new(false);
+        self.eval_value_with_stop(expression, &never_stop)
+    }
+
+    /// Evaluate a JavaScript expression in the active page, aborting promptly when `stop` is set.
+    pub fn eval_value_with_stop(&self, expression: &str, stop: &AtomicBool) -> Result<Value, String> {
+        let res = self.call_with_stop(
             "Runtime.evaluate",
             json!({
                 "expression": expression,
                 "returnByValue": true,
                 "awaitPromise": true,
             }),
+            stop,
         )?;
         if let Some(exc) = res.get("exceptionDetails") {
             let text = exc.get("text").and_then(Value::as_str).unwrap_or("script exception");
@@ -256,9 +301,240 @@ impl Drop for CdpClient {
     }
 }
 
-/// Managed headless Chromium process with automatic teardown and temp profile cleanup.
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type Handle = *mut c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+
+    pub(super) struct JobGuard(Handle);
+
+    // SAFETY: Win32 job object handles are kernel handles safe to move across threads.
+    unsafe impl Send for JobGuard {}
+
+    impl JobGuard {
+        pub(super) fn attach(child: &Child) -> Option<Self> {
+            // SAFETY: Creating an unnamed job object with null security attributes is valid.
+            let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `job` is a valid handle and `info` matches `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+            let ok_set = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok_set == 0 {
+                // SAFETY: `job` is a valid handle returned by `CreateJobObjectW`.
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            let proc_handle = child.as_raw_handle();
+            // SAFETY: Both `job` and `proc_handle` are valid kernel handles for the live child.
+            let ok_assign = unsafe { AssignProcessToJobObject(job, proc_handle) };
+            if ok_assign == 0 {
+                // SAFETY: `job` is a valid handle returned by `CreateJobObjectW`.
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            Some(Self(job))
+        }
+
+        pub(super) fn terminate(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid job handle owned by this guard.
+                unsafe {
+                    TerminateJobObject(self.0, 1);
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: `pid` is the positive process-group leader created via `CommandExt::process_group(0)`,
+        // so `-pid` targets only this spawned browser's process group.
+        unsafe {
+            let _ = kill(-(pid as i32), SIGKILL);
+        }
+    }
+}
+
+fn configure_browser_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn remove_dir_with_retries(dir: &std::path::Path) {
+    for attempt in 0..5 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 4 => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => return,
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    matches!(bare.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Build Chromium network/TLS flags (`--proxy-server`, `--proxy-bypass-list`,
+/// `--ignore-certificate-errors`) from the scan's upstream proxy and TLS verification settings,
+/// respecting any explicit overrides already present in `extra_tokens`.
+pub fn browser_network_args(
+    upstream: &crate::upstream::UpstreamProxyConfig,
+    verify_tls: bool,
+    start_url: Option<&str>,
+    extra_tokens: &[String],
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let has_flag = |flag: &str| {
+        extra_tokens
+            .iter()
+            .any(|t| t == flag || t.starts_with(&format!("{flag}=")))
+    };
+
+    if !verify_tls && !has_flag("--ignore-certificate-errors") {
+        out.push("--ignore-certificate-errors".to_string());
+    }
+
+    let start_host = start_url.and_then(|u| {
+        crate::scan::origin_of_url(u)
+            .map(|(_, host, _)| host)
+            .filter(|h| !h.is_empty())
+    });
+    let route = match start_host.as_deref() {
+        Some(h) => upstream.route_for(h)?,
+        None => upstream.route()?,
+    };
+    if let Some(r) = route {
+        if !has_flag("--proxy-server") {
+            let scheme = match r.kind {
+                crate::upstream::UpstreamProxyType::HttpConnect => Some("http"),
+                crate::upstream::UpstreamProxyType::Socks5 => Some("socks5"),
+                crate::upstream::UpstreamProxyType::Direct => None,
+            };
+            if let Some(scheme) = scheme {
+                let host = if r.host.contains(':') && !r.host.starts_with('[') {
+                    format!("[{}]", r.host)
+                } else {
+                    r.host.clone()
+                };
+                out.push(format!("--proxy-server={scheme}://{host}:{}", r.port));
+            }
+        }
+        if !has_flag("--proxy-bypass-list") {
+            let mut bypass: Vec<String> = upstream
+                .rules
+                .iter()
+                .filter(|rule| rule.enabled && rule.proxy_type == crate::upstream::UpstreamProxyType::Direct)
+                .map(|rule| rule.destination.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .collect();
+            if start_host.as_deref().is_some_and(is_loopback_host) {
+                // Tell Chromium not to silently bypass loopback when the operator explicitly
+                // routed a loopback target through an upstream proxy.
+                bypass.push("<-loopback>".to_string());
+            }
+            if !bypass.is_empty() {
+                out.push(format!("--proxy-bypass-list={}", bypass.join(";")));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Managed headless Chromium process with automatic process-tree teardown and temp profile cleanup.
 pub struct HeadlessBrowser {
     child: Child,
+    #[cfg(windows)]
+    job: Option<win_job::JobGuard>,
     profile_dir: PathBuf,
     pub ws_url: String,
 }
@@ -269,6 +545,23 @@ impl HeadlessBrowser {
     /// Retries once with `--no-sandbox` if the browser exits prematurely (for example,
     /// under Ubuntu 24.04 AppArmor unprivileged user-namespace restrictions or containers).
     pub fn launch(browser_override: Option<&str>, extra_args: &str, timeout: Duration) -> Result<Self, String> {
+        let default_upstream = crate::upstream::UpstreamProxyConfig::default();
+        Self::launch_with_options(browser_override, extra_args, &default_upstream, false, None, timeout, None)
+    }
+
+    /// Launch headless Chromium with upstream proxy, TLS verification, and cancellation support.
+    pub fn launch_with_options(
+        browser_override: Option<&str>,
+        extra_args: &str,
+        upstream: &crate::upstream::UpstreamProxyConfig,
+        verify_tls: bool,
+        start_url: Option<&str>,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err("Browser launch cancelled".into());
+        }
         let bin = crate::browser::find_chromium(browser_override).ok_or_else(|| {
             "No Chromium-family browser was found on PATH or standard install directories. \
              Install Chromium/Chrome or set its binary path."
@@ -276,11 +569,14 @@ impl HeadlessBrowser {
         })?;
 
         let extra_tokens = crate::tokenize::tokenize(extra_args);
-        let has_no_sandbox = extra_tokens.iter().any(|a| a == "--no-sandbox");
-        match Self::launch_with_flags(&bin, &extra_tokens, false, timeout) {
+        let net_args = browser_network_args(upstream, verify_tls, start_url, &extra_tokens)?;
+        let mut combined_extra = net_args;
+        combined_extra.extend(extra_tokens);
+        let has_no_sandbox = combined_extra.iter().any(|a| a == "--no-sandbox");
+        match Self::launch_with_flags(&bin, &combined_extra, false, timeout, stop) {
             Ok(me) => Ok(me),
-            Err(first_err) if !has_no_sandbox => {
-                Self::launch_with_flags(&bin, &extra_tokens, true, timeout)
+            Err(first_err) if !has_no_sandbox && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) => {
+                Self::launch_with_flags(&bin, &combined_extra, true, timeout, stop)
                     .map_err(|retry_err| format!("{first_err}; retry with --no-sandbox failed: {retry_err}"))
             }
             Err(err) => Err(err),
@@ -292,6 +588,7 @@ impl HeadlessBrowser {
         extra_tokens: &[String],
         no_sandbox: bool,
         timeout: Duration,
+        stop: Option<&AtomicBool>,
     ) -> Result<Self, String> {
         let port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0")
@@ -336,15 +633,23 @@ impl HeadlessBrowser {
         args.extend(extra_tokens.iter().cloned());
         args.push("about:blank".to_string());
 
-        let child = Command::new(bin)
-            .args(&args)
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio)
+        let mut cmd = Command::new(bin);
+        cmd.args(&args).stdout(Stdio::null()).stderr(stderr_stdio);
+        configure_browser_process_group(&mut cmd);
+        let child = cmd
             .spawn()
             .map_err(|e| format!("Could not launch headless Chromium ({}): {e}", bin.display()))?;
+        #[cfg(windows)]
+        let job = win_job::JobGuard::attach(&child);
 
-        let mut me = Self { child, profile_dir, ws_url: String::new() };
-        match discover_page_ws_url(&mut me.child, port, &stderr_path, !no_sandbox, timeout) {
+        let mut me = Self {
+            child,
+            #[cfg(windows)]
+            job,
+            profile_dir,
+            ws_url: String::new(),
+        };
+        match discover_page_ws_url(&mut me.child, port, &stderr_path, !no_sandbox, timeout, stop) {
             Ok(ws) => {
                 me.ws_url = ws;
                 Ok(me)
@@ -379,9 +684,15 @@ fn read_stderr_tail(path: &std::path::Path) -> String {
 
 impl Drop for HeadlessBrowser {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        kill_process_group(self.child.id());
+        #[cfg(windows)]
+        if let Some(ref mut job) = self.job {
+            job.terminate();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile_dir);
+        remove_dir_with_retries(&self.profile_dir);
     }
 }
 
@@ -392,16 +703,20 @@ fn discover_page_ws_url(
     stderr_path: &std::path::Path,
     fail_fast_on_crash: bool,
     timeout: Duration,
+    stop: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let new_url = format!("http://127.0.0.1:{port}/json/new?about:blank");
     let mut opts = crate::http::SendOptions::default();
     opts.timeout = Duration::from_secs(2);
     opts.net.upstream = Default::default();
-    let agent = crate::http::agent(false, &opts)?;
+    let agent = crate::http::agent_for_host(false, &opts, "127.0.0.1")?;
     let deadline = Instant::now() + timeout;
     let mut new_tab_attempts = 0u8;
     while Instant::now() < deadline {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err("Browser launch cancelled while waiting for DevTools endpoint".into());
+        }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("Headless Chromium exited early ({status}) before opening DevTools on 127.0.0.1:{port}"));
         }
@@ -442,36 +757,53 @@ fn discover_page_ws_url(
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(50));
     }
     Err(format!("Timed out waiting for headless Chromium DevTools endpoint on 127.0.0.1:{port}"))
 }
 
 /// Inject `(name, value)` cookies into Chromium for the given page URL before navigating.
 pub fn inject_cookies(client: &CdpClient, url: &str, cookies: &[(String, String)]) {
+    let never_stop = AtomicBool::new(false);
+    inject_cookies_with_stop(client, url, cookies, &never_stop);
+}
+
+fn inject_cookies_with_stop(client: &CdpClient, url: &str, cookies: &[(String, String)], stop: &AtomicBool) {
     for (name, value) in cookies {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if name.trim().is_empty() {
             continue;
         }
-        let _ = client.call(
+        let _ = client.call_with_stop(
             "Network.setCookie",
             json!({
                 "name": name,
                 "value": value,
                 "url": url,
             }),
+            stop,
         );
     }
 }
 
 /// Extract current browser cookies for `urls` via `Network.getCookies`.
 pub fn extract_cookies(client: &CdpClient, urls: &[String]) -> Vec<(String, String)> {
+    let never_stop = AtomicBool::new(false);
+    extract_cookies_with_stop(client, urls, &never_stop)
+}
+
+fn extract_cookies_with_stop(client: &CdpClient, urls: &[String], stop: &AtomicBool) -> Vec<(String, String)> {
+    if stop.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     let params = if urls.is_empty() {
         json!({})
     } else {
         json!({ "urls": urls })
     };
-    let Ok(res) = client.call("Network.getCookies", params) else {
+    let Ok(res) = client.call_with_stop("Network.getCookies", params, stop) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -519,14 +851,24 @@ pub fn replay_browser_login(
     steps: &[BrowserLoginStep],
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    replay_browser_login_pausable(client, steps, None, stop)
+}
+
+fn replay_browser_login_pausable(
+    client: &CdpClient,
+    steps: &[BrowserLoginStep],
+    pause: Option<&Arc<AtomicBool>>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
     for step in steps {
+        crate::scan::wait_if_paused(pause, stop);
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         match step {
             BrowserLoginStep::Navigate { url } => {
                 let _ = client.drain_events();
-                client.call("Page.navigate", json!({ "url": url }))?;
+                client.call_with_stop("Page.navigate", json!({ "url": url }), stop)?;
                 let _ = client.wait_for_event("Page.loadEventFired", Duration::from_secs(8), stop);
             }
             BrowserLoginStep::Fill { selector, value } => {
@@ -545,7 +887,7 @@ pub fn replay_browser_login(
                         return true;\
                     }})()"
                 );
-                let ok = client.eval_value(&expr)?.as_bool().unwrap_or(false);
+                let ok = client.eval_value_with_stop(&expr, stop)?.as_bool().unwrap_or(false);
                 if !ok {
                     return Err(format!("Browser login step failed: selector not found ({selector})"));
                 }
@@ -560,7 +902,7 @@ pub fn replay_browser_login(
                         return true;\
                     }})()"
                 );
-                let ok = client.eval_value(&expr)?.as_bool().unwrap_or(false);
+                let ok = client.eval_value_with_stop(&expr, stop)?.as_bool().unwrap_or(false);
                 if !ok {
                     return Err(format!("Browser login step failed: click target not found ({selector})"));
                 }
@@ -572,11 +914,15 @@ pub fn replay_browser_login(
                 let deadline = Instant::now() + Duration::from_millis((*timeout_ms).max(100));
                 let mut found = false;
                 while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-                    if client.eval_value(&expr).ok().and_then(|v| v.as_bool()).unwrap_or(false) {
+                    crate::scan::wait_if_paused(pause, stop);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if client.eval_value_with_stop(&expr, stop).ok().and_then(|v| v.as_bool()).unwrap_or(false) {
                         found = true;
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 if !found && !stop.load(Ordering::Relaxed) {
                     return Err(format!("Browser login step timed out waiting for selector ({selector})"));
@@ -585,6 +931,10 @@ pub fn replay_browser_login(
             BrowserLoginStep::WaitMs { ms } => {
                 let deadline = Instant::now() + Duration::from_millis(*ms);
                 while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                    crate::scan::wait_if_paused(pause, stop);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let rem = deadline.saturating_duration_since(Instant::now());
                     std::thread::sleep(rem.min(Duration::from_millis(50)));
                 }
@@ -638,11 +988,11 @@ pub fn try_auto_form_login(
     settle_ms: u64,
     stop: &AtomicBool,
 ) -> Result<bool, String> {
-    if !login.is_set() {
+    if !login.is_set() || stop.load(Ordering::Relaxed) {
         return Ok(false);
     }
     let expr = auto_form_login_script(&login.username, &login.password);
-    let submitted = client.eval_value(&expr)?.as_bool().unwrap_or(false);
+    let submitted = client.eval_value_with_stop(&expr, stop)?.as_bool().unwrap_or(false);
     if !submitted {
         return Ok(false);
     }
@@ -711,6 +1061,14 @@ pub fn request_from_cdp_event(ev: &CdpEvent) -> Option<BaseRequest> {
 
 /// Extract rendered links, form actions, and SPA route targets from the active document via CDP.
 pub fn collect_dom_links(client: &CdpClient) -> Vec<String> {
+    let never_stop = AtomicBool::new(false);
+    collect_dom_links_with_stop(client, &never_stop)
+}
+
+fn collect_dom_links_with_stop(client: &CdpClient, stop: &AtomicBool) -> Vec<String> {
+    if stop.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     const JS: &str = r#"(() => {
         const urls = new Set();
         for (const a of document.querySelectorAll('a[href], area[href]')) {
@@ -727,7 +1085,7 @@ pub fn collect_dom_links(client: &CdpClient) -> Vec<String> {
         }
         return Array.from(urls);
     })()"#;
-    let Ok(val) = client.eval_value(JS) else {
+    let Ok(val) = client.eval_value_with_stop(JS, stop) else {
         return Vec::new();
     };
     val.as_array()
@@ -742,7 +1100,7 @@ pub fn collect_dom_links(client: &CdpClient) -> Vec<String> {
 
 /// Install a small page bootstrap observer before document scripts execute so message listeners
 /// registered via `window.addEventListener('message', ...)` can be audited for origin checks.
-fn install_runtime_observer(client: &CdpClient) {
+fn install_runtime_observer(client: &CdpClient, stop: &AtomicBool) {
     const OBSERVER_JS: &str = r#"(() => {
         if (window.__fpObs) return;
         const obs = { messageHandlers: [] };
@@ -755,15 +1113,19 @@ fn install_runtime_observer(client: &CdpClient) {
         };
         Object.defineProperty(window, '__fpObs', { value: obs, configurable: false, enumerable: false });
     })()"#;
-    let _ = client.call(
+    let _ = client.call_with_stop(
         "Page.addScriptToEvaluateOnNewDocument",
         json!({ "source": OBSERVER_JS }),
+        stop,
     );
 }
 
 /// Inspect the rendered DOM and recorded runtime listener telemetry on `page_url`.
-fn collect_runtime_findings(client: &CdpClient, page_url: &str) -> Vec<Finding> {
+fn collect_runtime_findings(client: &CdpClient, page_url: &str, stop: &AtomicBool) -> Vec<Finding> {
     let mut findings = Vec::new();
+    if stop.load(Ordering::Relaxed) {
+        return findings;
+    }
     let (host, path) = crate::http::split_url(page_url);
 
     // 1. Check whether any registered `message` listener omits `event.origin` validation.
@@ -774,7 +1136,7 @@ fn collect_runtime_findings(client: &CdpClient, page_url: &str) -> Vec<Finding> 
         }
         return list;
     })()"#;
-    if let Ok(Value::Array(handlers)) = client.eval_value(msg_js) {
+    if let Ok(Value::Array(handlers)) = client.eval_value_with_stop(msg_js, stop) {
         for h in handlers {
             if let Some(src) = h.as_str() {
                 if !src.contains("origin") {
@@ -795,9 +1157,16 @@ fn collect_runtime_findings(client: &CdpClient, page_url: &str) -> Vec<Finding> 
         }
     }
 
+    if stop.load(Ordering::Relaxed) {
+        return findings;
+    }
+
     // 2. Check for client-side scripts that copy URL query/hash values into HTML rendering sinks
     //    or copy query keys onto Object.prototype on the rendered document.
-    if let Ok(Value::String(html)) = client.eval_value("document.documentElement ? document.documentElement.outerHTML : ''") {
+    if let Ok(Value::String(html)) = client.eval_value_with_stop(
+        "document.documentElement ? document.documentElement.outerHTML : ''",
+        stop,
+    ) {
         let lower = html.to_ascii_lowercase();
         let has_url_source = lower.contains("location.hash")
             || lower.contains("location.search")
@@ -819,8 +1188,12 @@ fn collect_runtime_findings(client: &CdpClient, page_url: &str) -> Vec<Finding> 
         }
     }
 
+    if stop.load(Ordering::Relaxed) {
+        return findings;
+    }
+
     // 3. Check if any enumerable property was unexpectedly added to Object.prototype during page load.
-    if let Ok(Value::Array(keys)) = client.eval_value("Object.keys(Object.prototype)") {
+    if let Ok(Value::Array(keys)) = client.eval_value_with_stop("Object.keys(Object.prototype)", stop) {
         if !keys.is_empty() {
             let names: Vec<&str> = keys.iter().filter_map(Value::as_str).collect();
             let mut f = Finding::new(
@@ -856,26 +1229,35 @@ pub fn crawl_with_client(
     stop: &AtomicBool,
 ) -> Result<CdpCrawlOutcome, String> {
     let mut outcome = CdpCrawlOutcome::default();
-    client.call("Page.enable", json!({}))?;
-    client.call("Network.enable", json!({}))?;
-    client.call("Runtime.enable", json!({}))?;
+    crate::scan::wait_if_paused(config.pause.as_ref(), stop);
+    if stop.load(Ordering::Relaxed) {
+        return Ok(outcome);
+    }
+    client.call_with_stop("Page.enable", json!({}), stop)?;
+    client.call_with_stop("Network.enable", json!({}), stop)?;
+    client.call_with_stop("Runtime.enable", json!({}), stop)?;
 
     if config.verify_runtime_dom {
-        install_runtime_observer(client);
+        install_runtime_observer(client, stop);
     }
     if !config.initial_cookies.is_empty() {
-        inject_cookies(client, start_url, &config.initial_cookies);
+        inject_cookies_with_stop(client, start_url, &config.initial_cookies, stop);
     }
     if !config.login_steps.is_empty() {
-        match replay_browser_login(client, &config.login_steps, stop) {
-            Ok(()) => outcome.logged_in = true,
+        match replay_browser_login_pausable(client, &config.login_steps, config.pause.as_ref(), stop) {
+            Ok(()) => {
+                if !stop.load(Ordering::Relaxed) {
+                    outcome.logged_in = true;
+                }
+            }
             Err(err) => outcome.notes.push(err),
         }
     } else if let Some(login) = config.form_login.as_ref().filter(|l| l.is_set()) {
+        crate::scan::wait_if_paused(config.pause.as_ref(), stop);
         if !login.login_url.trim().is_empty() && !stop.load(Ordering::Relaxed) {
             let login_url = crate::scan::resolve_login_url(start_url, &login.login_url);
             let _ = client.drain_events();
-            if let Err(err) = client.call("Page.navigate", json!({ "url": login_url })) {
+            if let Err(err) = client.call_with_stop("Page.navigate", json!({ "url": login_url }), stop) {
                 outcome.notes.push(format!("Browser login navigation failed for {login_url}: {err}"));
             } else {
                 let _ = client.wait_for_event("Page.loadEventFired", Duration::from_secs(8), stop);
@@ -895,7 +1277,6 @@ pub fn crawl_with_client(
         }
     }
 
-    let start_origin = crate::scan::origin_of_url(start_url);
     let mut queue = VecDeque::from([start_url.to_string()]);
     let mut seen = HashSet::from([start_url.to_string()]);
     let mut req_sigs = HashSet::new();
@@ -905,9 +1286,7 @@ pub fn crawl_with_client(
     let mut ingest_events = |events: Vec<CdpEvent>, outcome: &mut CdpCrawlOutcome| {
         for ev in events {
             if let Some(req) = request_from_cdp_event(&ev) {
-                let allowed = in_scope(&req.url)
-                    && (start_origin.is_none() || crate::scan::origin_of_url(&req.url) == start_origin || in_scope(&req.url));
-                if allowed && req_sigs.insert(req.signature()) {
+                if in_scope(&req.url) && req_sigs.insert(req.signature()) {
                     outcome.captured_requests.push(req);
                 }
             }
@@ -915,11 +1294,15 @@ pub fn crawl_with_client(
     };
 
     while let Some(url) = queue.pop_front() {
+        crate::scan::wait_if_paused(config.pause.as_ref(), stop);
         if stop.load(Ordering::Relaxed) || outcome.visited_pages.len() >= max_pages {
             break;
         }
         let _ = client.drain_events();
-        if let Err(err) = client.call("Page.navigate", json!({ "url": url })) {
+        if let Err(err) = client.call_with_stop("Page.navigate", json!({ "url": url }), stop) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             outcome.notes.push(format!("Browser navigation failed for {url}: {err}"));
             continue;
         }
@@ -935,6 +1318,7 @@ pub fn crawl_with_client(
         ingest_events(events, &mut outcome);
         outcome.visited_pages.push(url.clone());
 
+        crate::scan::wait_if_paused(config.pause.as_ref(), stop);
         if !auto_login_attempted && config.login_steps.is_empty() && !stop.load(Ordering::Relaxed) {
             if let Some(login) = config.form_login.as_ref().filter(|l| l.is_set()) {
                 match try_auto_form_login(client, login, config.settle_ms, stop) {
@@ -950,6 +1334,9 @@ pub fn crawl_with_client(
                     }
                     Ok(false) => {}
                     Err(err) => {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
                         auto_login_attempted = true;
                         outcome.notes.push(format!("Browser auto-login failed on {url}: {err}"));
                     }
@@ -958,10 +1345,13 @@ pub fn crawl_with_client(
         }
 
         if config.verify_runtime_dom && !stop.load(Ordering::Relaxed) {
-            outcome.findings.extend(collect_runtime_findings(client, &url));
+            outcome.findings.extend(collect_runtime_findings(client, &url, stop));
         }
 
-        for link in collect_dom_links(client) {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        for link in collect_dom_links_with_stop(client, stop) {
             let clean = link.split('#').next().unwrap_or(&link).to_string();
             if clean.is_empty() || (!clean.starts_with("http://") && !clean.starts_with("https://")) {
                 continue;
@@ -978,12 +1368,16 @@ pub fn crawl_with_client(
         }
     }
 
-    let cookie_urls: Vec<String> = if outcome.visited_pages.is_empty() {
-        vec![start_url.to_string()]
-    } else {
-        outcome.visited_pages.iter().take(4).cloned().collect()
-    };
-    outcome.cookies = extract_cookies(client, &cookie_urls);
+    if !stop.load(Ordering::Relaxed) {
+        let mut cookie_urls = Vec::new();
+        let mut seen_cookie_urls = HashSet::new();
+        for u in std::iter::once(start_url).chain(outcome.visited_pages.iter().map(String::as_str)) {
+            if seen_cookie_urls.insert(u) {
+                cookie_urls.push(u.to_string());
+            }
+        }
+        outcome.cookies = extract_cookies_with_stop(client, &cookie_urls, stop);
+    }
     outcome.findings = crate::scan::consolidate(outcome.findings);
     Ok(outcome)
 }
@@ -995,9 +1389,21 @@ pub fn crawl_spa(
     in_scope: &dyn Fn(&str) -> bool,
     stop: &AtomicBool,
 ) -> Result<CdpCrawlOutcome, String> {
+    crate::scan::wait_if_paused(config.pause.as_ref(), stop);
+    if stop.load(Ordering::Relaxed) {
+        return Ok(CdpCrawlOutcome::default());
+    }
     let bin = (!config.browser_binary.trim().is_empty()).then_some(config.browser_binary.as_str());
-    let browser = HeadlessBrowser::launch(bin, &config.extra_args, config.command_timeout)?;
-    let client = CdpClient::connect(&browser.ws_url, config.command_timeout)?;
+    let browser = HeadlessBrowser::launch_with_options(
+        bin,
+        &config.extra_args,
+        &config.upstream,
+        config.verify_tls,
+        Some(start_url),
+        config.command_timeout,
+        Some(stop),
+    )?;
+    let client = CdpClient::connect_with_stop(&browser.ws_url, config.command_timeout, stop)?;
     let res = crawl_with_client(&client, start_url, config, in_scope, stop);
     client.close();
     res
@@ -1456,5 +1862,273 @@ mod tests {
         assert!(outcome.logged_in, "expected CDP auto form login to succeed");
         assert!(outcome.cookies.iter().any(|(k, v)| k == "spa_auth" && v == "ok_789"));
         assert_eq!(outcome.visited_pages, vec!["http://127.0.0.1:9999/dashboard"]);
+    }
+
+    #[test]
+    fn browser_network_args_propagates_proxy_tls_and_respects_overrides() {
+        use crate::upstream::{UpstreamProxyConfig, UpstreamProxyType, UpstreamRule};
+
+        let direct = UpstreamProxyConfig::default();
+        assert_eq!(
+            browser_network_args(&direct, false, Some("https://app.test/"), &[]).unwrap(),
+            vec!["--ignore-certificate-errors"]
+        );
+        assert!(browser_network_args(&direct, true, Some("https://app.test/"), &[]).unwrap().is_empty());
+
+        let http_proxy = UpstreamProxyConfig {
+            enabled: true,
+            proxy_type: UpstreamProxyType::HttpConnect,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            rules: vec![UpstreamRule {
+                enabled: true,
+                destination: "*.internal".into(),
+                proxy_type: UpstreamProxyType::Direct,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let args = browser_network_args(&http_proxy, false, Some("https://app.test/"), &[]).unwrap();
+        assert!(args.contains(&"--ignore-certificate-errors".to_string()), "{args:?}");
+        assert!(args.contains(&"--proxy-server=http://127.0.0.1:8080".to_string()), "{args:?}");
+        assert!(args.contains(&"--proxy-bypass-list=*.internal".to_string()), "{args:?}");
+
+        // Loopback target through proxy adds <-loopback> so Chromium does not bypass it.
+        let lb_args = browser_network_args(&http_proxy, true, Some("http://127.0.0.1:3000/"), &[]).unwrap();
+        assert!(lb_args.contains(&"--proxy-server=http://127.0.0.1:8080".to_string()), "{lb_args:?}");
+        assert!(lb_args.contains(&"--proxy-bypass-list=*.internal;<-loopback>".to_string()), "{lb_args:?}");
+
+        // Direct per-host rule skips --proxy-server.
+        let direct_match = browser_network_args(&http_proxy, true, Some("https://api.internal/"), &[]).unwrap();
+        assert!(direct_match.is_empty(), "{direct_match:?}");
+
+        // SOCKS5 with IPv6 host brackets the address.
+        let socks = UpstreamProxyConfig {
+            enabled: true,
+            proxy_type: UpstreamProxyType::Socks5,
+            host: "::1".into(),
+            port: 1080,
+            ..Default::default()
+        };
+        let socks_args = browser_network_args(&socks, true, Some("https://app.test/"), &[]).unwrap();
+        assert_eq!(socks_args, vec!["--proxy-server=socks5://[::1]:1080"]);
+
+        // Explicit user override in extra_tokens is not duplicated.
+        let extra = vec![
+            "--proxy-server=http://custom:9000".to_string(),
+            "--ignore-certificate-errors".to_string(),
+        ];
+        let overridden = browser_network_args(&http_proxy, false, Some("https://app.test/"), &extra).unwrap();
+        assert!(!overridden.iter().any(|a| a.starts_with("--proxy-server")), "{overridden:?}");
+        assert!(!overridden.iter().any(|a| a == "--ignore-certificate-errors"), "{overridden:?}");
+
+        // Enabled upstream with empty host errors rather than silently going direct.
+        let broken = UpstreamProxyConfig { enabled: true, host: String::new(), port: 8080, ..Default::default() };
+        assert!(browser_network_args(&broken, true, Some("https://app.test/"), &[]).is_err());
+    }
+
+    #[test]
+    fn cdp_client_call_with_stop_aborts_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let req_s = String::from_utf8_lossy(&req);
+            let key = req_s
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let handshake = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept_key(&key)
+            );
+            let _ = sock.write_all(handshake.as_bytes());
+            // Hold open without answering RPCs until test finishes.
+            while !done_srv.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{port}/devtools/page/1"), Duration::from_secs(10)).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            stop2.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let err = client.call_with_stop("Page.navigate", json!({ "url": "http://example.test/" }), &stop).unwrap_err();
+        stopper.join().unwrap();
+        done.store(true, Ordering::Relaxed);
+        client.close();
+        let _ = srv.join();
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "should cancel promptly, took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn crawl_with_client_honors_pause_and_queries_all_visited_cookie_urls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cookie_urls_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cookie_urls_srv = Arc::clone(&cookie_urls_seen);
+        let nav_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nav_count_srv = Arc::clone(&nav_count);
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let req_s = String::from_utf8_lossy(&req);
+            let key = req_s
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let handshake = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept_key(&key)
+            );
+            let _ = sock.write_all(handshake.as_bytes());
+
+            let mut buf = Vec::new();
+            let mut current_url = String::new();
+            loop {
+                match sock.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+                while let Ok(Some((frame, used))) = next_frame(&buf) {
+                    buf.drain(..used);
+                    if frame.opcode == Opcode::Close {
+                        let _ = sock.write_all(&encode(Opcode::Close, &[], None));
+                        return;
+                    }
+                    if frame.opcode != Opcode::Text {
+                        continue;
+                    }
+                    let msg: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let mut send_json = |v: Value| {
+                        let s = v.to_string();
+                        let _ = sock.write_all(&encode(Opcode::Text, s.as_bytes(), None));
+                    };
+                    match method {
+                        "Page.navigate" => {
+                            current_url = params.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+                            nav_count_srv.fetch_add(1, Ordering::SeqCst);
+                            send_json(json!({ "id": id, "result": { "frameId": "f1" } }));
+                            send_json(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1.0 } }));
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = params.get("expression").and_then(Value::as_str).unwrap_or("");
+                            let value = if expr.contains("querySelectorAll('a[href]") && current_url.ends_with("/p1") {
+                                json!([
+                                    "http://127.0.0.1:9999/p2",
+                                    "http://127.0.0.1:9999/p3",
+                                    "http://127.0.0.1:9999/p4",
+                                    "http://127.0.0.1:9999/p5",
+                                    "http://127.0.0.1:9999/p6"
+                                ])
+                            } else {
+                                json!([])
+                            };
+                            send_json(json!({ "id": id, "result": { "result": { "value": value } } }));
+                        }
+                        "Network.getCookies" => {
+                            if let Some(arr) = params.get("urls").and_then(Value::as_array) {
+                                *cookie_urls_srv.lock().unwrap() = arr
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect();
+                            }
+                            send_json(json!({ "id": id, "result": { "cookies": [] } }));
+                        }
+                        _ => send_json(json!({ "id": id, "result": {} })),
+                    }
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{port}/devtools/page/1"), Duration::from_secs(4)).unwrap();
+        let pause = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cfg = CdpCrawlConfig {
+            max_pages: 6,
+            settle_ms: 5,
+            verify_runtime_dom: false,
+            pause: Some(Arc::clone(&pause)),
+            ..Default::default()
+        };
+        let pause_ctrl = Arc::clone(&pause);
+        let nav_obs = Arc::clone(&nav_count);
+        let ctrl = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            assert_eq!(nav_obs.load(Ordering::SeqCst), 0, "CDP crawl must not navigate while paused");
+            pause_ctrl.store(false, Ordering::SeqCst);
+        });
+        let outcome = crawl_with_client(
+            &client,
+            "http://127.0.0.1:9999/p1",
+            &cfg,
+            &|u| u.starts_with("http://127.0.0.1:9999/"),
+            &stop,
+        )
+        .unwrap();
+        ctrl.join().unwrap();
+        client.close();
+        let _ = srv.join();
+
+        assert_eq!(outcome.visited_pages.len(), 6);
+        let seen = cookie_urls_seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 6, "Network.getCookies must query all 6 visited pages, not take(4): {seen:?}");
+        assert!(seen.iter().any(|u| u.ends_with("/p6")), "expected /p6 in cookie URLs: {seen:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_teardown_cleans_profile_dir() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("forgeproxy-cdp-pgtest-{}-{stamp}", std::process::id()));
+        crate::paths::create_private_dir(&dir).unwrap();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdout(Stdio::null()).stderr(Stdio::null());
+        configure_browser_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        kill_process_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        remove_dir_with_retries(&dir);
+        assert!(!dir.exists(), "temp profile directory should be removed after teardown");
     }
 }
