@@ -110,33 +110,32 @@ pub struct Palette {
     pub scrim: Color32,
 }
 
-/// Dark Workstation: cool dark slate with steel-blue and cyan accents, a touch of rounding,
-/// and not a trace of orange.
+/// Dark Workstation: neutral charcoal surfaces with lifted cobalt accents and tight rounding.
 pub const DARK_WORKSTATION: Palette = Palette {
     corner: CORNER,
-    deep: c(0x181C24),
-    panel: c(0x202632),
-    header: c(0x2A313F),
-    hover: c(0x333C4C),
-    banner: c(0x1C2838),
-    selection: c(0x1E4258),
+    deep: c(0x121215),
+    panel: c(0x19191D),
+    header: c(0x222228),
+    hover: c(0x2C2C34),
+    banner: c(0x181C26),
+    selection: c(0x1F3058),
     selection_text: c(0xFFFFFF),
-    selection_soft: c(0x1E4258),
-    bg_input: c(0x121620),
-    row_bg: c(0x181C24),
-    row_stripe: c(0x262D3A),
-    border_subtle: c(0x333B49),
-    border_focus: c(0x38BDF8),
-    text: c(0xC8CED8),
-    strong: c(0xFFFFFF),
-    disabled: c(0x7C838F),
-    link: c(0x38BDF8),
-    // a bright cyan primary action with dark text over it, hovering lighter and pressing deeper
-    accent: c(0x38BDF8),
-    accent_hover: c(0x6FD0FF),
-    accent_active: c(0x1BA0E0),
-    accent_text: c(0x07283A),
-    badge_info: c(0x38BDF8),
+    selection_soft: c(0x1F3058),
+    bg_input: c(0x0F0F12),
+    row_bg: c(0x141418),
+    row_stripe: c(0x1A1A20),
+    border_subtle: c(0x2C2C33),
+    border_focus: c(0x4F7DF3),
+    text: c(0xD0D2D9),
+    strong: c(0xF4F5F8),
+    disabled: c(0x7B7F8C),
+    link: c(0x648EF6),
+    // lifted cobalt primary action tuned to keep #FFFFFF >= 4.5:1 across all states
+    accent: c(0x3B68DF),
+    accent_hover: c(0x3F6EE8),
+    accent_active: c(0x2D53B5),
+    accent_text: c(0xFFFFFF),
+    badge_info: c(0x648EF6),
     success: c(0x4CBE80),
     warning: c(0xE0C24C),
     error: c(0xE4596E),
@@ -159,11 +158,11 @@ pub const DARK_WORKSTATION: Palette = Palette {
     syn_string: c(0xA5C35B),
     syn_number: c(0xD7BA7D),
     syn_literal: c(0xC586C0),
-    ed_gutter: c(0x1F2532),
-    ed_lozenge: c(0x333C4C),
+    ed_gutter: c(0x141418),
+    ed_lozenge: c(0x2A2A32),
     st_new: c(0xCADAF0),
     st_progress: c(0x7E8AF0),
-    st_postponed: c(0x38BDF8),
+    st_postponed: c(0x648EF6),
     st_done: c(0x7DC164),
     st_ignored: c(0xEE95A1),
     diff_add: c(0x1E4B32),
@@ -174,64 +173,64 @@ pub const DARK_WORKSTATION: Palette = Palette {
     find_current: c(0x6B5410),
     jwt_header: c(0xE8556A),
     jwt_payload: c(0xB589F5),
-    jwt_sig: c(0x38BDF8),
+    jwt_sig: c(0x648EF6),
     scrim: Color32::from_black_alpha(120),
 };
 
-/// Light Workstation: clean daylight neutral surfaces with crisp layered elevation,
-/// subtle hairlines, and vivid sky-blue accents that preserve WCAG AA contrast.
+/// Light Workstation: neutral gray chrome paired with pure white reading wells and cobalt
+/// accents that preserve crisp separation and WCAG AA contrast.
 pub const LIGHT_WORKSTATION: Palette = Palette {
     corner: CORNER,
-    // Layered neutral surfaces: recessed canvas -> airy workspace panel -> crisp raised controls
-    // -> bright white hover lift (strictly monotonic: deep < panel < header < hover).
-    deep: c(0xEBF0F6),
-    panel: c(0xF2F5F9),
-    header: c(0xF8FAFC),
-    hover: c(0xFFFFFF),
-    banner: c(0xE8F2FC),
-    selection: c(0xD6E8FA),
-    selection_text: c(0x0B1E33),
-    selection_soft: c(0xE0EEFC),
+    // Neutral gray chrome; `header` is slightly darker than `panel` so controls stand out
+    // against pure white reading wells.
+    deep: c(0xE1E3E8),
+    panel: c(0xECEEF2),
+    header: c(0xE4E6EC),
+    hover: c(0xD7DBE3),
+    banner: c(0xE2E9F7),
+    selection: c(0xDCE6FA),
+    selection_text: c(0x0F1E3D),
+    selection_soft: c(0xE4ECFC),
     // Pure white for reading wells: fields, editors, and table rows.
     bg_input: c(0xFFFFFF),
     row_bg: c(0xFFFFFF),
-    row_stripe: c(0xF5F8FC),
-    border_subtle: c(0xD4DCE6),
-    border_focus: c(0x0284C7),
-    text: c(0x1F2937),
-    strong: c(0x0F172A),
-    disabled: c(0x5B6778),
-    link: c(0x0369A1),
-    // Crisp sky-blue primary action with high-contrast white text across resting, hover, and press.
-    accent: c(0x0369A1),
-    accent_hover: c(0x0277BD),
-    accent_active: c(0x075985),
+    row_stripe: c(0xF6F7FA),
+    border_subtle: c(0xC5C9D3),
+    border_focus: c(0x2558D4),
+    text: c(0x1E2028),
+    strong: c(0x0F1117),
+    disabled: c(0x5E6472),
+    link: c(0x2558D4),
+    // Cobalt primary action with high-contrast white text across resting, hover, and press.
+    accent: c(0x2558D4),
+    accent_hover: c(0x1E4BC0),
+    accent_active: c(0x183CA0),
     accent_text: c(0xFFFFFF),
-    badge_info: c(0x0369A1),
+    badge_info: c(0x2558D4),
     success: c(0x15803D),
     warning: c(0x9A5B00),
     error: c(0xBE123C),
     get: c(0x15803D),
     post: c(0x4F46E5),
-    other_method: c(0x0369A1),
+    other_method: c(0x2558D4),
     critical: c(0x86198F),
     high: c(0xBE123C),
     medium: c(0x9A5B00),
     low: c(0x1D4ED8),
     info: c(0x475569),
-    ed_text: c(0x1F2937),
-    ed_header_name: c(0x0369A1),
+    ed_text: c(0x1E2028),
+    ed_header_name: c(0x2558D4),
     ed_header_value: c(0x334155),
-    ed_first_line: c(0x0F172A),
-    ed_line_numbers: c(0x64748B),
+    ed_first_line: c(0x0F1117),
+    ed_line_numbers: c(0x5E6472),
     ed_param_name: c(0x4F46E5),
     ed_param_value: c(0x15803D),
-    syn_key: c(0x0369A1),
+    syn_key: c(0x2558D4),
     syn_string: c(0xB42318),
     syn_number: c(0x0F766E),
     syn_literal: c(0x7E22CE),
-    ed_gutter: c(0xF1F5F9),
-    ed_lozenge: c(0xE2E8F0),
+    ed_gutter: c(0xF2F4F8),
+    ed_lozenge: c(0xE2E5EC),
     st_new: c(0x1D4ED8),
     st_progress: c(0x4F46E5),
     st_postponed: c(0x9A5B00),
@@ -240,12 +239,12 @@ pub const LIGHT_WORKSTATION: Palette = Palette {
     diff_add: c(0xDCFCE7),
     diff_del: c(0xFFE4E6),
     diff_mod: c(0xFEF3C7),
-    diff_text: c(0x0F172A),
+    diff_text: c(0x0F1117),
     find_match: c(0xFEF08A),
     find_current: c(0xFCD34D),
     jwt_header: c(0xBE123C),
     jwt_payload: c(0x6D28D9),
-    jwt_sig: c(0x0369A1),
+    jwt_sig: c(0x2558D4),
     scrim: Color32::from_black_alpha(56),
 };
 
@@ -397,7 +396,7 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
 pub const CONTROL_H: f32 = TOOLBAR_H;
 
 /// The one corner radius, on every control and every framed surface.
-pub const CORNER: u8 = 3;
+pub const CORNER: u8 = 2;
 
 /// Muted captions, badge text and column counts.
 pub const FONT_CAPTION: f32 = 11.0;
@@ -1572,6 +1571,41 @@ fn status_pill_inner(ui: &mut Ui, p: &Palette, text: &str, count: Option<usize>,
     ui.painter().galley(egui::pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, p.text);
     if let Some(cg) = count_galley {
         ui.painter().galley(egui::pos2(text_x + text_w + 6.0, rect.center().y - cg.size().y / 2.0), cg, p.disabled);
+    }
+    resp
+}
+
+/// A flat, borderless status-bar segment: a coloured dot, a label, and optional count.
+/// Shows a subtle `p.hover` fill when hovered.
+pub fn status_segment(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egui::Response {
+    status_segment_inner(ui, p, text, None, colour)
+}
+
+/// Like [`status_segment`], showing a compact trailing count when `count > 0` while keeping the
+/// accessible button name stable as `text`.
+pub fn status_segment_count(ui: &mut Ui, p: &Palette, text: &str, count: usize, colour: Color32) -> egui::Response {
+    status_segment_inner(ui, p, text, (count > 0).then_some(count), colour)
+}
+
+fn status_segment_inner(ui: &mut Ui, p: &Palette, text: &str, count: Option<usize>, colour: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(FONT_CAPTION), p.text);
+    let count_galley = count.map(|n| {
+        let s = if n > 999 { "999+".to_string() } else { n.to_string() };
+        ui.painter().layout_no_wrap(s, bold_font(ui, FONT_CAPTION - 0.5), p.disabled)
+    });
+    let extra_w = count_galley.as_ref().map(|g| g.size().x + 5.0).unwrap_or(0.0);
+    let size = egui::vec2(galley.size().x + extra_w + 20.0, (galley.size().y + 6.0).max(20.0));
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), p.hover);
+    }
+    ui.painter().circle_filled(egui::pos2(rect.left() + 7.0, rect.center().y), 3.0, colour);
+    let text_x = rect.left() + 14.0;
+    let text_w = galley.size().x;
+    ui.painter().galley(egui::pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    if let Some(cg) = count_galley {
+        ui.painter().galley(egui::pos2(text_x + text_w + 5.0, rect.center().y - cg.size().y / 2.0), cg, p.disabled);
     }
     resp
 }
