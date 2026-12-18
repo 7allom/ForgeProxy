@@ -1,16 +1,16 @@
 //! Headless CLI subcommands (`scan`, `intruder`, `repeat`, `proxy`, `sequence`, `decode`,
 //! `discover`) and flat automation runner for ForgeProxy (zero GUI dependencies).
 
-pub(crate) use forgeproxy_core::{codec, graphql, rules, scope};
+pub(crate) use forgeproxy_core::{codec, rules, scope};
 pub(crate) use forgeproxy_net::{
-    api_import, ca, decoder_ops, h2, http, insertion, interactor, pool, upstream, websocket,
+    api_import, ca, decoder_ops, http, insertion, interactor, pool, upstream, websocket,
 };
 pub(crate) use forgeproxy_project::{project, settings};
 pub(crate) use forgeproxy_proxy::proxy;
 pub(crate) use forgeproxy_scanner::{cdp, checks, scan, session};
 pub(crate) use forgeproxy_script::rewrite;
 pub(crate) use forgeproxy_store::{export, store, target};
-pub(crate) use forgeproxy_tools::{discovery, intruder, sequencer, tooling};
+pub(crate) use forgeproxy_tools::{discovery, intruder, repeater, sequencer, tooling};
 
 pub mod cli;
 

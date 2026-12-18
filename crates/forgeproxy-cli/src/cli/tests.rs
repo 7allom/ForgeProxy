@@ -1853,4 +1853,404 @@ mod subcommand_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn repeat_preserves_vhost_binary_body_custom_cl_scoped_mr_and_cancels() {
+        use std::io::{Read, Write};
+        use std::sync::Mutex;
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let rec_srv = received.clone();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = s.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some((i, sep)) = crate::http::find_head_body_sep(&buf) {
+                        if buf.len() >= i + sep.len() + 6 {
+                            break;
+                        }
+                    }
+                }
+                rec_srv.lock().unwrap().push(buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+
+        let dir = work_dir("repeat-parity");
+        let project = dir.join("p.forge");
+        let mut pf = crate::project::ProjectFile::fresh("Repeat parity");
+        pf.target_scope.add("https://other-host.example");
+        pf.match_replace.push(crate::rewrite::Rule {
+            enabled: true,
+            kind: crate::rewrite::RuleType::RequestHeader,
+            match_text: "X-Keep: yes".into(),
+            replace_text: "X-Keep: rewritten".into(),
+            regex: false,
+            comment: "scoped only".into(),
+            case_sensitive: false,
+            in_scope_only: true,
+            host_pattern: String::new(),
+        });
+        crate::project::write(&pf, project.to_str().unwrap()).unwrap();
+
+        let req_path = dir.join("bin.req");
+        let mut raw = b"POST /upload HTTP/1.1\r\nHost: vhost.internal\r\nX-Keep: yes\r\nContent-Length: 88\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+        std::fs::write(&req_path, &raw).unwrap();
+
+        let origin = format!("http://127.0.0.1:{port}");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let argv: Vec<String> = [
+            "--req", req_path.to_str().unwrap(),
+            "--target", &origin,
+            "--project", project.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let code = sub_repeat_until(&argv, &mut out, &mut err, Some(Arc::new(AtomicBool::new(false))));
+        srv.join().unwrap();
+        assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
+
+        let wire = received.lock().unwrap()[0].clone();
+        let (head, body) = crate::http::split_head_body_bytes(&wire);
+        let head_str = String::from_utf8_lossy(head);
+        assert!(head_str.contains("Host: vhost.internal\r\n"), "explicit Host preserved: {head_str}");
+        assert!(head_str.contains("X-Keep: yes\r\n"), "out-of-scope M&R must not rewrite: {head_str}");
+        assert!(head_str.contains("Content-Length: 88\r\n"), "custom CL preserved: {head_str}");
+        assert_eq!(body, &[0x89, 0x50, 0x4e, 0x47, 0x00, 0xff], "binary body intact");
+
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        let release = Arc::new(AtomicBool::new(false));
+        let rel_srv = release.clone();
+        let srv2 = std::thread::spawn(move || {
+            if let Ok((_s, _)) = l2.accept() {
+                while !rel_srv.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let kicker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            stop_bg.store(true, Ordering::SeqCst);
+        });
+        let origin2 = format!("http://127.0.0.1:{port2}");
+        let argv2: Vec<String> = ["--req", req_path.to_str().unwrap(), "--target", &origin2]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = sub_repeat_until(&argv2, &mut out2, &mut err2, Some(stop));
+        release.store(true, Ordering::SeqCst);
+        kicker.join().unwrap();
+        srv2.join().unwrap();
+        assert_eq!(code2, EXIT_FAILED);
+        assert!(String::from_utf8_lossy(&err2).contains("Cancelled"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intruder_supports_pitchfork_cluster_bomb_script_config_streaming_project_and_ctrl_c() {
+        let origin = serve(|path, _| (200, format!("hit:{path}")));
+        let dir = work_dir("intruder-parity");
+        let req = dir.join("req.txt");
+        std::fs::write(&req, "GET /p?a=\u{00a7}1\u{00a7}&b=\u{00a7}2\u{00a7} HTTP/1.1\r\nHost: h.test\r\n\r\n").unwrap();
+        let w1 = dir.join("w1.txt");
+        let w2 = dir.join("w2.txt");
+        std::fs::write(&w1, "u1\nu2\n").unwrap();
+        std::fs::write(&w2, "p1\np2\n").unwrap();
+
+        let project = dir.join("pf.forge");
+        let argv: Vec<String> = [
+            "--req", req.to_str().unwrap(),
+            "--pitchfork",
+            "--wordlist", w1.to_str().unwrap(),
+            "--wordlist", w2.to_str().unwrap(),
+            "--target", &origin,
+            "--project", project.to_str().unwrap(),
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = sub_intruder_until(&argv, &mut out, &mut err, Some(Arc::new(AtomicBool::new(false))));
+        assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let results = v["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["payload"], "u1, p1");
+        assert_eq!(results[1]["payload"], "u2, p2");
+        let saved = crate::project::read_all(project.to_str().unwrap()).unwrap();
+        assert_eq!(saved.history.len(), 2);
+
+        let (code, out_cb, err_cb) = run(
+            sub_intruder,
+            &[
+                "--req", req.to_str().unwrap(),
+                "--cluster-bomb",
+                "--wordlist", w1.to_str().unwrap(),
+                "--numbers", "1:2",
+                "--target", &origin,
+                "--json",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{err_cb}");
+        let v_cb: serde_json::Value = serde_json::from_str(&out_cb).unwrap();
+        assert_eq!(v_cb["results"].as_array().unwrap().len(), 4);
+
+        let cfg_dir = dir.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let mut settings = crate::settings::UserSettings::default();
+        settings.scripts.push(forgeproxy_script::script::UserScript {
+            id: 1,
+            name: "GenScript".into(),
+            kind: forgeproxy_script::script::ScriptKind::InputGenerator,
+            enabled: true,
+            source: "fn item_at(i) { \"gen-\" + i }".into(),
+            ..Default::default()
+        });
+        settings.save(&cfg_dir).unwrap();
+        let atk_cfg = crate::intruder::AttackConfig {
+            version: 1,
+            target: origin.clone(),
+            template: "GET /s?v=\u{00a7}x\u{00a7} HTTP/1.1\nHost: h.test\n\n".into(),
+            attack_type: crate::intruder::AttackType::Sniper,
+            sets: vec![crate::intruder::PayloadSetConfig {
+                source: crate::intruder::InputSource::Script { script_name: "GenScript".into(), count: 3 },
+                list: String::new(),
+                rules: Vec::new(),
+            }],
+            payload_encoding: crate::intruder::PayloadEncoding::Auto,
+            update_host: true,
+            grep_match: Vec::new(),
+            grep_extract: Vec::new(),
+            compare_baseline: false,
+        };
+        let atk_path = dir.join("atk.json");
+        std::fs::write(&atk_path, serde_json::to_string(&atk_cfg).unwrap()).unwrap();
+        let (code_s, out_s, err_s) = run(
+            sub_intruder,
+            &[
+                "--attack-config", atk_path.to_str().unwrap(),
+                "--config", cfg_dir.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(code_s, EXIT_OK, "{err_s}");
+        let v_s: serde_json::Value = serde_json::from_str(&out_s).unwrap();
+        let payloads: Vec<&str> = v_s["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["payload"].as_str().unwrap())
+            .collect();
+        assert_eq!(payloads, vec!["gen-0", "gen-1", "gen-2"]);
+
+        let stop = Arc::new(AtomicBool::new(true));
+        let mut out_stop = Vec::new();
+        let mut err_stop = Vec::new();
+        let argv_stop: Vec<String> = [
+            "--req", req.to_str().unwrap(),
+            "--numbers", "1:100",
+            "--target", &origin,
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let code_stop = sub_intruder_until(&argv_stop, &mut out_stop, &mut err_stop, Some(stop));
+        assert_eq!(code_stop, EXIT_OK);
+        let v_stop: serde_json::Value = serde_json::from_slice(&out_stop).unwrap();
+        assert!(v_stop["results"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_seeds_v2_sqlite_sitemap_honors_scope_and_saves_project() {
+        let origin = serve(|path, _| match path {
+            "/from-sqlite" => (200, "found-from-sqlite-sitemap".into()),
+            "/from-list" => (200, "found-from-wordlist".into()),
+            _ => (404, "missing-404-baseline".into()),
+        });
+        let dir = work_dir("discover-parity");
+        let project = dir.join("d.forge");
+        let mut pf = crate::project::ProjectFile::fresh("Discover seed");
+        pf.history.push(Arc::new(crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id: 1,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                host: origin.trim_start_matches("http://").to_string(),
+                path: "/from-sqlite".into(),
+                status: "200 OK".into(),
+                url: format!("{origin}/from-sqlite"),
+                ..Default::default()
+            },
+            request: "GET /from-sqlite HTTP/1.1\n\n".into(),
+            response: "HTTP/1.1 200 OK\n\nok".into(),
+        }));
+        crate::project::write(&pf, project.to_str().unwrap()).unwrap();
+        assert!(crate::project::read(project.to_str().unwrap()).unwrap().history.is_empty());
+
+        let wl = dir.join("wl.txt");
+        std::fs::write(&wl, "from-list\n").unwrap();
+        let argv: Vec<String> = [
+            &origin,
+            "--wordlist", wl.to_str().unwrap(),
+            "--depth", "0",
+            "--project", project.to_str().unwrap(),
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = sub_discover_until(&argv, &mut out, &mut err, Some(Arc::new(AtomicBool::new(false))));
+        assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let urls: Vec<&str> = v["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["url"].as_str().unwrap())
+            .collect();
+        assert!(urls.iter().any(|u| u.ends_with("/from-sqlite")), "v2 SQLite SiteMap seed missing: {urls:?}");
+        assert!(urls.iter().any(|u| u.ends_with("/from-list")), "wordlist hit missing: {urls:?}");
+
+        let reloaded = crate::project::read_all(project.to_str().unwrap()).unwrap();
+        assert!(reloaded.history.len() > 1, "discovered traffic must be saved into --project");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequence_supports_req_cookie_extraction_threads_and_project_persistence() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let cnt_srv = counter.clone();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = stop_srv.clone();
+        let srv = std::thread::spawn(move || {
+            let _ = l.set_nonblocking(true);
+            while !stop_srv_bg.load(Ordering::SeqCst) {
+                if let Ok((mut s, _)) = l.accept() {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /token ") {
+                        let id = cnt_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=tok{id:06}; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+
+        let dir = work_dir("sequence-parity");
+        let req = dir.join("post.req");
+        std::fs::write(&req, "POST /token HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\r\ngo").unwrap();
+        let project = dir.join("seq.forge");
+        let origin = format!("http://127.0.0.1:{port}");
+        let argv: Vec<String> = [
+            "--req", req.to_str().unwrap(),
+            "--target", &origin,
+            "--cookie", "sid",
+            "--count", "12",
+            "--threads", "3",
+            "--project", project.to_str().unwrap(),
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = sub_sequence_until(&argv, &mut out, &mut err, Some(Arc::new(AtomicBool::new(false))));
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+
+        assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["sample_count"], 12);
+        let saved = crate::project::read_all(project.to_str().unwrap()).unwrap();
+        assert_eq!(saved.history.len(), 12);
+        assert!(saved.history.iter().all(|e| e.tool == "Sequencer" && e.method == "POST"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_run_cancels_child_process_on_shutdown() {
+        let dir = work_dir("tool-cancel");
+        let cfg_dir = dir.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let mut settings = crate::settings::UserSettings::default();
+        #[cfg(windows)]
+        let sleeper = ExternalTool {
+            name: "Sleeper".into(),
+            command: "cmd".into(),
+            args: "/C ping -n 20 127.0.0.1".into(),
+            ..Default::default()
+        };
+        #[cfg(not(windows))]
+        let sleeper = ExternalTool {
+            name: "Sleeper".into(),
+            command: "/bin/sh".into(),
+            args: "-c \"sleep 20\"".into(),
+            ..Default::default()
+        };
+        settings.external_tools.push(sleeper);
+        settings.save(&cfg_dir).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let kicker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            stop_bg.store(true, Ordering::SeqCst);
+        });
+        let argv: Vec<String> = [
+            "Sleeper",
+            "--target", "http://127.0.0.1:8080/",
+            "--config", cfg_dir.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let started = std::time::Instant::now();
+        let code = sub_tool_run_until(&argv, &mut out, &mut err, Some(stop));
+        kicker.join().unwrap();
+        assert_eq!(code, EXIT_FAILED);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "tool run must cancel promptly instead of waiting 20s: {:?}",
+            started.elapsed()
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Cancelled"), "expected Cancelled status in output: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

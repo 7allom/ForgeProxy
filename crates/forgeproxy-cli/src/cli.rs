@@ -417,13 +417,21 @@ fn read_text_file(path: &str, what: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("Couldn't read the {what} from {path}: {e}"))
 }
 
-/// Read a raw request from a file, with its line endings brought to `\n`.
-///
-/// The request parser and the section-sign markers both read `\n`, as the editor holds a
-/// request; a file saved with `\r\n` would otherwise leave the head and body joined (the
-/// blank line between them is not seen) and the body lost.
+/// Read a raw request file as exact bytes without altering binary bodies or `\r\n` framing.
+fn read_request_bytes(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("Couldn't read the request from {path}: {e}"))
+}
+
+/// Read a raw request template as UTF-8, normalizing `\r\n` to `\n` ONLY in the request head
+/// so multipart or structured bodies keep their exact line endings intact.
 fn read_request_file(path: &str) -> Result<String, String> {
-    read_text_file(path, "request").map(|t| t.replace("\r\n", "\n"))
+    let raw = read_text_file(path, "request")?;
+    let Some((split_idx, sep)) = crate::http::find_head_body_sep(raw.as_bytes()) else {
+        return Ok(raw.replace("\r\n", "\n"));
+    };
+    let head = raw[..split_idx].replace("\r\n", "\n");
+    let body = &raw[split_idx + sep.len()..];
+    Ok(format!("{head}\n\n{body}"))
 }
 
 /// The origin (`scheme://host[:port]`) a raw request is sent to: the one `--target` names, or
@@ -444,6 +452,58 @@ fn request_url(raw: &str, target: Option<&str>) -> Result<String, String> {
     let (_, path, _, _) = crate::http::parse_raw_request(raw);
     let path = if path.starts_with('/') { path } else { format!("/{path}") };
     Ok(format!("{origin}{path}"))
+}
+
+/// Streaming SQLite-backed project session for headless CLI commands (`repeat`, `intruder`,
+/// `discover`, `sequence`). Entries and Intruder results stream directly into SQLite on disk
+/// instead of buffering full HTTP bodies in RAM.
+struct ProjectSession {
+    path: String,
+    file: crate::project::ProjectFile,
+    store: crate::store::Store,
+    next_id: Arc<std::sync::Mutex<usize>>,
+}
+
+impl ProjectSession {
+    fn open(path: &str, fresh_name: &str) -> Result<Self, String> {
+        let mut file = open_or_new_project(path, fresh_name)?;
+        if !crate::store::is_database(Path::new(path)) {
+            crate::project::write(&file, path)?;
+        }
+        file.history.clear();
+        let store = crate::store::Store::at(Path::new(path))?;
+        let max_row_id = store.rows().iter().map(|e| e.id).max().unwrap_or(0);
+        let next_hist_id = file.next_entry_id.max(max_row_id);
+        let next_id = Arc::new(std::sync::Mutex::new(next_hist_id));
+        Ok(Self {
+            path: path.to_string(),
+            file,
+            store,
+            next_id,
+        })
+    }
+
+    fn recorder(&self, limit: usize) -> crate::store::Recorder {
+        crate::store::Recorder::for_store(
+            self.store.clone(),
+            self.next_id.clone(),
+            limit.clamp(*crate::rules::ENTRY_LIMIT_RANGE.start(), *crate::rules::ENTRY_LIMIT_RANGE.end()),
+        )
+    }
+
+    fn site_map(&self) -> crate::target::SiteMap {
+        let mut sm = crate::target::SiteMap::default();
+        for row in self.store.rows().iter() {
+            sm.insert_url(&row.url, row.id, &row.method, Some(&row.status));
+        }
+        sm
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        self.store.flush();
+        self.file.next_entry_id = *self.next_id.lock().unwrap_or_else(|e| e.into_inner());
+        crate::project::save_into(&self.file, &self.store, &self.path)
+    }
 }
 
 /// A project to keep a run's traffic in: the one at `path` when it is there, else a new one.
@@ -467,33 +527,6 @@ fn append_history(file: &mut crate::project::ProjectFile, entries: Vec<crate::ht
     file.next_entry_id = next;
 }
 
-/// One exchange as a history entry, for keeping in a project.
-fn entry_of(tool: &str, method: &str, url: &str, request: String, r: &crate::http::SendResult, elapsed_ms: u64) -> crate::http::HttpEntry {
-    let (host, path) = crate::http::split_url(url);
-    let graphql = crate::graphql::operation_label(&request);
-    crate::http::HttpEntry {
-        row: crate::http::EntryRow {
-            id: 0,
-            tool: tool.into(),
-            method: method.into(),
-            host,
-            path,
-            status: r.status.clone(),
-            length: r.length,
-            mime: r.mime.clone(),
-            url: url.to_string(),
-            truncated: false,
-            time: crate::http::now_ms(),
-            elapsed_ms,
-            graphql,
-            protocol: if r.version.is_empty() { "HTTP/1.1".into() } else { r.version.clone() },
-            ..Default::default()
-        },
-        request: request.into(),
-        response: r.recorded_response(),
-    }
-}
-
 
 mod decode_cmd;
 mod docs_cmd;
@@ -511,15 +544,23 @@ pub use docs_cmd::sub_docs;
 #[cfg(test)]
 use docs_cmd::sub_docs_with;
 use intruder_cmd::{sub_discover, sub_intruder};
-use proxy_cmd::sub_proxy;
+#[cfg(test)]
+use intruder_cmd::{sub_discover_until, sub_intruder_until};
+use proxy_cmd::{interrupt_flag, sub_proxy};
 #[cfg(test)]
 use proxy_cmd::sub_proxy_until;
 use repeat_cmd::sub_repeat;
+#[cfg(test)]
+use repeat_cmd::sub_repeat_until;
 use scan_cmd::{pool_options, sub_scan};
 #[cfg(test)]
 use scan_cmd::parse_cli_proxy;
 use sequence_cmd::sub_sequence;
+#[cfg(test)]
+use sequence_cmd::sub_sequence_until;
 use tool_cmd::sub_tool;
+#[cfg(test)]
+use tool_cmd::sub_tool_run_until;
 
 /// Settings for a subcommand, from `--config` (already set into the environment) or the usual
 /// place, warning on `err` if the file could not be read.

@@ -187,6 +187,15 @@ struct ToolRunSetup {
 }
 
 fn sub_tool_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    sub_tool_run_until(args, out, err, None)
+}
+
+pub(super) fn sub_tool_run_until(
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> i32 {
     let parsed = match SubArgs::parse(
         args,
         &[
@@ -298,8 +307,12 @@ fn sub_tool_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         prior,
     };
 
+    let stop = match shutdown {
+        Some(flag) => flag,
+        None => interrupt_flag(err),
+    };
     let _ = writeln!(out, "{} on {}.", tool.display_name(), setup.target);
-    let outcome = crate::tooling::run_tool_streaming(&tool, &setup.ctx, out);
+    let outcome = crate::tooling::run_tool_streaming_cancellable(&tool, &setup.ctx, &stop, out);
     settle_tool_run(
         parsed.value("--report").map(Path::new),
         parsed.has("--fail-on-findings"),
@@ -383,7 +396,7 @@ fn settle_tool_run(
     }
 
     match outcome.status {
-        RunStatus::Failed | RunStatus::TimedOut => EXIT_FAILED,
+        RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled => EXIT_FAILED,
         _ if fail_on_findings && reported >= 1 => EXIT_FINDINGS,
         _ => EXIT_OK,
     }

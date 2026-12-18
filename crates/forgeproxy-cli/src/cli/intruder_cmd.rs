@@ -11,14 +11,17 @@ position by wrapping it in section signs, like id=\u{00a7}1\u{00a7}.
 Options:
   --req <path>           The raw request, with \u{00a7}\u{00a7} marks. Required.
   --wordlist <path>      One value per line, read from the file as the run goes (a large
-                         list is never loaded whole).
+                         list is never loaded whole). Repeatable with --pitchfork/--cluster-bomb.
   --numbers <range>      The numbers FROM:TO, or FROM:TO:STEP, or FROM:TO:STEP:PAD to
-                         zero-pad each to PAD digits (e.g. 1:500, 0:1000:10:4).
-  --charset <chars>      Every string made of these characters, of the lengths --length gives.
+                         zero-pad each to PAD digits (e.g. 1:500, 0:1000:10:4). Repeatable.
+  --charset <chars>      Every string made of these characters, of the lengths --length gives. Repeatable.
   --length <min[:max]>   With --charset: the lengths to make (default 1).
   --prefix <text>        With --numbers or --charset: put this before every value.
   --target <url>         Where to send the requests. Without this the request's Host is used.
-  --battering-ram        Put the same word in every position at once, rather than one at a time.
+  --attack-type <kind>   sniper (default), battering-ram, pitchfork, or cluster-bomb.
+  --battering-ram        Shortcut for --attack-type battering-ram.
+  --pitchfork            Shortcut for --attack-type pitchfork (one input set per position).
+  --cluster-bomb         Shortcut for --attack-type cluster-bomb (Cartesian product across sets).
   --threads <n>          How many requests to keep in flight (default 10).
   --delay-ms <n>         Wait at least this long between requests, across all threads.
   --retries <n>          Try a request that got no response this many more times (default 2).
@@ -32,13 +35,49 @@ Options:
   --attack-config <path> Load a saved JSON attack config (target, template, sets, rules, grep).
   --raw-payloads         Substitute each word byte for byte. Without this, characters that
                          would otherwise end the value (a space, & or =) are percent-encoded.
-  --project <path>       Keep the exchanges in this .forge file.
+  --project <path>       Stream exchanges and Intruder results directly into this .forge file.
   --json                 Print the results as JSON instead of a table.
   --config <dir>         Read settings.json from here.
 ";
 
-/// The input iteration set `intruder` was given: exactly one of `--wordlist`, `--numbers` and
-/// `--charset`.
+fn parse_numbers_source(range: &str, prefix: String) -> Result<crate::intruder::InputSource, String> {
+    let bad = || format!("--numbers wants FROM:TO[:STEP[:PAD]], like 1:500 or 0:1000:10:4, not {range:?}.");
+    let parts: Vec<&str> = range.split(':').map(str::trim).collect();
+    if !(2..=4).contains(&parts.len()) {
+        return Err(bad());
+    }
+    let num = |s: &str| s.parse::<i64>().map_err(|_| bad());
+    let (from, to) = (num(parts[0])?, num(parts[1])?);
+    let step = parts.get(2).map_or(Ok(if to >= from { 1 } else { -1 }), |s| num(s))?;
+    let pad = parts.get(3).map_or(Ok(0), |s| s.parse::<usize>().map_err(|_| bad()))?;
+    if step == 0 {
+        return Err("--numbers can't step by 0.".to_string());
+    }
+    Ok(crate::intruder::InputSource::Numbers { from, to, step, pad, prefix })
+}
+
+fn parse_charset_source(charset: &str, length: &str, prefix: String) -> Result<crate::intruder::InputSource, String> {
+    let bad = || format!("--length wants MIN or MIN:MAX (1 to 16), like 1:4, not {length:?}.");
+    let (min, max) = match length.split_once(':') {
+        Some((a, b)) => (a.trim().parse::<usize>().map_err(|_| bad())?, b.trim().parse::<usize>().map_err(|_| bad())?),
+        None => {
+            let n = length.trim().parse::<usize>().map_err(|_| bad())?;
+            (n, n)
+        }
+    };
+    if min == 0 || max < min || max > 16 {
+        return Err(bad());
+    }
+    Ok(crate::intruder::InputSource::Characters {
+        charset: charset.to_string(),
+        min_len: min,
+        max_len: max,
+        prefix,
+    })
+}
+
+/// The single input iteration set `discover` was given: exactly one of `--wordlist`, `--numbers`
+/// and `--charset`.
 fn intruder_source(parsed: &SubArgs) -> Result<crate::intruder::InputSource, String> {
     use crate::intruder::InputSource;
     let given: Vec<&str> = ["--wordlist", "--numbers", "--charset"].into_iter().filter(|o| parsed.value(o).is_some()).collect();
@@ -53,42 +92,145 @@ fn intruder_source(parsed: &SubArgs) -> Result<crate::intruder::InputSource, Str
         return Ok(InputSource::File { path: path.to_string() });
     }
     if let Some(range) = parsed.value("--numbers") {
-        let bad = || format!("--numbers wants FROM:TO[:STEP[:PAD]], like 1:500 or 0:1000:10:4, not {range:?}.");
-        let parts: Vec<&str> = range.split(':').map(str::trim).collect();
-        if !(2..=4).contains(&parts.len()) {
-            return Err(bad());
-        }
-        let num = |s: &str| s.parse::<i64>().map_err(|_| bad());
-        let (from, to) = (num(parts[0])?, num(parts[1])?);
-        let step = parts.get(2).map_or(Ok(if to >= from { 1 } else { -1 }), |s| num(s))?;
-        let pad = parts.get(3).map_or(Ok(0), |s| s.parse::<usize>().map_err(|_| bad()))?;
-        if step == 0 {
-            return Err("--numbers can't step by 0.".to_string());
-        }
-        return Ok(InputSource::Numbers { from, to, step, pad, prefix });
+        return parse_numbers_source(range, prefix);
     }
-    let charset = parsed.value("--charset").unwrap_or("").to_string();
+    let charset = parsed.value("--charset").unwrap_or("");
     let length = parsed.value("--length").unwrap_or("1");
-    let bad = || format!("--length wants MIN or MIN:MAX (1 to 16), like 1:4, not {length:?}.");
-    let (min, max) = match length.split_once(':') {
-        Some((a, b)) => (a.trim().parse::<usize>().map_err(|_| bad())?, b.trim().parse::<usize>().map_err(|_| bad())?),
-        None => {
-            let n = length.trim().parse::<usize>().map_err(|_| bad())?;
-            (n, n)
-        }
-    };
-    if min == 0 || max < min || max > 16 {
-        return Err(bad());
+    parse_charset_source(charset, length, prefix)
+}
+
+fn parse_attack_type(parsed: &SubArgs) -> Result<crate::intruder::AttackType, String> {
+    use crate::intruder::AttackType;
+    let mut chosen: Vec<AttackType> = Vec::new();
+    if parsed.has("--battering-ram") {
+        chosen.push(AttackType::BatteringRam);
     }
-    Ok(InputSource::Characters { charset, min_len: min, max_len: max, prefix })
+    if parsed.has("--pitchfork") {
+        chosen.push(AttackType::Pitchfork);
+    }
+    if parsed.has("--cluster-bomb") {
+        chosen.push(AttackType::ClusterBomb);
+    }
+    if let Some(raw) = parsed.value("--attack-type") {
+        let kind = match raw.trim().to_ascii_lowercase().as_str() {
+            "sniper" => AttackType::Sniper,
+            "battering-ram" | "battering_ram" | "batteringram" => AttackType::BatteringRam,
+            "pitchfork" => AttackType::Pitchfork,
+            "cluster-bomb" | "cluster_bomb" | "clusterbomb" => AttackType::ClusterBomb,
+            other => {
+                return Err(format!(
+                    "--attack-type wants one of sniper, battering-ram, pitchfork, or cluster-bomb, not {other:?}."
+                ));
+            }
+        };
+        chosen.push(kind);
+    }
+    chosen.dedup();
+    match chosen.len() {
+        0 => Ok(AttackType::Sniper),
+        1 => Ok(chosen[0]),
+        _ => Err("Give only one attack type (--attack-type, --battering-ram, --pitchfork, or --cluster-bomb).".into()),
+    }
+}
+
+/// Extract ordered input sources from raw `argv` so multi-set `--pitchfork` / `--cluster-bomb`
+/// preserve the exact order in which `--wordlist`, `--numbers`, and `--charset` flags appeared.
+fn intruder_sources_ordered(
+    argv: &[String],
+    parsed: &SubArgs,
+    kind: crate::intruder::AttackType,
+) -> Result<Vec<crate::intruder::InputSource>, String> {
+    use crate::intruder::{AttackType, InputSource};
+    let prefix = parsed.value("--prefix").unwrap_or("").to_string();
+    let length = parsed.value("--length").unwrap_or("1");
+    let mut sources = Vec::new();
+    let mut kind_flags = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if arg == "--" {
+            break;
+        }
+        let (flag, val_opt) = if let Some((k, v)) = arg.split_once('=') {
+            (k, Some(v))
+        } else {
+            (arg.as_str(), None)
+        };
+        if matches!(flag, "--wordlist" | "--numbers" | "--charset") {
+            let val = match val_opt {
+                Some(v) => v,
+                None => {
+                    i += 1;
+                    argv.get(i).map(String::as_str).unwrap_or("")
+                }
+            };
+            kind_flags.push(flag);
+            let src = match flag {
+                "--wordlist" => InputSource::File { path: val.to_string() },
+                "--numbers" => parse_numbers_source(val, prefix.clone())?,
+                "--charset" => parse_charset_source(val, length, prefix.clone())?,
+                _ => unreachable!(),
+            };
+            sources.push(src);
+        }
+        i += 1;
+    }
+    if sources.is_empty() {
+        return Err("intruder needs one of --wordlist, --numbers or --charset.".to_string());
+    }
+    if !matches!(kind, AttackType::Pitchfork | AttackType::ClusterBomb) && sources.len() > 1 {
+        let mut unique: Vec<&str> = Vec::new();
+        for f in kind_flags {
+            if !unique.contains(&f) {
+                unique.push(f);
+            }
+        }
+        return Err(format!(
+            "Give only one of {} (or pass --pitchfork / --cluster-bomb for multiple input sets).",
+            unique.join(", ")
+        ));
+    }
+    Ok(sources)
 }
 
 pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    sub_intruder_until(argv, out, err, None)
+}
+
+pub(super) fn sub_intruder_until(
+    argv: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--req", "--wordlist", "--numbers", "--charset", "--length", "--prefix", "--target", "--threads", "--match-status", "--hide-length", "--project", "--config", "--delay-ms", "--retries", "--attack-config"],
-        &["--battering-ram", "--json", "--raw-payloads", "--no-backoff", "--baseline", "--only-diff"],
-        &["--grep", "--extract"],
+        &[
+            "--req",
+            "--length",
+            "--prefix",
+            "--target",
+            "--attack-type",
+            "--threads",
+            "--match-status",
+            "--hide-length",
+            "--project",
+            "--config",
+            "--delay-ms",
+            "--retries",
+            "--attack-config",
+        ],
+        &[
+            "--battering-ram",
+            "--pitchfork",
+            "--cluster-bomb",
+            "--json",
+            "--raw-payloads",
+            "--no-backoff",
+            "--baseline",
+            "--only-diff",
+        ],
+        &["--wordlist", "--numbers", "--charset", "--grep", "--extract"],
     ) {
         Ok(p) => p,
         Err(e) => return refuse(err, &e),
@@ -97,8 +239,12 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
         let _ = write!(out, "{INTRUDER_USAGE}");
         return EXIT_OK;
     }
+    let settings = settings_of_config(&parsed, err);
     let loaded_cfg: Option<crate::intruder::AttackConfig> = match parsed.value("--attack-config") {
-        Some(path) => match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
+        Some(path) => match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        {
             Ok(c) => Some(c),
             Err(e) => return refuse(err, &format!("Couldn't load --attack-config {path}: {e}")),
         },
@@ -120,7 +266,7 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
         let mut sets = Vec::with_capacity(cfg.sets.len());
         let mut rules = Vec::with_capacity(cfg.sets.len());
         for s in &cfg.sets {
-            match s.source.build(&s.list) {
+            match s.source.build_with_scripts(&s.list, &settings.scripts) {
                 Ok(built) => {
                     sets.push(built);
                     rules.push(s.rules.clone());
@@ -140,7 +286,11 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
             let _ = writeln!(err, "intruder needs --req <file>, and one of --wordlist, --numbers or --charset.");
             return EXIT_FAILED;
         };
-        let source = match intruder_source(&parsed) {
+        let kind = match parse_attack_type(&parsed) {
+            Ok(k) => k,
+            Err(e) => return refuse(err, &e),
+        };
+        let sources = match intruder_sources_ordered(argv, &parsed, kind) {
             Ok(s) => s,
             Err(e) => return refuse(err, &e),
         };
@@ -152,25 +302,23 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
             let _ = writeln!(err, "The request has no \u{00a7}\u{00a7} marks, so there is nothing to vary.");
             return EXIT_FAILED;
         }
-        let words = match source.build("") {
-            Ok(set) => set,
-            Err(e) => return refuse(err, &e),
-        };
-        if words.is_empty() {
-            let _ = writeln!(err, "The input set is empty.");
-            return EXIT_FAILED;
+        let mut sets = Vec::with_capacity(sources.len());
+        for src in sources {
+            match src.build_with_scripts("", &settings.scripts) {
+                Ok(set) if !set.is_empty() => sets.push(set),
+                Ok(_) => {
+                    let _ = writeln!(err, "The input set is empty.");
+                    return EXIT_FAILED;
+                }
+                Err(e) => return refuse(err, &e),
+            }
         }
-        let kind = if parsed.has("--battering-ram") {
-            crate::intruder::AttackType::BatteringRam
-        } else {
-            crate::intruder::AttackType::Sniper
-        };
         let encoding = if parsed.has("--raw-payloads") {
             crate::intruder::PayloadEncoding::Raw
         } else {
             crate::intruder::PayloadEncoding::Auto
         };
-        let plan = crate::intruder::AttackPlan::with_sets(kind, &template, vec![words]).with_encoding(encoding);
+        let plan = crate::intruder::AttackPlan::with_sets(kind, &template, sets).with_encoding(encoding);
         (template, plan, Vec::new(), Vec::new(), false, None, None)
     };
     if parsed.has("--baseline") || parsed.has("--only-diff") {
@@ -214,14 +362,12 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
         Err(e) => return refuse(err, &e),
     };
 
-    // the origin every request connects to, taken once from the target or the first request
     let target_opt = parsed.value("--target").or_else(|| cfg_target.as_deref().filter(|s| !s.is_empty()));
     let origin = match request_origin(&template, target_opt) {
         Ok(o) => o,
         Err(e) => return refuse(err, &e),
     };
-    let settings = settings_of_config(&parsed, err);
-    let plan = std::sync::Arc::new(plan);
+    let plan = Arc::new(plan);
     let total = plan.len();
     if total == 0 {
         let _ = writeln!(err, "These payloads produce no requests for this attack type.");
@@ -229,234 +375,181 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
     }
     let _ = writeln!(err, "{} requests against {origin}...", total);
 
-    // Open `--project` up front so its SessionManager applies to every Intruder worker.
-    let mut project = match parsed.value("--project") {
-        Some(path) => match open_or_new_project(path, "Intruder run") {
-            Ok(f) => Some((path.to_string(), f)),
+    let mut proj = match parsed.value("--project") {
+        Some(path) => match ProjectSession::open(path, "Intruder run") {
+            Ok(p) => Some(p),
             Err(e) => return refuse(err, &e),
         },
         None => None,
     };
-    let shared_session = project
+    let shared_session = proj
         .as_ref()
-        .map(|(_, f)| std::sync::Arc::new(std::sync::Mutex::new(f.session.clone())));
-    // one row per request, gathered off the worker threads and then put back in order
-    let rows = std::sync::Arc::new(std::sync::Mutex::new(Vec::<IntruderRow>::new()));
-    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let effective_settings = project
+        .map(|p| Arc::new(std::sync::Mutex::new(p.file.session.clone())));
+    let effective_settings = proj
         .as_ref()
-        .map(|(_, f)| settings.with_overrides(&f.overrides))
+        .map(|p| settings.with_overrides(&p.file.overrides))
         .unwrap_or_else(|| settings.clone());
     let opts = effective_settings.send_options();
     let update_host = cfg_update_host.unwrap_or(settings.int_update_host);
-    let keep_bodies = project.is_some();
     let workers = threads.min(total);
-    let pool = match pool_options(&parsed, &settings, workers, settings.int_delay_ms) {
-        Ok(p) => crate::pool::ResourcePool::new(p),
+    let pool_settings = match pool_options(&parsed, &settings, workers, settings.int_delay_ms) {
+        Ok(p) => p,
         Err(e) => return refuse(err, &e),
     };
-    // a headless run is stopped by ending the process: the pool's waits never see a stop
-    let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let baseline: std::sync::Arc<Option<crate::intruder::BaselineRef>> = if compare_baseline {
-        let base_raw = plan.baseline_request();
-        let (method, path, _, body) = crate::http::parse_raw_request(&base_raw);
-        let mut headers = crate::intruder::dispatch_headers(&base_raw, update_host);
-        let path = if path.starts_with('/') { path } else { format!("/{path}") };
-        let full = format!("{origin}{path}");
-        if let Some(s) = shared_session.as_ref() {
-            let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
-            if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
-                mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
-            }
-        }
-        let agent = crate::http::agent_for_url(false, &opts, &full).ok();
-        let r = pool.send(&never, || match &agent {
-            Some(a) => crate::http::send_with(a, &method, &full, &headers, &body, true, &opts),
-            None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
-        });
-        std::sync::Arc::new(r.error.is_none().then(|| crate::intruder::BaselineRef::from_response(&r.status, r.length, &r.body)))
-    } else {
-        std::sync::Arc::new(None)
+    let stop = match shutdown {
+        Some(flag) => flag,
+        None => interrupt_flag(err),
     };
-    let grep_match = std::sync::Arc::new(grep_match);
-    let grep_extract = std::sync::Arc::new(grep_extract);
-    let mut handles = Vec::new();
-    for _ in 0..workers {
-        let (plan, rows, next, origin, opts, pool, never, session, grep_match, grep_extract, baseline) = (
-            plan.clone(),
-            rows.clone(),
-            next.clone(),
-            origin.clone(),
-            opts.clone(),
-            pool.clone(),
-            never.clone(),
-            shared_session.clone(),
-            grep_match.clone(),
-            grep_extract.clone(),
-            baseline.clone(),
-        );
-        handles.push(std::thread::spawn(move || {
-            let agent = crate::http::agent_for_url(false, &opts, &origin).ok();
-            loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if i >= total {
-                    break;
-                }
-                let (payload, raw) = plan.request(i);
-                let (method, path, _, body) = crate::http::parse_raw_request(&raw);
-                let mut headers = crate::intruder::dispatch_headers(&raw, update_host);
-                let path = if path.starts_with('/') { path } else { format!("/{path}") };
-                let full = format!("{origin}{path}");
-                let (session_active, sent_gen) = session.as_ref().map_or((false, 0u64), |s| {
-                    let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
-                    if mgr.has_active_rule(crate::session::SessionTool::Intruder, &full) {
-                        (true, mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers))
-                    } else {
-                        (false, 0)
-                    }
-                });
-                let mut r = pool.send(&never, || match &agent {
-                    Some(a) => crate::http::send_with(a, &method, &full, &headers, &body, true, &opts),
-                    None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
-                });
-                if session_active {
-                    if let Some(sess) = session.as_ref() {
-                        let should_retry = crate::session::on_response_shared(
-                            sess,
-                            crate::session::SessionTool::Intruder,
-                            &full,
-                            &r,
-                            sent_gen,
-                            &opts,
-                            Some(&never),
-                        )
-                        .unwrap_or(false);
-                        if should_retry {
-                            sess.lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
-                            r = pool.send(&never, || match &agent {
-                                Some(a) => crate::http::send_with(a, &method, &full, &headers, &body, true, &opts),
-                                None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
-                            });
-                        }
-                    }
-                }
-                let elapsed_ms = r.elapsed.as_millis();
-                let resp_haystack = if grep_match.is_empty() && grep_extract.is_empty() {
-                    String::new()
-                } else {
-                    r.raw_response()
-                };
-                let grep_matches: Vec<String> = grep_match
-                    .iter()
-                    .filter(|rule| rule.matches(&resp_haystack))
-                    .map(|rule| rule.display_label().to_string())
-                    .collect();
-                let extracts: Vec<(String, String)> = grep_extract
-                    .iter()
-                    .map(|rule| (rule.display_name().to_string(), rule.extract(&resp_haystack)))
-                    .collect();
-                let differs_from_baseline = r.error.is_none()
-                    && baseline.as_ref().as_ref().is_some_and(|b| b.differs_from(&r.status, r.length, &r.body));
-                let req_kept = if keep_bodies {
-                    if session_active {
-                        crate::insertion::PreparedRequest { method: method.clone(), url: full.clone(), headers, body }.to_raw()
-                    } else {
-                        raw
-                    }
-                } else {
-                    String::new()
-                };
-                if !keep_bodies {
-                    clear_unpersisted_result(&mut r);
-                }
-                rows.lock().unwrap_or_else(|e| e.into_inner()).push(IntruderRow {
-                    index: i + 1,
-                    payload,
-                    status: r.status.clone(),
-                    status_code: crate::http::status_code(&r.status),
-                    length: r.length,
-                    elapsed_ms,
-                    differs_from_baseline,
-                    grep_matches,
-                    extracts,
-                    error: r.error.clone(),
-                    method,
-                    url: full,
-                    request: req_kept,
-                    result: r,
-                });
+    let pause = Arc::new(AtomicBool::new(false));
+    let extract_names: Vec<String> = grep_extract.iter().map(|r| r.display_name().to_string()).collect();
+    let has_extra = compare_baseline || !grep_match.is_empty() || !grep_extract.is_empty();
+
+    let attack_id = crate::http::now_ms();
+    let use_store = proj.is_some();
+    let mem_rows = Arc::new(std::sync::Mutex::new(Vec::<crate::intruder::IntResult>::new()));
+    let mem_rows_cb = mem_rows.clone();
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let warn_cb = warnings.clone();
+
+    let cfg = crate::intruder::IntruderRunConfig {
+        attack_id,
+        origin,
+        plan,
+        update_host,
+        preserve_content_length: false,
+        compare_baseline,
+        grep_match,
+        grep_extract,
+        workers,
+        pool_settings,
+        send_options: opts,
+        session: shared_session.clone(),
+        recorder: proj.as_ref().map(|p| p.recorder(effective_settings.max_entries)),
+        store: proj.as_ref().map(|p| p.store.clone()),
+        stop,
+        pause,
+    };
+
+    let summary = crate::intruder::run_attack(
+        cfg,
+        move |res| {
+            // When --project is active, results stream straight into SQLite `intruder_results`
+            // so RAM stays bounded regardless of run size; only buffer compact metadata rows in
+            // memory when no project DB is attached.
+            if !use_store {
+                mem_rows_cb.lock().unwrap_or_else(|e| e.into_inner()).push(res);
             }
-        }));
+        },
+        move |w| {
+            warn_cb.lock().unwrap_or_else(|e| e.into_inner()).push(w);
+        },
+    );
+    for w in warnings.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let _ = writeln!(err, "Warning: {w}");
     }
-    for h in handles {
-        let _ = h.join();
+    if summary.stopped {
+        let _ = writeln!(err, "Stopped after {} of {total} requests.", summary.completed);
     }
-    let mut rows = std::sync::Arc::try_unwrap(rows).map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).unwrap_or_default();
-    rows.sort_by_key(|r| r.index);
 
     let only_diff = parsed.has("--only-diff");
-    let shown: Vec<&IntruderRow> = rows
-        .iter()
-        .filter(|r| keep.as_ref().map_or(true, |f| f.allows(r.status_code)))
-        .filter(|r| !hide_len.contains(&r.length))
-        .filter(|r| !only_diff || r.differs_from_baseline)
-        .collect();
+    let row_kept = |r: &crate::intruder::IntResult| -> bool {
+        let code = crate::http::status_code(&r.status);
+        keep.as_ref().map_or(true, |f| f.allows(code))
+            && !hide_len.contains(&r.length)
+            && (!only_diff || r.differs_from_baseline)
+    };
 
-    if parsed.has("--json") {
-        let items: Vec<serde_json::Value> = shown
-            .iter()
-            .map(|r| {
-                let mut ex = serde_json::Map::new();
-                for (k, v) in &r.extracts {
-                    ex.insert(k.clone(), serde_json::Value::String(v.clone()));
-                }
-                serde_json::json!({
-                    "index": r.index,
-                    "payload": r.payload,
-                    "status": r.status,
-                    "status_code": r.status_code,
-                    "length": r.length,
-                    "elapsed_ms": r.elapsed_ms,
-                    "differs_from_baseline": r.differs_from_baseline,
-                    "grep_matches": r.grep_matches,
-                    "extracts": ex,
-                    "error": r.error,
-                })
-            })
-            .collect();
-        let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "results": items })).unwrap_or_else(|_| "{}".into()));
-    } else {
-        let has_extra = compare_baseline || !grep_match.is_empty() || !grep_extract.is_empty();
-        for r in &shown {
-            if has_extra {
-                let diff = if r.differs_from_baseline { "DIFF" } else { "-" };
-                let gm = r.grep_matches.join(",");
-                let ex: Vec<String> = r.extracts.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                let _ = writeln!(out, "{}\t{}\t{}\t{}\t{} ms\t{}\t{}\t{}", r.index, r.payload, r.status, r.length, r.elapsed_ms, diff, gm, ex.join(" "));
-            } else {
-                let _ = writeln!(out, "{}\t{}\t{}\t{}\t{} ms", r.index, r.payload, r.status, r.length, r.elapsed_ms);
+    let mut shown_count = 0usize;
+    let mut json_items: Vec<serde_json::Value> = Vec::new();
+    let is_json = parsed.has("--json");
+    let mut emit_row = |r: crate::intruder::IntResult| {
+        if !row_kept(&r) {
+            return;
+        }
+        shown_count += 1;
+        if is_json {
+            let mut ex = serde_json::Map::new();
+            for (idx, name) in extract_names.iter().enumerate() {
+                let val = r.extracts.get(idx).cloned().unwrap_or_default();
+                ex.insert(name.clone(), serde_json::Value::String(val));
             }
+            let err_opt = (!r.error.is_empty()).then_some(r.error.as_str());
+            json_items.push(serde_json::json!({
+                "index": r.request,
+                "payload": r.payload,
+                "status": r.status,
+                "status_code": crate::http::status_code(&r.status),
+                "length": r.length,
+                "elapsed_ms": r.elapsed_ms,
+                "differs_from_baseline": r.differs_from_baseline,
+                "grep_matches": r.grep_matches,
+                "extracts": ex,
+                "error": err_opt,
+            }));
+        } else if has_extra {
+            let diff = if r.differs_from_baseline { "DIFF" } else { "-" };
+            let gm = r.grep_matches.join(",");
+            let ex: Vec<String> = extract_names
+                .iter()
+                .enumerate()
+                .map(|(idx, name)| format!("{name}={}", r.extracts.get(idx).map(String::as_str).unwrap_or("")))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{} ms\t{}\t{}\t{}",
+                r.request,
+                r.payload,
+                r.status,
+                r.length,
+                r.elapsed_ms,
+                diff,
+                gm,
+                ex.join(" ")
+            );
+        } else {
+            let _ = writeln!(out, "{}\t{}\t{}\t{}\t{} ms", r.request, r.payload, r.status, r.length, r.elapsed_ms);
         }
-        let _ = writeln!(err, "{} of {} results shown.", shown.len(), rows.len());
+    };
+
+    if let Some(p) = proj.as_ref() {
+        let _ = p.store.for_each_intruder_result(
+            attack_id,
+            &crate::store::IntruderStoreFilter::default(),
+            crate::store::IntruderStoreSort::Request,
+            true,
+            |stored| emit_row(crate::intruder::IntResult::from_stored(stored)),
+        );
+    } else {
+        let mut rows = Arc::try_unwrap(mem_rows)
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .unwrap_or_default();
+        rows.sort_by_key(|r| r.request);
+        for r in rows {
+            emit_row(r);
+        }
     }
 
-    if let Some((path, file)) = project.as_mut() {
-        if let Some(sess) = shared_session.as_ref() {
-            file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        }
-        let entries = rows
-            .iter()
-            .map(|r| entry_of("Intruder", &r.method, &r.url, r.request.clone(), &r.result, r.elapsed_ms as u64))
-            .collect();
-        append_history(file, entries);
-        if let Err(e) = crate::project::write(file, path) {
-            return refuse(err, &format!("Couldn't save {path}: {e}"));
-        }
-        let _ = writeln!(err, "Saved {path}.");
+    if is_json {
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "results": json_items }))
+                .unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        let _ = writeln!(err, "{shown_count} of {} results shown.", summary.completed);
     }
-    if !rows.is_empty() && rows.iter().all(|r| r.error.is_some()) {
+
+    if let Some(p) = proj.as_mut() {
+        if let Some(sess) = shared_session.as_ref() {
+            p.file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
+        if let Err(e) = p.save() {
+            return refuse(err, &format!("Couldn't save {}: {e}", p.path));
+        }
+        let _ = writeln!(err, "Saved {}.", p.path);
+    }
+    if summary.completed > 0 && summary.errors == summary.completed {
         EXIT_FAILED
     } else {
         EXIT_OK
@@ -481,16 +574,28 @@ Options:
   --delay-ms <n>         Minimum delay between requests across threads.
   --retries <n>          Retries after a network failure (default 2).
   --no-backoff           Disable automatic 429/503 pause backoff.
-  --project <path>       Use site-map names and session rules from this .forge file.
+  --no-sitemap           Don't seed additional names from the project's Site Map.
+  --ignore-scope         Probe routes even if they fall outside the project's Target Scope.
+  --project <path>       Use site-map names, scope, and session rules from this .forge file,
+                         and stream discovered exchanges into it.
   --json                 Print discovered routes as JSON.
   --config <dir>         Read settings.json from here.
 ";
 
 pub(super) fn sub_discover(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    sub_discover_until(argv, out, err, None)
+}
+
+pub(super) fn sub_discover_until(
+    argv: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
         &["--wordlist", "--numbers", "--charset", "--length", "--prefix", "--ext", "--depth", "--max-requests", "--threads", "--delay-ms", "--retries", "--project", "--config"],
-        &["--json", "--no-backoff", "--no-sitemap"],
+        &["--json", "--no-backoff", "--no-sitemap", "--ignore-scope"],
         &[],
     ) {
         Ok(p) => p,
@@ -526,24 +631,29 @@ pub(super) fn sub_discover(argv: &[String], out: &mut dyn Write, err: &mut dyn W
         Ok(p) => p,
         Err(e) => return refuse(err, &e),
     };
-    let project = match parsed.value("--project") {
-        Some(path) => match open_or_new_project(path, "Discovery run") {
-            Ok(f) => Some(f),
+    let mut proj = match parsed.value("--project") {
+        Some(path) => match ProjectSession::open(path, "Discovery run") {
+            Ok(p) => Some(p),
             Err(e) => return refuse(err, &e),
         },
         None => None,
     };
-    let (scope, session, sitemap_names) = match &project {
-        Some(f) => {
-            let mut sm = crate::target::SiteMap::default();
-            for e in &f.history {
-                sm.insert_url(&e.url, e.id, &e.method, Some(&e.status));
-            }
-            let names = if parsed.has("--no-sitemap") { Vec::new() } else { crate::discovery::site_map_names(&sm) };
-            (f.target_scope.clone(), Some(Arc::new(std::sync::Mutex::new(f.session.clone()))), names)
+    let (scope, shared_session, sitemap_names) = match &proj {
+        Some(p) => {
+            let names = if parsed.has("--no-sitemap") {
+                Vec::new()
+            } else {
+                crate::discovery::site_map_names(&p.site_map())
+            };
+            (
+                p.file.target_scope.clone(),
+                Some(Arc::new(std::sync::Mutex::new(p.file.session.clone()))),
+                names,
+            )
         }
         None => (crate::scope::TargetScope::default(), None, Vec::new()),
     };
+    let respect_scope = !parsed.has("--ignore-scope") && (!scope.include.is_empty() || !scope.exclude.is_empty());
     let cfg = crate::discovery::DiscoveryConfig {
         base_url: base_url.clone(),
         source,
@@ -554,29 +664,42 @@ pub(super) fn sub_discover(argv: &[String], out: &mut dyn Write, err: &mut dyn W
         max_requests,
         concurrency: threads,
         delay_ms: pool_opts.delay_ms,
-        respect_scope: false,
+        respect_scope,
         scripts: settings.scripts.clone(),
     };
-    let effective_settings = project
+    let effective_settings = proj
         .as_ref()
-        .map(|f| settings.with_overrides(&f.overrides))
+        .map(|p| settings.with_overrides(&p.file.overrides))
         .unwrap_or_else(|| settings.clone());
     let opts = effective_settings.send_options();
+    let stop = match shutdown {
+        Some(flag) => flag,
+        None => interrupt_flag(err),
+    };
     let hits = match crate::discovery::run_discovery(
         &cfg,
         sitemap_names,
         &scope,
         pool_opts,
         &opts,
-        session,
-        None,
-        Arc::new(AtomicBool::new(false)),
+        shared_session.clone(),
+        proj.as_ref().map(|p| p.recorder(effective_settings.max_entries)),
+        stop,
         |_| {},
         |_, _, _| {},
     ) {
         Ok(h) => h,
         Err(e) => return refuse(err, &e),
     };
+    if let Some(p) = proj.as_mut() {
+        if let Some(sess) = shared_session.as_ref() {
+            p.file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
+        if let Err(e) = p.save() {
+            return refuse(err, &format!("Couldn't save {}: {e}", p.path));
+        }
+        let _ = writeln!(err, "Saved {}.", p.path);
+    }
     if parsed.has("--json") {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&serde_json::json!({ "hits": hits })).unwrap_or_else(|_| "{}".into()));
     } else {
@@ -587,24 +710,6 @@ pub(super) fn sub_discover(argv: &[String], out: &mut dyn Write, err: &mut dyn W
         let _ = writeln!(err, "{} route(s) discovered.", hits.len());
     }
     EXIT_OK
-}
-
-/// One finished Intruder request, before filtering.
-struct IntruderRow {
-    index: usize,
-    payload: String,
-    status: String,
-    status_code: Option<u16>,
-    length: usize,
-    elapsed_ms: u128,
-    differs_from_baseline: bool,
-    grep_matches: Vec<String>,
-    extracts: Vec<(String, String)>,
-    error: Option<String>,
-    method: String,
-    url: String,
-    request: String,
-    result: crate::http::SendResult,
 }
 
 /// Which status codes a `--match-status` list keeps: exact codes and `Nxx` classes.
@@ -648,12 +753,6 @@ fn parse_status_filter(csv: Option<&str>) -> Result<Option<StatusFilter>, String
     Ok(Some(StatusFilter { codes, classes }))
 }
 
-fn clear_unpersisted_result(r: &mut crate::http::SendResult) {
-    r.body = String::new();
-    r.headers = String::new();
-    r.raw_body = None;
-}
-
 fn parse_len_filter(csv: Option<&str>) -> Result<std::collections::HashSet<usize>, String> {
     let mut set = std::collections::HashSet::new();
     if let Some(csv) = csv {
@@ -667,36 +766,5 @@ fn parse_len_filter(csv: Option<&str>) -> Result<std::collections::HashSet<usize
         }
     }
     Ok(set)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::clear_unpersisted_result;
-
-    #[test]
-    fn clear_unpersisted_result_releases_raw_body_alongside_text_fields() {
-        let mut r = crate::http::SendResult {
-            status: "200 OK".into(),
-            version: "HTTP/1.1".into(),
-            headers: "Content-Type: application/octet-stream\n".into(),
-            body: "lossy-preview".into(),
-            raw_body: Some(vec![0x89, 0x50, 0x4e, 0x47, 0xff, 0x00]),
-            length: 6,
-            mime: "application/octet-stream".into(),
-            elapsed: std::time::Duration::from_millis(12),
-            error: None,
-        };
-
-        clear_unpersisted_result(&mut r);
-
-        assert!(r.body.is_empty());
-        assert_eq!(r.body.capacity(), 0);
-        assert!(r.headers.is_empty());
-        assert_eq!(r.headers.capacity(), 0);
-        assert!(r.raw_body.is_none());
-        assert_eq!(r.status, "200 OK");
-        assert_eq!(r.length, 6);
-        assert_eq!(r.elapsed, std::time::Duration::from_millis(12));
-    }
 }
 
