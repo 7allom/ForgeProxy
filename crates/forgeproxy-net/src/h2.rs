@@ -1625,10 +1625,11 @@ impl<S: Read + Write> H2ServerConn<S> {
     }
 }
 
-/// Send an HTTP/2 request over TLS (ALPN `h2`) to `url`, returning a standard [`crate::http::SendResult`].
-/// If `allow_h1_fallback` is true and the server negotiates `http/1.1` (or plain `http://`),
-/// seamlessly delegates to [`crate::http::send_raw`]. If `allow_h1_fallback` is false and the
-/// server refuses `h2`, returns an explicit error instead of silently downgrading.
+/// Execute a single HTTP/2 request against an HTTPS URL, negotiating ALPN `h2` over TLS.
+/// When `allow_h1_fallback` is true and the target is plain HTTP or negotiates `http/1.1`,
+/// reuses the established TLS stream (no second handshake) or delegates plain HTTP to
+/// [`crate::http::send_raw_bytes`]. If `allow_h1_fallback` is false and the server refuses `h2`,
+/// returns an explicit error instead of silently downgrading.
 pub fn send_http2_request(
     method: &str,
     url: &str,
@@ -1638,13 +1639,89 @@ pub fn send_http2_request(
     allow_h1_fallback: bool,
     opts: &crate::http::SendOptions,
 ) -> crate::http::SendResult {
+    send_http2_request_with(
+        method,
+        url,
+        headers,
+        body.as_bytes(),
+        crate::http::RawSendConfig {
+            follow_redirects: false,
+            unpack,
+            preserve_content_length: false,
+            cancel: None,
+        },
+        allow_h1_fallback,
+        opts,
+    )
+}
+
+/// Byte-safe HTTP/2 send supporting redirect following, platform authentication (Basic, Bearer,
+/// API Key, Digest, NTLM), ALPN `http/1.1` fallback socket reuse, custom `Content-Length`, and
+/// cooperative cancellation.
+pub fn send_http2_request_with(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    cfg: crate::http::RawSendConfig<'_>,
+    allow_h1_fallback: bool,
+    opts: &crate::http::SendOptions,
+) -> crate::http::SendResult {
     let started = std::time::Instant::now();
+    let mut target = url.to_string();
+    let mut cur_method = method.to_string();
+    let mut cur_headers = headers.to_vec();
+    let mut cur_body = body.to_vec();
+    for _ in 0..=crate::http::MAX_HOPS {
+        if crate::http::is_cancelled(cfg.cancel) {
+            let mut r = crate::http::cancelled_result();
+            r.elapsed = started.elapsed();
+            return r;
+        }
+        let mut r = send_http2_once(&cur_method, &target, &cur_headers, &cur_body, cfg, allow_h1_fallback, opts);
+        if !cfg.follow_redirects || r.error.is_some() {
+            r.elapsed = started.elapsed();
+            return r;
+        }
+        match crate::http::next_redirect_step(&cur_method, &target, &cur_headers, &cur_body, r) {
+            crate::http::RedirectStep::Done(mut res) => {
+                res.elapsed = started.elapsed();
+                return res;
+            }
+            crate::http::RedirectStep::Follow { method, url, headers, body } => {
+                cur_method = method;
+                target = url;
+                cur_headers = headers;
+                cur_body = body;
+            }
+        }
+    }
+    let mut r = crate::http::SendResult::transport_error(&format!(
+        "More than {} redirects from {url}",
+        crate::http::MAX_HOPS
+    ));
+    r.elapsed = started.elapsed();
+    r
+}
+
+fn send_http2_once(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    cfg: crate::http::RawSendConfig<'_>,
+    allow_h1_fallback: bool,
+    opts: &crate::http::SendOptions,
+) -> crate::http::SendResult {
+    if crate::http::is_cancelled(cfg.cancel) {
+        return crate::http::cancelled_result();
+    }
     let Some((scheme, authority, path)) = split_scheme_authority_path(url) else {
         return crate::http::SendResult::transport_error(&format!("Invalid URL: {url}"));
     };
     if !scheme.eq_ignore_ascii_case("https") {
         if allow_h1_fallback {
-            return crate::http::send_raw(method, url, headers, body, false, unpack, opts);
+            return crate::http::send_raw_once_bytes(method, url, headers, body, cfg, opts);
         }
         return crate::http::SendResult::transport_error(
             "HTTP/2 requires an https:// target (ALPN h2); switch to Auto or HTTP/1.1 for plain HTTP.",
@@ -1656,15 +1733,128 @@ pub fn send_http2_request(
         Ok(r) => r,
         Err(e) => return crate::http::SendResult::transport_error(&e),
     };
-    let tcp = match crate::upstream::connect(route.as_ref(), host, port, opts.timeout) {
+    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, host, &path);
+
+    let first_res = send_h2_or_alpn_fallback(
+        method,
+        &authority,
+        host,
+        port,
+        &path,
+        headers,
+        body,
+        route.as_ref(),
+        auth_rule,
+        true,
+        cfg,
+        allow_h1_fallback,
+        opts,
+    );
+    if crate::http::status_code(&first_res.status) != Some(401)
+        || first_res.version != "HTTP/2"
+        || crate::http::is_cancelled(cfg.cancel)
+    {
+        return first_res;
+    }
+    let Some(rule) = auth_rule else { return first_res };
+    match rule.scheme {
+        crate::auth::AuthScheme::Digest => {
+            let mut cur = first_res;
+            for attempt in 1..=2u32 {
+                if crate::http::is_cancelled(cfg.cancel) {
+                    return crate::http::cancelled_result();
+                }
+                let Some(ch) = crate::http::find_digest_challenge(&cur.headers) else { return cur };
+                if attempt == 2 && !crate::auth::digest_is_stale(ch) {
+                    return cur;
+                }
+                let cnonce = crate::auth::random_cnonce();
+                let Some(val) = crate::auth::digest_authorization(
+                    ch,
+                    method,
+                    &path,
+                    &rule.username,
+                    &rule.password,
+                    &cnonce,
+                    attempt,
+                ) else {
+                    return cur;
+                };
+                let mut retry_hdrs: Vec<(String, String)> = headers
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
+                    .cloned()
+                    .collect();
+                retry_hdrs.push(("Authorization".into(), val));
+                cur = send_h2_or_alpn_fallback(
+                    method,
+                    &authority,
+                    host,
+                    port,
+                    &path,
+                    &retry_hdrs,
+                    body,
+                    route.as_ref(),
+                    None,
+                    false,
+                    cfg,
+                    allow_h1_fallback,
+                    opts,
+                );
+                if crate::http::status_code(&cur.status) != Some(401) {
+                    return cur;
+                }
+            }
+            cur
+        }
+        crate::auth::AuthScheme::Ntlm => {
+            if !crate::http::has_ntlm_challenge(&first_res.headers) {
+                return first_res;
+            }
+            // NTLM is connection-oriented and cannot be multiplexed over HTTP/2 (RFC 9113 §8.2.2);
+            // perform the Type 1/2/3 handshake on a dedicated HTTP/1.1 TLS stream when allowed.
+            if allow_h1_fallback {
+                crate::http::run_ntlm_for_url_bytes(method, url, headers, body, rule, cfg, opts)
+                    .unwrap_or(first_res)
+            } else {
+                first_res
+            }
+        }
+        _ => first_res,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_h2_or_alpn_fallback(
+    method: &str,
+    authority: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    route: Option<&crate::upstream::Route>,
+    auth_rule: Option<&crate::auth::PlatformAuthRule>,
+    apply_preemptive: bool,
+    cfg: crate::http::RawSendConfig<'_>,
+    allow_h1_fallback: bool,
+    opts: &crate::http::SendOptions,
+) -> crate::http::SendResult {
+    if crate::http::is_cancelled(cfg.cancel) {
+        return crate::http::cancelled_result();
+    }
+    let tcp = match crate::upstream::connect_cancellable(route, host, port, opts.timeout, cfg.cancel) {
         Ok(s) => s,
+        Err(e) if crate::http::is_cancelled(cfg.cancel) || e.kind() == std::io::ErrorKind::ConnectionAborted => {
+            return crate::http::cancelled_result();
+        }
         Err(e) => return crate::http::SendResult::transport_error(&format!("Connection failed: {e}")),
     };
-    let _ = tcp.set_read_timeout(Some(opts.timeout));
-    let _ = tcp.set_write_timeout(Some(opts.timeout));
+    crate::http::configure_stream_timeouts(&tcp, opts.timeout, cfg.cancel);
+    let deadline = std::time::Instant::now() + opts.timeout;
 
     let alpn: &[&[u8]] = if allow_h1_fallback { &[b"h2", b"http/1.1"] } else { &[b"h2"] };
-    let cfg = match crate::upstream::client_tls_config_with_alpn(
+    let tls_cfg = match crate::upstream::client_tls_config_with_alpn(
         opts.net.verify_tls,
         &opts.net.client_certs,
         host,
@@ -1677,19 +1867,38 @@ pub fn send_http2_request(
         Ok(n) => n,
         Err(e) => return crate::http::SendResult::transport_error(&format!("Invalid TLS host '{host}': {e}")),
     };
-    let mut conn = match rustls::ClientConnection::new(cfg, server_name) {
+    let mut conn = match rustls::ClientConnection::new(tls_cfg, server_name) {
         Ok(c) => c,
         Err(e) => return crate::http::SendResult::transport_error(&format!("TLS init failed: {e}")),
     };
-    let mut sock = tcp;
+    let mut cancel_sock = crate::http::CancellableStream::new(tcp, cfg.cancel, deadline);
     while conn.is_handshaking() {
-        if let Err(e) = conn.complete_io(&mut sock) {
+        if let Err(e) = conn.complete_io(&mut cancel_sock) {
+            if crate::http::is_cancelled(cfg.cancel) || e.kind() == std::io::ErrorKind::ConnectionAborted {
+                return crate::http::cancelled_result();
+            }
             return crate::http::SendResult::transport_error(&format!("TLS handshake failed: {e}"));
         }
     }
     if conn.alpn_protocol() != Some(b"h2") {
         if allow_h1_fallback {
-            return crate::http::send_raw(method, url, headers, body, false, unpack, opts);
+            // Reuse the already-handshaked TLS connection directly for HTTP/1.1 (no second handshake).
+            let tcp = cancel_sock.into_inner();
+            return crate::http::finish_h1_on_tls_stream(
+                conn,
+                tcp,
+                deadline,
+                method,
+                authority,
+                host,
+                port,
+                path,
+                headers,
+                body,
+                route,
+                cfg,
+                opts,
+            );
         }
         let got = conn
             .alpn_protocol()
@@ -1700,36 +1909,51 @@ pub fn send_http2_request(
         ));
     }
 
+    let mut owned_hdrs = Vec::new();
+    let auth_headers = if apply_preemptive {
+        crate::http::apply_preemptive_headers(headers, auth_rule, &mut owned_hdrs)
+    } else {
+        headers
+    };
     // Use the caller's explicit Host header as `:authority` if present (supports virtual-host testing).
-    let effective_authority = headers
+    let effective_authority = auth_headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
         .map(|(_, v)| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| authority.clone());
+        .unwrap_or_else(|| authority.to_string());
+    let send_headers: Vec<(String, String)> = if cfg.preserve_content_length {
+        auth_headers.to_vec()
+    } else {
+        auth_headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("content-length"))
+            .cloned()
+            .collect()
+    };
 
-    let mut tls_stream = rustls::StreamOwned::new(conn, sock);
+    let mut tls_stream = rustls::StreamOwned::new(conn, cancel_sock);
     let h2_resp = match exchange_client_stream(
         &mut tls_stream,
         method,
         "https",
         &effective_authority,
-        &path,
-        headers,
-        body.as_bytes(),
+        path,
+        &send_headers,
+        body,
         opts.max_body as usize,
     ) {
         Ok(r) => r,
+        Err(_) if crate::http::is_cancelled(cfg.cancel) => return crate::http::cancelled_result(),
         Err(e) => return crate::http::SendResult::transport_error(&e),
     };
-    let elapsed = started.elapsed();
 
     let encoding = h2_resp.header_value("content-encoding").unwrap_or("").to_string();
     let mime = h2_resp
         .header_value("content-type")
         .map(|ct| ct.split(';').next().unwrap_or("").trim().to_string())
         .unwrap_or_default();
-    let (raw_bytes, unpacked) = if unpack && !encoding.is_empty() && !h2_resp.truncated {
+    let (raw_bytes, unpacked) = if cfg.unpack && !encoding.is_empty() && !h2_resp.truncated {
         match crate::http::unpack_body(&encoding, &h2_resp.body) {
             Some(plain) => (plain, true),
             None => (h2_resp.body.clone(), false),
@@ -1772,7 +1996,7 @@ pub fn send_http2_request(
         length,
         mime,
         error: None,
-        elapsed,
+        elapsed: Default::default(),
     }
 }
 
@@ -2316,5 +2540,213 @@ mod tests {
         assert_eq!(resp.body, b"synced");
         let _ = client.shutdown(std::net::Shutdown::Write);
         srv.join().unwrap();
+    }
+
+    fn test_tls_server_config(enable_h2: bool) -> std::sync::Arc<rustls::ServerConfig> {
+        let ca = std::sync::Arc::new(crate::ca::CertificateAuthority::generate().unwrap());
+        let cache = crate::ca::TlsConfigCache::new(ca);
+        cache.get_server_config_alpn("127.0.0.1", enable_h2).unwrap()
+    }
+
+    #[test]
+    fn send_http2_request_with_follows_redirects_and_applies_platform_auth() {
+        let srv_cfg = test_tls_server_config(true);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Hop 1 (/start): require Basic auth, then 302 -> /final.
+        // Hop 2 (/final): require Basic auth, return 200 "h2-redirect-auth-ok".
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                let tls = rustls::StreamOwned::new(conn, tcp);
+                let mut h2s = H2ServerConn::accept(tls, 1024 * 1024).unwrap();
+                let req = h2s.next_request().unwrap().unwrap();
+                let auth = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.as_str());
+                let expected = format!("Basic {}", crate::codec::base64_encode(b"alice:secret", false, true));
+                if auth != Some(expected.as_str()) {
+                    h2s.send_response(req.stream_id, 401, &[], b"nope").unwrap();
+                } else if req.path == "/start" {
+                    h2s.send_response(
+                        req.stream_id,
+                        302,
+                        &[("location".into(), "/final".into())],
+                        b"",
+                    )
+                    .unwrap();
+                } else {
+                    h2s.send_response(
+                        req.stream_id,
+                        200,
+                        &[("content-type".into(), "text/plain".into())],
+                        b"h2-redirect-auth-ok",
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let mut opts = crate::http::SendOptions::default();
+        opts.net.verify_tls = false;
+        opts.net.platform_auth.push(crate::auth::PlatformAuthRule {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            scheme: crate::auth::AuthScheme::Basic,
+            username: "alice".into(),
+            password: "secret".into(),
+            ..Default::default()
+        });
+        let r = send_http2_request_with(
+            "GET",
+            &format!("https://127.0.0.1:{port}/start"),
+            &[],
+            b"",
+            crate::http::RawSendConfig {
+                follow_redirects: true,
+                unpack: true,
+                preserve_content_length: false,
+                cancel: None,
+            },
+            false,
+            &opts,
+        );
+        srv.join().unwrap();
+        assert_eq!(r.error, None, "{r:?}");
+        assert_eq!(r.version, "HTTP/2");
+        assert_eq!(r.status, "200 OK");
+        assert_eq!(r.body, "h2-redirect-auth-ok");
+    }
+
+    #[test]
+    fn send_http2_auto_alpn_fallback_reuses_single_tls_connection_and_follows_redirects() {
+        use std::io::{BufRead, Write};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let srv_cfg = test_tls_server_config(false);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut head = String::new();
+                {
+                    let mut br = std::io::BufReader::new(&mut tls);
+                    loop {
+                        let mut line = String::new();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                }
+                if head.starts_with("GET /one ") {
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /two\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nreused-tls",
+                    );
+                }
+                let _ = tls.flush();
+            }
+        });
+
+        let mut opts = crate::http::SendOptions::default();
+        opts.net.verify_tls = false;
+        let r = send_http2_request_with(
+            "GET",
+            &format!("https://127.0.0.1:{port}/one"),
+            &[],
+            b"",
+            crate::http::RawSendConfig {
+                follow_redirects: true,
+                unpack: true,
+                preserve_content_length: false,
+                cancel: None,
+            },
+            true,
+            &opts,
+        );
+        srv.join().unwrap();
+        assert_eq!(r.error, None, "{r:?}");
+        assert_eq!(r.version, "HTTP/1.1");
+        assert_eq!(r.status, "200 OK");
+        assert_eq!(r.body, "reused-tls");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "must be exactly 1 TLS handshake per hop (no discarded handshake on ALPN fallback)"
+        );
+    }
+
+    #[test]
+    fn send_http2_request_with_cancels_blocked_stream_promptly() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let srv_cfg = test_tls_server_config(true);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let release = Arc::new(AtomicBool::new(false));
+        let rel_srv = release.clone();
+        let srv = std::thread::spawn(move || {
+            if let Ok((tcp, _)) = listener.accept() {
+                let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 64];
+                let _ = tls.read(&mut buf);
+                while !rel_srv.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let kicker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let mut opts = crate::http::SendOptions::default();
+        opts.net.verify_tls = false;
+        opts.timeout = std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let r = send_http2_request_with(
+            "GET",
+            &format!("https://127.0.0.1:{port}/slow"),
+            &[],
+            b"",
+            crate::http::RawSendConfig {
+                follow_redirects: false,
+                unpack: true,
+                preserve_content_length: false,
+                cancel: Some(&cancel),
+            },
+            false,
+            &opts,
+        );
+        let elapsed = started.elapsed();
+        release.store(true, Ordering::SeqCst);
+        kicker.join().unwrap();
+        srv.join().unwrap();
+        assert_eq!(r.error.as_deref(), Some("Cancelled"));
+        assert!(elapsed < std::time::Duration::from_secs(2), "H2 cancel must abort promptly: {elapsed:?}");
     }
 }

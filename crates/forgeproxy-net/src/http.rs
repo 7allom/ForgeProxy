@@ -458,6 +458,43 @@ pub fn sync_content_length(raw: String) -> String {
     format!("{}{sep}{body}", updated_head.join(line_sep))
 }
 
+/// Byte-safe equivalent of [`sync_content_length`]: updates any existing `Content-Length`
+/// header to `body.len()` without converting binary body bytes to UTF-8.
+pub fn sync_content_length_bytes(raw: Vec<u8>) -> Vec<u8> {
+    let Some((split_idx, sep)) = find_head_body_sep(&raw) else {
+        return raw;
+    };
+    let head_str = String::from_utf8_lossy(&raw[..split_idx]);
+    let body = &raw[split_idx + sep.len()..];
+    let has_cl = head_str.lines().skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+    });
+    if !has_cl {
+        return raw;
+    }
+    let line_sep = if sep == b"\r\n\r\n" { "\r\n" } else { "\n" };
+    let updated_head: Vec<String> = head_str
+        .split('\n')
+        .enumerate()
+        .map(|(i, raw_line)| {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if i > 0 {
+                if let Some((k, _)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        return format!("{}: {}", k.trim(), body.len());
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    out.extend_from_slice(updated_head.join(line_sep).as_bytes());
+    out.extend_from_slice(sep);
+    out.extend_from_slice(body);
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct SendResult {
     /// The status line without its version -- "404 Not Found" -- which is the form the
@@ -780,7 +817,7 @@ pub fn send(
 }
 
 /// Apply a preemptive platform-auth header (`Basic`, `Bearer`, `ApiKey`) when matching.
-fn apply_preemptive_headers<'a>(
+pub(crate) fn apply_preemptive_headers<'a>(
     headers: &'a [(String, String)],
     rule: Option<&crate::auth::PlatformAuthRule>,
     owned: &'a mut Vec<(String, String)>,
@@ -801,7 +838,7 @@ fn apply_preemptive_headers<'a>(
     owned.as_slice()
 }
 
-fn find_digest_challenge(headers: &str) -> Option<&str> {
+pub(crate) fn find_digest_challenge(headers: &str) -> Option<&str> {
     headers.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
         (k.trim().eq_ignore_ascii_case("www-authenticate") && v.to_ascii_lowercase().contains("digest "))
@@ -809,7 +846,7 @@ fn find_digest_challenge(headers: &str) -> Option<&str> {
     })
 }
 
-fn has_ntlm_challenge(headers: &str) -> bool {
+pub(crate) fn has_ntlm_challenge(headers: &str) -> bool {
     headers.lines().any(|l| {
         l.split_once(':')
             .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("www-authenticate") && v.trim().to_ascii_lowercase().starts_with("ntlm"))
@@ -817,15 +854,18 @@ fn has_ntlm_challenge(headers: &str) -> bool {
 }
 
 /// Run an NTLMv2 Type 1 -> Type 2 -> Type 3 handshake against `url` on a fresh persistent stream.
-fn run_ntlm_for_url(
+pub(crate) fn run_ntlm_for_url_bytes(
     method: &str,
     url: &str,
     headers: &[(String, String)],
-    body: &str,
+    body: &[u8],
     rule: &crate::auth::PlatformAuthRule,
-    unpack: bool,
+    cfg: RawSendConfig<'_>,
     opts: &SendOptions,
 ) -> Option<SendResult> {
+    if is_cancelled(cfg.cancel) {
+        return Some(cancelled_result());
+    }
     let low = url.trim().to_ascii_lowercase();
     let https = if low.starts_with("https://") {
         true
@@ -837,19 +877,21 @@ fn run_ntlm_for_url(
     let (authority, path) = split_url(url.trim());
     let (host, port) = split_host_port_for_scheme(&authority, https)?;
     let route = opts.net.upstream.route_for(&host).ok()?;
-    let wire = request_bytes(method, &path, &authority, headers, body).ok()?;
-    let tcp = crate::upstream::connect(route.as_ref(), &host, port, opts.timeout).ok()?;
-    let _ = tcp.set_read_timeout(Some(opts.timeout));
-    let _ = tcp.set_write_timeout(Some(opts.timeout));
+    let wire = request_bytes_raw(method, &path, &authority, headers, body, cfg.preserve_content_length).ok()?;
+    let tcp = crate::upstream::connect_cancellable(route.as_ref(), &host, port, opts.timeout, cfg.cancel).ok()?;
+    configure_stream_timeouts(&tcp, opts.timeout, cfg.cancel);
+    let deadline = std::time::Instant::now() + opts.timeout;
+    let is_head = method.eq_ignore_ascii_case("HEAD");
     if https {
         let config = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &host).ok()?;
         let name = rustls::pki_types::ServerName::try_from(host).ok()?;
         let conn = rustls::ClientConnection::new(config, name).ok()?;
-        let mut tls = rustls::StreamOwned::new(conn, tcp);
-        exchange_ntlm(&mut tls, &wire, method.eq_ignore_ascii_case("HEAD"), rule, unpack, opts)
+        let stream = CancellableStream::new(tcp, cfg.cancel, deadline);
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        exchange_ntlm(&mut tls, &wire, is_head, rule, cfg.unpack, opts)
     } else {
-        let mut plain = tcp;
-        exchange_ntlm(&mut plain, &wire, method.eq_ignore_ascii_case("HEAD"), rule, unpack, opts)
+        let mut plain = CancellableStream::new(tcp, cfg.cancel, deadline);
+        exchange_ntlm(&mut plain, &wire, is_head, rule, cfg.unpack, opts)
     }
 }
 
@@ -867,22 +909,56 @@ pub fn send_with(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
-    // When a raw-mode request target carries literal spaces, bypass ureq so the
-    // request line goes out on the wire verbatim rather than being silently
-    // percent-encoded or truncated.
-    if url.trim().contains(' ') {
-        return send_raw(method, url, headers, body, false, unpack, opts);
+    send_with_bytes(agent, method, url, headers, body.as_bytes(), unpack, false, opts, None)
+}
+
+/// Byte-safe counterpart to [`send_with`] that preserves binary request bodies, honors custom
+/// `Content-Length` headers when `preserve_content_length` is set, and supports cooperative
+/// cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn send_with_bytes(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    unpack: bool,
+    preserve_content_length: bool,
+    opts: &SendOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> SendResult {
+    if is_cancelled(cancel) {
+        return cancelled_result();
+    }
+    let has_custom_cl = preserve_content_length
+        && headers.iter().any(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"));
+    // When a raw-mode request target carries literal spaces, or an explicit Content-Length must
+    // be preserved verbatim on the wire, bypass ureq so framing goes out untouched.
+    if url.trim().contains(' ') || has_custom_cl {
+        return send_raw_bytes(
+            method,
+            url,
+            headers,
+            body,
+            RawSendConfig {
+                follow_redirects: false,
+                unpack,
+                preserve_content_length,
+                cancel,
+            },
+            opts,
+        );
     }
     if opts.net.platform_auth.is_empty() {
-        return send_with_limit(agent, method, url, headers, body, unpack, opts.max_body);
+        return send_with_limit_bytes(agent, method, url, headers, body, unpack, opts.max_body);
     }
     let (authority, path) = split_url(url.trim());
     let (host, _) = split_authority(&authority);
     let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &host, &path);
     let mut owned_hdrs = Vec::new();
     let use_headers = apply_preemptive_headers(headers, auth_rule, &mut owned_hdrs);
-    let res = send_with_limit(agent, method, url, use_headers, body, unpack, opts.max_body);
-    if status_code(&res.status) != Some(401) {
+    let res = send_with_limit_bytes(agent, method, url, use_headers, body, unpack, opts.max_body);
+    if status_code(&res.status) != Some(401) || is_cancelled(cancel) {
         return res;
     }
     let Some(rule) = auth_rule else { return res };
@@ -890,6 +966,9 @@ pub fn send_with(
         crate::auth::AuthScheme::Digest => {
             let mut cur = res;
             for attempt in 1..=2u32 {
+                if is_cancelled(cancel) {
+                    return cancelled_result();
+                }
                 let Some(ch) = find_digest_challenge(&cur.headers) else { return cur };
                 if attempt == 2 && !crate::auth::digest_is_stale(ch) {
                     return cur;
@@ -904,7 +983,7 @@ pub fn send_with(
                     .cloned()
                     .collect();
                 retry_hdrs.push(("Authorization".into(), val));
-                cur = send_with_limit(agent, method, url, &retry_hdrs, body, unpack, opts.max_body);
+                cur = send_with_limit_bytes(agent, method, url, &retry_hdrs, body, unpack, opts.max_body);
                 if status_code(&cur.status) != Some(401) {
                     return cur;
                 }
@@ -915,7 +994,13 @@ pub fn send_with(
             if !has_ntlm_challenge(&res.headers) {
                 return res;
             }
-            run_ntlm_for_url(method, url, headers, body, rule, unpack, opts).unwrap_or(res)
+            let raw_cfg = RawSendConfig {
+                follow_redirects: false,
+                unpack,
+                preserve_content_length,
+                cancel,
+            };
+            run_ntlm_for_url_bytes(method, url, headers, body, rule, raw_cfg, opts).unwrap_or(res)
         }
         _ => res,
     }
@@ -930,18 +1015,30 @@ pub fn send_with_limit(
     unpack: bool,
     max_body: u64,
 ) -> SendResult {
-    let started = std::time::Instant::now();
-    let mut r = send_with_limit_untimed(agent, method, url, headers, body, unpack, max_body);
-    r.elapsed = started.elapsed();
-    r
+    send_with_limit_bytes(agent, method, url, headers, body.as_bytes(), unpack, max_body)
 }
 
-fn send_with_limit_untimed(
+pub fn send_with_limit_bytes(
     agent: &ureq::Agent,
     method: &str,
     url: &str,
     headers: &[(String, String)],
-    body: &str,
+    body: &[u8],
+    unpack: bool,
+    max_body: u64,
+) -> SendResult {
+    let started = std::time::Instant::now();
+    let mut r = send_with_limit_untimed_bytes(agent, method, url, headers, body, unpack, max_body);
+    r.elapsed = started.elapsed();
+    r
+}
+
+fn send_with_limit_untimed_bytes(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
     unpack: bool,
     max_body: u64,
 ) -> SendResult {
@@ -952,7 +1049,19 @@ fn send_with_limit_untimed(
     }
     if url.contains(' ') {
         let opts = SendOptions { max_body, ..Default::default() };
-        return send_raw_untimed(method, url, headers, body, false, unpack, &opts);
+        return send_raw_untimed_bytes(
+            method,
+            url,
+            headers,
+            body,
+            RawSendConfig {
+                follow_redirects: false,
+                unpack,
+                preserve_content_length: false,
+                cancel: None,
+            },
+            &opts,
+        );
     }
     let mut req = agent.request(method, url);
     for (k, v) in headers {
@@ -960,7 +1069,7 @@ fn send_with_limit_untimed(
             req = req.set(k.trim(), v.trim());
         }
     }
-    let resp = match call_ureq(|| if body.is_empty() { req.call() } else { req.send_string(body) }) {
+    let resp = match call_ureq(|| if body.is_empty() { req.call() } else { req.send_bytes(body) }) {
         Ok(r) => r,
         Err(note) => return SendResult::transport_error(&format!("Request failed: {note}")),
     };
@@ -1064,7 +1173,178 @@ impl SendResult {
 const MAX_HEAD: usize = 256 * 1024;
 
 /// How many redirects are followed before the chain is called a loop.
-const MAX_HOPS: usize = 10;
+pub(crate) const MAX_HOPS: usize = 10;
+
+/// Socket timeout slice used when a cooperative cancellation flag is attached, so blocked reads
+/// and TLS handshakes notice cancellation promptly without busy-spinning.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Controls for raw HTTP/1.1 and HTTP/2 sends: redirects, decompression, custom `Content-Length`
+/// preservation, and cooperative cancellation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawSendConfig<'a> {
+    pub follow_redirects: bool,
+    pub unpack: bool,
+    /// Keep an explicit `Content-Length` header verbatim instead of recomputing it from `body.len()`.
+    pub preserve_content_length: bool,
+    /// When set to `true`, aborts in-flight socket I/O, redirects, and auth retries promptly.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) fn is_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+pub(crate) fn cancelled_result() -> SendResult {
+    SendResult::transport_error("Cancelled")
+}
+
+pub(crate) fn configure_stream_timeouts(
+    tcp: &std::net::TcpStream,
+    timeout: std::time::Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) {
+    let slice = if cancel.is_some() { timeout.min(CANCEL_POLL) } else { timeout };
+    let _ = tcp.set_read_timeout(Some(slice));
+    let _ = tcp.set_write_timeout(Some(slice));
+}
+
+/// Stream adapter that enforces an overall deadline and cooperative cancellation across blocking
+/// `Read` / `Write` calls (including `rustls::StreamOwned`, `BufReader`, and HTTP/2 framing).
+pub(crate) struct CancellableStream<'a, S> {
+    inner: S,
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+}
+
+impl<'a, S> CancellableStream<'a, S> {
+    pub(crate) fn new(
+        inner: S,
+        cancel: Option<&'a std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+    ) -> Self {
+        Self { inner, cancel, deadline }
+    }
+
+    pub(crate) fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+impl<S: std::io::Read> std::io::Read for CancellableStream<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if is_cancelled(self.cancel) {
+                return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "Cancelled"));
+            }
+            match self.inner.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if is_cancelled(self.cancel) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "Cancelled"));
+                    }
+                    if std::time::Instant::now() >= self.deadline {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Request timed out"));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl<S: std::io::Write> std::io::Write for CancellableStream<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        loop {
+            if is_cancelled(self.cancel) {
+                return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "Cancelled"));
+            }
+            match self.inner.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if is_cancelled(self.cancel) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "Cancelled"));
+                    }
+                    if std::time::Instant::now() >= self.deadline {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Request timed out"));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if is_cancelled(self.cancel) {
+            return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "Cancelled"));
+        }
+        self.inner.flush()
+    }
+}
+
+/// Outcome of evaluating one HTTP response for redirect following.
+pub(crate) enum RedirectStep {
+    Done(SendResult),
+    Follow {
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+}
+
+/// Shared RFC 9110 redirect evaluation used by both raw HTTP/1.1 and HTTP/2 sends.
+pub(crate) fn next_redirect_step(
+    cur_method: &str,
+    target: &str,
+    cur_headers: &[(String, String)],
+    cur_body: &[u8],
+    r: SendResult,
+) -> RedirectStep {
+    let code = status_code(&r.status);
+    let location = header_value(&r.headers, "location");
+    match (code, location) {
+        (Some(c @ (301 | 302 | 303 | 307 | 308)), Some(loc)) => {
+            let next = absolute(target, &loc);
+            let prev_origin = origin_of_url(target);
+            let next_origin = origin_of_url(&next);
+            if next_origin.is_none() {
+                return RedirectStep::Done(SendResult::transport_error(&format!(
+                    "Refused redirect to unsupported URL {next}"
+                )));
+            }
+            let mut next_method = cur_method.to_string();
+            let mut next_headers = cur_headers.to_vec();
+            let mut next_body = cur_body.to_vec();
+            if prev_origin != next_origin {
+                next_headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("authorization")
+                        && !k.eq_ignore_ascii_case("proxy-authorization")
+                        && !k.eq_ignore_ascii_case("cookie")
+                        && !k.eq_ignore_ascii_case("host")
+                });
+            }
+            if c == 303 || ((c == 301 || c == 302) && next_method.eq_ignore_ascii_case("POST")) {
+                if !next_method.eq_ignore_ascii_case("HEAD") {
+                    next_method = "GET".to_string();
+                }
+                next_body.clear();
+                next_headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
+                });
+            }
+            RedirectStep::Follow {
+                method: next_method,
+                url: next,
+                headers: next_headers,
+                body: next_body,
+            }
+        }
+        _ => RedirectStep::Done(r),
+    }
+}
 
 /// Send one request and read the response with its header block exactly as it arrived.
 ///
@@ -1080,75 +1360,82 @@ pub fn send_raw(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
+    send_raw_bytes(
+        method,
+        url,
+        headers,
+        body.as_bytes(),
+        RawSendConfig {
+            follow_redirects,
+            unpack,
+            preserve_content_length: false,
+            cancel: None,
+        },
+        opts,
+    )
+}
+
+/// Byte-safe raw HTTP/1.1 send supporting binary request bodies, optional custom
+/// `Content-Length` preservation, redirect following, platform auth, and cancellation.
+pub fn send_raw_bytes(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    cfg: RawSendConfig<'_>,
+    opts: &SendOptions,
+) -> SendResult {
     let started = std::time::Instant::now();
-    let mut r = send_raw_untimed(method, url, headers, body, follow_redirects, unpack, opts);
+    let mut r = send_raw_untimed_bytes(method, url, headers, body, cfg, opts);
     r.elapsed = started.elapsed();
     r
 }
 
-fn send_raw_untimed(
+fn send_raw_untimed_bytes(
     method: &str,
     url: &str,
     headers: &[(String, String)],
-    body: &str,
-    follow_redirects: bool,
-    unpack: bool,
+    body: &[u8],
+    cfg: RawSendConfig<'_>,
     opts: &SendOptions,
 ) -> SendResult {
     let mut target = url.to_string();
     let mut cur_method = method.to_string();
     let mut cur_headers: Vec<(String, String)> = headers.to_vec();
-    let mut cur_body = body.to_string();
+    let mut cur_body = body.to_vec();
     for _ in 0..=MAX_HOPS {
-        let r = send_raw_once(&cur_method, &target, &cur_headers, &cur_body, unpack, opts);
-        if !follow_redirects || r.error.is_some() {
+        if is_cancelled(cfg.cancel) {
+            return cancelled_result();
+        }
+        let r = send_raw_once_bytes(&cur_method, &target, &cur_headers, &cur_body, cfg, opts);
+        if !cfg.follow_redirects || r.error.is_some() {
             return r;
         }
-        let code = status_code(&r.status);
-        let location = header_value(&r.headers, "location");
-        match (code, location) {
-            (Some(c @ (301 | 302 | 303 | 307 | 308)), Some(loc)) => {
-                let next = absolute(&target, &loc);
-                let prev_origin = origin_of_url(&target);
-                let next_origin = origin_of_url(&next);
-                if next_origin.is_none() {
-                    return SendResult::transport_error(&format!("Refused redirect to unsupported URL {next}"));
-                }
-                let cross_origin = prev_origin != next_origin;
-                if cross_origin {
-                    cur_headers.retain(|(k, _)| {
-                        !k.eq_ignore_ascii_case("authorization")
-                            && !k.eq_ignore_ascii_case("proxy-authorization")
-                            && !k.eq_ignore_ascii_case("cookie")
-                            && !k.eq_ignore_ascii_case("host")
-                    });
-                }
-                if c == 303 || ((c == 301 || c == 302) && cur_method.eq_ignore_ascii_case("POST")) {
-                    if !cur_method.eq_ignore_ascii_case("HEAD") {
-                        cur_method = "GET".to_string();
-                    }
-                    cur_body.clear();
-                    cur_headers.retain(|(k, _)| {
-                        !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length")
-                    });
-                }
-                target = next;
+        match next_redirect_step(&cur_method, &target, &cur_headers, &cur_body, r) {
+            RedirectStep::Done(res) => return res,
+            RedirectStep::Follow { method, url, headers, body } => {
+                cur_method = method;
+                target = url;
+                cur_headers = headers;
+                cur_body = body;
             }
-            _ => return r,
         }
     }
     SendResult::transport_error(&format!("More than {MAX_HOPS} redirects from {url}"))
 }
 
 /// One hop: connect, write the request, read the whole response.
-fn send_raw_once(
+pub(crate) fn send_raw_once_bytes(
     method: &str,
     url: &str,
     headers: &[(String, String)],
-    body: &str,
-    unpack: bool,
+    body: &[u8],
+    cfg: RawSendConfig<'_>,
     opts: &SendOptions,
 ) -> SendResult {
+    if is_cancelled(cfg.cancel) {
+        return cancelled_result();
+    }
     let low = url.trim().to_ascii_lowercase();
     let https = if low.starts_with("https://") {
         true
@@ -1169,19 +1456,26 @@ fn send_raw_once(
     let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &host, &path);
     let mut hdrs_owned = Vec::new();
     let use_headers = apply_preemptive_headers(headers, auth_rule, &mut hdrs_owned);
-    let wire = match request_bytes(method, &path, &authority, use_headers, body) {
+    let wire = match request_bytes_raw(method, &path, &authority, use_headers, body, cfg.preserve_content_length) {
         Ok(w) => w,
         Err(e) => return SendResult::transport_error(&e),
     };
 
     let is_head = method.eq_ignore_ascii_case("HEAD");
     let run_wire = |wire_bytes: &[u8]| -> SendResult {
-        let tcp = match crate::upstream::connect(route.as_ref(), &host, port, opts.timeout) {
+        if is_cancelled(cfg.cancel) {
+            return cancelled_result();
+        }
+        let tcp = match crate::upstream::connect_cancellable(route.as_ref(), &host, port, opts.timeout, cfg.cancel) {
             Ok(t) => t,
+            Err(e) if is_cancelled(cfg.cancel) || e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                return cancelled_result();
+            }
             Err(e) => return SendResult::transport_error(&format!("Could not connect to {host}:{port}: {e}")),
         };
-        let _ = tcp.set_read_timeout(Some(opts.timeout));
-        let _ = tcp.set_write_timeout(Some(opts.timeout));
+        configure_stream_timeouts(&tcp, opts.timeout, cfg.cancel);
+        let deadline = std::time::Instant::now() + opts.timeout;
+        let stream = CancellableStream::new(tcp, cfg.cancel, deadline);
         if https {
             let config = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &host) {
                 Ok(c) => c,
@@ -1195,16 +1489,101 @@ fn send_raw_once(
                 Ok(c) => c,
                 Err(e) => return SendResult::transport_error(&format!("TLS to {host}:{port} failed: {e}")),
             };
-            let mut tls = rustls::StreamOwned::new(conn, tcp);
-            exchange(&mut tls, wire_bytes, is_head, unpack, opts)
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            exchange(&mut tls, wire_bytes, is_head, cfg.unpack, cfg.cancel, opts)
         } else {
-            let mut plain = tcp;
-            exchange(&mut plain, wire_bytes, is_head, unpack, opts)
+            let mut plain = stream;
+            exchange(&mut plain, wire_bytes, is_head, cfg.unpack, cfg.cancel, opts)
         }
     };
 
     let first_res = run_wire(&wire);
-    if status_code(&first_res.status) != Some(401) {
+    handle_raw_401_retry(first_res, &wire, method, &path, &host, port, https, route.as_ref(), auth_rule, is_head, cfg, opts, &run_wire)
+}
+
+/// Complete an HTTP/1.1 request/response exchange on an already-handshaked TLS connection
+/// (used when `HttpVersion::Auto` negotiated `http/1.1` over ALPN, avoiding a second handshake).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_h1_on_tls_stream(
+    conn: rustls::ClientConnection,
+    tcp: std::net::TcpStream,
+    deadline: std::time::Instant,
+    method: &str,
+    authority: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    route: Option<&crate::upstream::Route>,
+    cfg: RawSendConfig<'_>,
+    opts: &SendOptions,
+) -> SendResult {
+    if is_cancelled(cfg.cancel) {
+        return cancelled_result();
+    }
+    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, host, path);
+    let mut hdrs_owned = Vec::new();
+    let use_headers = apply_preemptive_headers(headers, auth_rule, &mut hdrs_owned);
+    let wire = match request_bytes_raw(method, path, authority, use_headers, body, cfg.preserve_content_length) {
+        Ok(w) => w,
+        Err(e) => return SendResult::transport_error(&e),
+    };
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    configure_stream_timeouts(&tcp, opts.timeout, cfg.cancel);
+    let stream = CancellableStream::new(tcp, cfg.cancel, deadline);
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let first_res = exchange(&mut tls, &wire, is_head, cfg.unpack, cfg.cancel, opts);
+
+    let run_retry = |wire_bytes: &[u8]| -> SendResult {
+        if is_cancelled(cfg.cancel) {
+            return cancelled_result();
+        }
+        let tcp = match crate::upstream::connect_cancellable(route, host, port, opts.timeout, cfg.cancel) {
+            Ok(t) => t,
+            Err(e) if is_cancelled(cfg.cancel) || e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                return cancelled_result();
+            }
+            Err(e) => return SendResult::transport_error(&format!("Could not connect to {host}:{port}: {e}")),
+        };
+        configure_stream_timeouts(&tcp, opts.timeout, cfg.cancel);
+        let retry_deadline = std::time::Instant::now() + opts.timeout;
+        let stream = CancellableStream::new(tcp, cfg.cancel, retry_deadline);
+        let config = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, host) {
+            Ok(c) => c,
+            Err(e) => return SendResult::transport_error(&e),
+        };
+        let name = match rustls::pki_types::ServerName::try_from(host.to_string()) {
+            Ok(n) => n,
+            Err(_) => return SendResult::transport_error(&format!("{host} is not a valid server name")),
+        };
+        let conn = match rustls::ClientConnection::new(config, name) {
+            Ok(c) => c,
+            Err(e) => return SendResult::transport_error(&format!("TLS to {host}:{port} failed: {e}")),
+        };
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        exchange(&mut tls, wire_bytes, is_head, cfg.unpack, cfg.cancel, opts)
+    };
+    handle_raw_401_retry(first_res, &wire, method, path, host, port, true, route, auth_rule, is_head, cfg, opts, &run_retry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_raw_401_retry(
+    first_res: SendResult,
+    wire: &[u8],
+    method: &str,
+    path: &str,
+    host: &str,
+    port: u16,
+    https: bool,
+    route: Option<&crate::upstream::Route>,
+    auth_rule: Option<&crate::auth::PlatformAuthRule>,
+    is_head: bool,
+    cfg: RawSendConfig<'_>,
+    opts: &SendOptions,
+    run_wire: &dyn Fn(&[u8]) -> SendResult,
+) -> SendResult {
+    if status_code(&first_res.status) != Some(401) || is_cancelled(cfg.cancel) {
         return first_res;
     }
     let Some(rule) = auth_rule else { return first_res };
@@ -1212,15 +1591,18 @@ fn send_raw_once(
         crate::auth::AuthScheme::Digest => {
             let mut cur = first_res;
             for attempt in 1..=2u32 {
+                if is_cancelled(cfg.cancel) {
+                    return cancelled_result();
+                }
                 let Some(ch) = find_digest_challenge(&cur.headers) else { return cur };
                 if attempt == 2 && !crate::auth::digest_is_stale(ch) {
                     return cur;
                 }
                 let cnonce = crate::auth::random_cnonce();
-                let Some(val) = crate::auth::digest_authorization(ch, method, &path, &rule.username, &rule.password, &cnonce, attempt) else {
+                let Some(val) = crate::auth::digest_authorization(ch, method, path, &rule.username, &rule.password, &cnonce, attempt) else {
                     return cur;
                 };
-                let Some(retry_wire) = crate::auth::set_wire_header(&wire, "Authorization", &val, false) else {
+                let Some(retry_wire) = crate::auth::set_wire_header(wire, "Authorization", &val, false) else {
                     return cur;
                 };
                 cur = run_wire(&retry_wire);
@@ -1231,28 +1613,26 @@ fn send_raw_once(
             cur
         }
         crate::auth::AuthScheme::Ntlm => {
-            let wants_ntlm = first_res.headers.lines().any(|l| {
-                l.split_once(':')
-                    .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("www-authenticate") && v.trim().to_ascii_lowercase().starts_with("ntlm"))
-            });
-            if !wants_ntlm {
+            if !has_ntlm_challenge(&first_res.headers) {
                 return first_res;
             }
-            let tcp = match crate::upstream::connect(route.as_ref(), &host, port, opts.timeout) {
+            let tcp = match crate::upstream::connect_cancellable(route, host, port, opts.timeout, cfg.cancel) {
                 Ok(t) => t,
+                Err(_) if is_cancelled(cfg.cancel) => return cancelled_result(),
                 Err(_) => return first_res,
             };
-            let _ = tcp.set_read_timeout(Some(opts.timeout));
-            let _ = tcp.set_write_timeout(Some(opts.timeout));
+            configure_stream_timeouts(&tcp, opts.timeout, cfg.cancel);
+            let deadline = std::time::Instant::now() + opts.timeout;
+            let stream = CancellableStream::new(tcp, cfg.cancel, deadline);
             if https {
-                let Ok(config) = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &host) else { return first_res };
-                let Ok(name) = rustls::pki_types::ServerName::try_from(host.clone()) else { return first_res };
+                let Ok(config) = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, host) else { return first_res };
+                let Ok(name) = rustls::pki_types::ServerName::try_from(host.to_string()) else { return first_res };
                 let Ok(conn) = rustls::ClientConnection::new(config, name) else { return first_res };
-                let mut tls = rustls::StreamOwned::new(conn, tcp);
-                exchange_ntlm(&mut tls, &wire, is_head, rule, unpack, opts).unwrap_or(first_res)
+                let mut tls = rustls::StreamOwned::new(conn, stream);
+                exchange_ntlm(&mut tls, wire, is_head, rule, cfg.unpack, opts).unwrap_or(first_res)
             } else {
-                let mut plain = tcp;
-                exchange_ntlm(&mut plain, &wire, is_head, rule, unpack, opts).unwrap_or(first_res)
+                let mut plain = stream;
+                exchange_ntlm(&mut plain, wire, is_head, rule, cfg.unpack, opts).unwrap_or(first_res)
             }
         }
         _ => first_res,
@@ -1284,21 +1664,38 @@ fn exchange_ntlm(
     let (cc, ft) = crate::auth::ntlm_now();
     let t3_hdr = crate::auth::ntlm_type3(ch, &rule.username, &rule.password, &rule.domain, crate::auth::ntlm_workstation(rule), cc, ft)?;
     let t3 = crate::auth::set_wire_header(wire, "Authorization", &t3_hdr, false)?;
-    Some(exchange(s, &t3, is_head, unpack, opts))
+    Some(exchange(s, &t3, is_head, unpack, None, opts))
 }
 
 /// Write the request and read the answer off one stream, honoring RFC 9112 §6.3 response framing
 /// (`HEAD`/1xx/204/304 bodyless responses, `Transfer-Encoding: chunked`, and `Content-Length`) so
 /// keep-alive servers that ignore `Connection: close` do not stall until the read timeout.
-fn exchange(s: &mut (impl std::io::Read + std::io::Write), wire: &[u8], is_head: bool, unpack: bool, opts: &SendOptions) -> SendResult {
+fn exchange(
+    s: &mut (impl std::io::Read + std::io::Write),
+    wire: &[u8],
+    is_head: bool,
+    unpack: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    opts: &SendOptions,
+) -> SendResult {
+    if is_cancelled(cancel) {
+        return cancelled_result();
+    }
     if let Err(e) = std::io::Write::write_all(s, wire).and_then(|()| std::io::Write::flush(s)) {
+        if is_cancelled(cancel) || e.kind() == std::io::ErrorKind::ConnectionAborted {
+            return cancelled_result();
+        }
         return SendResult::transport_error(&format!("Could not send the request: {e}"));
     }
     let mut reader = std::io::BufReader::new(s);
     // interim heads (100 Continue, 103 Early Hints) come before the real response: skip them
     let head = loop {
+        if is_cancelled(cancel) {
+            return cancelled_result();
+        }
         let head = match read_head_bytes(&mut reader) {
             Ok(h) => h,
+            Err(_) if is_cancelled(cancel) => return cancelled_result(),
             Err(e) => return SendResult::transport_error(&e),
         };
         let code = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
@@ -1307,6 +1704,9 @@ fn exchange(s: &mut (impl std::io::Read + std::io::Write), wire: &[u8], is_head:
         }
     };
     let (raw, already_dechunked) = read_framed_body(&mut reader, &head, is_head, opts.max_body);
+    if is_cancelled(cancel) {
+        return cancelled_result();
+    }
     parse_raw_response(&head, raw, already_dechunked, is_head, unpack)
 }
 
@@ -1538,7 +1938,16 @@ pub fn dechunk(raw: &[u8]) -> Vec<u8> {
 
 /// The request as bytes, with the headers the caller gave and the ones a one-shot exchange
 /// needs: a Host when none was given, and a close so the read ends at the response.
-fn request_bytes(method: &str, path: &str, authority: &str, headers: &[(String, String)], body: &str) -> Result<Vec<u8>, String> {
+/// When `preserve_content_length` is true and `headers` includes an explicit `Content-Length`,
+/// that header is sent verbatim (supporting mismatched-length framing tests).
+pub fn request_bytes_raw(
+    method: &str,
+    path: &str,
+    authority: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    preserve_content_length: bool,
+) -> Result<Vec<u8>, String> {
     let has_crlf = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0);
     if has_crlf(method) || has_crlf(path) || has_crlf(authority) || method.chars().any(char::is_whitespace) || authority.chars().any(char::is_whitespace) {
         return Err("Request line contains invalid whitespace or control characters".into());
@@ -1548,21 +1957,29 @@ fn request_bytes(method: &str, path: &str, authority: &str, headers: &[(String, 
     if !named("host") {
         out.push_str(&format!("Host: {authority}\r\n"));
     }
+    let mut emitted_cl = false;
+    let has_te = named("transfer-encoding");
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("content-length") {
+        if k.eq_ignore_ascii_case("connection") {
             continue;
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            if !preserve_content_length {
+                continue;
+            }
+            emitted_cl = true;
         }
         if has_crlf(k) || has_crlf(v) {
             return Err(format!("Header {k:?} contains invalid line-break characters"));
         }
         out.push_str(&format!("{k}: {v}\r\n"));
     }
-    if !body.is_empty() {
+    if !body.is_empty() && !emitted_cl && !has_te {
         out.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     out.push_str("Connection: close\r\n\r\n");
     let mut bytes = out.into_bytes();
-    bytes.extend_from_slice(body.as_bytes());
+    bytes.extend_from_slice(body);
     Ok(bytes)
 }
 
@@ -1859,6 +2276,31 @@ pub fn repeater_target(raw: &str, url: &str) -> String {
     format!("{scheme}://{authority}{path}")
 }
 
+/// Find the earliest blank-line separator (`\r\n\r\n`, `\n\n`, `\r\n\n`, or `\n\r\n`) in raw
+/// HTTP bytes, returning `(offset, separator_slice)`.
+pub fn find_head_body_sep(raw: &[u8]) -> Option<(usize, &'static [u8])> {
+    let find_pat = |pat: &'static [u8]| -> Option<(usize, &'static [u8])> {
+        raw.windows(pat.len()).position(|w| w == pat).map(|i| (i, pat))
+    };
+    [
+        find_pat(b"\r\n\r\n"),
+        find_pat(b"\n\n"),
+        find_pat(b"\r\n\n"),
+        find_pat(b"\n\r\n"),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|(i, _)| *i)
+}
+
+/// Byte-safe equivalent of [`split_head_body`] that preserves arbitrary binary body bytes.
+pub fn split_head_body_bytes(raw: &[u8]) -> (&[u8], &[u8]) {
+    match find_head_body_sep(raw) {
+        Some((i, sep)) => (&raw[..i], &raw[i + sep.len()..]),
+        None => (raw, &[]),
+    }
+}
+
 /// Split a raw HTTP request into `(head, body)` at the earliest blank line (`\r\n\r\n`, `\n\n`,
 /// `\r\n\n`, or `\n\r\n`), so both LF-edited and CRLF-framed requests keep their bodies intact.
 pub fn split_head_body(raw: &str) -> (&str, &str) {
@@ -1871,6 +2313,66 @@ pub fn split_head_body(raw: &str) -> (&str, &str) {
     match candidates.into_iter().flatten().min_by_key(|(i, _)| *i) {
         Some((i, sep_len)) => (&raw[..i], &raw[i + sep_len..]),
         None => (raw, ""),
+    }
+}
+
+/// Parsed raw HTTP request that preserves binary body bytes and records explicit framing headers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRequestParts {
+    pub method: String,
+    pub path: String,
+    /// Headers in order, excluding `Host` and `Content-Length` (which are exposed separately so
+    /// callers can opt in to preserving them explicitly).
+    pub headers: Vec<(String, String)>,
+    /// All headers in original wire order, including `Host` and `Content-Length`.
+    pub all_headers: Vec<(String, String)>,
+    pub host: Option<String>,
+    pub content_length: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Parse raw HTTP request bytes without corrupting binary bodies or stripping explicit framing.
+pub fn parse_raw_request_bytes(raw: &[u8]) -> RawRequestParts {
+    let (head_bytes, body_bytes) = split_head_body_bytes(raw);
+    let head = String::from_utf8_lossy(head_bytes);
+    let mut lines = head.lines().map(|l| l.trim_end_matches('\r'));
+    let first = lines.next().unwrap_or("GET / HTTP/1.1");
+    let (m, p, _) = parse_request_line(first);
+    let method = if m.is_empty() { "GET" } else { m }.to_string();
+    let path = p.unwrap_or("/").to_string();
+    let mut headers = Vec::new();
+    let mut all_headers = Vec::new();
+    let mut host = None;
+    let mut content_length = None;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let k = k.trim().to_string();
+        let v = v.trim().to_string();
+        if k.eq_ignore_ascii_case("host") {
+            if host.is_none() && !v.is_empty() {
+                host = Some(v.clone());
+            }
+            all_headers.push((k, v));
+            continue;
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            if content_length.is_none() && !v.is_empty() {
+                content_length = Some(v.clone());
+            }
+            all_headers.push((k, v));
+            continue;
+        }
+        all_headers.push((k.clone(), v.clone()));
+        headers.push((k, v));
+    }
+    RawRequestParts {
+        method,
+        path,
+        headers,
+        all_headers,
+        host,
+        content_length,
+        body: body_bytes.to_vec(),
     }
 }
 

@@ -90,12 +90,43 @@ impl ResourcePool {
     /// Send one request through the pool: `send` makes it (and is called again for each try).
     /// Returns its last result -- the response, or the failure once the tries are used up. A
     /// stop raised while it waits for its turn means it is not sent at all.
-    pub fn send(&self, stop: &AtomicBool, mut send: impl FnMut() -> crate::http::SendResult) -> crate::http::SendResult {
+    pub fn send(&self, stop: &AtomicBool, send: impl FnMut() -> crate::http::SendResult) -> crate::http::SendResult {
+        self.send_inner(stop, None, send)
+    }
+
+    /// Like [`Self::send`], additionally waiting cleanly whenever `pause` is true without holding
+    /// an in-flight concurrency slot. A raised `stop` wakes paused workers immediately.
+    pub fn send_pausable(
+        &self,
+        stop: &AtomicBool,
+        pause: &AtomicBool,
+        send: impl FnMut() -> crate::http::SendResult,
+    ) -> crate::http::SendResult {
+        self.send_inner(stop, Some(pause), send)
+    }
+
+    fn wait_while_paused(stop: &AtomicBool, pause: Option<&AtomicBool>) {
+        let Some(pause) = pause else { return };
+        while pause.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(WAKE);
+        }
+    }
+
+    fn send_inner(
+        &self,
+        stop: &AtomicBool,
+        pause: Option<&AtomicBool>,
+        mut send: impl FnMut() -> crate::http::SendResult,
+    ) -> crate::http::SendResult {
         let mut attempt = 0u32;
         loop {
+            Self::wait_while_paused(stop, pause);
+            if stop.load(Ordering::SeqCst) {
+                return crate::http::SendResult::transport_error("Stopped before it was sent");
+            }
             let r = {
                 let _slot = self.slot(stop);
-                self.wait_turn(stop);
+                self.wait_turn(stop, pause);
                 if stop.load(Ordering::SeqCst) {
                     return crate::http::SendResult::transport_error("Stopped before it was sent");
                 }
@@ -104,7 +135,7 @@ impl ResourcePool {
             if stop.load(Ordering::SeqCst) || attempt >= self.settings.retries {
                 return r;
             }
-            let pause = if r.error.is_some() {
+            let pause_dur = if r.error.is_some() {
                 self.retried.fetch_add(1, Ordering::Relaxed);
                 Some(RETRY_WAIT * 2u32.saturating_pow(attempt))
             } else if self.settings.back_off && matches!(crate::http::status_code(&r.status), Some(429 | 503)) {
@@ -113,9 +144,9 @@ impl ResourcePool {
             } else {
                 None
             };
-            let Some(pause) = pause else { return r };
+            let Some(pause_dur) = pause_dur else { return r };
             // everyone waits: the next start is pushed back, not only this request's
-            self.hold(pause.min(Duration::from_secs(self.settings.max_backoff_secs)));
+            self.hold(pause_dur.min(Duration::from_secs(self.settings.max_backoff_secs)));
             attempt += 1;
         }
     }
@@ -133,11 +164,15 @@ impl ResourcePool {
     /// Wait until this request may start, and push the next allowed start `delay_ms` past the
     /// actual departure time. Re-checking after sleeping avoids bursts when a worker wakes up
     /// late and ensures a backoff `hold` also pauses workers already waiting for their turn.
-    fn wait_turn(&self, stop: &AtomicBool) {
+    fn wait_turn(&self, stop: &AtomicBool, pause: Option<&AtomicBool>) {
         let delay = Duration::from_millis(self.settings.delay_ms);
         loop {
             if stop.load(Ordering::SeqCst) {
                 return;
+            }
+            if pause.is_some_and(|p| p.load(Ordering::SeqCst)) {
+                std::thread::sleep(WAKE);
+                continue;
             }
             let wait = {
                 let mut next = self.next_start.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,5 +388,43 @@ mod tests {
             "waiting worker respected hold: {:?} after hold",
             sent_at.saturating_duration_since(held_at)
         );
+    }
+
+    #[test]
+    fn pause_holds_workers_and_resumes_or_stops_cleanly() {
+        let p = pool(PoolSettings { concurrency: 2, delay_ms: 0, ..Default::default() });
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(true));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (p2, s2, pa2, sent2) = (p.clone(), stop.clone(), pause.clone(), sent.clone());
+        let w = std::thread::spawn(move || {
+            p2.send_pausable(&s2, &pa2, || {
+                sent2.fetch_add(1, Ordering::SeqCst);
+                answer("200 OK", "")
+            })
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "worker must not send while paused");
+        pause.store(false, Ordering::SeqCst);
+        let r = w.join().unwrap();
+        assert_eq!(r.status, "200 OK");
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+
+        // Stop wakes a paused worker immediately without sending.
+        pause.store(true, Ordering::SeqCst);
+        let (p3, s3, pa3, sent3) = (p.clone(), stop.clone(), pause.clone(), sent.clone());
+        let started = Instant::now();
+        let w2 = std::thread::spawn(move || {
+            p3.send_pausable(&s3, &pa3, || {
+                sent3.fetch_add(1, Ordering::SeqCst);
+                answer("200 OK", "")
+            })
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        stop.store(true, Ordering::SeqCst);
+        let r2 = w2.join().unwrap();
+        assert!(r2.error.is_some());
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "stopped paused worker must not send");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
