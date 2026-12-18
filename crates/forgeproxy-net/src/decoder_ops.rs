@@ -787,7 +787,9 @@ fn sha3_digest(data: &[u8], out_len: usize) -> Vec<u8> {
     let mut state = [0u64; 25];
     let absorb = |st: &mut [u64; 25], block: &[u8]| {
         for (i, chunk) in block.chunks_exact(8).enumerate() {
-            st[i] ^= u64::from_le_bytes(chunk.try_into().unwrap());
+            if let Ok(bytes) = chunk.try_into() {
+                st[i] ^= u64::from_le_bytes(bytes);
+            }
         }
         keccak_f1600(st);
     };
