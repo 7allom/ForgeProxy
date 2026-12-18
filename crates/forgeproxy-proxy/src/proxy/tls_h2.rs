@@ -530,52 +530,58 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
 
         let resp_head_lf = resp_head.replace("\r\n", "\n");
         let (first_resp, rest_resp) = resp_head_lf.trim_end().split_once('\n').unwrap_or((resp_head_lf.trim_end(), ""));
-        let resp_is_text = !truncated && std::str::from_utf8(&resp_body).is_ok();
-        let (rest2, mut resp_body) = if resp_is_text {
-            let text = String::from_utf8(resp_body).expect("checked UTF-8");
-            let (h, b, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, &text);
-            for w in &warns {
-                log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
-            }
-            let (h, b) = if scripts_now.is_empty() {
-                (h, b)
-            } else {
-                let (sh_h, sh_b, script_msgs) = crate::script::run_response_hooks(
-                    &scripts_now,
-                    &req_url_for_scope,
-                    in_scope,
-                    first_resp,
-                    &h,
-                    &b,
-                );
-                for msg in script_msgs {
-                    log(&sh.events, msg);
-                }
-                (sh_h, sh_b)
-            };
-            (h, b.into_bytes())
+        let text_or_bytes = if !truncated {
+            String::from_utf8(resp_body).map_err(|e| e.into_bytes())
         } else {
-            let (h, _, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, "");
-            for w in &warns {
-                log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
-            }
-            let h = if scripts_now.is_empty() {
-                h
-            } else {
-                let (sh_h, _, script_msgs) = crate::script::run_response_hooks(
-                    &scripts_now,
-                    &req_url_for_scope,
-                    in_scope,
-                    first_resp,
-                    &h,
-                    "",
-                );
-                for msg in script_msgs {
-                    log(&sh.events, msg);
+            Err(resp_body)
+        };
+        let (rest2, mut resp_body) = match text_or_bytes {
+            Ok(text) => {
+                let (h, b, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, &text);
+                for w in &warns {
+                    log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
                 }
-                sh_h
-            };
-            (h, resp_body)
+                let (h, b) = if scripts_now.is_empty() {
+                    (h, b)
+                } else {
+                    let (sh_h, sh_b, script_msgs) = crate::script::run_response_hooks(
+                        &scripts_now,
+                        &req_url_for_scope,
+                        in_scope,
+                        first_resp,
+                        &h,
+                        &b,
+                    );
+                    for msg in script_msgs {
+                        log(&sh.events, msg);
+                    }
+                    (sh_h, sh_b)
+                };
+                (h, b.into_bytes())
+            }
+            Err(resp_body) => {
+                let (h, _, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, "");
+                for w in &warns {
+                    log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
+                }
+                let h = if scripts_now.is_empty() {
+                    h
+                } else {
+                    let (sh_h, _, script_msgs) = crate::script::run_response_hooks(
+                        &scripts_now,
+                        &req_url_for_scope,
+                        in_scope,
+                        first_resp,
+                        &h,
+                        "",
+                    );
+                    for msg in script_msgs {
+                        log(&sh.events, msg);
+                    }
+                    sh_h
+                };
+                (h, resp_body)
+            }
         };
         let mut first = first_resp.to_string();
         let mut kept_resp: Vec<String> = rest2

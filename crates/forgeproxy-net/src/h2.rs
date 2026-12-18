@@ -1219,16 +1219,17 @@ impl<S: Read + Write> H2ServerConn<S> {
                             let _ = self.stream.flush();
                         }
                         if end_stream {
-                            let done = self.pending.remove(&frame.stream_id).unwrap();
-                            return Ok(Some(H2Request {
-                                stream_id: frame.stream_id,
-                                method: done.method,
-                                scheme: done.scheme,
-                                authority: done.authority,
-                                path: done.path,
-                                headers: done.headers,
-                                body: done.body,
-                            }));
+                            if let Some(done) = self.pending.remove(&frame.stream_id) {
+                                return Ok(Some(H2Request {
+                                    stream_id: frame.stream_id,
+                                    method: done.method,
+                                    scheme: done.scheme,
+                                    authority: done.authority,
+                                    path: done.path,
+                                    headers: done.headers,
+                                    body: done.body,
+                                }));
+                            }
                         }
                     }
                 }
@@ -1259,16 +1260,17 @@ impl<S: Read + Write> H2ServerConn<S> {
                 }
             }
             if end_stream {
-                let done = self.pending.remove(&stream_id).unwrap();
-                return Ok(Some(H2Request {
-                    stream_id,
-                    method: done.method,
-                    scheme: done.scheme,
-                    authority: done.authority,
-                    path: done.path,
-                    headers: done.headers,
-                    body: done.body,
-                }));
+                if let Some(done) = self.pending.remove(&stream_id) {
+                    return Ok(Some(H2Request {
+                        stream_id,
+                        method: done.method,
+                        scheme: done.scheme,
+                        authority: done.authority,
+                        path: done.path,
+                        headers: done.headers,
+                        body: done.body,
+                    }));
+                }
             }
             return Ok(None);
         }

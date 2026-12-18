@@ -399,15 +399,21 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
+fn ensure_default_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// A TLS client config that doesn't verify server certificates ("Verify upstream server
 /// certificates" off). ALPN http/1.1, like the verifying one.
 pub fn insecure_client_config() -> Arc<rustls::ClientConfig> {
     static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
+        ensure_default_crypto_provider();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .expect("ring supports the default TLS versions")
+        let mut cfg = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
             .with_no_client_auth();
@@ -443,10 +449,8 @@ pub fn upstream_client_config() -> Arc<rustls::ClientConfig> {
 }
 
 pub fn client_config_with(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
+    ensure_default_crypto_provider();
+    let mut cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -462,7 +466,7 @@ pub fn client_tls_config_with_alpn(
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ClientConfig>, String> {
     let alpn_vec: Vec<Vec<u8>> = alpn.iter().map(|p| p.to_vec()).collect();
-    if crate::auth::matching_cert(certs, host).is_none() {
+    let Some(rule) = crate::auth::matching_cert(certs, host) else {
         if alpn == [b"http/1.1"] {
             return Ok(if verify {
                 upstream_client_config()
@@ -488,8 +492,7 @@ pub fn client_tls_config_with_alpn(
         };
         cfg.alpn_protocols = alpn_vec;
         return Ok(Arc::new(cfg));
-    }
-    let rule = crate::auth::matching_cert(certs, host).expect("checked above");
+    };
     let (chain, key) = crate::auth::load_client_cert(rule)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = if verify {
