@@ -157,6 +157,86 @@ pub enum FindingSortCol {
     Source,
 }
 
+/// Editable draft backing the "Add manual finding" modal dialog.
+#[derive(Clone, Debug)]
+pub struct ManualFindingDraft {
+    pub name: String,
+    pub cwe_input: String,
+    pub severity: crate::scan::Severity,
+    pub confidence: crate::scan::Confidence,
+    pub scheme: String,
+    pub host: String,
+    pub method: String,
+    pub path: String,
+    pub point: String,
+    pub detail: String,
+    pub remediation: String,
+    pub notes: String,
+    pub request: String,
+    pub response: String,
+    pub entry_id: Option<usize>,
+    pub error: String,
+}
+
+impl ManualFindingDraft {
+    /// Blank manual finding draft with sensible defaults.
+    pub fn blank() -> Self {
+        Self {
+            name: String::new(),
+            cwe_input: String::new(),
+            severity: crate::scan::Severity::Medium,
+            confidence: crate::scan::Confidence::Firm,
+            scheme: "https".into(),
+            host: String::new(),
+            method: "GET".into(),
+            path: "/".into(),
+            point: String::new(),
+            detail: String::new(),
+            remediation: String::new(),
+            notes: String::new(),
+            request: String::new(),
+            response: String::new(),
+            entry_id: None,
+            error: String::new(),
+        }
+    }
+
+    /// Draft pre-populated from a Proxy, Site Map, or Repeater HTTP exchange.
+    pub fn from_exchange(
+        url: &str,
+        method: &str,
+        request: &str,
+        response: &str,
+        entry_id: Option<usize>,
+    ) -> Self {
+        let (scheme, host, path) = crate::http::url_parts(url);
+        let resolved_method = {
+            let trimmed = method.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_ascii_uppercase()
+            } else {
+                request
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().next())
+                    .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphabetic()))
+                    .map(|m| m.to_ascii_uppercase())
+                    .unwrap_or_else(|| "GET".into())
+            }
+        };
+        Self {
+            scheme: if scheme.is_empty() { "https".into() } else { scheme },
+            host,
+            method: resolved_method,
+            path,
+            request: request.to_string(),
+            response: response.to_string(),
+            entry_id,
+            ..Self::blank()
+        }
+    }
+}
+
 /// Tabs of the bottom drawer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DrawerTab {
@@ -598,6 +678,8 @@ pub struct App {
     pub task_sel: usize,
     pub task_sub: u8,
     pub finding_sel: Option<crate::scan::FindingKey>,
+    pub finding_multi_sel: std::collections::HashSet<crate::scan::FindingKey>,
+    pub manual_finding: Option<ManualFindingDraft>,
     pub finding_sort_col: FindingSortCol,
     pub finding_sort_asc: bool,
     pub findings_rev: u64,
@@ -1016,6 +1098,8 @@ impl App {
             task_sel: 0,
             task_sub: 0,
             finding_sel: None,
+            finding_multi_sel: std::collections::HashSet::new(),
+            manual_finding: None,
             finding_sort_col: FindingSortCol::Severity,
             finding_sort_asc: false,
             findings_rev: 0,
@@ -1295,6 +1379,7 @@ impl App {
             || self.show_settings
             || self.rail_overlay
             || self.show_new_scan
+            || self.manual_finding.is_some()
             || self.automation_import.is_some()
             || self.quick_launch.is_some()
             || self.project_dialog.is_some()
