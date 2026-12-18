@@ -4,10 +4,13 @@ use super::*;
 pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
     let sub_id = egui::Id::new("intruder_subtab");
     let mut sub: u8 = ui.ctx().data(|d| d.get_temp(sub_id)).unwrap_or(0);
-    let results_label = if app.int_running {
-        format!("Results ({} · running)", app.int_results.len())
-    } else if !app.int_results.is_empty() {
-        format!("Results ({})", app.int_results.len())
+    let done_count = app.intruder_done_count();
+    let results_label = if app.intruder_paused() {
+        format!("Results ({done_count} · paused)")
+    } else if app.int_running {
+        format!("Results ({done_count} · running)")
+    } else if done_count > 0 {
+        format!("Results ({done_count})")
     } else {
         "Results".to_string()
     };
@@ -37,8 +40,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.ctx().data_mut(|d| d.insert_temp(sub_id, 1u8));
                 }
             }
-            if running || !app.int_results.is_empty() {
-                let label = if running { "View results".to_string() } else { format!("View results ({})", app.int_results.len()) };
+            if running || done_count > 0 {
+                let label = if running { "View results".to_string() } else { format!("View results ({done_count})") };
                 if theme::plain_button(ui, p, &label, true).clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(sub_id, 1u8));
                 }
@@ -609,12 +612,24 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-fn export_intruder_csv(
-    results: &[crate::state::IntResult],
-    order: &[usize],
-    extract_names: &[String],
-) -> String {
-    let mut out = String::new();
+fn export_intruder_csv_row(r: &crate::state::IntResult, extract_names: &[String]) -> String {
+    let mut row = vec![
+        r.request.to_string(),
+        csv_escape(&r.payload),
+        csv_escape(&r.status),
+        r.length.to_string(),
+        r.elapsed_ms.to_string(),
+        if r.differs_from_baseline { "Diff".into() } else { String::new() },
+        csv_escape(&r.grep_matches.join("; ")),
+    ];
+    for ex_idx in 0..extract_names.len() {
+        row.push(csv_escape(r.extracts.get(ex_idx).map(String::as_str).unwrap_or("")));
+    }
+    row.push(csv_escape(&r.error));
+    row.join(",")
+}
+
+fn export_intruder_csv_header(extract_names: &[String]) -> String {
     let mut header = vec![
         "Request".to_string(),
         "Payload".to_string(),
@@ -626,24 +641,20 @@ fn export_intruder_csv(
     ];
     header.extend(extract_names.iter().cloned());
     header.push("Error".to_string());
-    out.push_str(&header.iter().map(|h| csv_escape(h)).collect::<Vec<_>>().join(","));
+    header.iter().map(|h| csv_escape(h)).collect::<Vec<_>>().join(",")
+}
+
+#[cfg(test)]
+fn export_intruder_csv(
+    results: &[crate::state::IntResult],
+    order: &[usize],
+    extract_names: &[String],
+) -> String {
+    let mut out = export_intruder_csv_header(extract_names);
     out.push('\n');
     for &k in order {
         let Some(r) = results.get(k) else { continue };
-        let mut row = vec![
-            r.request.to_string(),
-            csv_escape(&r.payload),
-            csv_escape(&r.status),
-            r.length.to_string(),
-            r.elapsed_ms.to_string(),
-            if r.differs_from_baseline { "Diff".into() } else { String::new() },
-            csv_escape(&r.grep_matches.join("; ")),
-        ];
-        for ex_idx in 0..extract_names.len() {
-            row.push(csv_escape(r.extracts.get(ex_idx).map(String::as_str).unwrap_or("")));
-        }
-        row.push(csv_escape(&r.error));
-        out.push_str(&row.join(","));
+        out.push_str(&export_intruder_csv_row(r, extract_names));
         out.push('\n');
     }
     out
@@ -651,12 +662,12 @@ fn export_intruder_csv(
 
 fn export_intruder_results(
     ctx: &egui::Context,
-    results: &[crate::state::IntResult],
+    app: &App,
     order: &[usize],
     extract_names: &[String],
-    history: &crate::store::History,
     as_har: bool,
 ) {
+    use std::io::Write;
     let (ext, fname) = if as_har { ("har", "intruder-results.har") } else { ("csv", "intruder-results.csv") };
     let Some(path) = rfd::FileDialog::new()
         .add_filter(ext.to_uppercase(), &[ext])
@@ -665,17 +676,41 @@ fn export_intruder_results(
     else {
         return;
     };
+    let use_store = app.intruder_using_sqlite_pages();
     let res: std::io::Result<usize> = if as_har {
-        let ids: std::collections::HashSet<usize> = order
-            .iter()
-            .filter_map(|&k| results.get(k).map(|r| r.history_id))
-            .filter(|&id| id != 0)
-            .collect();
+        let mut ids = std::collections::HashSet::<usize>::new();
+        if use_store {
+            let store_filter = app.int_filter.to_store_filter();
+            let store_sort = app
+                .int_sort
+                .sort_column
+                .unwrap_or(crate::intruder::IntruderSortColumn::Request)
+                .to_store_sort();
+            let _ = app.history.for_each_intruder_result(
+                app.int_attack_id,
+                &store_filter,
+                store_sort,
+                !app.int_sort.sort_desc,
+                |r| {
+                    if r.history_id != 0 {
+                        ids.insert(r.history_id);
+                    }
+                },
+            );
+        } else {
+            for &k in order {
+                if let Some(r) = app.int_results.get(k) {
+                    if r.history_id != 0 {
+                        ids.insert(r.history_id);
+                    }
+                }
+            }
+        }
         (|| -> std::io::Result<usize> {
             let mut w = crate::export::HarWriter::new(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
             let mut count = 0usize;
             let mut failed = None;
-            history.for_each_where(|r| ids.contains(&r.id), |e| {
+            app.history.for_each_where(|r| ids.contains(&r.id), |e| {
                 if failed.is_none() {
                     if let Err(err) = w.add(&e) {
                         failed = Some(err);
@@ -689,9 +724,53 @@ fn export_intruder_results(
                 None => w.finish().map(|_| count),
             }
         })()
+    } else if use_store {
+        (|| -> std::io::Result<usize> {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            writeln!(w, "{}", export_intruder_csv_header(extract_names))?;
+            let mut count = 0usize;
+            let mut write_err: Option<std::io::Error> = None;
+            let store_filter = app.int_filter.to_store_filter();
+            let store_sort = app
+                .int_sort
+                .sort_column
+                .unwrap_or(crate::intruder::IntruderSortColumn::Request)
+                .to_store_sort();
+            app.history
+                .for_each_intruder_result(
+                    app.int_attack_id,
+                    &store_filter,
+                    store_sort,
+                    !app.int_sort.sort_desc,
+                    |stored| {
+                        if write_err.is_none() {
+                            let r = crate::state::IntResult::from_stored(stored);
+                            if let Err(e) = writeln!(w, "{}", export_intruder_csv_row(&r, extract_names)) {
+                                write_err = Some(e);
+                            } else {
+                                count += 1;
+                            }
+                        }
+                    },
+                )
+                .map_err(std::io::Error::other)?;
+            if let Some(e) = write_err {
+                return Err(e);
+            }
+            w.flush()?;
+            Ok(count)
+        })()
     } else {
-        let csv = export_intruder_csv(results, order, extract_names);
-        std::fs::write(&path, csv).map(|()| order.len())
+        (|| -> std::io::Result<usize> {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            writeln!(w, "{}", export_intruder_csv_header(extract_names))?;
+            for &k in order {
+                let Some(r) = app.int_results.get(k) else { continue };
+                writeln!(w, "{}", export_intruder_csv_row(r, extract_names))?;
+            }
+            w.flush()?;
+            Ok(order.len())
+        })()
     };
     match res {
         Ok(n) => theme::push_toast(ctx, theme::NoticeKind::Success, format!("Exported {n} results to {}", path.display())),
@@ -699,18 +778,73 @@ fn export_intruder_results(
     }
 }
 
+fn ensure_intruder_page(app: &mut App, offset: usize, limit: usize) {
+    let rev = app.history.intruder_revision();
+    let attack_id = app.int_attack_id;
+    let sort_col = app.int_sort.sort_column;
+    let sort_desc = app.int_sort.sort_desc;
+    let want_limit = limit.max(64);
+    let cache = &app.int_page_cache;
+    let hit = cache.rev == rev
+        && cache.attack_id == attack_id
+        && cache.sort_col == sort_col
+        && cache.sort_desc == sort_desc
+        && cache.filter == app.int_filter
+        && offset >= cache.offset
+        && offset.saturating_add(limit) <= cache.offset.saturating_add(cache.limit);
+    if hit {
+        return;
+    }
+    let page_offset = offset.saturating_sub(32);
+    let page_limit = want_limit.saturating_add(96);
+    let store_filter = app.int_filter.to_store_filter();
+    let store_sort = sort_col
+        .unwrap_or(crate::intruder::IntruderSortColumn::Request)
+        .to_store_sort();
+    if let Ok((total, rows)) = app.history.query_intruder_results_page(
+        attack_id,
+        &store_filter,
+        store_sort,
+        !sort_desc,
+        page_offset,
+        page_limit,
+    ) {
+        app.int_page_cache = crate::state::IntruderPageCache {
+            rev,
+            attack_id,
+            filter: app.int_filter.clone(),
+            sort_col,
+            sort_desc,
+            offset: page_offset,
+            limit: page_limit,
+            total,
+            rows: rows.into_iter().map(crate::state::IntResult::from_stored).collect(),
+        };
+    }
+}
+
 fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool) {
-    let done = app.int_results.len();
+    let done = app.intruder_done_count();
     let total = app.int_total.max(done);
+    let use_sqlite_pages = app.intruder_using_sqlite_pages();
     let mut attack_pick: Option<(usize, actions::SendTo)> = None;
     let mut attack_ext_pick: Option<(usize, crate::ui_tools::ExternalToolPick)> = None;
     let menu_tools = menu_external_tools(&app.settings);
-    let order = app.int_sort.filtered_order(&app.int_results, &app.int_filter);
+    let order = if use_sqlite_pages {
+        ensure_intruder_page(app, 0, 64);
+        Vec::new()
+    } else {
+        app.int_sort.filtered_order(&app.int_results, &app.int_filter)
+    };
+    let filtered_total = if use_sqlite_pages { app.int_page_cache.total } else { order.len() };
     let extract_names = app.int_result_extract_names.clone();
     let id_tag = if in_window { "win" } else { "dock" };
+    let paused = app.intruder_paused();
 
     ui.horizontal(|ui| {
-        let state = if app.int_running {
+        let state = if paused {
+            "Paused"
+        } else if app.int_running {
             "Running"
         } else if done == 0 && total == 0 {
             "Idle"
@@ -720,7 +854,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
             "Finished"
         };
         ui.label(bold(format!("{} attack: {state}", app.int_attack.label()), theme::FONT_UI).color(p.strong));
-        let errors = app.int_results.iter().filter(|r| !r.error.is_empty()).count();
+        let errors = app.intruder_error_count();
         if errors > 0 {
             theme::status_badge(ui, p, &format!("{errors} errors"), p.error);
         }
@@ -730,18 +864,25 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
             }
             if theme::plain_button(ui, p, "Stop", app.int_running).clicked() {
                 app.int_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                app.int_pause.store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            if !order.is_empty() {
+            if app.int_running {
+                let pause_lbl = if paused { "Resume" } else { "Pause" };
+                if theme::plain_button(ui, p, pause_lbl, true).clicked() {
+                    actions::toggle_pause_attack(app);
+                }
+            }
+            if filtered_total > 0 {
                 egui::ComboBox::from_id_salt(("int_export", id_tag))
                     .selected_text("Export")
                     .width(86.0)
                     .show_ui(ui, |ui| {
                         if ui.selectable_label(false, "CSV — filtered results…").clicked() {
-                            export_intruder_results(ui.ctx(), &app.int_results, &order, &extract_names, &app.history, false);
+                            export_intruder_results(ui.ctx(), app, &order, &extract_names, false);
                             ui.close_menu();
                         }
                         if ui.selectable_label(false, "HAR — filtered results…").clicked() {
-                            export_intruder_results(ui.ctx(), &app.int_results, &order, &extract_names, &app.history, true);
+                            export_intruder_results(ui.ctx(), app, &order, &extract_names, true);
                             ui.close_menu();
                         }
                     });
@@ -750,7 +891,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
     });
     if total > 0 || app.int_running {
         let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-        ui.add(egui::ProgressBar::new(frac).text(format!("{done} of {total} requests")).animate(app.int_running));
+        ui.add(egui::ProgressBar::new(frac).text(format!("{done} of {total} requests")).animate(app.int_running && !paused));
     }
     ui.add_space(4.0);
     // Filter bar for attack results
@@ -885,7 +1026,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
             }
             cols.push(("Error", w[7 + extract_names.len()], C::Error));
             sort_click = theme::sort_header(ui, p, &cols, app.int_sort.sort_column, !app.int_sort.sort_desc);
-            if app.int_results.is_empty() {
+            if done == 0 {
                 let empty_msg = if app.int_running {
                     "Waiting for the first response…"
                 } else {
@@ -894,7 +1035,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                 let _ = theme::empty_state(ui, p, EmptyIcon::History, "No attack results yet", empty_msg, None);
                 return;
             }
-            if order.is_empty() {
+            if filtered_total == 0 {
                 let (_, reset) = theme::empty_state(
                     ui,
                     p,
@@ -908,7 +1049,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                 }
                 return;
             }
-            if !app.has_modal_or_overlay() && (in_window || !app.show_attack) {
+            if !use_sqlite_pages && !app.has_modal_or_overlay() && (in_window || !app.show_attack) {
                 let cur_idx = app.int_result_sel.and_then(|sel_id| {
                     order.iter().position(|&k| app.int_results[k].history_id == sel_id)
                 });
@@ -921,13 +1062,30 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                 } else if app.int_result_sel.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
                     close_detail = true;
                 }
+            } else if use_sqlite_pages
+                && !app.has_modal_or_overlay()
+                && (in_window || !app.show_attack)
+                && app.int_result_sel.is_some()
+                && app.drawer.is_none()
+                && theme::detail_escape_pressed(ui)
+            {
+                close_detail = true;
             }
-            egui::ScrollArea::vertical().id_salt(("int_results", id_tag)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, order.len(), |ui, range| {
+            egui::ScrollArea::vertical().id_salt(("int_results", id_tag)).auto_shrink([false, false]).show_rows(ui, theme::ROW_HEIGHT, filtered_total, |ui, range| {
                 if let Some(idx) = scroll_to_idx {
                     theme::scroll_row_into_view(ui, idx);
                 }
-                for (i, &k) in order.iter().enumerate().skip(range.start).take(range.len()) {
-                    let r = &app.int_results[k];
+                if use_sqlite_pages {
+                    ensure_intruder_page(app, range.start, range.len());
+                }
+                for i in range.start..range.end {
+                    let r_opt = if use_sqlite_pages {
+                        i.checked_sub(app.int_page_cache.offset)
+                            .and_then(|rel| app.int_page_cache.rows.get(rel))
+                    } else {
+                        order.get(i).and_then(|&k| app.int_results.get(k))
+                    };
+                    let Some(r) = r_opt else { continue };
                     let id = r.history_id;
                     let is_sel = id != 0 && app.int_result_sel == Some(id);
                     let mut cells: Vec<(String, f32, Option<egui::Color32>)> = Vec::with_capacity(w.len());

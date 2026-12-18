@@ -75,6 +75,12 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             })
             .response
             .on_hover_text("HTTP protocol version: Auto negotiates HTTP/2 over ALPN on HTTPS when enabled, or choose HTTP/1.1 / HTTP/2 explicitly");
+        if theme::pill(ui, p, "Auto CL", tab.update_content_length)
+            .on_hover_text("Automatically sync Content-Length to body length before sending; turn off to send custom/mismatched Content-Length headers verbatim")
+            .clicked()
+        {
+            tab.update_content_length = !tab.update_content_length;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let split_id = egui::Id::new("rep_vertical_split");
             let mut vertical_split: bool = ui.ctx().data(|d| d.get_temp(split_id)).unwrap_or(false);
@@ -219,6 +225,9 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         let h = (ui.available_height() - 2.0).max(40.0);
         let out = editor::message_editor(ui, p, &format!("rep_req:{tab_id}"), &mut app.repeater_tabs[i].request, true, false, h);
         if app.repeater_tabs.get(i).is_some_and(|t| t.id == tab_id) {
+            if app.repeater_tabs[i].request != req_after_bar {
+                app.repeater_tabs[i].raw_body = None;
+            }
             sync_repeater_target(&mut app.repeater_tabs[i], &url_after_bar, &req_after_bar);
         }
         let cur_url = app.repeater_tabs[i].url.clone();
