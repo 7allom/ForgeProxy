@@ -269,7 +269,7 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
                 mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
             }
         }
-        let agent = crate::http::agent(false, &opts).ok();
+        let agent = crate::http::agent_for_url(false, &opts, &full).ok();
         let r = pool.send(&never, || match &agent {
             Some(a) => crate::http::send_with(a, &method, &full, &headers, &body, true, &opts),
             None => crate::http::send(&method, &full, &headers, &body, false, true, &opts),
@@ -296,7 +296,7 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
             baseline.clone(),
         );
         handles.push(std::thread::spawn(move || {
-            let agent = crate::http::agent(false, &opts).ok();
+            let agent = crate::http::agent_for_url(false, &opts, &origin).ok();
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= total {

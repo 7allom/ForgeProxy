@@ -204,7 +204,7 @@ pub fn authority(host: &str, port: u16) -> String {
     if bare.contains(':') { format!("[{bare}]:{port}") } else { format!("{bare}:{port}") }
 }
 
-/// Connect to `host:port` honoring `timeout` across resolved addresses.
+/// Connect to `host:port` honoring a shared `timeout` deadline across all resolved addresses.
 pub fn connect_tcp_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     use std::net::ToSocketAddrs;
     let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
@@ -212,9 +212,20 @@ pub fn connect_tcp_timeout(host: &str, port: u16, timeout: Duration) -> io::Resu
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid host: {host:?}")));
     }
     let addrs: Vec<std::net::SocketAddr> = (bare, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, format!("no address for {bare}:{port}")));
+    }
+    let deadline = std::time::Instant::now() + timeout;
     let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            last_err = Some(io::Error::new(io::ErrorKind::TimedOut, format!("timed out connecting to {bare}:{port}")));
+            break;
+        }
+        let left = (addrs.len() - idx) as u32;
+        let attempt_timeout = (remaining / left).max(Duration::from_millis(50).min(remaining));
+        match TcpStream::connect_timeout(addr, attempt_timeout) {
             Ok(s) => return Ok(s),
             Err(e) => last_err = Some(e),
         }
@@ -243,8 +254,9 @@ pub fn connect(route: Option<&Route>, host: &str, port: u16, timeout: Duration) 
     Ok(s)
 }
 
-/// `CONNECT host:port`, then read the proxy's answer head byte by byte (so nothing after
-/// it, the tunnel's first bytes, is consumed). Any 2xx opens the tunnel.
+/// `CONNECT host:port`, then read the proxy's answer head without consuming any bytes after
+/// it (the tunnel's first bytes). Uses buffered `peek` + exact `read_exact` so responses are
+/// read in minimal syscalls without over-reading into the tunnel payload. Any 2xx opens the tunnel.
 fn http_connect(s: &mut TcpStream, host: &str, port: u16, proxy_auth: Option<&str>) -> io::Result<()> {
     if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid CONNECT target host: {host:?}")));
@@ -255,16 +267,36 @@ fn http_connect(s: &mut TcpStream, host: &str, port: u16, proxy_auth: Option<&st
         None => String::new(),
     };
     s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth_line}\r\n").as_bytes())?;
+    const MAX_CONNECT_HEAD: usize = 16 * 1024;
     let mut head = Vec::new();
-    let mut b = [0u8; 1];
+    let mut peek_buf = [0u8; 2048];
     while !head.ends_with(b"\r\n\r\n") && !head.ends_with(b"\n\n") {
-        if s.read(&mut b)? == 0 {
+        let peeked = s.peek(&mut peek_buf)?;
+        if peeked == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "upstream proxy closed the connection during CONNECT"));
         }
-        head.push(b[0]);
-        if head.len() > 16 * 1024 {
+        // Check whether the head terminator completes inside `head + peek_buf[..peeked]`.
+        let tail_start = head.len().saturating_sub(3);
+        let mut probe = Vec::with_capacity((head.len() - tail_start) + peeked);
+        probe.extend_from_slice(&head[tail_start..]);
+        probe.extend_from_slice(&peek_buf[..peeked]);
+        let end_in_probe = probe
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| i + 4)
+            .into_iter()
+            .chain(probe.windows(2).position(|w| w == b"\n\n").map(|i| i + 2))
+            .min();
+        let take_n = match end_in_probe {
+            Some(pos) => pos.saturating_sub(head.len() - tail_start).max(1).min(peeked),
+            None => peeked,
+        };
+        if head.len() + take_n > MAX_CONNECT_HEAD {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "upstream proxy sent an oversized CONNECT response"));
         }
+        let start = head.len();
+        head.resize(start + take_n, 0);
+        s.read_exact(&mut head[start..])?;
     }
     let status = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
     let code = status.split_whitespace().nth(1).unwrap_or("");
@@ -406,25 +438,39 @@ fn ensure_default_crypto_provider() {
     });
 }
 
+fn shared_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> = std::sync::OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            ensure_default_crypto_provider();
+            Arc::new(rustls::crypto::ring::default_provider())
+        })
+        .clone()
+}
+
+fn shared_root_store() -> Arc<rustls::RootCertStore> {
+    static ROOTS: std::sync::OnceLock<Arc<rustls::RootCertStore>> = std::sync::OnceLock::new();
+    ROOTS
+        .get_or_init(|| Arc::new(rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())))
+        .clone()
+}
+
 /// A TLS client config that doesn't verify server certificates ("Verify upstream server
 /// certificates" off). ALPN http/1.1, like the verifying one.
 pub fn insecure_client_config() -> Arc<rustls::ClientConfig> {
     static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
-        ensure_default_crypto_provider();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = shared_crypto_provider();
         let mut cfg = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
             .with_no_client_auth();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(cfg)
-    }).clone()
+    })
+    .clone()
 }
 
-/// TLS client configuration for `host`: honours server certificate verification (`verify`) and
-/// attaches a per-host client certificate when a matching enabled [`crate::auth::ClientCertRule`]
-/// is configured. Fast-paths to the shared cached configs when no client certificate matches.
 /// TLS client configuration for `host` with HTTP/1.1 ALPN.
 pub fn client_tls_config(
     verify: bool,
@@ -434,7 +480,6 @@ pub fn client_tls_config(
     client_tls_config_with_alpn(verify, certs, host, &[b"http/1.1"])
 }
 
-/// TLS client configuration for `host` with custom ALPN protocol list (e.g. `&[b"h2", b"http/1.1"]`).
 /// TLS client settings for connections to real servers: Mozilla's root certificates
 /// (webpki-roots), ALPN http/1.1. Cached once per process so HTTPS requests don't rebuild
 /// the root store on every call.
@@ -442,8 +487,12 @@ pub fn upstream_client_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            client_config_with(roots)
+            ensure_default_crypto_provider();
+            let mut cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(shared_root_store())
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
         })
         .clone()
 }
@@ -457,63 +506,131 @@ pub fn client_config_with(roots: rustls::RootCertStore) -> Arc<rustls::ClientCon
     Arc::new(cfg)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CertFileStamp {
+    path: String,
+    len: u64,
+    modified_ns: u128,
+}
+
+impl CertFileStamp {
+    fn of(path: &str) -> Option<Self> {
+        let trimmed = path.trim();
+        let meta = std::fs::metadata(trimmed).ok()?;
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(Self { path: trimmed.to_string(), len: meta.len(), modified_ns })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TlsClientCacheKey {
+    verify: bool,
+    alpn: Vec<Vec<u8>>,
+    cert: Option<(CertFileStamp, Option<CertFileStamp>)>,
+}
+
+fn tls_client_cache() -> &'static std::sync::Mutex<std::collections::HashMap<TlsClientCacheKey, Arc<rustls::ClientConfig>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<TlsClientCacheKey, Arc<rustls::ClientConfig>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const MAX_TLS_CLIENT_CACHE: usize = 128;
+
 /// Honours server certificate verification (`verify`) and attaches a per-host client certificate
 /// when a matching enabled [`crate::auth::ClientCertRule`] is configured.
+/// Caches built `Arc<rustls::ClientConfig>` instances by `(verify, alpn, client_cert_stamp)` so
+/// HTTP/2 and mTLS requests share `webpki_roots`, avoid re-reading PEM files, and preserve TLS
+/// session resumption.
 pub fn client_tls_config_with_alpn(
     verify: bool,
     certs: &[crate::auth::ClientCertRule],
     host: &str,
     alpn: &[&[u8]],
 ) -> Result<Arc<rustls::ClientConfig>, String> {
+    let rule = crate::auth::matching_cert(certs, host);
+    if rule.is_none() && alpn == [b"http/1.1"] {
+        return Ok(if verify { upstream_client_config() } else { insecure_client_config() });
+    }
     let alpn_vec: Vec<Vec<u8>> = alpn.iter().map(|p| p.to_vec()).collect();
-    let Some(rule) = crate::auth::matching_cert(certs, host) else {
-        if alpn == [b"http/1.1"] {
-            return Ok(if verify {
-                upstream_client_config()
+    let cert_stamp = match rule {
+        Some(r) => {
+            let cert_s = CertFileStamp::of(&r.cert_path);
+            let key_s = if r.key_path.trim().is_empty() {
+                Some(None)
             } else {
-                insecure_client_config()
-            });
+                CertFileStamp::of(&r.key_path).map(Some)
+            };
+            cert_s.zip(key_s)
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut cfg = if verify {
-            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| e.to_string())?
-                .with_root_certificates(roots)
-                .with_no_client_auth()
-        } else {
-            rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()
-                .map_err(|e| e.to_string())?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
-                .with_no_client_auth()
-        };
-        cfg.alpn_protocols = alpn_vec;
-        return Ok(Arc::new(cfg));
+        None => None,
     };
-    let (chain, key) = crate::auth::load_client_cert(rule)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = if verify {
-        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(chain, key)
-            .map_err(|e| format!("Client certificate for {host} failed: {e}"))?
-    } else {
-        rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
-            .with_client_auth_cert(chain, key)
-            .map_err(|e| format!("Client certificate for {host} failed: {e}"))?
+    // Only consult/populate the cache when either no client cert matched or file stats succeeded.
+    let cache_key = (rule.is_none() || cert_stamp.is_some()).then(|| TlsClientCacheKey {
+        verify,
+        alpn: alpn_vec.clone(),
+        cert: cert_stamp,
+    });
+    if let Some(ref key) = cache_key {
+        let guard = tls_client_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(key) {
+            return Ok(Arc::clone(cached));
+        }
+    }
+
+    let provider = shared_crypto_provider();
+    let mut cfg = match rule {
+        None => {
+            if verify {
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| e.to_string())?
+                    .with_root_certificates(shared_root_store())
+                    .with_no_client_auth()
+            } else {
+                rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| e.to_string())?
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+                    .with_no_client_auth()
+            }
+        }
+        Some(rule) => {
+            let (chain, key) = crate::auth::load_client_cert(rule)?;
+            if verify {
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| e.to_string())?
+                    .with_root_certificates(shared_root_store())
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|e| format!("Client certificate for {host} failed: {e}"))?
+            } else {
+                rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| e.to_string())?
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+                    .with_client_auth_cert(chain, key)
+                    .map_err(|e| format!("Client certificate for {host} failed: {e}"))?
+            }
+        }
     };
     cfg.alpn_protocols = alpn_vec;
-    Ok(Arc::new(cfg))
+    let built = Arc::new(cfg);
+    if let Some(key) = cache_key {
+        let mut guard = tls_client_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_TLS_CLIENT_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&built));
+    }
+    Ok(built)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -970,5 +1087,42 @@ mod tests {
         assert!(s.read_timeout().ok().flatten().is_some(), "direct connect must set read timeout");
         assert!(s.write_timeout().ok().flatten().is_some(), "direct connect must set write timeout");
         let _ = accept.join();
+    }
+
+    #[test]
+    fn client_tls_config_caches_alpn_and_mtls_and_invalidates_on_cert_change() {
+        // 1. H2 ALPN configs without client certs must reuse the same Arc (enabling session resumption).
+        let a = client_tls_config_with_alpn(true, &[], "api.example.test", &[b"h2", b"http/1.1"]).unwrap();
+        let b = client_tls_config_with_alpn(true, &[], "other.example.test", &[b"h2", b"http/1.1"]).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "H2 verifying ClientConfig must be cached across calls");
+
+        let ia = client_tls_config_with_alpn(false, &[], "api.example.test", &[b"h2", b"http/1.1"]).unwrap();
+        let ib = client_tls_config_with_alpn(false, &[], "other.example.test", &[b"h2", b"http/1.1"]).unwrap();
+        assert!(Arc::ptr_eq(&ia, &ib), "H2 insecure ClientConfig must be cached across calls");
+        assert!(!Arc::ptr_eq(&a, &ia), "verify=true and verify=false must use distinct configs");
+
+        // 2. Per-host mTLS client cert config must also be cached until the PEM file changes.
+        let ca1 = crate::ca::CertificateAuthority::generate().unwrap();
+        let dir = std::env::temp_dir().join(format!("forgeproxy-tls-cache-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem_path = dir.join("client.pem");
+        std::fs::write(&pem_path, format!("{}\n{}", ca1.ca_cert_pem, ca1.ca_key_pem)).unwrap();
+        let rules = vec![crate::auth::ClientCertRule {
+            enabled: true,
+            host: "mtls.local".into(),
+            cert_path: pem_path.to_string_lossy().into_owned(),
+            key_path: String::new(),
+        }];
+        let m1 = client_tls_config_with_alpn(false, &rules, "mtls.local", &[b"h2", b"http/1.1"]).unwrap();
+        let m2 = client_tls_config_with_alpn(false, &rules, "mtls.local", &[b"h2", b"http/1.1"]).unwrap();
+        assert!(Arc::ptr_eq(&m1, &m2), "mTLS ClientConfig must be cached when PEM file is unchanged");
+        assert!(!Arc::ptr_eq(&m1, &ia), "mTLS config must be distinct from no-client-cert config");
+
+        // Rewrite PEM with a different key + extra newline to change size/mtime and verify cache invalidation.
+        let ca2 = crate::ca::CertificateAuthority::generate().unwrap();
+        std::fs::write(&pem_path, format!("{}\n{}\n\n", ca2.ca_cert_pem, ca2.ca_key_pem)).unwrap();
+        let m3 = client_tls_config_with_alpn(false, &rules, "mtls.local", &[b"h2", b"http/1.1"]).unwrap();
+        assert!(!Arc::ptr_eq(&m1, &m3), "mTLS ClientConfig must invalidate when PEM file changes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -326,7 +326,7 @@ where
             let max_depth = cfg.max_depth;
 
             handles.push(std::thread::spawn(move || {
-                let agent = http::agent(false, &send_opts).ok();
+                let agent = http::agent_for_url(false, &send_opts, &dir_url).ok();
                 while !stop.load(Ordering::SeqCst) {
                     let slot = next_idx.fetch_add(1, Ordering::SeqCst);
                     if slot >= per_dir_total {

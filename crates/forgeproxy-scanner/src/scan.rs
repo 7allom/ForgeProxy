@@ -1191,21 +1191,16 @@ pub fn test_login(target_url: &str, login: &Login, opts: &crate::http::SendOptio
     }
 }
 
-/// A scanner request, sent on the shared crawl agent when one could be built (so a long crawl
-/// reuses one client and its connection pool) and otherwise on a fresh client per request. All
-/// scanner traffic follows redirects and unpacks compressed bodies, as it always has.
+/// A scanner request, sent through the per-host connection pool so a long crawl reuses
+/// connections and TLS sessions while still honoring per-host upstream routing and mTLS certs.
 fn scan_send(
-    agent: &Option<ureq::Agent>,
+    agent: &crate::http::HostAgentPool,
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &str,
-    opts: &crate::http::SendOptions,
 ) -> crate::http::SendResult {
-    match agent {
-        Some(a) => crate::http::send_with(a, method, url, headers, body, true, opts),
-        None => crate::http::send(method, url, headers, body, crate::rules::AUDIT_FOLLOW_REDIRECTS, true, opts),
-    }
+    agent.send(method, url, headers, body, true)
 }
 
 /// The request text of a crawl GET, with the cookies the scan carries.
@@ -1544,12 +1539,12 @@ pub fn run_scan(
     let mut findings = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut history = ScanHistory::new(!ctx.stream_history);
-    // One client for the whole crawl and the marker probe; falls back to a per-request client
-    // only if it cannot be built, so a scan never fails for want of connection pooling.
-    let agent = crate::http::agent(crate::rules::AUDIT_FOLLOW_REDIRECTS, opts).ok();
-    // A second client that does not follow redirects, used for location-based session expiry
+    // Per-host connection pools for the crawl and probes: reuse HTTP/1.1 connections and TLS
+    // sessions while honoring per-host upstream routing rules and mTLS client certificates.
+    let agent = crate::http::HostAgentPool::new(crate::rules::AUDIT_FOLLOW_REDIRECTS, opts.clone());
+    // A second pool that does not follow redirects, used for location-based session expiry
     // detection, active header/redirect probes, and multi-identity access-control replay.
-    let agent_nf = crate::http::agent(false, opts).ok();
+    let agent_nf = crate::http::HostAgentPool::new(false, opts.clone());
     let mut push_warning = |msg: String| {
         if !warnings.contains(&msg) {
             warnings.push(msg);
@@ -1607,7 +1602,7 @@ pub fn run_scan(
         let login = ctx.login.as_ref().expect("checked by wants_login");
         let target_login_url = resolve_login_url(start, &login.login_url);
         let sent_at = std::time::Instant::now();
-        let pre = pool.send(stop, || scan_send(&agent, "GET", &target_login_url, &carried(&cookie_header), "", opts));
+        let pre = pool.send(stop, || scan_send(&agent, "GET", &target_login_url, &carried(&cookie_header), ""));
         let elapsed = sent_at.elapsed();
         let raw = get_raw(&target_login_url, &carried(&cookie_header));
         history.record("GET", &target_login_url, &raw, elapsed, &pre);
@@ -1723,7 +1718,7 @@ pub fn run_scan(
             if in_scope(&robots_url) {
                 wait_if_paused(limits.pause.as_ref(), stop);
                 if !stop.load(Ordering::Relaxed) {
-                    let r = pool.send(stop, || scan_send(&agent, "GET", &robots_url, &carried(&cookie_header), "", opts));
+                    let r = pool.send(stop, || scan_send(&agent, "GET", &robots_url, &carried(&cookie_header), ""));
                     if crate::http::status_code(&r.status) == Some(200) {
                         let (paths, sms) = parse_robots_txt(&origin, &r.body);
                         for u in paths {
@@ -1746,7 +1741,7 @@ pub fn run_scan(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let r = pool.send(stop, || scan_send(&agent, "GET", &sm, &carried(&cookie_header), "", opts));
+                let r = pool.send(stop, || scan_send(&agent, "GET", &sm, &carried(&cookie_header), ""));
                 if crate::http::status_code(&r.status) == Some(200) && r.body.to_ascii_lowercase().contains("<loc>") {
                     for u in parse_sitemap_xml(&origin, &r.body).into_iter().take(limits.max_pages) {
                         if !is_static_link(&u) && in_scope(&u) && seen.insert(u.clone()) {
@@ -1793,10 +1788,7 @@ pub fn run_scan(
         });
         let send_crawl = |follow_redirects: bool, hdrs: &[(String, String)]| {
             let client = if follow_redirects { &agent } else { &agent_nf };
-            pool.send(stop, || match client {
-                Some(a) => crate::http::send_with(a, &method, &page, hdrs, &body, true, opts),
-                None => crate::http::send(&method, &page, hdrs, &body, follow_redirects, true, opts),
-            })
+            pool.send(stop, || client.send(&method, &page, hdrs, &body, true))
         };
         let mut r = send_crawl(!inspect_redirects, &headers);
         if session_active && !stop.load(Ordering::Relaxed) {
@@ -1958,7 +1950,7 @@ pub fn run_scan(
                 let out_ind = login.logged_out_indicator.trim();
                 if !out_ind.is_empty() && r.body.contains(out_ind) && !stop.load(Ordering::Relaxed) {
                     relogin_count += 1;
-                    let pre = pool.send(stop, || scan_send(&agent, "GET", lp, &carried(&cookie_header), "", opts));
+                    let pre = pool.send(stop, || scan_send(&agent, "GET", lp, &carried(&cookie_header), ""));
                     if let LoginOutcome::Succeeded { cookies, .. } = attempt_login(
                         lp,
                         &pre,
@@ -2096,10 +2088,7 @@ pub fn run_scan(
                 }
             });
             let client = if follow { &agent } else { &agent_nf };
-            let mut r = pool.send(stop, || match client {
-                Some(a) => crate::http::send_with(a, &p.method, &p.url, &hdrs, &p.body, true, opts),
-                None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
-            });
+            let mut r = pool.send(stop, || client.send(&p.method, &p.url, &hdrs, &p.body, true));
             if session_active && !stop.load(Ordering::Relaxed) {
                 if let Some(sess) = ctx.session.as_ref() {
                     let retry = match crate::session::on_response_shared(
@@ -2123,10 +2112,7 @@ pub fn run_scan(
                         sess.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .prepare_request(crate::session::SessionTool::Scanner, &p.url, &mut hdrs);
-                        r = pool.send(stop, || match client {
-                            Some(a) => crate::http::send_with(a, &p.method, &p.url, &hdrs, &p.body, true, opts),
-                            None => crate::http::send(&p.method, &p.url, &hdrs, &p.body, follow, true, opts),
-                        });
+                        r = pool.send(stop, || client.send(&p.method, &p.url, &hdrs, &p.body, true));
                     }
                 }
             }
@@ -2358,10 +2344,7 @@ pub fn run_scan(
                             ..Default::default()
                         };
                         let send_nf = |req: &crate::insertion::PreparedRequest| -> crate::http::SendResult {
-                            pool.send(stop, || match &agent_nf {
-                                Some(a) => crate::http::send_with_limit(a, &req.method, &req.url, &req.headers, &req.body, true, opts.max_body),
-                                None => crate::http::send(&req.method, &req.url, &req.headers, &req.body, false, true, opts),
-                            })
+                            pool.send(stop, || agent_nf.send_without_auth(&req.method, &req.url, &req.headers, &req.body, true))
                         };
                         for candidate in &auth_candidates {
                             wait_if_paused(limits.pause.as_ref(), stop);

@@ -977,4 +977,276 @@ mod client_tests {
         let num_row: EntryRow = serde_json::from_value(numeric_only).expect("deserialize numeric_only");
         assert_eq!(num_row.status_code(), Some(503));
     }
+
+    #[test]
+    fn send_raw_honors_http11_framing_on_keep_alive_servers_without_hanging() {
+        use std::io::{BufRead, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // Server that deliberately keeps the TCP socket open after sending a framed response
+        // (ignoring `Connection: close`) until the test drops `release`.
+        let spawn_keepalive = |response: &'static [u8]| -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let release = Arc::new(AtomicBool::new(false));
+            let rel = release.clone();
+            let h = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut br = std::io::BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                    }
+                    let _ = s.write_all(response);
+                    let _ = s.flush();
+                    // Hold connection open up to 5s unless released early.
+                    let start = std::time::Instant::now();
+                    while !rel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+            (format!("http://127.0.0.1:{port}"), release, h)
+        };
+
+        let mut opts = SendOptions::default();
+        opts.timeout = Duration::from_secs(3);
+
+        // 1. Content-Length framed response returns immediately without waiting for timeout/EOF.
+        let (origin_cl, rel1, h1) = spawn_keepalive(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello",
+        );
+        let t0 = std::time::Instant::now();
+        let r1 = send_raw("GET", &format!("{origin_cl}/cl"), &[], "", false, true, &opts);
+        let elapsed1 = t0.elapsed();
+        rel1.store(true, Ordering::SeqCst);
+        h1.join().unwrap();
+        assert_eq!(r1.error, None);
+        assert_eq!(r1.body, "hello");
+        assert!(elapsed1 < Duration::from_secs(2), "Content-Length keep-alive must not wait for timeout ({elapsed1:?})");
+
+        // 2. Chunked response with chunk extension + trailer returns immediately without waiting for EOF.
+        let (origin_ch, rel2, h2) = spawn_keepalive(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5;ext=1\r\nchunk\r\n0;last=yes\r\nX-Trailer: done\r\n\r\n",
+        );
+        let t1 = std::time::Instant::now();
+        let r2 = send_raw("GET", &format!("{origin_ch}/chunked"), &[], "", false, true, &opts);
+        let elapsed2 = t1.elapsed();
+        rel2.store(true, Ordering::SeqCst);
+        h2.join().unwrap();
+        assert_eq!(r2.error, None);
+        assert_eq!(r2.body, "chunk");
+        assert!(elapsed2 < Duration::from_secs(2), "Chunked keep-alive must not wait for timeout ({elapsed2:?})");
+
+        // 3. HEAD request with non-zero Content-Length returns immediately and preserves Content-Length.
+        let (origin_hd, rel3, h3) = spawn_keepalive(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: keep-alive\r\n\r\n",
+        );
+        let t2 = std::time::Instant::now();
+        let r3 = send_raw("HEAD", &format!("{origin_hd}/head"), &[], "", false, true, &opts);
+        let elapsed3 = t2.elapsed();
+        rel3.store(true, Ordering::SeqCst);
+        h3.join().unwrap();
+        assert_eq!(r3.error, None);
+        assert!(r3.body.is_empty());
+        assert!(r3.headers.contains("Content-Length: 4096"), "HEAD must preserve advertised Content-Length: {:?}", r3.headers);
+        assert!(elapsed3 < Duration::from_secs(2), "HEAD keep-alive must not wait for timeout ({elapsed3:?})");
+
+        // 4. 204 No Content returns immediately without waiting for EOF.
+        let (origin_204, rel4, h4) = spawn_keepalive(
+            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+        );
+        let t3 = std::time::Instant::now();
+        let r4 = send_raw("DELETE", &format!("{origin_204}/item"), &[], "", false, true, &opts);
+        let elapsed4 = t3.elapsed();
+        rel4.store(true, Ordering::SeqCst);
+        h4.join().unwrap();
+        assert_eq!(r4.error, None);
+        assert_eq!(r4.status, "204 No Content");
+        assert!(elapsed4 < Duration::from_secs(2), "204 keep-alive must not wait for timeout ({elapsed4:?})");
+    }
+
+    #[test]
+    fn send_raw_strips_content_encoding_and_aligns_length_when_unpacked() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let plain = b"hello uncompressed gzip payload!";
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(plain).unwrap();
+        let compressed = gz.finish().unwrap();
+        let mut raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            compressed.len()
+        )
+        .into_bytes();
+        raw_resp.extend_from_slice(&compressed);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                use std::io::BufRead;
+                let mut br = std::io::BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let _ = s.write_all(&raw_resp);
+            }
+        });
+        let r = send_raw("GET", &format!("http://127.0.0.1:{port}/gz"), &[], "", false, true, &SendOptions::default());
+        srv.join().unwrap();
+        assert_eq!(r.error, None);
+        assert_eq!(r.body, "hello uncompressed gzip payload!");
+        assert_eq!(r.length, plain.len(), "length must match unpacked body length");
+        assert!(
+            !r.headers.to_ascii_lowercase().contains("content-encoding"),
+            "Content-Encoding must be stripped after decompression: {:?}",
+            r.headers
+        );
+        assert!(r.headers.contains(&format!("Content-Length: {}", plain.len())), "{:?}", r.headers);
+    }
+
+    #[test]
+    fn ntlm_exchange_drains_chunked_401_challenge_body() {
+        use std::io::{BufRead, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(2).flatten() {
+                let mut s = s;
+                let mut br = std::io::BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut req = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    if req.is_empty() {
+                        break;
+                    }
+                    let auth_tok = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                    });
+                    match auth_tok.as_deref().and_then(|v| v.strip_prefix("NTLM ")) {
+                        None => {
+                            let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            break;
+                        }
+                        Some(b64) => {
+                            let raw = crate::codec::base64_decode(b64);
+                            let kind = if raw.len() >= 12 { u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) } else { 0 };
+                            if kind == 1 {
+                                let mut t2 = vec![0u8; 48];
+                                t2[0..8].copy_from_slice(b"NTLMSSP\0");
+                                t2[8..12].copy_from_slice(&2u32.to_le_bytes());
+                                t2[24..32].copy_from_slice(&[5; 8]);
+                                let ch = crate::codec::base64_encode(&t2, false, true);
+                                // Large (>12 KiB, larger than BufReader's 8 KiB buffer) chunked 401 Type 2 body
+                                // — must be fully drained before reading Type 3's 200 OK!
+                                let big_chunk = "A".repeat(12 * 1024);
+                                let _ = s.write_all(
+                                    format!(
+                                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM {ch}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{big_chunk}\r\n0\r\n\r\n",
+                                        big_chunk.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else if kind == 3 {
+                                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nntlm-ch-ok");
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut opts = SendOptions::default();
+        opts.timeout = Duration::from_secs(3);
+        opts.net.platform_auth.push(crate::auth::PlatformAuthRule {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            scheme: crate::auth::AuthScheme::Ntlm,
+            username: "bob".into(),
+            password: "pw".into(),
+            domain: "CORP".into(),
+            ..Default::default()
+        });
+        let r = send_raw("GET", &format!("http://127.0.0.1:{port}/secure"), &[], "", false, true, &opts);
+        assert_eq!(r.status, "200 OK", "{:?}", r.error);
+        assert_eq!(r.body, "ntlm-ch-ok");
+    }
+
+    #[test]
+    fn host_agent_pool_honors_per_host_upstream_routing_rules() {
+        use std::io::{BufRead, Write};
+        // Two local servers: one reached via mock HTTP proxy (matched by rule for `localhost`),
+        // and one reached directly (default direct / rule for `127.0.0.1`).
+        let spawn_ok = |tag: &'static str| -> u16 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = l.accept() {
+                    let mut br = std::io::BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                    }
+                    let _ = s.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tag}",
+                            tag.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+            });
+            port
+        };
+        let direct_port = spawn_ok("direct-ok");
+        let proxied_port = spawn_ok("proxied-ok");
+        let (proxy_port, seen_via_proxy) = crate::upstream::mock::http_proxy();
+
+        let mut opts = SendOptions::default();
+        opts.net.upstream = crate::upstream::UpstreamProxyConfig {
+            enabled: false,
+            rules: vec![crate::upstream::UpstreamRule {
+                enabled: true,
+                destination: "localhost".into(),
+                proxy_type: crate::upstream::UpstreamProxyType::HttpConnect,
+                host: "127.0.0.1".into(),
+                port: proxy_port,
+                username: String::new(),
+                password: String::new(),
+            }],
+            ..Default::default()
+        };
+
+        let pool = HostAgentPool::new(false, opts);
+        let r_direct = pool.send("GET", &format!("http://127.0.0.1:{direct_port}/d"), &[], "", true);
+        assert_eq!(r_direct.error, None);
+        assert_eq!(r_direct.body, "direct-ok");
+        assert!(seen_via_proxy.lock().unwrap().is_empty(), "127.0.0.1 must bypass localhost proxy rule");
+
+        let r_proxied = pool.send("GET", &format!("http://localhost:{proxied_port}/p"), &[], "", true);
+        assert_eq!(r_proxied.error, None);
+        assert_eq!(r_proxied.body, "proxied-ok");
+        assert!(
+            seen_via_proxy.lock().unwrap().iter().any(|t| t.contains(&proxied_port.to_string())),
+            "localhost must route through per-host upstream proxy rule: {:?}",
+            seen_via_proxy.lock().unwrap()
+        );
+    }
 }
