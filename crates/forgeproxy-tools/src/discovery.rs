@@ -412,7 +412,16 @@ where
                             body: String::new(),
                         }
                         .to_raw();
-                        crate::store::record_bg_full(rec, "Discovery", "GET", &url, raw_req, r.elapsed, &r)
+                        crate::store::record_bg_full_with_eligibility(
+                            rec,
+                            "Discovery",
+                            "GET",
+                            &url,
+                            raw_req,
+                            r.elapsed,
+                            &r,
+                            Some(true),
+                        )
                     });
                     let hit = DiscoveryHit {
                         url: url.clone(),
@@ -551,6 +560,7 @@ mod tests {
             respect_scope: false,
             scripts: Vec::new(),
         };
+        let rec = crate::store::Recorder::new(100);
         let hits = run_discovery(
             &cfg,
             Vec::new(),
@@ -558,7 +568,7 @@ mod tests {
             PoolSettings { concurrency: 2, delay_ms: 0, retries: 0, back_off: false, max_backoff_secs: 0 },
             &SendOptions::default(),
             None,
-            None,
+            Some(rec.clone()),
             Arc::new(AtomicBool::new(false)),
             |_| {},
             |_, _, _| {},
@@ -572,5 +582,15 @@ mod tests {
         assert!(urls.iter().any(|u| u.ends_with("/status")), "discovered /status: {urls:?}");
         assert!(urls.iter().any(|u| u.ends_with("/v1/health.json")), "recursed into /v1/health.json: {urls:?}");
         assert!(!urls.iter().any(|u| u.contains("missing")), "soft-404 filtered out: {urls:?}");
+
+        let sm = SiteMap::rebuild_from_store(&rec.history, &std::collections::HashSet::new());
+        assert!(sm.contains_url(&format!("http://127.0.0.1:{port}/v1")));
+        assert!(sm.contains_url(&format!("http://127.0.0.1:{port}/status")));
+        assert!(sm.contains_url(&format!("http://127.0.0.1:{port}/v1/health.json")));
+        assert!(!sm.contains_url(&format!("http://127.0.0.1:{port}/missing")));
+        assert!(
+            rec.history.rows().iter().all(|r| r.site_map_eligible == Some(true)),
+            "recorded discovery hits must be explicitly tagged site_map_eligible = Some(true)"
+        );
     }
 }

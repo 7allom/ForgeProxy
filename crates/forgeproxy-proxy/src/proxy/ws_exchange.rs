@@ -257,6 +257,7 @@ fn record_handshake(sh: &Shared, head: &str, answer_head: &str, path: &str, at: 
                 time: started,
                 elapsed_ms: crate::http::now_ms().saturating_sub(started),
                 graphql: String::new(),
+                site_map_eligible: Some(true),
                 ..Default::default()
             },
             request: request.into(),

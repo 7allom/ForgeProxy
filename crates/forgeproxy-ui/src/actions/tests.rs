@@ -1127,6 +1127,47 @@ mod tests {
     }
 
     #[test]
+    fn sync_site_map_preserves_proxy_repeater_spa_routes_and_excludes_intruder_and_probes() {
+        let spa_shell = format!(
+            "<!doctype html><html><head><title>SPA</title></head><body><app-root></app-root><!-- {} --></body></html>",
+            "z".repeat(300)
+        );
+        let make_entry = |id: usize, tool: &str, path: &str, status: &str, mime: &str, body: &str, eligible: Option<bool>| {
+            let mut e = crate::test_utils::HttpFixture::get("127.0.0.1:4000", path)
+                .with_response(status, body)
+                .into_history_entry(id, tool);
+            e.row.mime = mime.to_string();
+            e.row.length = body.len();
+            e.row.site_map_eligible = eligible;
+            e
+        };
+
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        app.global.history.push(make_entry(1, "Proxy", "/", "200 OK", "text/html", &spa_shell, Some(true)));
+        app.global.history.push(make_entry(2, "Proxy", "/dashboard", "200 OK", "text/html", &spa_shell, Some(true)));
+        app.global.history.push(make_entry(3, "Repeater", "/profile", "200 OK", "text/html", &spa_shell, Some(true)));
+        app.global.history.push(make_entry(4, "Intruder", "/fuzz-payload", "200 OK", "text/plain", "ok", Some(false)));
+        app.global.history.push(make_entry(5, "Scanner", "/.env", "404 Not Found", "text/plain", "nope", Some(false)));
+        app.global.history.push(make_entry(6, "Scanner", "/.git/HEAD", "200 OK", "text/plain", "ref: refs/heads/main\n", Some(false)));
+        sync_site_map(&mut app);
+
+        let origin = app.site_map.roots.keys().next().expect("origin root present").clone();
+        assert!(app.site_map.contains_url(&format!("{origin}/dashboard")), "Proxy SPA route preserved");
+        assert!(app.site_map.contains_url(&format!("{origin}/profile")), "Repeater SPA route preserved");
+        assert!(!app.site_map.contains_url(&format!("{origin}/fuzz-payload")), "Intruder excluded");
+        assert!(!app.site_map.contains_url(&format!("{origin}/.env")), "404 Scanner probe excluded");
+        assert!(!app.site_map.contains_url(&format!("{origin}/.git/HEAD")), "unpromoted active probe excluded");
+
+        // Promoting confirmed hit + resetting cursor (as Job::ScanDone does) adds it to Site Map.
+        assert!(app.global.history.set_site_map_eligible(6, Some(true)));
+        app.project.site_map_cursor = 0;
+        sync_site_map(&mut app);
+        assert!(app.site_map.contains_url(&format!("{origin}/.git/HEAD")), "promoted active hit included");
+        assert!(!app.site_map.contains_url(&format!("{origin}/.env")), "failed probe stays excluded");
+        assert_eq!(app.global.history.len(), 6, "all requests remain in HTTP history");
+    }
+
+    #[test]
     fn drain_tool_findings_tags_new_vs_merged_and_matches_imported_count() {
         let mut app = crate::test_utils::MockAppBuilder::new().build();
         let existing = crate::scan::Finding {

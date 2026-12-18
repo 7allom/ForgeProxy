@@ -608,14 +608,17 @@ pub const DEFAULT_OAST_SETTLE: std::time::Duration = std::time::Duration::from_s
 /// records the exchange to history and reports progress from the same callback, so both drivers
 /// share one engine. The scan also keeps every exchange in [`ScanOutcome::history`].
 /// The arguments are the method, the URL, the request as it was sent (request line, headers and
-/// body), how long it took, and the result.
-pub type ScanSink<'a> = dyn FnMut(&str, &str, &str, std::time::Duration, &crate::http::SendResult) + 'a;
+/// body), how long it took, the result, and whether the exchange is eligible for the Site Map.
+pub type ScanSink<'a> = dyn FnMut(&str, &str, &str, std::time::Duration, &crate::http::SendResult, bool) + 'a;
 
 /// What a headless scan found and fetched.
 pub struct ScanOutcome {
     pub findings: Vec<Finding>,
     /// Every exchange the scan made, oldest first, so a caller can keep them in a project.
     pub history: Vec<crate::http::HttpEntry>,
+    /// Scan-local 1-based entry IDs of active probes that confirmed a real finding/endpoint
+    /// and were promoted to Site Map eligible.
+    pub promoted_entry_ids: Vec<usize>,
     /// Things the operator asked for that the scan could not do -- credentials that were set
     /// but never submitted, say. Not findings about the target: findings describe the site,
     /// these describe the run, and a run that quietly did less than it was told to is worth
@@ -1044,8 +1047,9 @@ fn attempt_login(
             body: cur_body.clone(),
         }
         .to_raw();
-        history.record(&cur_method, &cur_url, &raw, elapsed, &resp);
-        sink(&cur_method, &cur_url, &raw, elapsed, &resp);
+        let login_eligible = is_valid_endpoint_response(&resp);
+        history.record(&cur_method, &cur_url, &raw, elapsed, &resp, login_eligible, false);
+        sink(&cur_method, &cur_url, &raw, elapsed, &resp, login_eligible);
         if hop == 0 {
             first_status = resp.status.clone();
         }
@@ -1199,7 +1203,7 @@ pub fn test_login(target_url: &str, login: &Login, opts: &crate::http::SendOptio
     }
     let mut history = ScanHistory::new(false);
     let mut findings = Vec::new();
-    let mut sink = |_: &str, _: &str, _: &str, _: std::time::Duration, _: &crate::http::SendResult| {};
+    let mut sink = |_: &str, _: &str, _: &str, _: std::time::Duration, _: &crate::http::SendResult, _: bool| {};
     match attempt_login(&page, &pre, login, &net, false, &|_| true, &mut history, &mut sink, &mut findings) {
         LoginOutcome::NoForm => Err(format!("No login form found at {page} ({}).", pre.status)),
         LoginOutcome::Failed { action, reason } => Err(format!("Submitted to {action}, but login failed: {reason}.")),
@@ -1302,6 +1306,97 @@ struct ExchangeMeta {
     req_norm_len: usize,
     resp_hash: u64,
     resp_norm_len: usize,
+    status_code: Option<u16>,
+    is_active_probe: bool,
+}
+
+fn is_valid_endpoint_response(r: &crate::http::SendResult) -> bool {
+    if r.error.is_some() {
+        return false;
+    }
+    !matches!(crate::http::status_code(&r.status), None | Some(404 | 410))
+}
+
+fn is_root_url(url: &str) -> bool {
+    let (_, path) = crate::http::split_url(url);
+    let clean = path.split(['?', '#']).next().unwrap_or(&path);
+    clean.is_empty() || clean == "/"
+}
+
+struct CrawlBaseline {
+    status_code: Option<u16>,
+    length: usize,
+    mime: String,
+    location: Option<String>,
+    body_sample: String,
+}
+
+impl CrawlBaseline {
+    const SAMPLE_CAP: usize = 4096;
+
+    fn from_response(r: &crate::http::SendResult) -> Self {
+        let cap = r.body.floor_char_boundary(Self::SAMPLE_CAP.min(r.body.len()));
+        let location = crate::checks::header_value(&r.headers, "location");
+        Self {
+            status_code: crate::http::status_code(&r.status),
+            length: r.length,
+            mime: r.mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase(),
+            location,
+            body_sample: r.body[..cap].to_string(),
+        }
+    }
+
+    fn matches_missing(&self, r: &crate::http::SendResult) -> bool {
+        let Some(code) = crate::http::status_code(&r.status) else {
+            return true;
+        };
+        let Some(base_code) = self.status_code else {
+            return false;
+        };
+        if code != base_code {
+            return false;
+        }
+        if (300..400).contains(&code) {
+            if let (Some(bl), Some(rl)) = (&self.location, &crate::checks::header_value(&r.headers, "location")) {
+                return bl == rl;
+            }
+        }
+        let cap = r.body.floor_char_boundary(Self::SAMPLE_CAP.min(r.body.len()));
+        let sample = &r.body[..cap];
+        if sample == self.body_sample && !sample.is_empty() {
+            return true;
+        }
+        if self.length < 32 || r.length < 32 {
+            return false;
+        }
+        let delta = self.length.abs_diff(r.length);
+        let tol = (self.length / 20).max(64);
+        delta <= tol && crate::checks::active::body_similarity(&self.body_sample, sample) >= 0.94
+    }
+
+    fn matches_root_fallback(&self, r: &crate::http::SendResult) -> bool {
+        let Some(code) = crate::http::status_code(&r.status) else {
+            return false;
+        };
+        if self.status_code != Some(code) {
+            return false;
+        }
+        let r_mime = r.mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if !self.mime.is_empty() && !r_mime.is_empty() && self.mime != r_mime {
+            return false;
+        }
+        if self.length < 64 || r.length < 64 {
+            return false;
+        }
+        let cap = r.body.floor_char_boundary(Self::SAMPLE_CAP.min(r.body.len()));
+        let sample = &r.body[..cap];
+        if sample == self.body_sample {
+            return true;
+        }
+        let delta = self.length.abs_diff(r.length);
+        let tol = (self.length / 20).max(64);
+        delta <= tol && crate::checks::active::body_similarity(&self.body_sample, sample) >= 0.94
+    }
 }
 
 struct ScanHistory {
@@ -1327,6 +1422,7 @@ impl ScanHistory {
 
     /// Record one exchange, advancing the monotonic scan-local id. Full request/response bodies
     /// are pushed to `entries` only when `retain_full` is true.
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         method: &str,
@@ -1334,6 +1430,8 @@ impl ScanHistory {
         request: &str,
         elapsed: std::time::Duration,
         r: &crate::http::SendResult,
+        site_map_eligible: bool,
+        is_active_probe: bool,
     ) -> usize {
         self.next_id += 1;
         let id = self.next_id;
@@ -1349,6 +1447,11 @@ impl ScanHistory {
             let (h, l) = hash_normalized_http(&raw_resp);
             (h, l, None)
         };
+        let status_code = if r.error.is_some() {
+            None
+        } else {
+            crate::http::status_code(&r.status)
+        };
         self.meta.push(ExchangeMeta {
             id,
             method: method.into(),
@@ -1360,6 +1463,8 @@ impl ScanHistory {
             req_norm_len,
             resp_hash,
             resp_norm_len,
+            status_code,
+            is_active_probe,
         });
         if let Some(response) = full_resp {
             self.entries.push(crate::http::HttpEntry {
@@ -1377,6 +1482,7 @@ impl ScanHistory {
                     time: crate::http::now_ms(),
                     elapsed_ms: elapsed.as_millis() as u64,
                     graphql: String::new(),
+                    site_map_eligible: Some(site_map_eligible),
                     ..Default::default()
                 },
                 request: request.into(),
@@ -1624,8 +1730,9 @@ pub fn run_scan(
         let pre = pool.send_with_pause(stop, limits.pause.as_deref(), || scan_send(&agent, "GET", &target_login_url, &carried(&cookie_header), ""));
         let elapsed = sent_at.elapsed();
         let raw = get_raw(&target_login_url, &carried(&cookie_header));
-        history.record("GET", &target_login_url, &raw, elapsed, &pre);
-        sink("GET", &target_login_url, &raw, elapsed, &pre);
+        let pre_eligible = is_valid_endpoint_response(&pre);
+        history.record("GET", &target_login_url, &raw, elapsed, &pre, pre_eligible, false);
+        sink("GET", &target_login_url, &raw, elapsed, &pre, pre_eligible);
         match attempt_login(&target_login_url, &pre, login, &net, has_explicit_scope, &in_scope, &mut history, sink, &mut findings) {
             LoginOutcome::Succeeded { cookies, .. } => {
                 cookie_header = cookies;
@@ -1777,6 +1884,10 @@ pub fn run_scan(
     let mut graphql_urls: Vec<String> = Vec::new();
     // other origins the scope let the crawl reach, each checked for exposed files once
     let mut other_origins: Vec<String> = Vec::new();
+    let mut missing_baselines: std::collections::HashMap<String, Option<CrawlBaseline>> =
+        std::collections::HashMap::new();
+    let mut root_baselines: std::collections::HashMap<String, CrawlBaseline> =
+        std::collections::HashMap::new();
     let mut requests = 0usize;
     while let Some((page, depth)) = queue.pop_front() {
         wait_if_paused(limits.pause.as_ref(), stop);
@@ -1847,7 +1958,49 @@ pub fn run_scan(
         let elapsed = r.elapsed;
         let prepared = crate::insertion::PreparedRequest { method: method.clone(), url: page.clone(), headers, body };
         let raw = prepared.to_raw();
-        let page_entry_id = history.record(&method, &page, &raw, elapsed, &r);
+        let (page_origin_key, _) = crate::scope::normalize_url_origin_and_path(&page);
+        let page_is_root = is_root_url(&page);
+        if crawl
+            && !page_is_root
+            && !missing_baselines.contains_key(&page_origin_key)
+            && !stop.load(Ordering::Relaxed)
+        {
+            let probe_url = format!("{page_origin_key}/{}.html", crate::insertion::nonce());
+            let baseline = if in_scope(&probe_url) {
+                let mut probe_hdrs = carried(&cookie_header);
+                if let Some(sess) = ctx.session.as_ref() {
+                    let mgr = sess.lock().unwrap_or_else(|e| e.into_inner());
+                    if mgr.has_active_rule(crate::session::SessionTool::Scanner, &probe_url) {
+                        mgr.prepare_request(crate::session::SessionTool::Scanner, &probe_url, &mut probe_hdrs);
+                    }
+                }
+                let probe_r = pool.send_with_pause(stop, limits.pause.as_deref(), || {
+                    agent_nf.send("GET", &probe_url, &probe_hdrs, "", true)
+                });
+                (probe_r.error.is_none()).then(|| CrawlBaseline::from_response(&probe_r))
+            } else {
+                None
+            };
+            missing_baselines.insert(page_origin_key.clone(), baseline);
+        }
+        let page_eligible = if !is_valid_endpoint_response(&r) {
+            false
+        } else if page_is_root {
+            root_baselines
+                .entry(page_origin_key.clone())
+                .or_insert_with(|| CrawlBaseline::from_response(&r));
+            true
+        } else {
+            let is_missing_dup = missing_baselines
+                .get(&page_origin_key)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|b| b.matches_missing(&r));
+            let is_root_dup = root_baselines
+                .get(&page_origin_key)
+                .is_some_and(|b| b.matches_root_fallback(&r));
+            !(is_missing_dup || is_root_dup)
+        };
+        let page_entry_id = history.record(&method, &page, &raw, elapsed, &r, page_eligible, false);
         let (page_scheme, host, path) = crate::http::url_parts(&page);
         let page_method = method.trim().to_ascii_uppercase();
         findings.extend(
@@ -1895,7 +2048,7 @@ pub fn run_scan(
                 push_warning(m);
             }
         }
-        sink(&method, &page, &raw, elapsed, &r);
+        sink(&method, &page, &raw, elapsed, &r, page_eligible);
         if active
             && collect_auth_candidates
             && r.error.is_none()
@@ -2140,8 +2293,8 @@ pub fn run_scan(
             }
             let elapsed = r.elapsed;
             let raw = crate::insertion::PreparedRequest { headers: hdrs, ..p.clone() }.to_raw();
-            history.record(&p.method, &p.url, &raw, elapsed, &r);
-            sink(&p.method, &p.url, &raw, elapsed, &r);
+            history.record(&p.method, &p.url, &raw, elapsed, &r, false, true);
+            sink(&p.method, &p.url, &raw, elapsed, &r, false);
             r
         };
         let mut host_wide_done = std::collections::HashSet::new();
@@ -2405,8 +2558,8 @@ pub fn run_scan(
             findings.extend(script_findings);
             for (m, u, hdrs, b, res) in sent_log.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
                 let raw = crate::insertion::PreparedRequest { method: m.clone(), url: u.clone(), headers: hdrs, body: b }.to_raw();
-                history.record(&m, &u, &raw, res.elapsed, &res);
-                sink(&m, &u, &raw, res.elapsed, &res);
+                history.record(&m, &u, &raw, res.elapsed, &res, false, true);
+                sink(&m, &u, &raw, res.elapsed, &res, false);
             }
             attach_entry_ids(&mut findings[script_findings_start..], &history.meta[script_history_start..]);
             for w in script_warnings.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
@@ -2486,8 +2639,8 @@ pub fn run_scan(
                                     (req, resp)
                                 };
                                 let raw = replay_req.to_raw();
-                                let replay_entry_id = history.record(&replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
-                                sink(&replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp);
+                                let replay_entry_id = history.record(&replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp, false, true);
+                                sink(&replay_req.method, &replay_req.url, &raw, replay_resp.elapsed, &replay_resp, false);
                                 if let Some(mut f) = crate::session::compare_identity_replay(
                                     candidate,
                                     &id.identity,
@@ -2532,8 +2685,8 @@ pub fn run_scan(
             }
             let oast_history_start = history.meta_len();
             for ex in oast.plant(start, &targets, &oast_headers, &net) {
-                history.record(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
-                sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result);
+                history.record(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result, false, true);
+                sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result, false);
             }
             let oast_findings_start = findings.len();
             findings.extend(oast.collect_with_stop(limits.oast_settle, opts, stop));
@@ -2582,7 +2735,33 @@ pub fn run_scan(
             f.original_severity = Some(f.severity);
         }
     }
-    ScanOutcome { findings: consolidate(findings), history: history.entries, warnings }
+    let findings = consolidate(findings);
+    // Promote active-probe exchanges that confirmed a real finding/endpoint so confirmed hits
+    // (e.g. exposed files or GraphQL endpoints) appear in the Site Map while speculative probes
+    // stay excluded.
+    let mut promoted_set: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for f in &findings {
+        if f.is_false_positive()
+            || f.point.starts_with("URL path segment ")
+            || f.point.starts_with("URL path filename ")
+        {
+            continue;
+        }
+        let Some(eid) = f.entry_id else { continue };
+        let Some(meta) = history.meta.iter().find(|m| m.id == eid) else { continue };
+        if meta.is_active_probe && !matches!(meta.status_code, None | Some(404 | 410)) {
+            promoted_set.insert(eid);
+        }
+    }
+    if !promoted_set.is_empty() {
+        for entry in &mut history.entries {
+            if promoted_set.contains(&entry.id) {
+                entry.row.site_map_eligible = Some(true);
+            }
+        }
+    }
+    let promoted_entry_ids: Vec<usize> = promoted_set.into_iter().collect();
+    ScanOutcome { findings, history: history.entries, promoted_entry_ids, warnings }
 }
 
 
