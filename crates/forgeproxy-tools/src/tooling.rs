@@ -1106,6 +1106,20 @@ impl RunLog {
         self.woken();
     }
 
+    /// Ask every active run to stop.
+    pub fn cancel_all(&self) {
+        let flags: Vec<Arc<AtomicBool>> = self
+            .guard()
+            .iter()
+            .filter(|r| !r.status.finished())
+            .map(|r| r.cancel.clone())
+            .collect();
+        for flag in flags {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.woken();
+    }
+
     fn cancel_flag(&self, id: u64) -> Arc<AtomicBool> {
         self.guard()
             .iter()

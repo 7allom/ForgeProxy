@@ -598,6 +598,8 @@ struct Inner {
     revision: AtomicU64,
     /// Bumped whenever SQLite-backed Intruder results are added or cleared.
     intruder_revision: AtomicU64,
+    /// Optional UI wake callback invoked when traffic or Intruder rows change.
+    on_change: std::sync::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Exclusive cross-platform advisory lock for a `.forge` project file.
@@ -1228,6 +1230,7 @@ impl Store {
             pending,
             revision: AtomicU64::new(0),
             intruder_revision: AtomicU64::new(0),
+            on_change: std::sync::RwLock::new(None),
         }))
     }
 
@@ -1258,8 +1261,26 @@ impl Store {
         self.0.revision.load(Ordering::Acquire)
     }
 
+    /// Register (or clear) a callback invoked whenever rows or Intruder results change.
+    pub fn set_on_change(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.0.on_change.write().unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
+    fn notify_change(&self) {
+        let cb = self
+            .0
+            .on_change
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     fn bump_revision(&self) {
         self.0.revision.fetch_add(1, Ordering::Release);
+        self.notify_change();
     }
 
     /// Start over on a new, empty temporary database (a new temporary project).
@@ -1811,6 +1832,7 @@ impl Store {
     pub fn insert_intruder_result(&self, row: StoredIntruderResult) {
         self.0.writer.send(WriteOp::InsertIntruderResult(row));
         self.0.intruder_revision.fetch_add(1, Ordering::Release);
+        self.notify_change();
     }
 
     /// Clear persisted Intruder results for one `attack_id` (or all attacks when `None`).
@@ -1818,6 +1840,7 @@ impl Store {
         self.0.writer.send(WriteOp::ClearIntruderResults(attack_id));
         self.flush();
         self.0.intruder_revision.fetch_add(1, Ordering::Release);
+        self.notify_change();
     }
 
     /// Monotonic counter bumped whenever Intruder results are inserted or cleared.
