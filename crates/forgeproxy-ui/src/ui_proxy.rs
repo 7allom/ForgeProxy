@@ -1465,7 +1465,7 @@ fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
 
 /// What was chosen in a row's right-click menu.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum RowAction { AddToScope, RemoveFromScope, Highlight(Option<usize>), Send(crate::actions::SendTo) }
+pub enum RowAction { AddToScope, RemoveFromScope, Highlight(Option<usize>), Send(crate::actions::SendTo), AddManualFinding }
 
 /// Draw a small highlight swatch chip (matching Organizer's palette swatches).
 fn highlight_swatch(ui: &mut Ui, p: &Palette, colour: Option<egui::Color32>) {
@@ -1647,6 +1647,13 @@ pub fn scope_menu_pick_for(
         }
         ui.close_menu();
     }
+    if ui
+        .add_enabled(full.is_some(), egui::Button::new("Add manual finding…"))
+        .on_hover_text("Record a manual finding pre-filled from this exchange")
+        .clicked()
+    {
+        pick = Some(RowAction::AddManualFinding);
+    }
     // the same programs the editors and viewers offer, so a row's menu is not the poorer for
     // being a row's menu
     if let Some(full) = &full {
@@ -1672,6 +1679,18 @@ pub fn scope_menu_apply(app: &mut App, e: &crate::http::EntryRow, prefix: &str, 
         RowAction::Send(to) => {
             if let Some(full) = app.history.load(e.id) {
                 crate::actions::send_to(app, &full, to);
+            }
+        }
+        RowAction::AddManualFinding => {
+            if let Some(full) = app.history.load(e.id) {
+                let draft = crate::state::ManualFindingDraft::from_exchange(
+                    &crate::actions::entry_url(e),
+                    &e.method,
+                    &crate::actions::raw_request(&full),
+                    &full.response.text(),
+                    Some(e.id),
+                );
+                crate::ui_dash::open_manual_finding(app, draft);
             }
         }
     }

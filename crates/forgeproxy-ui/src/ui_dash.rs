@@ -1180,6 +1180,141 @@ pub(crate) fn collect_filtered_findings(app: &App) -> (usize, usize, Vec<Finding
     (total_all, matched_count, filtered)
 }
 
+/// Remove every finding matching any key in `keys` across all scan tasks and `app.findings`,
+/// clear stale selection/multi-selection, and bump `findings_rev`.
+pub(crate) fn delete_findings_by_keys(
+    app: &mut App,
+    keys: &std::collections::HashSet<crate::scan::FindingKey>,
+) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let mut removed = 0usize;
+    for t in &mut app.tasks {
+        let before = t.findings.len();
+        t.findings.retain(|f| !keys.contains(&f.dedup_key()));
+        removed += before.saturating_sub(t.findings.len());
+    }
+    let before = app.findings.len();
+    app.findings.retain(|f| !keys.contains(&f.dedup_key()));
+    removed += before.saturating_sub(app.findings.len());
+    app.finding_multi_sel.retain(|k| !keys.contains(k));
+    if app.finding_sel.as_ref().is_some_and(|k| keys.contains(k)) {
+        app.finding_sel = None;
+    }
+    if removed > 0 {
+        app.bump_findings_rev();
+    }
+    removed
+}
+
+/// Set or undo false-positive state across every copy matching any key in `keys`.
+pub(crate) fn bulk_set_false_positive(
+    app: &mut App,
+    keys: &[crate::scan::FindingKey],
+    fp: bool,
+) {
+    for key in keys {
+        update_findings_by_key(app, key, |found| {
+            found.set_false_positive(fp);
+        });
+    }
+}
+
+/// Set triage status across every copy matching any key in `keys`.
+pub(crate) fn bulk_set_status(
+    app: &mut App,
+    keys: &[crate::scan::FindingKey],
+    status: FindingStatus,
+) {
+    for key in keys {
+        update_findings_by_key(app, key, |found| {
+            found.set_status(status);
+        });
+    }
+}
+
+/// Open the "Add manual finding" modal pre-filled with `draft`.
+pub(crate) fn open_manual_finding(app: &mut App, draft: crate::state::ManualFindingDraft) {
+    app.manual_finding = Some(draft);
+}
+
+fn parse_manual_cwe(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(crate::scan::NO_CWE);
+    }
+    let digits = trimmed
+        .strip_prefix("CWE-")
+        .or_else(|| trimmed.strip_prefix("cwe-"))
+        .unwrap_or(trimmed)
+        .trim();
+    digits
+        .parse::<u32>()
+        .map_err(|_| format!("CWE must be a number (e.g. 79 or CWE-79), got {trimmed:?}."))
+}
+
+/// Validate and commit `app.manual_finding` into `app.findings`, jumping to `Dashboard > Findings`.
+pub(crate) fn submit_manual_finding(app: &mut App) -> bool {
+    let Some(mut draft) = app.manual_finding.take() else {
+        return false;
+    };
+    let name = draft.name.trim().to_string();
+    if name.is_empty() {
+        draft.error = "Enter a finding title.".into();
+        app.manual_finding = Some(draft);
+        return false;
+    }
+    let cwe = match parse_manual_cwe(&draft.cwe_input) {
+        Ok(c) => c,
+        Err(msg) => {
+            draft.error = msg;
+            app.manual_finding = Some(draft);
+            return false;
+        }
+    };
+    let host = draft.host.trim().to_string();
+    if host.is_empty() {
+        draft.error = "Enter a target host.".into();
+        app.manual_finding = Some(draft);
+        return false;
+    }
+    let path_raw = draft.path.trim();
+    let path = if path_raw.is_empty() {
+        "/".to_string()
+    } else {
+        path_raw.to_string()
+    };
+    let scheme = draft.scheme.trim().to_ascii_lowercase();
+    let method = draft.method.trim().to_ascii_uppercase();
+    let mut finding = Finding {
+        cwe,
+        name,
+        severity: draft.severity,
+        original_severity: Some(draft.severity),
+        confidence: draft.confidence,
+        scheme,
+        host,
+        method,
+        path,
+        detail: draft.detail.trim().to_string(),
+        remediation: draft.remediation.trim().to_string(),
+        request: draft.request,
+        response: draft.response,
+        point: draft.point.trim().to_string(),
+        status: FindingStatus::Confirmed,
+        notes: draft.notes,
+        entry_id: draft.entry_id,
+        ..Default::default()
+    };
+    finding.populate_highlights();
+    let _ = crate::actions::take_in_findings(app, vec![finding.clone()]);
+    app.finding_multi_sel.clear();
+    jump_to_finding(app, &finding);
+    app.toast(theme::NoticeKind::Success, format!("Added manual finding \"{}\"", finding.name));
+    true
+}
+
 #[derive(Clone, Copy, Debug)]
 enum FindingAction {
     OpenInHistory(usize),
@@ -1187,12 +1322,22 @@ enum FindingAction {
     Intruder,
     Terminal,
     External(crate::ui_tools::ExternalToolPick),
+    Delete,
 }
 
 fn apply_finding_action(app: &mut App, row: &FindingRow, action: FindingAction) {
-    if let FindingAction::OpenInHistory(eid) = action {
-        actions::open_in_http_history(app, eid);
-        return;
+    match action {
+        FindingAction::OpenInHistory(eid) => {
+            actions::open_in_http_history(app, eid);
+            return;
+        }
+        FindingAction::Delete => {
+            let mut keys = std::collections::HashSet::new();
+            keys.insert(row.finding.dedup_key());
+            let _ = delete_findings_by_keys(app, &keys);
+            return;
+        }
+        _ => {}
     }
     let task_idx = match row.home {
         IssueHome::Task(ti) => Some(ti),
@@ -1201,7 +1346,7 @@ fn apply_finding_action(app: &mut App, row: &FindingRow, action: FindingAction) 
     let (method, full_url, raw_request, raw_response) =
         actions::finding_request_context(app, &row.finding, task_idx);
     match action {
-        FindingAction::OpenInHistory(_) => unreachable!(),
+        FindingAction::OpenInHistory(_) | FindingAction::Delete => unreachable!(),
         FindingAction::Repeater => actions::send_to_repeater(app, &method, &full_url, &raw_request),
         FindingAction::Intruder => actions::send_to_intruder(app, &full_url, &raw_request),
         FindingAction::Terminal => actions::open_in_terminal(
@@ -1254,6 +1399,43 @@ fn finding_row_context_menu(
     if let Some(pick) = crate::ui_tools::external_tools_menu_pick_with_options(ui, tools) {
         *out = Some(FindingAction::External(pick));
     }
+    ui.separator();
+    if ui.button("Delete finding").clicked() {
+        *out = Some(FindingAction::Delete);
+        ui.close_menu();
+    }
+}
+
+fn handle_finding_row_click(
+    app: &mut App,
+    filtered: &[FindingRow],
+    sel: usize,
+    k: usize,
+    modifiers: egui::Modifiers,
+) {
+    let key = filtered[k].finding.dedup_key();
+    if modifiers.shift {
+        let (lo, hi) = if sel <= k { (sel, k) } else { (k, sel) };
+        for row in &filtered[lo..=hi] {
+            app.finding_multi_sel.insert(row.finding.dedup_key());
+        }
+        app.finding_sel = Some(key);
+    } else if modifiers.command {
+        if app.finding_multi_sel.is_empty() {
+            if let Some(prev_key) = app.finding_sel.clone() {
+                if prev_key != key {
+                    app.finding_multi_sel.insert(prev_key);
+                }
+            }
+        }
+        if !app.finding_multi_sel.remove(&key) {
+            app.finding_multi_sel.insert(key.clone());
+        }
+        app.finding_sel = Some(key);
+    } else {
+        app.finding_multi_sel.clear();
+        app.finding_sel = Some(key);
+    }
 }
 
 /// Unified Findings workspace used by both `Dashboard > Findings` (`FindingsLayout::Stacked`)
@@ -1263,7 +1445,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
         FindingsLayout::Stacked => 0,
         FindingsLayout::SideBySide => 1,
     };
-    let (total_count, matched_count, filtered) = collect_filtered_findings(app);
+    let (mut total_count, matched_count, mut filtered) = collect_filtered_findings(app);
     let source_task_idx: Option<usize> = match app.finding_source_filter {
         FindingSourceFilter::Task(tid) => app.tasks.iter().position(|t| t.id == tid),
         _ => None,
@@ -1271,6 +1453,12 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        if theme::plain_button(ui, p, "+ Manual finding", true)
+            .on_hover_text("Record a manually discovered finding")
+            .clicked()
+        {
+            open_manual_finding(app, crate::state::ManualFindingDraft::blank());
+        }
         if theme::plain_button(ui, p, "Import…", true)
             .on_hover_text("Import findings from a SARIF 2.1.0, ForgeJSON, or Nuclei JSONL file")
             .clicked()
@@ -1397,7 +1585,69 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                 .size(theme::FONT_CAPTION)
                 .color(p.disabled),
         );
+        if !filtered.is_empty() {
+            if theme::compact_button(ui, p, "Select all", true)
+                .on_hover_text("Select all shown findings for bulk triage (or use Ctrl/Shift-click)")
+                .clicked()
+            {
+                for row in &filtered {
+                    app.finding_multi_sel.insert(row.finding.dedup_key());
+                }
+            }
+        }
     });
+    let mut bulk_deleted = false;
+    if !app.finding_multi_sel.is_empty() {
+        let selected_keys: Vec<crate::scan::FindingKey> = filtered
+            .iter()
+            .map(|r| r.finding.dedup_key())
+            .filter(|k| app.finding_multi_sel.contains(k))
+            .collect();
+        if !selected_keys.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    bold(&format!("{} selected", selected_keys.len()), theme::FONT_CAPTION)
+                        .color(p.strong),
+                );
+                if theme::compact_button(ui, p, "Mark FP", true).clicked() {
+                    bulk_set_false_positive(app, &selected_keys, true);
+                }
+                if theme::compact_button(ui, p, "Undo FP", true).clicked() {
+                    bulk_set_false_positive(app, &selected_keys, false);
+                }
+                let mut bulk_st: Option<FindingStatus> = None;
+                theme::menu_button(
+                    ui,
+                    p,
+                    ("bulk_finding_status", layout_salt),
+                    "Set status",
+                    |ui| {
+                        for opt in FindingStatus::ALL {
+                            if ui.button(opt.label()).clicked() {
+                                bulk_st = Some(opt);
+                                theme::close_bar_popup(ui);
+                            }
+                        }
+                    },
+                );
+                if let Some(st) = bulk_st {
+                    bulk_set_status(app, &selected_keys, st);
+                }
+                if theme::compact_button(ui, p, "Delete selected", true).clicked() {
+                    let set: std::collections::HashSet<_> = selected_keys.iter().cloned().collect();
+                    bulk_deleted = delete_findings_by_keys(app, &set) > 0;
+                }
+                if theme::compact_button(ui, p, "Clear", true).clicked() {
+                    app.finding_multi_sel.clear();
+                }
+            });
+        }
+    }
+    if bulk_deleted {
+        (total_count, _, filtered) = collect_filtered_findings(app);
+    }
     if !app.report_msg.is_empty() {
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(&app.report_msg).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
@@ -1505,16 +1755,21 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                             }
                             for k in range {
                                 let row = &filtered[k];
+                                let row_key = row.finding.dedup_key();
+                                let is_selected = k == sel || app.finding_multi_sel.contains(&row_key);
                                 let cells = finding_row_cells_7(p, row, w);
-                                let r = theme::table_row(ui, p, &cells, k == sel, k % 2 == 1);
+                                let r = theme::table_row(ui, p, &cells, is_selected, k % 2 == 1);
                                 if !row.finding.point.is_empty() {
                                     r.clone().on_hover_text(format!(
                                         "{} — {} ({}{})",
                                         row.finding.name, row.finding.point, row.finding.host, row.finding.path
                                     ));
                                 }
-                                if r.clicked() || r.secondary_clicked() {
-                                    app.finding_sel = Some(row.finding.dedup_key());
+                                if r.clicked() {
+                                    let mods = ui.input(|i| i.modifiers);
+                                    handle_finding_row_click(app, &filtered, sel, k, mods);
+                                } else if r.secondary_clicked() {
+                                    app.finding_sel = Some(row_key);
                                 }
                                 let mut picked = None;
                                 let entry_exists = row.finding.entry_id.is_some_and(|id| app.history.row(id).is_some());
@@ -1559,13 +1814,18 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                             for k in range {
                                 let row = &filtered[k];
                                 let f = &row.finding;
+                                let row_key = f.dedup_key();
+                                let is_selected = k == sel || app.finding_multi_sel.contains(&row_key);
                                 let cells = issue_row_cells(p, f, w);
-                                let r = theme::table_row(ui, p, &cells, k == sel, k % 2 == 1);
+                                let r = theme::table_row(ui, p, &cells, is_selected, k % 2 == 1);
                                 if !f.point.is_empty() {
                                     r.clone().on_hover_text(format!("{} — {} ({}{})", f.name, f.point, f.host, f.path));
                                 }
-                                if r.clicked() || r.secondary_clicked() {
-                                    app.finding_sel = Some(f.dedup_key());
+                                if r.clicked() {
+                                    let mods = ui.input(|i| i.modifiers);
+                                    handle_finding_row_click(app, &filtered, sel, k, mods);
+                                } else if r.secondary_clicked() {
+                                    app.finding_sel = Some(row_key);
                                 }
                                 let mut picked = None;
                                 let entry_exists = f.entry_id.is_some_and(|id| app.history.row(id).is_some());
@@ -1731,15 +1991,24 @@ fn finding_inspector(
                             found.set_severity_override(sev_ov);
                         });
                     }
+                    if theme::plain_button(ui, p, "Delete", true)
+                        .on_hover_text("Delete this finding from the project")
+                        .clicked()
+                    {
+                        let mut set = std::collections::HashSet::new();
+                        set.insert(key.clone());
+                        let _ = delete_findings_by_keys(app, &set);
+                    }
                 });
                 let mut notes = f.notes.clone();
                 ui.add_space(4.0);
                 if ui
                     .add(
-                        egui::TextEdit::singleline(&mut notes)
+                        egui::TextEdit::multiline(&mut notes)
                             .id_salt(("issue_notes", layout_salt, &fp_key))
+                            .desired_rows(3)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Analyst notes…"),
+                            .hint_text("Analyst notes (reproduction steps, impact, PoC)…"),
                     )
                     .changed()
                 {
@@ -1803,6 +2072,12 @@ fn finding_inspector(
                         if text.is_empty() {
                             continue;
                         }
+                        let full_id = egui::Id::new(("evidence_full", layout_salt, &fp_key, heading));
+                        let mut show_full: bool = ui.ctx().data(|d| d.get_temp(full_id)).unwrap_or(false);
+                        let mut jump_line: Option<usize> = None;
+                        let first_hi = spans.iter().copied().find(|&(s, e)| {
+                            s < e && e <= text.len() && text.is_char_boundary(s) && text.is_char_boundary(e)
+                        });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(heading).size(theme::FONT_CAPTION).color(p.disabled));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1814,20 +2089,62 @@ fn finding_inspector(
                                     ui.ctx().copy_text(text.to_owned());
                                     copy_toast = Some(heading);
                                 }
+                                if text.len() > EVIDENCE_PREVIEW_BYTES {
+                                    let toggle_lbl = if show_full { "Show preview" } else { "Show full" };
+                                    if theme::compact_button(ui, p, toggle_lbl, true)
+                                        .on_hover_text("Toggle between 2 KiB preview and full message")
+                                        .clicked()
+                                    {
+                                        show_full = !show_full;
+                                    }
+                                }
+                                if let Some((hs, he)) = first_hi {
+                                    if theme::compact_button(ui, p, "Jump to highlight", true)
+                                        .on_hover_text("Reveal and scroll to the matched highlight")
+                                        .clicked()
+                                    {
+                                        if he > EVIDENCE_PREVIEW_BYTES {
+                                            show_full = true;
+                                        }
+                                        jump_line = Some(text[..hs].matches('\n').count());
+                                    }
+                                }
                             });
                         });
-                        let preview_end = text.floor_char_boundary(text.len().min(2048));
-                        let snippet = &text[..preview_end];
+                        ui.ctx().data_mut(|d| d.insert_temp(full_id, show_full));
+                        let (snippet, preview_end, has_hidden_hi) = evidence_window(text, spans, show_full);
                         let job = highlighted_evidence_job(snippet, spans, &ev_query, p);
                         theme::input_frame(p)
                             .inner_margin(egui::Margin::same(6))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.add(egui::Label::new(job).wrap());
+                                if show_full && text.len() > EVIDENCE_PREVIEW_BYTES {
+                                    let mut sa = egui::ScrollArea::vertical()
+                                        .id_salt(("ev_full_scroll", layout_salt, &fp_key, heading))
+                                        .max_height(320.0)
+                                        .auto_shrink([false, true]);
+                                    if let Some(line_idx) = jump_line {
+                                        sa = sa.vertical_scroll_offset(line_idx as f32 * 14.0);
+                                    }
+                                    sa.show(ui, |ui| {
+                                        ui.add(egui::Label::new(job).wrap());
+                                    });
+                                } else {
+                                    ui.add(egui::Label::new(job).wrap());
+                                }
                                 if text.len() > preview_end {
                                     ui.add_space(4.0);
+                                    let note = if has_hidden_hi {
+                                        format!(
+                                            "… (truncated at {} of {} bytes; highlight past preview — click Show full or Jump to highlight)",
+                                            preview_end,
+                                            text.len()
+                                        )
+                                    } else {
+                                        format!("… (truncated at {} of {} bytes)", preview_end, text.len())
+                                    };
                                     ui.label(
-                                        RichText::new(format!("… (truncated at {} of {} bytes)", preview_end, text.len()))
+                                        RichText::new(note)
                                             .size(theme::FONT_CAPTION)
                                             .color(p.disabled),
                                     );
@@ -1841,6 +2158,25 @@ fn finding_inspector(
                 }
             });
         });
+}
+
+pub(crate) const EVIDENCE_PREVIEW_BYTES: usize = 2048;
+
+/// Slice `text` for the Evidence viewer (2 KiB preview unless `show_full` is enabled) and report
+/// whether any valid highlight span falls past the preview boundary.
+pub(crate) fn evidence_window<'a>(
+    text: &'a str,
+    spans: &[(usize, usize)],
+    show_full: bool,
+) -> (&'a str, usize, bool) {
+    if show_full || text.len() <= EVIDENCE_PREVIEW_BYTES {
+        return (text, text.len(), false);
+    }
+    let end = text.floor_char_boundary(EVIDENCE_PREVIEW_BYTES);
+    let has_hidden_highlight = spans
+        .iter()
+        .any(|&(s, e)| s < e && e <= text.len() && e > end);
+    (&text[..end], end, has_hidden_highlight)
 }
 
 /// Build an egui `LayoutJob` for an evidence snippet, highlighting matched byte spans with the
@@ -2017,6 +2353,158 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
             app.show_new_scan = false;
             ctx.data_mut(|d| d.remove::<String>(err_id));
         }
+    }
+    manual_finding_modal(app, ctx, p);
+}
+
+fn manual_finding_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
+    let Some(mut draft) = app.manual_finding.take() else {
+        return;
+    };
+    let mut open = true;
+    let mut save = false;
+    let mut cancel = false;
+    let dlg_w = theme::modal_width(ctx, 560.0);
+    egui::Window::new(bold("Add manual finding", theme::FONT_TITLE).color(p.strong))
+        .id(egui::Id::new("manual_finding_dialog"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .fixed_size(egui::vec2(dlg_w, 0.0))
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Grid::new("manual_finding_grid")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    theme::grid_label(ui, p, "Title:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(390.0)
+                            .hint_text("e.g. Insecure direct object reference"),
+                    );
+                    ui.end_row();
+
+                    theme::grid_label(ui, p, "CWE:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.cwe_input)
+                            .desired_width(140.0)
+                            .hint_text("e.g. 639 (optional)"),
+                    );
+                    ui.end_row();
+
+                    theme::grid_label(ui, p, "Severity / Confidence:");
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("manual_sev")
+                            .selected_text(draft.severity.label())
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for s in [
+                                    Severity::Critical,
+                                    Severity::High,
+                                    Severity::Medium,
+                                    Severity::Low,
+                                    Severity::Info,
+                                ] {
+                                    ui.selectable_value(&mut draft.severity, s, s.label());
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("manual_conf")
+                            .selected_text(draft.confidence.label())
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for c in [
+                                    crate::scan::Confidence::Certain,
+                                    crate::scan::Confidence::Firm,
+                                    crate::scan::Confidence::Tentative,
+                                ] {
+                                    ui.selectable_value(&mut draft.confidence, c, c.label());
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    theme::grid_label(ui, p, "Target:");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut draft.scheme).desired_width(52.0).hint_text("https"));
+                        ui.add(egui::TextEdit::singleline(&mut draft.method).desired_width(58.0).hint_text("GET"));
+                        ui.add(egui::TextEdit::singleline(&mut draft.host).desired_width(130.0).hint_text("api.example.com"));
+                        ui.add(egui::TextEdit::singleline(&mut draft.path).desired_width(126.0).hint_text("/v1/orders"));
+                    });
+                    ui.end_row();
+
+                    theme::grid_label(ui, p, "Insertion point:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.point)
+                            .desired_width(390.0)
+                            .hint_text("e.g. path segment \"id\" (optional)"),
+                    );
+                    ui.end_row();
+
+                    theme::grid_label(ui, p, "Detail:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.detail)
+                            .desired_rows(3)
+                            .desired_width(390.0)
+                            .hint_text("Observed behavior and reproduction steps…"),
+                    );
+                    ui.end_row();
+
+                    theme::grid_label(ui, p, "Remediation:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.remediation)
+                            .desired_rows(2)
+                            .desired_width(390.0)
+                            .hint_text("Recommended fix (optional)…"),
+                    );
+                    ui.end_row();
+
+                    theme::grid_label(ui, p, "Analyst notes:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.notes)
+                            .desired_rows(2)
+                            .desired_width(390.0)
+                            .hint_text("Notes…"),
+                    );
+                    ui.end_row();
+                });
+            if !draft.request.trim().is_empty() || !draft.response.trim().is_empty() {
+                ui.add_space(4.0);
+                let eid_note = draft
+                    .entry_id
+                    .map(|id| format!(" (linked to history #{id})"))
+                    .unwrap_or_default();
+                ui.label(
+                    RichText::new(format!(
+                        "Attached HTTP evidence: {} B request, {} B response{eid_note}",
+                        draft.request.len(),
+                        draft.response.len()
+                    ))
+                    .size(theme::FONT_CAPTION)
+                    .color(p.disabled),
+                );
+            }
+            if !draft.error.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&draft.error).color(p.error));
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::action_button(ui, p, "Add finding", true, egui::vec2(104.0, theme::CONTROL_H))
+                    .clicked()
+                {
+                    save = true;
+                }
+                if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if save {
+        app.manual_finding = Some(draft);
+        let _ = submit_manual_finding(app);
+    } else if open && !cancel {
+        app.manual_finding = Some(draft);
     }
 }
 
@@ -3153,6 +3641,235 @@ mod tests {
         assert!(
             all_hsts_copies.iter().all(|f| f.is_false_positive()),
             "every duplicate copy must be marked FP with zero split-brain triage"
+        );
+    }
+
+    #[test]
+    fn manual_finding_creation_from_repeater_and_validation() {
+        let (ctx, mut app) = dash_app();
+        app.tab = Tab::Repeater;
+        let raw_req = "POST /api/orders HTTP/1.1\r\nHost: shop.test\r\n\r\n{\"id\":42}";
+        let raw_resp = "HTTP/1.1 200 OK\r\n\r\n{\"owner\":\"bob\"}";
+        app.repeater_tabs[0].url = "https://shop.test/api/orders".into();
+        app.repeater_tabs[0].method = "POST".into();
+        app.repeater_tabs[0].request = raw_req.into();
+        app.repeater_tabs[0].response = Some(raw_resp.into());
+
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+        let add_btn = center(find_rect(&update, "Add finding", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, add_btn);
+
+        let draft = app.manual_finding.as_ref().expect("manual finding modal opened");
+        assert_eq!(draft.scheme, "https");
+        assert_eq!(draft.method, "POST");
+        assert_eq!(draft.host, "shop.test");
+        assert_eq!(draft.path, "/api/orders");
+        assert_eq!(draft.request, raw_req);
+        assert_eq!(draft.response, raw_resp);
+        assert_eq!(draft.entry_id, None);
+
+        // Validation: empty title fails, bad CWE fails
+        assert!(!submit_manual_finding(&mut app));
+        assert!(!app.manual_finding.as_ref().unwrap().error.is_empty());
+
+        if let Some(d) = app.manual_finding.as_mut() {
+            d.name = "IDOR on Order Details".into();
+            d.cwe_input = "not-a-cwe".into();
+        }
+        assert!(!submit_manual_finding(&mut app));
+        assert!(app.manual_finding.as_ref().unwrap().error.contains("CWE"));
+
+        // Proxy/Site Map pre-fill preserves entry_id and submits cleanly
+        let draft_proxy = crate::state::ManualFindingDraft::from_exchange(
+            "http://shop.test/admin?debug=1",
+            "GET",
+            "GET /admin?debug=1 HTTP/1.1\r\nHost: shop.test\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n\r\nsecret",
+            Some(7),
+        );
+        assert_eq!(draft_proxy.entry_id, Some(7));
+        assert_eq!(draft_proxy.scheme, "http");
+        open_manual_finding(&mut app, draft_proxy);
+        if let Some(d) = app.manual_finding.as_mut() {
+            d.name = "Unauthenticated Admin Panel".into();
+            d.cwe_input = "CWE-284".into();
+            d.severity = Severity::High;
+            d.confidence = crate::scan::Confidence::Certain;
+            d.detail = "Admin panel accessible without auth.\nLine 2".into();
+            d.notes = "Step 1\nStep 2".into();
+        }
+        let rev_before = app.findings_rev;
+        assert!(submit_manual_finding(&mut app));
+        assert!(app.manual_finding.is_none());
+        assert_eq!(app.tab, Tab::Dashboard);
+        assert_eq!(app.dash_sub, 1);
+        assert!(app.findings_rev > rev_before);
+        assert_eq!(app.findings.len(), 1);
+        let saved = &app.findings[0];
+        assert_eq!(saved.cwe, 284);
+        assert_eq!(saved.severity, Severity::High);
+        assert_eq!(saved.original_severity, Some(Severity::High));
+        assert_eq!(saved.status, FindingStatus::Confirmed);
+        assert_eq!(saved.entry_id, Some(7));
+        assert_eq!(saved.notes, "Step 1\nStep 2");
+        assert_eq!(app.finding_sel, Some(saved.dedup_key()));
+    }
+
+    #[test]
+    fn individual_and_bulk_deletion_and_bulk_triage_sync_across_tasks() {
+        let (ctx, mut app) = dash_app();
+        let make_f = |def: crate::scan::IssueDef, path: &str| {
+            let mut f = Finding::new(def, crate::scan::Confidence::Firm, "api.test", path, "detail");
+            f.scheme = "https".into();
+            f.method = "GET".into();
+            f
+        };
+        let f_sql = make_f(crate::scan::SQL_INJECTION, "/items");
+        let f_xss = make_f(crate::scan::REFLECTED_XSS, "/search");
+        let f_open = make_f(crate::scan::OPEN_REDIRECT, "/go");
+
+        // SQL Injection appears in BOTH Task 1 and app.findings (duplicate key)
+        app.tasks.push(Task {
+            id: crate::state::next_task_id(),
+            stop: None,
+            pause: None,
+            kind: TaskKind::Scan { crawl: false },
+            url: "https://api.test/".into(),
+            capturing: false,
+            running: false,
+            requests: 2,
+            findings: vec![f_sql.clone(), f_xss.clone()],
+            log: Vec::new(),
+        });
+        app.findings.push(f_sql.clone());
+        app.findings.push(f_open.clone());
+
+        app.dash_sub = 1;
+        app.finding_sel = Some(f_sql.dedup_key());
+        frame(&ctx, &mut app, vec![]);
+        let update = frame(&ctx, &mut app, vec![]);
+
+        // Single delete via Inspector "Delete" removes BOTH copies of SQL Injection
+        let rev0 = app.findings_rev;
+        let del_btn = center(find_rect(&update, "Delete", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, del_btn);
+        assert!(app.findings_rev > rev0);
+        assert!(!app.tasks[1].findings.iter().any(|f| f.dedup_key() == f_sql.dedup_key()));
+        assert!(!app.findings.iter().any(|f| f.dedup_key() == f_sql.dedup_key()));
+        assert_ne!(app.finding_sel, Some(f_sql.dedup_key()));
+
+        // Bulk select all -> Mark FP -> Delete selected
+        frame(&ctx, &mut app, vec![]);
+        let update2 = frame(&ctx, &mut app, vec![]);
+        let sel_all = center(find_rect(&update2, "Select all", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, sel_all);
+        assert_eq!(app.finding_multi_sel.len(), 2);
+
+        frame(&ctx, &mut app, vec![]);
+        let update3 = frame(&ctx, &mut app, vec![]);
+        let mark_fp = center(find_rect(&update3, "Mark FP", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, mark_fp);
+        assert_eq!(non_fp_finding_count(&app), 0);
+        assert!(app.tasks[1].findings[0].is_false_positive());
+        assert!(app.findings[0].is_false_positive());
+
+        let del_sel = center(find_rect(&update3, "Delete selected", Some(egui::accesskit::Role::Button)));
+        click_at(&ctx, &mut app, del_sel);
+        assert!(app.tasks[1].findings.is_empty());
+        assert!(app.findings.is_empty());
+        assert!(app.finding_sel.is_none());
+        assert!(app.finding_multi_sel.is_empty());
+    }
+
+    #[test]
+    fn evidence_past_2kib_supports_show_full_and_jump_to_highlight() {
+        let padding = "A".repeat(2400);
+        let marker = "LEAKED_TOKEN_XYZ";
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n{padding}\n{marker}\nend");
+        let start = resp.find(marker).expect("marker present");
+        let end = start + marker.len();
+        assert!(end > EVIDENCE_PREVIEW_BYTES);
+
+        // Preview hides highlight; full window reveals it and LayoutJob colors it
+        let (prev_slice, prev_end, hidden) = evidence_window(&resp, &[(start, end)], false);
+        assert_eq!(prev_end, EVIDENCE_PREVIEW_BYTES);
+        assert_eq!(prev_slice.len(), EVIDENCE_PREVIEW_BYTES);
+        assert!(hidden, "highlight past 2 KiB should be flagged in preview");
+
+        let (full_slice, full_end, hidden_full) = evidence_window(&resp, &[(start, end)], true);
+        assert_eq!(full_end, resp.len());
+        assert!(!hidden_full);
+
+        let p = &theme::DARK_WORKSTATION;
+        let job_prev = highlighted_evidence_job(prev_slice, &[(start, end)], "", p);
+        assert!(!job_prev.sections.iter().any(|s| s.format.background == p.find_current));
+        let job_full = highlighted_evidence_job(full_slice, &[(start, end)], "", p);
+        assert!(
+            job_full
+                .sections
+                .iter()
+                .any(|s| s.format.background == p.find_current && &job_full.text[s.byte_range.clone()] == marker),
+            "full view must render highlight past 2 KiB"
+        );
+
+        // Inspector shows "Show full" and "Jump to highlight"; clicking reveals full response
+        let (ctx, mut app) = dash_app();
+        let mut f = Finding::new(
+            crate::scan::SECRET_IN_RESPONSE,
+            crate::scan::Confidence::Certain,
+            "api.test",
+            "/cfg",
+            "secret past 2k",
+        );
+        f.response = resp.clone();
+        f.resp_highlights = vec![(start, end)];
+        app.finding_sel = Some(f.dedup_key());
+        app.findings.push(f);
+
+        let run_frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1200.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    findings_view(app, ui, &theme::DARK_WORKSTATION, FindingsLayout::SideBySide);
+                });
+            })
+            .platform_output
+            .accesskit_update
+        };
+        let click_sbs = |ctx: &egui::Context, app: &mut App, at: egui::Pos2| {
+            let btn = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            run_frame(ctx, app, vec![egui::Event::PointerMoved(at), btn(true)]);
+            run_frame(ctx, app, vec![btn(false)]);
+            run_frame(ctx, app, vec![]);
+        };
+
+        run_frame(&ctx, &mut app, vec![]);
+        let update = run_frame(&ctx, &mut app, vec![]);
+        let _ = find_rect(&update, "Show full", Some(egui::accesskit::Role::Button));
+        let jump_btn = center(find_rect(&update, "Jump to highlight", Some(egui::accesskit::Role::Button)));
+        assert!(jump_btn.y < 1200.0, "Jump to highlight button should be visible: {jump_btn:?}");
+        click_sbs(&ctx, &mut app, jump_btn);
+
+        run_frame(&ctx, &mut app, vec![]);
+        let update_full = run_frame(&ctx, &mut app, vec![]);
+        let _ = find_rect(&update_full, "Show preview", Some(egui::accesskit::Role::Button));
+        let nodes = &update_full.as_ref().expect("accesskit").nodes;
+        assert!(
+            nodes.iter().any(|(_, n)| {
+                n.label().is_some_and(|l| l.contains(marker))
+                    || n.value().is_some_and(|v| v.contains(marker))
+            }),
+            "expanded evidence should render marker past 2 KiB"
         );
     }
 }

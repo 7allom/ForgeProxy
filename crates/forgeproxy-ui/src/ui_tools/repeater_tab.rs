@@ -6,6 +6,7 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut cancel_active = false;
     let mut send_group: Option<(String, crate::repeater::GroupSendMode)> = None;
     let mut to_sequencer: Option<(String, String)> = None;
+    let mut add_manual_finding: Option<crate::state::ManualFindingDraft> = None;
     if app.rep_ws_mode {
         ui.horizontal(|ui| {
             ui.label(bold("WebSocket Replay", theme::FONT_TITLE).color(p.strong));
@@ -86,6 +87,19 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.ctx().data_mut(|d| d.insert_temp(split_id, vertical_split));
             }
             crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+            let can_add_finding = !tab.url.trim().is_empty() || !tab.request.trim().is_empty();
+            if theme::plain_button(ui, p, "Add finding", can_add_finding)
+                .on_hover_text("Create a manual finding pre-filled from this Repeater request and response")
+                .clicked()
+            {
+                add_manual_finding = Some(crate::state::ManualFindingDraft::from_exchange(
+                    &tab.url,
+                    &tab.method,
+                    &tab.request,
+                    tab.response.as_deref().unwrap_or(""),
+                    None,
+                ));
+            }
             if theme::plain_button(ui, p, "Sequencer", tab.can_send()).on_hover_text("Send to Sequencer").clicked() {
                 to_sequencer = Some((tab.url.clone(), tab.request.clone()));
             }
@@ -247,6 +261,10 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(egui::Margin { right: GAP, ..Default::default() }))
             .show_inside(ui, |ui| draw_request_pane(app, ui));
+    }
+    if let Some(draft) = add_manual_finding {
+        crate::ui_dash::open_manual_finding(app, draft);
+        return;
     }
     if let Some((url, template)) = to_sequencer {
         actions::send_to_sequencer(app, &url, &template);

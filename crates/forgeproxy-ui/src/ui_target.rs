@@ -842,6 +842,23 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 ui.ctx().copy_text(actions::entry_url(e));
                                 ui.close_menu();
                             }
+                            if ui
+                                .add_enabled(full.is_some(), egui::Button::new("Add manual finding…"))
+                                .on_hover_text("Record a manual finding pre-filled from this exchange")
+                                .clicked()
+                            {
+                                if let Some(full) = &full {
+                                    let draft = crate::state::ManualFindingDraft::from_exchange(
+                                        &actions::entry_url(e),
+                                        &e.method,
+                                        &actions::raw_request(full),
+                                        &full.response.text(),
+                                        Some(e.id),
+                                    );
+                                    crate::ui_dash::open_manual_finding(app, draft);
+                                }
+                                ui.close_menu();
+                            }
                             if let Some(full) = &full {
                                 crate::ui_tools::append_external_tools_menu(
                                     ui,

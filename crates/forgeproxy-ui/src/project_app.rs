@@ -224,6 +224,8 @@ pub fn reset(app: &mut App) {
     app.task_sel = 0;
     app.findings.clear();
     app.finding_sel = None;
+    app.finding_multi_sel.clear();
+    app.manual_finding = None;
     app.finding_source_filter = crate::state::FindingSourceFilter::All;
     app.finding_search.clear();
     app.bump_findings_rev();
@@ -352,6 +354,8 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.task_sel = 0;
     app.findings = f.imported_findings;
     app.finding_sel = None;
+    app.finding_multi_sel.clear();
+    app.manual_finding = None;
     app.finding_source_filter = crate::state::FindingSourceFilter::All;
     app.finding_search.clear();
     app.bump_findings_rev();
