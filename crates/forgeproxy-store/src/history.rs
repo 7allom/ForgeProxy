@@ -400,6 +400,8 @@ struct SearchState {
     running: bool,
     /// Counts up with every new question, so a worker still reading for an old one is ignored.
     generation: u64,
+    /// Cooperative cancellation flag for the currently running worker thread.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Where a search of the messages stands.
@@ -417,38 +419,68 @@ impl BackgroundHits {
     pub fn hits(&self, filter: &HistoryFilter, store: &crate::store::Store, done: impl Fn() + Send + 'static) -> Option<MessageHits> {
         let matcher = filter.message_matcher()?;
         let key = format!("{}\u{0}{}", filter.is_regex, filter.search_term.trim());
-        Some(self.ask(key, store, move |store, after| store.search_messages(after, &matcher), done))
+        Some(self.ask(
+            key,
+            store,
+            move |store, after, cancel| store.search_messages_cancellable(after, cancel, &matcher),
+            done,
+        ))
     }
 
     /// The ids `expr` (an expression that reads the messages) keeps, as far as it has got.
     pub fn expression_hits(&self, src: &str, expr: Arc<crate::filter::Expr>, store: &crate::store::Store, done: impl Fn() + Send + 'static) -> MessageHits {
-        self.ask(src.trim().to_string(), store, move |store, after| {
-            let mut found = Vec::new();
-            store.for_each_where(|r| r.id > after, |e| {
-                if expr.matches(&e) {
-                    found.push(e.id);
-                }
-            });
-            found
-        }, done)
+        self.ask(
+            src.trim().to_string(),
+            store,
+            move |store, after, cancel| {
+                let mut found = Vec::new();
+                store.for_each_where_cancellable(
+                    |r| r.id > after,
+                    cancel,
+                    |e| {
+                        if expr.matches(&e) {
+                            found.push(e.id);
+                        }
+                    },
+                );
+                found
+            },
+            done,
+        )
     }
 
     /// Ask the question `key` of every entry after the last one already asked; `read` does the
-    /// reading on the worker, given the store and the id to start after.
-    fn ask(&self, key: String, store: &crate::store::Store, read: impl FnOnce(&crate::store::Store, usize) -> Vec<usize> + Send + 'static, done: impl Fn() + Send + 'static) -> MessageHits {
-        let last_id = store.rows().last().map_or(0, |r| r.id);
+    /// reading on the worker, given the store, the id to start after, and a cooperative
+    /// cancellation flag that flips to `true` as soon as a newer query supersedes this one.
+    fn ask(
+        &self,
+        key: String,
+        store: &crate::store::Store,
+        read: impl FnOnce(&crate::store::Store, usize, &std::sync::atomic::AtomicBool) -> Vec<usize> + Send + 'static,
+        done: impl Fn() + Send + 'static,
+    ) -> MessageHits {
+        let last_id = store.rows().back().map_or(0, |r| r.id);
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // a new question, or a store that started over (another project, or cleared)
         if st.key.as_ref() != Some(&key) || last_id < st.searched_to {
+            st.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             st.generation += 1;
-            *st = SearchState { key: Some(key), generation: st.generation, ..SearchState::default() };
+            *st = SearchState {
+                key: Some(key),
+                generation: st.generation,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                ..SearchState::default()
+            };
         }
         if !st.running && st.searched_to < last_id {
             st.running = true;
-            let (after, generation) = (st.searched_to, st.generation);
+            let (after, generation, cancel) = (st.searched_to, st.generation, st.cancel.clone());
             let (state, store) = (self.0.clone(), store.clone());
             std::thread::spawn(move || {
-                let found = read(&store, after);
+                let found = read(&store, after, &cancel);
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.generation == generation {
                     let mut hits = (*st.hits).clone();
@@ -609,7 +641,7 @@ mod tests {
             if case.clear_after {
                 store.history.clear();
             }
-            let log = store.history.rows().clone();
+            let log: Vec<_> = store.history.rows().iter().cloned().collect();
             assert_eq!(ids(&log), case.expected_ids, "case '{}'", case.name);
             assert_eq!(store.history.entries().len(), log.len(), "case '{}': the disk holds the same entries", case.name);
         });
@@ -621,7 +653,8 @@ mod tests {
         assert_eq!(store.record(|id| entry(id, "http://a.test/", "200 OK")), None, "paused: not recorded");
         store.paused.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(store.record(|id| entry(id, "http://a.test/", "200 OK")), Some(2), "and no id was spent while paused");
-        assert_eq!(ids(&store.history.rows()), vec![1, 2]);
+        let kept: Vec<_> = store.history.rows().iter().cloned().collect();
+        assert_eq!(ids(&kept), vec![1, 2]);
 
         // 2. Filter reset preserves active sort column and sort direction
         let mut f = HistoryFilter {
@@ -1186,4 +1219,58 @@ mod tests {
         assert!(settled().is_empty(), "a store that started over is searched afresh");
     }
 
+    #[test]
+    fn background_hits_cancels_in_flight_worker_when_superseded_by_new_query() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let store = crate::store::Store::temporary();
+        store.push(entry(1, "http://a.test/1", "200 OK"));
+        store.push(entry(2, "http://a.test/2", "200 OK"));
+
+        let search = BackgroundHits::default();
+        let started = Arc::new(Barrier::new(2));
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::new(Barrier::new(2));
+
+        let s_clone = started.clone();
+        let c_clone = observed_cancel.clone();
+        let e_clone = worker_exited.clone();
+        let first = search.ask(
+            "query-1".into(),
+            &store,
+            move |_store, _after, cancel| {
+                s_clone.wait();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !cancel.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                c_clone.store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
+                e_clone.wait();
+                vec![1]
+            },
+            || {},
+        );
+        assert!(first.searching);
+        started.wait();
+
+        // Issue a new query while query-1 is still running: query-1's cancel flag must flip.
+        let done_second = Arc::new(Barrier::new(2));
+        let d2 = done_second.clone();
+        let _second = search.ask(
+            "query-2".into(),
+            &store,
+            move |_store, _after, _cancel| vec![2],
+            move || {
+                d2.wait();
+            },
+        );
+        worker_exited.wait();
+        done_second.wait();
+
+        assert!(observed_cancel.load(Ordering::Relaxed), "superseded worker received cooperative cancellation");
+        let final_hits = search.ask("query-2".into(), &store, |_, _, _| vec![2], || {});
+        assert!(!final_hits.searching);
+        assert_eq!(final_hits.hits.iter().copied().collect::<Vec<_>>(), vec![2]);
+    }
 }

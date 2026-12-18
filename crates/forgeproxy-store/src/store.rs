@@ -11,11 +11,11 @@
 
 use crate::http::{self, EntryRow, HttpEntry, Message};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Recorded traffic: rows in memory, requests and responses on disk.
 pub type History = Store;
@@ -66,22 +66,19 @@ impl Recorder {
         self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Record one request and whatever came back, if anything. The entry is built with the id
-    /// it is given, so a paused store spends none, and the oldest entry is dropped once the
-    /// store is full. Returns the id the entry was recorded under, or `None` when it was not
-    /// recorded at all.
+    /// Record one request and whatever came back, if anything. The entry is built before
+    /// acquiring the store lock so formatting large bodies never stalls other tools, and its
+    /// monotonic id is assigned atomically under the insert lock so concurrent recorders can
+    /// never insert out of id order. Returns the id the entry was recorded under, or `None`
+    /// when it was not recorded at all.
     pub fn record(&self, entry: impl FnOnce(usize) -> HttpEntry) -> Option<usize> {
         if self.paused() {
             return None;
         }
-        let id = {
-            let mut next = self.next_id.lock().unwrap_or_else(|e| e.into_inner());
-            *next += 1;
-            *next
-        };
-        // built before the store is locked: formatting a large response must not hold up the
-        // window's snapshot of the history, nor every other tool recording at the same time
-        let built = entry(id);
+        // Build before locking the store: formatting a large response must not hold up the
+        // window's snapshot of the history, nor every other tool recording at the same time.
+        // The real monotonic id is assigned atomically under the store's insert lock below.
+        let built = entry(0);
         let limit = self
             .limit
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -89,14 +86,16 @@ impl Recorder {
         let keep_oldest = self
             .pause_when_full
             .load(std::sync::atomic::Ordering::Relaxed);
-        if !self.history.push_bounded(built, limit, !keep_oldest) {
-            // the store is full and the oldest entries are the ones worth keeping: stop
-            // recording instead, and say so by setting the capture switch the Logger shows
-            self.paused
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return None;
+        match self.history.record_bounded(&self.next_id, built, limit, !keep_oldest) {
+            Some(id) => Some(id),
+            None => {
+                // the store is full and the oldest entries are the ones worth keeping: stop
+                // recording instead, and say so by setting the capture switch the Logger shows
+                self.paused
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
         }
-        Some(id)
     }
 }
 
@@ -147,22 +146,34 @@ const CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Current SQLite schema version recorded in `PRAGMA user_version`.
 ///
-/// Bumped whenever the on-disk schema changes so future migrations can run incrementally.
-pub const SCHEMA_VERSION: u32 = 1;
+/// - v1: initial `meta`, `entries(id, row, request, response)`, `websocket_messages`, `tool_runs`.
+/// - v2: adds indexed metadata columns (`host`, `method`, `status`, `tool`, `time`, `mime`) on `entries`.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// How long SQLite connections wait for a concurrent writer before returning `SQLITE_BUSY`.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of queued write operations coalesced into a single SQLite transaction.
+const WRITE_BATCH_MAX_OPS: usize = 128;
+/// Coalescing window before the background writer commits a non-full batch.
+const WRITE_BATCH_WINDOW: Duration = Duration::from_millis(15);
+
 /// A project file (format 2) is this database: `meta` holds the project itself as JSON under
-/// [`PROJECT_KEY`], `entries` the traffic (each row as JSON beside its request and response),
-/// and `websocket_messages` the captured WebSocket messages as JSON.
-const SCHEMA: &str = "
+/// [`PROJECT_KEY`], `entries` the traffic (each row as JSON plus indexed metadata columns beside
+/// its request and response), and `websocket_messages` the captured WebSocket messages as JSON.
+const BASE_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS entries (
         id INTEGER PRIMARY KEY,
         row TEXT NOT NULL,
         request BLOB NOT NULL,
-        response BLOB NOT NULL
+        response BLOB NOT NULL,
+        host TEXT NOT NULL DEFAULT '',
+        method TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        tool TEXT NOT NULL DEFAULT '',
+        time INTEGER NOT NULL DEFAULT 0,
+        mime TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS websocket_messages (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tool_runs (
@@ -179,6 +190,24 @@ const SCHEMA: &str = "
         output_segments_json TEXT NOT NULL
     );
 ";
+
+const INDEX_SCHEMA: &str = "
+    CREATE INDEX IF NOT EXISTS idx_entries_host ON entries(host);
+    CREATE INDEX IF NOT EXISTS idx_entries_method ON entries(method);
+    CREATE INDEX IF NOT EXISTS idx_entries_status ON entries(status);
+    CREATE INDEX IF NOT EXISTS idx_entries_tool ON entries(tool);
+    CREATE INDEX IF NOT EXISTS idx_entries_time ON entries(time);
+    CREATE INDEX IF NOT EXISTS idx_entries_mime ON entries(mime);
+";
+
+const V2_COLUMNS: [(&str, &str); 6] = [
+    ("host", "TEXT NOT NULL DEFAULT ''"),
+    ("method", "TEXT NOT NULL DEFAULT ''"),
+    ("status", "TEXT NOT NULL DEFAULT ''"),
+    ("tool", "TEXT NOT NULL DEFAULT ''"),
+    ("time", "INTEGER NOT NULL DEFAULT 0"),
+    ("mime", "TEXT NOT NULL DEFAULT ''"),
+];
 
 /// Maximum bytes of `output_segments_json` persisted per external tool run.
 pub const MAX_TOOL_RUN_OUTPUT_BYTES: usize = 64 * 1024;
@@ -221,11 +250,168 @@ pub struct StoredProject {
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
 
+enum WriteOp {
+    Insert(Arc<HttpEntry>),
+    Delete(Vec<usize>),
+    UpdateRow(EntryRow),
+    Flush(mpsc::Sender<()>),
+    Shutdown,
+}
+
+struct WriterHandle {
+    tx: mpsc::Sender<WriteOp>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WriterHandle {
+    fn spawn(db: Arc<Mutex<Db>>, pending: Arc<Mutex<HashMap<usize, Arc<HttpEntry>>>>) -> Self {
+        let (tx, rx) = mpsc::channel::<WriteOp>();
+        let thread = std::thread::Builder::new()
+            .name("forgeproxy-store-writer".into())
+            .spawn(move || run_writer(rx, db, pending))
+            .ok();
+        Self { tx, thread }
+    }
+
+    fn send(&self, op: WriteOp) {
+        let _ = self.tx.send(op);
+    }
+
+    fn flush(&self) {
+        if self.thread.is_none() {
+            return;
+        }
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(WriteOp::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+impl Drop for WriterHandle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WriteOp::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_writer(
+    rx: mpsc::Receiver<WriteOp>,
+    db: Arc<Mutex<Db>>,
+    pending: Arc<Mutex<HashMap<usize, Arc<HttpEntry>>>>,
+) {
+    let mut batch: Vec<WriteOp> = Vec::with_capacity(WRITE_BATCH_MAX_OPS);
+    let mut flushes: Vec<mpsc::Sender<()>> = Vec::new();
+    loop {
+        let first = match rx.recv() {
+            Ok(op) => op,
+            Err(_) => break,
+        };
+        let mut shutdown = false;
+        let mut need_immediate_flush = false;
+        match first {
+            WriteOp::Flush(ack) => {
+                flushes.push(ack);
+                need_immediate_flush = true;
+            }
+            WriteOp::Shutdown => {
+                shutdown = true;
+                need_immediate_flush = true;
+            }
+            op => batch.push(op),
+        }
+
+        if !need_immediate_flush {
+            let deadline = Instant::now() + WRITE_BATCH_WINDOW;
+            while batch.len() < WRITE_BATCH_MAX_OPS {
+                match rx.try_recv() {
+                    Ok(WriteOp::Flush(ack)) => {
+                        flushes.push(ack);
+                        break;
+                    }
+                    Ok(WriteOp::Shutdown) => {
+                        shutdown = true;
+                        break;
+                    }
+                    Ok(op) => batch.push(op),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        shutdown = true;
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        match rx.recv_timeout(rem) {
+                            Ok(WriteOp::Flush(ack)) => {
+                                flushes.push(ack);
+                                break;
+                            }
+                            Ok(WriteOp::Shutdown) => {
+                                shutdown = true;
+                                break;
+                            }
+                            Ok(op) => batch.push(op),
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                shutdown = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Drain any remaining queued ops on shutdown so nothing buffered is lost.
+        if shutdown {
+            while let Ok(op) = rx.try_recv() {
+                match op {
+                    WriteOp::Flush(ack) => flushes.push(ack),
+                    WriteOp::Shutdown => {}
+                    op => batch.push(op),
+                }
+            }
+        }
+
+        if !batch.is_empty() {
+            let mut committed_inserts: Vec<(usize, Arc<HttpEntry>)> = Vec::new();
+            let mut db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
+            db_guard.apply_batch(&batch, &mut committed_inserts);
+            drop(db_guard);
+            if !committed_inserts.is_empty() {
+                let mut pend = pending.lock().unwrap_or_else(|e| e.into_inner());
+                for (id, entry) in committed_inserts {
+                    if pend.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
+                        pend.remove(&id);
+                    }
+                }
+            }
+            batch.clear();
+        }
+
+        for ack in flushes.drain(..) {
+            let _ = ack.send(());
+        }
+        if shutdown {
+            break;
+        }
+    }
+}
+
 struct Inner {
-    /// In recording order, which is id order but for two recorders racing.
-    rows: Mutex<Vec<Arc<EntryRow>>>,
-    db: Mutex<Db>,
+    /// Declared FIRST so `WriterHandle::drop` flushes all pending ops and joins the writer
+    /// thread before `db` closes and cleans up its lock or temporary database file.
+    writer: WriterHandle,
+    /// In strictly monotonic id order for recorded entries; `VecDeque` gives `O(1)` eviction.
+    rows: Mutex<VecDeque<Arc<EntryRow>>>,
+    db: Arc<Mutex<Db>>,
     cache: Mutex<Cache>,
+    /// Entries queued for the background writer and not yet committed to SQLite, so `load(id)`
+    /// can serve them even if they leave the bounded LRU cache before the batch commits.
+    pending: Arc<Mutex<HashMap<usize, Arc<HttpEntry>>>>,
     /// Bumped whenever rows are added, evicted, replaced, or annotated, so table caches
     /// notice in-place annotation edits as well as new traffic.
     revision: AtomicU64,
@@ -421,14 +607,82 @@ impl Db {
 
     fn update_row(&mut self, row: &EntryRow) {
         if let Some(conn) = &self.conn {
-            let written = (|| -> rusqlite::Result<()> {
-                let json = serde_json::to_string(row).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-                conn.prepare_cached("UPDATE entries SET row = ?1 WHERE id = ?2")?
-                    .execute(params![json, row.id as i64])?;
-                Ok(())
-            })();
-            if let Err(err) = written {
+            if let Err(err) = update_row_conn(conn, row) {
                 self.error = Some(format!("Couldn't update entry #{} in the project database: {err}", row.id));
+            }
+        }
+    }
+
+    /// Execute a coalesced batch of inserts, deletes, and row updates inside one SQLite
+    /// transaction so recording throughput is decoupled from per-request fsync latency.
+    fn apply_batch(&mut self, ops: &[WriteOp], committed_inserts: &mut Vec<(usize, Arc<HttpEntry>)>) {
+        if self.conn.is_none() {
+            for op in ops {
+                match op {
+                    WriteOp::Insert(e) => {
+                        self.fallback.insert(e.id, (e.request.clone(), e.response.clone()));
+                        committed_inserts.push((e.id, e.clone()));
+                    }
+                    WriteOp::Delete(ids) => {
+                        for id in ids {
+                            self.fallback.remove(id);
+                        }
+                    }
+                    WriteOp::UpdateRow(_) | WriteOp::Flush(_) | WriteOp::Shutdown => {}
+                }
+            }
+            return;
+        }
+        // Try the whole batch in a single transaction first (fast path).
+        let tx_ok = if let Some(conn) = &self.conn {
+            (|| -> rusqlite::Result<()> {
+                let tx = conn.unchecked_transaction()?;
+                for op in ops {
+                    match op {
+                        WriteOp::Insert(e) => insert_entry(&tx, e)?,
+                        WriteOp::Delete(ids) => {
+                            let mut st = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
+                            for id in ids {
+                                st.execute(params![*id as i64])?;
+                            }
+                        }
+                        WriteOp::UpdateRow(row) => update_row_conn(&tx, row)?,
+                        WriteOp::Flush(_) | WriteOp::Shutdown => {}
+                    }
+                }
+                tx.commit()
+            })()
+        } else {
+            Ok(())
+        };
+        match tx_ok {
+            Ok(()) => {
+                for op in ops {
+                    match op {
+                        WriteOp::Insert(e) => committed_inserts.push((e.id, e.clone())),
+                        WriteOp::Delete(ids) => {
+                            for id in ids {
+                                self.fallback.remove(id);
+                            }
+                        }
+                        WriteOp::UpdateRow(_) | WriteOp::Flush(_) | WriteOp::Shutdown => {}
+                    }
+                }
+            }
+            Err(_) => {
+                // Fall back to per-operation handling so individual write failures land in
+                // `self.fallback` with an actionable error instead of losing the whole batch.
+                for op in ops {
+                    match op {
+                        WriteOp::Insert(e) => {
+                            self.insert(e);
+                            committed_inserts.push((e.id, e.clone()));
+                        }
+                        WriteOp::Delete(ids) => self.delete(ids),
+                        WriteOp::UpdateRow(row) => self.update_row(row),
+                        WriteOp::Flush(_) | WriteOp::Shutdown => {}
+                    }
+                }
             }
         }
     }
@@ -446,8 +700,110 @@ fn side_files(path: &Path) -> [PathBuf; 3] {
 
 fn insert_entry(conn: &Connection, e: &HttpEntry) -> rusqlite::Result<()> {
     let row = serde_json::to_string(&e.row).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-    conn.prepare_cached("INSERT OR REPLACE INTO entries (id, row, request, response) VALUES (?1, ?2, ?3, ?4)")?
-        .execute(params![e.id as i64, row, e.request.bytes(), e.response.bytes()])?;
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO entries \
+         (id, row, request, response, host, method, status, tool, time, mime) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?
+    .execute(params![
+        e.id as i64,
+        row,
+        e.request.bytes(),
+        e.response.bytes(),
+        &e.row.host,
+        &e.row.method,
+        &e.row.status,
+        &e.row.tool,
+        e.row.time as i64,
+        &e.row.mime,
+    ])?;
+    Ok(())
+}
+
+fn update_row_conn(conn: &Connection, row: &EntryRow) -> rusqlite::Result<()> {
+    let json = serde_json::to_string(row).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    conn.prepare_cached(
+        "UPDATE entries SET row = ?1, host = ?2, method = ?3, status = ?4, tool = ?5, time = ?6, mime = ?7 WHERE id = ?8",
+    )?
+    .execute(params![
+        json,
+        &row.host,
+        &row.method,
+        &row.status,
+        &row.tool,
+        row.time as i64,
+        &row.mime,
+        row.id as i64,
+    ])?;
+    Ok(())
+}
+
+/// Migrate a v0/v1 database in place to [`SCHEMA_VERSION`] (v2): add any missing metadata
+/// columns on `entries`, backfill them from each row's JSON payload, create indexes, and bump
+/// `PRAGMA user_version`.
+fn migrate_to_v2(conn: &Connection, current_version: u32) -> Result<(), String> {
+    let existing_cols: HashSet<String> = {
+        let mut st = conn
+            .prepare("PRAGMA table_info(entries)")
+            .map_err(|e| e.to_string())?;
+        let names = st
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(|e| e.to_string())?;
+        names
+    };
+    let mut added_columns = false;
+    for (col, decl) in V2_COLUMNS {
+        if !existing_cols.contains(col) {
+            conn.execute(&format!("ALTER TABLE entries ADD COLUMN {col} {decl}"), [])
+                .map_err(|e| e.to_string())?;
+            added_columns = true;
+        }
+    }
+    if added_columns || current_version == 1 {
+        let to_backfill: Vec<(i64, EntryRow)> = {
+            let mut st = conn
+                .prepare("SELECT id, row FROM entries")
+                .map_err(|e| e.to_string())?;
+            let mut rows = st.query([]).map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                let id: i64 = r.get(0).map_err(|e| e.to_string())?;
+                let text = r.get_ref(1).map_err(|e| e.to_string())?.as_str().map_err(|e| e.to_string())?;
+                if let Ok(parsed) = serde_json::from_str::<EntryRow>(text) {
+                    out.push((id, parsed));
+                }
+            }
+            out
+        };
+        if !to_backfill.is_empty() {
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            {
+                let mut upd = tx
+                    .prepare_cached(
+                        "UPDATE entries SET host = ?1, method = ?2, status = ?3, tool = ?4, time = ?5, mime = ?6 WHERE id = ?7",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for (id, row) in &to_backfill {
+                    upd.execute(params![
+                        &row.host,
+                        &row.method,
+                        &row.status,
+                        &row.tool,
+                        row.time as i64,
+                        &row.mime,
+                        id,
+                    ])
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+    }
+    conn.execute_batch(INDEX_SCHEMA).map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -471,10 +827,11 @@ fn open_db(path: &Path) -> Result<Connection, String> {
             "database schema version {current_version} is newer than this version of ForgeProxy supports (max {SCHEMA_VERSION})"
         ));
     }
-    conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-    if current_version == 0 {
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(|e| e.to_string())?;
+    conn.execute_batch(BASE_SCHEMA).map_err(|e| e.to_string())?;
+    if current_version < SCHEMA_VERSION {
+        migrate_to_v2(&conn, current_version)?;
+    } else {
+        conn.execute_batch(INDEX_SCHEMA).map_err(|e| e.to_string())?;
     }
     Ok(conn)
 }
@@ -562,30 +919,40 @@ fn temporary_path() -> PathBuf {
 }
 
 impl Store {
+    fn new_empty() -> Store {
+        let db = Arc::new(Mutex::new(Db::none()));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let writer = WriterHandle::spawn(db.clone(), pending.clone());
+        Store(Arc::new(Inner {
+            writer,
+            rows: Mutex::new(VecDeque::new()),
+            db,
+            cache: Mutex::new(Cache::default()),
+            pending,
+            revision: AtomicU64::new(0),
+        }))
+    }
+
     /// A store for a temporary project: a new database in the app's data folder, deleted when
     /// the project is closed. When none can be made the store keeps bodies in memory, and
     /// [`Store::take_error`] says why.
     pub fn temporary() -> Store {
-        let store = Store(Arc::new(Inner {
-            rows: Mutex::new(Vec::new()),
-            db: Mutex::new(Db::none()),
-            cache: Mutex::new(Cache::default()),
-            revision: AtomicU64::new(0),
-        }));
+        let store = Self::new_empty();
         store.reset_temporary();
         store
     }
 
     /// A store on the project file at `path` (see [`Store::open`]).
     pub fn at(path: &Path) -> Result<Store, String> {
-        let store = Store(Arc::new(Inner {
-            rows: Mutex::new(Vec::new()),
-            db: Mutex::new(Db::none()),
-            cache: Mutex::new(Cache::default()),
-            revision: AtomicU64::new(0),
-        }));
+        let store = Self::new_empty();
         store.open(path)?;
         Ok(store)
+    }
+
+    /// Wait until every queued insert, eviction, and annotation update has been committed to
+    /// SQLite by the background writer thread.
+    pub fn flush(&self) {
+        self.0.writer.flush();
     }
 
     /// Monotonic counter bumped whenever rows are added, evicted, replaced, or annotated.
@@ -600,6 +967,7 @@ impl Store {
     /// Start over on a new, empty temporary database (a new temporary project).
     pub fn reset_temporary(&self) {
         let mut rows = self.rows();
+        self.flush();
         let mut db = self.db();
         db.close();
         let path = temporary_path();
@@ -620,12 +988,13 @@ impl Store {
             Err(e) => db.error = Some(format!("Couldn't create a database for the temporary project ({e}); traffic is kept in memory")),
         }
         rows.clear();
+        self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
         self.bump_revision();
     }
 
     /// The rows, in recording order. Hold the guard briefly: recorders wait on it.
-    pub fn rows(&self) -> MutexGuard<'_, Vec<Arc<EntryRow>>> {
+    pub fn rows(&self) -> MutexGuard<'_, VecDeque<Arc<EntryRow>>> {
         self.0.rows.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -644,26 +1013,78 @@ impl Store {
     /// The row of entry `id`, if it is still in the store.
     pub fn row(&self, id: usize) -> Option<Arc<EntryRow>> {
         let rows = self.rows();
-        // ids almost always increase along the store, so bisection finds the row; two
-        // recorders racing can leave a pair out of order, which the plain search still finds
         match rows.binary_search_by_key(&id, |r| r.id) {
             Ok(i) => Some(rows[i].clone()),
             Err(_) => rows.iter().find(|r| r.id == id).cloned(),
         }
     }
 
-    /// Add an entry: its row stays in memory, its request and response go to disk.
+    /// Add an entry: its row stays in memory, its request and response are written to disk
+    /// asynchronously by the batched background writer.
     pub fn push(&self, entry: HttpEntry) {
         let mut rows = self.rows();
         self.push_locked(&mut rows, entry);
     }
 
-    fn push_locked(&self, rows: &mut Vec<Arc<EntryRow>>, entry: HttpEntry) {
-        self.db().insert(&entry);
-        rows.push(Arc::new(entry.row.clone()));
+    fn push_locked(&self, rows: &mut VecDeque<Arc<EntryRow>>, entry: HttpEntry) {
+        let arc_entry = Arc::new(entry);
+        rows.push_back(Arc::new(arc_entry.row.clone()));
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(arc_entry.id, arc_entry.clone());
         // the newest entry is the one most likely to be opened next
-        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).put(Arc::new(entry));
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).put(arc_entry.clone());
+        self.0.writer.send(WriteOp::Insert(arc_entry));
         self.bump_revision();
+    }
+
+    /// Atomically assign the next monotonic id under the insert lock and insert `entry` with
+    /// ring-buffer eviction, so concurrent recorders can never insert out of id order.
+    pub(crate) fn record_bounded(
+        &self,
+        next_id: &Mutex<usize>,
+        mut entry: HttpEntry,
+        limit: usize,
+        drop_oldest: bool,
+    ) -> Option<usize> {
+        let limit = limit.max(1);
+        let mut rows = self.rows();
+        if rows.len() >= limit && !drop_oldest {
+            return None;
+        }
+        let id = {
+            let mut next = next_id.lock().unwrap_or_else(|e| e.into_inner());
+            *next += 1;
+            *next
+        };
+        entry.row.id = id;
+        self.evict_locked(&mut rows, limit);
+        self.push_locked(&mut rows, entry);
+        Some(id)
+    }
+
+    fn evict_locked(&self, rows: &mut VecDeque<Arc<EntryRow>>, limit: usize) {
+        if rows.len() < limit {
+            return;
+        }
+        let over = rows.len() + 1 - limit;
+        let mut gone = Vec::with_capacity(over);
+        for _ in 0..over {
+            if let Some(r) = rows.pop_front() {
+                gone.push(r.id);
+            }
+        }
+        if !gone.is_empty() {
+            let mut pend = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for id in &gone {
+                pend.remove(id);
+            }
+            drop(pend);
+            self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget(&gone);
+            self.0.writer.send(WriteOp::Delete(gone));
+        }
     }
 
     /// Update an entry's metadata row in memory, in the open cache, and on disk. Returns
@@ -679,8 +1100,18 @@ impl Store {
         };
         let mut updated = (*rows[idx]).clone();
         f(&mut updated);
-        self.db().update_row(&updated);
         rows[idx] = Arc::new(updated.clone());
+        {
+            let mut pend = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = pend.get_mut(&id) {
+                *slot = Arc::new(HttpEntry {
+                    row: updated.clone(),
+                    request: slot.request.clone(),
+                    response: slot.response.clone(),
+                });
+            }
+        }
+        self.0.writer.send(WriteOp::UpdateRow(updated.clone()));
         drop(rows);
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).update_row(&updated);
         self.bump_revision();
@@ -707,17 +1138,10 @@ impl Store {
     pub fn push_bounded(&self, entry: HttpEntry, limit: usize, drop_oldest: bool) -> bool {
         let limit = limit.max(1);
         let mut rows = self.rows();
-        if rows.len() >= limit {
-            if !drop_oldest {
-                return false;
-            }
-            // a ring buffer by index: the oldest entries go first, and only once the store is
-            // full, so an ordinary session never copies the whole of it
-            let over = rows.len() + 1 - limit;
-            let gone: Vec<usize> = rows.drain(..over).map(|r| r.id).collect();
-            self.db().delete(&gone);
-            self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget(&gone);
+        if rows.len() >= limit && !drop_oldest {
+            return false;
         }
+        self.evict_locked(&mut rows, limit);
         self.push_locked(&mut rows, entry);
         true
     }
@@ -728,6 +1152,7 @@ impl Store {
         let mut rows = self.rows();
         let ids: Vec<usize> = rows.iter().map(|r| r.id).collect();
         rows.clear();
+        self.flush();
         let mut db = self.db();
         db.fallback.clear();
         if let Some(conn) = &db.conn {
@@ -736,6 +1161,7 @@ impl Store {
             }
         }
         drop(db);
+        self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget(&ids);
         self.bump_revision();
     }
@@ -743,6 +1169,10 @@ impl Store {
     /// Entry `id` whole: its row, and its request and response read from disk (or the cache).
     pub fn load(&self, id: usize) -> Option<Arc<HttpEntry>> {
         if let Some(e) = self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+            return Some(e);
+        }
+        if let Some(e) = self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned() {
+            self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).put(e.clone());
             return Some(e);
         }
         let row = self.row(id)?;
@@ -776,7 +1206,22 @@ impl Store {
 
     /// [`Store::for_each`], for the entries whose row passes `keep` only (their bodies alone
     /// are read).
-    pub fn for_each_where(&self, keep: impl Fn(&EntryRow) -> bool, mut f: impl FnMut(HttpEntry)) {
+    pub fn for_each_where(&self, keep: impl Fn(&EntryRow) -> bool, f: impl FnMut(HttpEntry)) {
+        let never = AtomicBool::new(false);
+        self.for_each_where_cancellable(keep, &never, f);
+    }
+
+    /// [`Store::for_each_where`], stopping early whenever `cancel` becomes `true`.
+    pub fn for_each_where_cancellable(
+        &self,
+        keep: impl Fn(&EntryRow) -> bool,
+        cancel: &AtomicBool,
+        mut f: impl FnMut(HttpEntry),
+    ) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        self.flush();
         let rows: Vec<Arc<EntryRow>> = self.rows().iter().filter(|r| keep(r)).cloned().collect();
         let (path, fallback) = {
             let db = self.db();
@@ -785,6 +1230,9 @@ impl Store {
         let reader = path.and_then(|p| open_readonly(&p).ok());
         let mut stmt = reader.as_ref().and_then(|c| c.prepare("SELECT request, response FROM entries WHERE id = ?1").ok());
         for row in rows {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let bodies = match fallback.get(&row.id) {
                 Some(b) => Some(b.clone()),
                 None => stmt.as_mut().and_then(|st| {
@@ -812,23 +1260,52 @@ impl Store {
     /// one message at a time on a connection of its own (so it can run off the window's thread
     /// while recording goes on). Messages are handed over as their bytes.
     pub fn search_messages(&self, after_id: usize, matches: impl Fn(&[u8]) -> bool) -> Vec<usize> {
+        let never = AtomicBool::new(false);
+        self.search_messages_cancellable(after_id, &never, matches)
+    }
+
+    /// [`Store::search_messages`], stopping early whenever `cancel` becomes `true`.
+    pub fn search_messages_cancellable(
+        &self,
+        after_id: usize,
+        cancel: &AtomicBool,
+        matches: impl Fn(&[u8]) -> bool,
+    ) -> Vec<usize> {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.flush();
         let (path, fallback) = {
             let db = self.db();
             (db.path.clone(), db.fallback.iter().filter(|(id, _)| **id > after_id).map(|(id, b)| (*id, b.clone())).collect::<Vec<_>>())
         };
-        let mut hits: Vec<usize> = fallback.into_iter().filter(|(_, (req, resp))| matches(req.bytes()) || matches(resp.bytes())).map(|(id, _)| id).collect();
+        let mut hits = Vec::new();
+        for (id, (req, resp)) in fallback {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            if matches(req.bytes()) || matches(resp.bytes()) {
+                hits.push(id);
+            }
+        }
         if let Some(conn) = path.and_then(|p| open_readonly(&p).ok()) {
             let found = (|| -> rusqlite::Result<Vec<usize>> {
                 let mut st = conn.prepare("SELECT id, request, response FROM entries WHERE id > ?1 ORDER BY id")?;
                 let mut rows = st.query(params![after_id as i64])?;
                 let mut out = Vec::new();
                 while let Some(r) = rows.next()? {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(Vec::new());
+                    }
                     if matches(r.get_ref(1)?.as_blob()?) || matches(r.get_ref(2)?.as_blob()?) {
                         out.push(r.get::<_, i64>(0)? as usize);
                     }
                 }
                 Ok(out)
             })();
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
             hits.extend(found.unwrap_or_default());
         }
         hits.sort_unstable();
@@ -840,6 +1317,7 @@ impl Store {
     /// a temporary project's). Nothing changes when the file cannot be opened.
     pub fn open(&self, path: &Path) -> Result<(), String> {
         let mut kept = self.rows();
+        self.flush();
         let mut db = self.db();
         let already_open = db.path.as_deref().is_some_and(|p| same_path(p, path));
         let new_lock = if already_open && db.lock.is_some() {
@@ -854,9 +1332,10 @@ impl Store {
         db.conn = Some(conn);
         db.lock = new_lock.or(kept_lock);
         db.path = Some(path.to_path_buf());
-        *kept = rows;
+        *kept = VecDeque::from(rows);
         drop(db);
         drop(kept);
+        self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
         self.bump_revision();
         Ok(())
@@ -864,10 +1343,11 @@ impl Store {
 
     /// Copy everything to a new project file at `path` and carry on there: "Save project as".
     /// The copy is made beside `path` and moved over it once whole, so a failed save leaves
-    /// whatever was there. Holds `rows` and `db` across the snapshot and swap so concurrent
-    /// recorders wait for the switch rather than writing into the old database and losing rows.
+    /// whatever was there. Holds `rows` and `db` across the flush, snapshot, and swap so
+    /// concurrent recorders wait for the switch rather than writing into the old database.
     pub fn save_as(&self, path: &Path) -> Result<(), String> {
         let rows = self.rows();
+        self.flush();
         let mut db = self.db();
         let already_open = db.path.as_deref().is_some_and(|p| same_path(p, path));
         let target_lock = if already_open && db.lock.is_some() {
@@ -955,6 +1435,7 @@ impl Store {
     /// `websocket_messages` the captured messages (id, JSON). Only into the file at `expected`:
     /// a save that was on its way while another project was opened is dropped.
     pub fn write_project(&self, expected: &Path, meta: &str, websocket_messages: &[(usize, String)]) -> Result<(), String> {
+        self.flush();
         let db = self.db();
         if db.path.as_deref() != Some(expected) {
             return Ok(());
@@ -1158,11 +1639,45 @@ fn load_rows(conn: &Connection) -> rusqlite::Result<Vec<Arc<EntryRow>>> {
 fn write_project_into(conn: &Connection, meta: &str, websocket_messages: &[(usize, String)]) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", params![PROJECT_KEY, meta])?;
-    tx.execute("DELETE FROM websocket_messages", [])?;
-    {
-        let mut st = tx.prepare_cached("INSERT OR REPLACE INTO websocket_messages (id, message) VALUES (?1, ?2)")?;
-        for (id, json) in websocket_messages {
-            st.execute(params![*id as i64, json])?;
+    if websocket_messages.is_empty() {
+        tx.execute("DELETE FROM websocket_messages", [])?;
+    } else {
+        let (existing_min, existing_max): (i64, i64) = tx.query_row(
+            "SELECT COALESCE(MIN(id), 0), COALESCE(MAX(id), 0) FROM websocket_messages",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let new_min = websocket_messages.iter().map(|(id, _)| *id as i64).min().unwrap_or(0);
+        let new_max = websocket_messages.iter().map(|(id, _)| *id as i64).max().unwrap_or(0);
+
+        if existing_max == 0 {
+            let mut st = tx.prepare_cached("INSERT OR IGNORE INTO websocket_messages (id, message) VALUES (?1, ?2)")?;
+            for (id, json) in websocket_messages {
+                st.execute(params![*id as i64, json])?;
+            }
+        } else {
+            // Trim only out-of-range rows if history was truncated or reset.
+            if existing_min < new_min {
+                tx.execute("DELETE FROM websocket_messages WHERE id < ?1", params![new_min])?;
+            }
+            if existing_max > new_max {
+                tx.execute("DELETE FROM websocket_messages WHERE id > ?1", params![new_max])?;
+            }
+            // Fast path for append-only traffic: insert only ids strictly greater than what is already stored.
+            let mut st = tx.prepare_cached("INSERT OR IGNORE INTO websocket_messages (id, message) VALUES (?1, ?2)")?;
+            for (id, json) in websocket_messages {
+                if (*id as i64) > existing_max {
+                    st.execute(params![*id as i64, json])?;
+                }
+            }
+            // Reconcile only if an unexpected mid-range gap exists.
+            let stored_count: i64 = tx.query_row("SELECT COUNT(*) FROM websocket_messages", [], |r| r.get(0))?;
+            if stored_count as usize != websocket_messages.len() {
+                tx.execute("DELETE FROM websocket_messages", [])?;
+                for (id, json) in websocket_messages {
+                    st.execute(params![*id as i64, json])?;
+                }
+            }
         }
     }
     tx.commit()
@@ -1340,6 +1855,7 @@ mod tests {
         assert_eq!(one.path, "/1");
         assert_eq!(store.load(2).unwrap().response.text(), "HTTP/1.1 200 OK\n\nhi");
         assert!(store.load(3).is_none());
+        store.flush();
         let on_disk: i64 = Connection::open(&path).unwrap().query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).unwrap();
         assert_eq!(on_disk, 2);
         drop(store);
@@ -1354,6 +1870,7 @@ mod tests {
         }
         assert_eq!(store.rows().iter().map(|r| r.id).collect::<Vec<_>>(), vec![2, 3]);
         assert!(store.load(1).is_none());
+        store.flush();
         let left: i64 = Connection::open(store.path().unwrap()).unwrap().query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 2, "the dropped entry's bodies are gone from the file");
         assert!(!store.push_bounded(entry(4, "q", "r"), 2, false), "a store that keeps its oldest takes no more");
@@ -1668,7 +2185,7 @@ mod tests {
             let mut rows = store.rows();
             let mut db = store.db();
             let fb = entry(11, "GET /fallback HTTP/1.1\n\n", "fallback-body");
-            rows.push(Arc::new(fb.row.clone()));
+            rows.push_back(Arc::new(fb.row.clone()));
             db.fallback.insert(11, (fb.request, fb.response));
         }
 
@@ -1757,7 +2274,7 @@ mod tests {
         let legacy = dir.join("legacy.forge");
         {
             let c = Connection::open(&legacy).unwrap();
-            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch(BASE_SCHEMA).unwrap();
             let v0: u32 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
             assert_eq!(v0, 0);
         }
@@ -1772,12 +2289,275 @@ mod tests {
         let future = dir.join("future.forge");
         {
             let c = Connection::open(&future).unwrap();
-            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch(BASE_SCHEMA).unwrap();
             c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
         }
         let err = Store::at(&future).err().expect("future schema version must be rejected");
         assert!(err.contains("schema version"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_database_migrates_in_place_to_v2_and_backfills_indexed_columns() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-v1-to-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v1.forge");
+
+        // Build an authentic v1 database (4-column entries table, user_version = 1).
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE entries (
+                     id INTEGER PRIMARY KEY,
+                     row TEXT NOT NULL,
+                     request BLOB NOT NULL,
+                     response BLOB NOT NULL
+                 );
+                 CREATE TABLE websocket_messages (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
+                 CREATE TABLE tool_runs (
+                     id INTEGER PRIMARY KEY,
+                     started_at INTEGER NOT NULL,
+                     label TEXT NOT NULL,
+                     tool_name TEXT NOT NULL,
+                     target_url TEXT NOT NULL,
+                     command_line TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     exit_code INTEGER,
+                     elapsed_ms INTEGER NOT NULL,
+                     imported_count INTEGER NOT NULL,
+                     output_segments_json TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1u32).unwrap();
+            let r1 = EntryRow {
+                id: 1,
+                tool: "Proxy".into(),
+                method: "POST".into(),
+                host: "api.shop.test".into(),
+                path: "/v1/orders".into(),
+                status: "201 Created".into(),
+                mime: "application/json".into(),
+                time: 1_700_000_123,
+                ..Default::default()
+            };
+            let r2 = EntryRow {
+                id: 2,
+                tool: "Repeater".into(),
+                method: "GET".into(),
+                host: "admin.shop.test".into(),
+                path: "/health".into(),
+                status: "200 OK".into(),
+                mime: "text/plain".into(),
+                time: 1_700_000_456,
+                ..Default::default()
+            };
+            for r in [&r1, &r2] {
+                conn.execute(
+                    "INSERT INTO entries (id, row, request, response) VALUES (?1, ?2, ?3, ?4)",
+                    params![r.id as i64, serde_json::to_string(r).unwrap(), b"req".as_slice(), b"resp".as_slice()],
+                )
+                .unwrap();
+            }
+        }
+
+        // Opening with Store::at migrates v1 -> v2 in place.
+        let store = Store::at(&path).expect("v1 store migrates cleanly");
+        assert_eq!(store.len(), 2);
+        drop(store);
+
+        let conn = open_readonly(&path).unwrap();
+        let ver: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let cols: (String, String, String, String, i64, String) = conn
+            .query_row(
+                "SELECT host, method, status, tool, time, mime FROM entries WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            cols,
+            (
+                "api.shop.test".into(),
+                "POST".into(),
+                "201 Created".into(),
+                "Proxy".into(),
+                1_700_000_123,
+                "application/json".into(),
+            )
+        );
+
+        let indexes: HashSet<String> = {
+            let mut st = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'entries'")
+                .unwrap();
+            st.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<HashSet<_>>>()
+                .unwrap()
+        };
+        for expected in [
+            "idx_entries_host",
+            "idx_entries_method",
+            "idx_entries_status",
+            "idx_entries_tool",
+            "idx_entries_time",
+            "idx_entries_mime",
+        ] {
+            assert!(indexes.contains(expected), "missing index {expected}");
+        }
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_recorder_assigns_monotonic_ids_under_insert_lock_and_flushes_on_drop() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-id-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ordered.forge");
+
+        let store = Store::at(&path).unwrap();
+        let rec = Recorder {
+            history: store.clone(),
+            next_id: Arc::new(Mutex::new(0)),
+            paused: Arc::new(AtomicBool::new(false)),
+            limit: Arc::new(std::sync::atomic::AtomicUsize::new(1000)),
+            pause_when_full: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Spawn 8 concurrent recorders with staggered formatting work inside the closure.
+        // Previously, allocating next_id before building caused out-of-order rows and skipped
+        // entries in incremental cursor scans (sync_site_map) and BackgroundHits.
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let r = rec.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..15usize {
+                    let recorded = r.record(|id| {
+                        if (t + i) % 2 == 0 {
+                            std::thread::yield_now();
+                        }
+                        entry(id, format!("GET /t{t}/i{i} HTTP/1.1\n\n"), format!("needle-{t}-{i}"))
+                    });
+                    assert!(recorded.is_some());
+                }
+            }));
+        }
+
+        // Concurrently run an incremental cursor scan (the exact algorithm sync_site_map uses).
+        let mut cursor = 0usize;
+        let mut seen_by_cursor = Vec::new();
+        for _ in 0..30 {
+            let hist = store.rows();
+            let last_id = hist.back().map_or(0, |r| r.id);
+            if last_id > cursor {
+                let start = hist.partition_point(|r| r.id <= cursor);
+                for r in hist.range(start..) {
+                    seen_by_cursor.push(r.id);
+                }
+                cursor = last_id;
+            }
+            drop(hist);
+            std::thread::yield_now();
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Final cursor sweep after writers finish.
+        {
+            let hist = store.rows();
+            let last_id = hist.back().map_or(0, |r| r.id);
+            if last_id > cursor {
+                let start = hist.partition_point(|r| r.id <= cursor);
+                for r in hist.range(start..) {
+                    seen_by_cursor.push(r.id);
+                }
+            }
+        }
+
+        let expected: Vec<usize> = (1..=120).collect();
+        let in_store: Vec<usize> = store.rows().iter().map(|r| r.id).collect();
+        assert_eq!(in_store, expected, "store rows are strictly monotonic with no gaps");
+        assert_eq!(seen_by_cursor, expected, "incremental cursor scan never skips an entry");
+
+        // Drop without an explicit flush(): WriterHandle::drop must flush all buffered entries.
+        drop(rec);
+        drop(store);
+        let reopened = Store::at(&path).unwrap();
+        assert_eq!(reopened.len(), 120, "all batched writes flushed cleanly on Drop");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn websocket_messages_insert_incrementally_without_rewriting_existing_rows() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-ws-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ws.forge");
+
+        let conn = open_db(&path).unwrap();
+        let initial: Vec<(usize, String)> = (1..=5).map(|i| (i, format!(r#"{{"id":{i}}}"#))).collect();
+        write_project_into(&conn, r#"{"version":2}"#, &initial).unwrap();
+
+        let changes_before = conn.total_changes();
+        let mut appended = initial.clone();
+        appended.push((6, r#"{"id":6}"#.into()));
+        appended.push((7, r#"{"id":7}"#.into()));
+        write_project_into(&conn, r#"{"version":2}"#, &appended).unwrap();
+        let delta = conn.total_changes() - changes_before;
+        // 1 meta upsert + 2 new WS inserts = 3 (no DELETE of the 5 existing rows, no re-inserts).
+        assert_eq!(delta, 3, "only meta + newly appended WS messages should be written");
+
+        // Saving again with no new WS messages only updates meta (1 change).
+        let changes_noop = conn.total_changes();
+        write_project_into(&conn, r#"{"version":2}"#, &appended).unwrap();
+        assert_eq!(conn.total_changes() - changes_noop, 1);
+
+        // Front-trimming deletes only the pruned prefix, not the kept rows.
+        let trimmed = appended[2..].to_vec(); // ids 3..=7
+        let changes_trim = conn.total_changes();
+        write_project_into(&conn, r#"{"version":2}"#, &trimmed).unwrap();
+        // 1 meta upsert + 2 deleted rows (ids 1, 2) = 3
+        assert_eq!(conn.total_changes() - changes_trim, 3);
+
+        let stored_ids: Vec<i64> = {
+            let mut st = conn.prepare("SELECT id FROM websocket_messages ORDER BY id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(stored_ids, vec![3, 4, 5, 6, 7]);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_messages_cancellable_aborts_early_when_cancelled() {
+        let store = Store::temporary();
+        for id in 1..=20 {
+            store.push(entry(id, format!("GET /{id} HTTP/1.1\n\n"), "match-me"));
+        }
+        let cancel = AtomicBool::new(false);
+        let inspected = std::sync::atomic::AtomicUsize::new(0);
+        let hits = store.search_messages_cancellable(0, &cancel, |bytes| {
+            let n = inspected.fetch_add(1, Ordering::Relaxed) + 1;
+            if n >= 3 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            bytes == b"match-me"
+        });
+        assert!(hits.is_empty(), "cancelled search discards partial results");
+        assert!(
+            inspected.load(Ordering::Relaxed) < 10,
+            "cancelled search stopped early instead of scanning all 20 entries"
+        );
     }
 }

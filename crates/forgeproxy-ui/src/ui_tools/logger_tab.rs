@@ -104,9 +104,9 @@ fn export_dropdown(ui: &mut Ui, filtered: &[std::sync::Arc<crate::http::EntryRow
             for (label, fmt, use_all) in options {
                 if ui.selectable_label(false, label).clicked() {
                     // only the rows are copied (no bodies), and only when everything was asked for
-                    let all_rows;
+                    let all_rows: Vec<std::sync::Arc<crate::http::EntryRow>>;
                     let src: &[std::sync::Arc<crate::http::EntryRow>] = if use_all {
-                        all_rows = history.rows().clone();
+                        all_rows = history.rows().iter().cloned().collect();
                         &all_rows
                     } else {
                         filtered
@@ -162,8 +162,8 @@ fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync
     let all = app.history.rows();
     let key = TrafficKey {
         len: all.len(),
-        first_id: all.first().map_or(0, |e| e.id),
-        last_id: all.last().map_or(0, |e| e.id),
+        first_id: all.front().map_or(0, |e| e.id),
+        last_id: all.back().map_or(0, |e| e.id),
         revision: app.history.revision(),
         filter: app.history_filter.clone(),
         scope: app.target_scope.clone(),
