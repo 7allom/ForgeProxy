@@ -29,6 +29,7 @@ mod tests {
             ws_messages: Arc::new(Mutex::new(Vec::new())),
             ws_next_id: Arc::new(Mutex::new(0)),
             ws_live: Arc::new(Mutex::new(Vec::new())),
+            on_activity: None,
         }
     }
 

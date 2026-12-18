@@ -208,9 +208,11 @@ fn relay_handshake<S, U>(
         send: tx,
     });
     let listed = Listed { links: sh.ws_live.clone(), link_id };
+    sh.notify_ui();
     relay(sh, io, up, entry_id, at, path, &negotiated, &outbox, stop);
     drop(listed);
     log(&sh.events, format!("WebSocket closed: {url}"));
+    sh.notify_ui();
 }
 
 /// The body of a response that refused an upgrade. Framed by `Content-Length` when it says
@@ -645,6 +647,8 @@ fn record_message(sh: &Shared, m: crate::websocket::Message, direction: crate::w
         *next
     };
     kept.push(Arc::new(crate::websocket::WsMessage { id, ..message }));
+    drop(kept);
+    sh.notify_ui();
 }
 
 /// One request (its head already read from `io`): read the body, rebuild it without proxy

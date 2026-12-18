@@ -696,12 +696,14 @@ pub(super) fn hold_item(sh: &Shared, kind: HeldKind, raw: String, url: String, n
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(Held { id: held_id, kind, raw, url, note, reply: tx });
+    sh.notify_ui();
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(d) => return Some(d),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if stop.load(Ordering::SeqCst) {
                     sh.held.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.id != held_id);
+                    sh.notify_ui();
                     return None;
                 }
             }

@@ -202,6 +202,8 @@ pub struct Shared {
     pub ws_next_id: Arc<Mutex<usize>>,
     /// The upgraded connections open right now, so the app can send a frame on one.
     pub ws_live: crate::websocket::LiveLinks,
+    /// Optional UI wake callback invoked when proxy-side state (held items, WS frames, live links) changes.
+    pub on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub use crate::events::{Event, Events, Level, log, log_error, log_warning};
@@ -352,6 +354,7 @@ pub fn listen_with(
     stop.store(false, Ordering::SeqCst);
     let mode = if opts.invisible { " (invisible mode)" } else { "" };
     log(&shared.events, format!("Proxy listener started on {addr}{mode}"));
+    shared.notify_ui();
     let stop_ret = stop.clone();
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let open = in_flight.clone();
@@ -391,6 +394,7 @@ pub fn listen_with(
         drop(listener);
         running.store(false, Ordering::SeqCst);
         log(&shared.events, format!("Proxy listener stopped on {addr}"));
+        shared.notify_ui();
     });
     Ok(Listener { stop: stop_ret, accept_loop, in_flight })
 }
@@ -452,6 +456,7 @@ impl Shared {
             config: Arc::new(RwLock::new(Arc::new(cfg))),
             tls: Arc::new(Mutex::new(tls)),
             upstream_tls: upstream_client_config(),
+            on_activity: None,
         }
     }
 
@@ -734,6 +739,13 @@ fn header_has_token(head: &str, name: &str, token: &str) -> bool {
 }
 
 impl Shared {
+    /// Notify the attached UI (if any) that proxy-managed state changed.
+    pub fn notify_ui(&self) {
+        if let Some(cb) = &self.on_activity {
+            cb();
+        }
+    }
+
     /// Load the current immutable configuration snapshot in a single read-lock acquisition.
     pub fn config(&self) -> Arc<ProxyConfig> {
         Arc::clone(&*self.config.read().unwrap_or_else(|e| e.into_inner()))
