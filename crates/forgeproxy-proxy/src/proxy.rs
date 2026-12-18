@@ -796,6 +796,7 @@ impl Shared {
 }
 
 
+mod pipeline;
 mod tls_h2;
 mod upstream_io;
 mod ws_exchange;
@@ -806,11 +807,11 @@ pub use upstream_io::MAX_BUFFERED;
 use tls_h2::configure_client_timeouts;
 use tls_h2::{handle_with, parse_wire_request_bytes, split_authority};
 use upstream_io::{
-    hold_item, plain_with, recorded_response, send_upstream_authed, should_hold,
-    should_hold_response, should_hold_ws, stream_rest, tunnel, Target, Upstream,
+    hold_item, plain_with, recorded_response, send_upstream_authed, should_hold_response_with,
+    should_hold_with, should_hold_ws, stream_rest, tunnel, Target, Upstream,
 };
 #[cfg(test)]
-use upstream_io::{absolute_form, response_complete, split_target};
+use upstream_io::{absolute_form, response_complete, should_hold, split_target};
 use ws_exchange::{exchange, is_timeout, wants_websocket, websocket_exchange, PollTimeout};
 
 #[cfg(test)]

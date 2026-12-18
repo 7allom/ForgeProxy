@@ -649,17 +649,22 @@ fn record_message(sh: &Shared, m: crate::websocket::Message, direction: crate::w
 
 /// One request (its head already read from `io`): read the body, rebuild it without proxy
 /// headers, apply request rules, hold it for Intercept, send it upstream, apply response
-/// rules, answer the client and record it in history. With `keep_alive` the response is
-/// framed (Content-Length) so the client connection can carry more requests. Returns false
-/// when the connection should end.
+/// rules, answer the client and record it in history via the unified [`pipeline`]. With
+/// `keep_alive` the response is framed (`Content-Length`) so the client connection can carry
+/// more requests. Returns false when the connection should end.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, latin1: bool, mut method: String, mut path: String, at: &Target, keep_alive: bool, stop: &AtomicBool) -> bool {
-    // what history records: the request as it is finally sent, which Intercept may have had
-    // the user rewrite. The connection itself stays with `at`, which it was opened to.
-    let mut host = at.host.clone();
-    // a port an edited Host header carries, for the recorded URL
-    let mut edited_port: Option<u16> = None;
-    // body: strict Content-Length framing; read as it arrives (no allocation up front)
+pub(super) fn exchange<S: Read + Write>(
+    sh: &Shared,
+    io: &mut BufReader<S>,
+    head: &str,
+    latin1: bool,
+    method: String,
+    path: String,
+    at: &Target,
+    keep_alive: bool,
+    stop: &AtomicBool,
+) -> bool {
+    // body: strict Content-Length / chunked framing; read as it arrives (no allocation up front)
     let framing = match request_body_length(head) {
         Ok(f) => f,
         Err((code, reason, msg)) => {
@@ -693,10 +698,7 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
             }
         },
     };
-    // a body that isn't UTF-8 (an upload, protobuf...) is forwarded byte for byte: the rules
-    // don't touch it, and Intercept shows a placeholder in its place
-    let text_body = std::str::from_utf8(&body).ok().map(String::from);
-    let placeholder = format!("[binary body: {} bytes, forwarded unchanged; edits here are ignored]", body.len());
+
     // rebuild the request in origin form, without proxy or Connection-nominated hop-by-hop headers
     let nominated: Vec<String> = head
         .lines()
@@ -725,393 +727,64 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
         lines.push(l.trim_end().to_string());
     }
     lines.push("Connection: close".into());
-    let headers_text = lines.join("\n");
-    let cfg = sh.config();
-    let req_url_for_scope = at.url(&path);
-    let in_scope = cfg.scope.is_in_scope(&req_url_for_scope);
-    let rules_now = rewrite::filter_for_target(&cfg.rules, &at.host, in_scope);
-    let (headers_text, body_text, req_warnings) = match &text_body {
-        Some(t) => rewrite::apply_collecting(&rules_now, true, &headers_text, t),
-        None => {
-            let (h, _, w) = rewrite::apply_collecting(&rules_now, true, &headers_text, "");
-            (h, placeholder.clone(), w)
-        }
-    };
-    for w in &req_warnings {
-        log_warning(&sh.events, format!("Match & Replace: {w} on {method} {}", at.url(&path)));
-    }
-    let scripts_now = &cfg.scripts;
-    let (headers_text, body_text) = if scripts_now.is_empty() {
-        (headers_text, body_text)
-    } else {
-        let (h, b, script_msgs) = match &text_body {
-            Some(_) => crate::script::run_request_hooks(
-                &scripts_now,
-                &req_url_for_scope,
-                in_scope,
-                &method,
-                &path,
-                &headers_text,
-                &body_text,
-            ),
-            None => {
-                let (h, _, m) = crate::script::run_request_hooks(
-                    &scripts_now,
-                    &req_url_for_scope,
-                    in_scope,
-                    &method,
-                    &path,
-                    &headers_text,
-                    "",
-                );
-                (h, body_text, m)
-            }
-        };
-        for msg in script_msgs {
-            log(&sh.events, msg);
-        }
-        (h, b)
-    };
-    // the request line gets its own rules, so a path or a method can be rewritten without a
-    // rule reaching the same text in a header; history then follows what the rule produced
-    let first_line = rewrite::apply_first_line(&rules_now, &format!("{method} {path} HTTP/1.1"));
-    let mut raw = format!("{first_line}\n{headers_text}\n\n{body_text}");
-    if let Some(f) = crate::http::request_facts(&raw) {
-        (method, path) = (f.method, f.path);
-    }
 
-    let mut intercept_this_response = false;
-    if should_hold(sh, &path, &at.url(&path)) {
-        let decision = hold_item(sh, HeldKind::Request, raw.clone(), at.url(&path), String::new(), stop);
-        let forwarded = match decision {
-            Some(Decision::Forward(edited)) => Some(edited),
-            Some(Decision::ForwardAndInterceptResponse(edited)) => {
-                intercept_this_response = true;
-                Some(edited)
-            }
-            _ => None,
-        };
-        match forwarded {
-            Some(edited) => {
-                raw = edited;
-                // a hand-edited request line or Host header is what goes on the wire, so the
-                // history row, the site map and the entry's URL follow it rather than the
-                // method, path and host the request first arrived with
-                if let Some(f) = crate::http::request_facts(&raw) {
-                    (method, path) = (f.method, f.path);
-                    if !f.host.is_empty() {
-                        let (h, p) = crate::http::split_authority(&f.host);
-                        host = h.trim_start_matches('[').trim_end_matches(']').to_string();
-                        edited_port = p;
-                    }
-                }
-                // the body may have been edited too. The wire gets a corrected Content-Length
-                // below; this keeps the recorded request saying the same thing. A body that
-                // isn't text is forwarded byte for byte, and `raw` holds only a note about it.
-                if cfg.fix_length && text_body.is_some() {
-                    raw = crate::http::sync_content_length(raw);
-                }
-            }
-            _ => {
-                let msg = "Request dropped by the proxy.";
-                let _ = io.get_mut().write_all(format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}", msg.len()).as_bytes());
-                let _ = io.get_mut().flush();
-                log(&sh.events, format!("Dropped {method} {}", at.url(&path)));
-                return false;
-            }
-        }
-    }
-
-    // send upstream: CRLF line endings, header lines checked (no invalid names, no control
-    // characters that could start a new line), Content-Length fixed (unless that's switched
-    // off, in which case the request's own goes out as written)
-    let (rhead, rbody) = match (raw.find("\r\n\r\n"), raw.find("\n\n")) {
-        (Some(a), Some(b)) if a <= b => (&raw[..a], &raw[a + 4..]),
-        (Some(_), Some(b)) => (&raw[..b], &raw[b + 2..]),
-        (Some(a), None) => (&raw[..a], &raw[a + 4..]),
-        (None, Some(b)) => (&raw[..b], &raw[b + 2..]),
-        (None, None) => (raw.as_str(), ""),
-    };
-    let body_bytes: Vec<u8> = if text_body.is_some() { rbody.as_bytes().to_vec() } else { body.clone() };
-    let fix_length = cfg.fix_length;
-    let mut head_lines = rhead.lines().map(|l| l.trim_end_matches('\r'));
-    let request_line = strip_controls(head_lines.next().unwrap_or(""));
-    let mut out_head = vec![request_line];
-    for l in head_lines {
-        if fix_length && l.to_ascii_lowercase().starts_with("content-length:") {
-            continue;
-        }
-        match sanitize_header_line(l) {
-            Some(clean) => {
-                if clean != l {
-                    log_warning(&sh.events, format!("Removed control characters from a header of {method} {}", at.url(&path)));
-                }
-                out_head.push(clean);
-            }
-            None => log_warning(&sh.events, format!("Dropped a malformed header line from {method} {}: {:?}", at.url(&path), l.chars().take(80).collect::<String>())),
-        }
-    }
-    // a body that arrived chunked goes on with a length whatever the setting: its own framing
-    // header was taken off above
-    if (fix_length || dechunked) && (!body_bytes.is_empty() || len > 0) {
-        out_head.push(format!("Content-Length: {}", body_bytes.len()));
-    }
-    let mut wire = crate::codec::encode_header_text(&out_head.join("\r\n"), latin1);
-    wire.extend_from_slice(b"\r\n\r\n");
-    wire.extend_from_slice(&body_bytes);
-    let fail = |msg: String| {
-        log_error(&sh.events, msg.clone());
-        let h = format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n", msg.len());
-        // the browser gets our 502; history records that the target never answered
-        (crate::http::CONNECTION_FAILED.to_string(), h, msg.into_bytes(), "text/plain".to_string(), None, false)
-    };
-    let describe = |head_s: &str| {
-        let status = head_s.lines().next().unwrap_or("").splitn(2, ' ').nth(1).unwrap_or("").to_string();
-        let mime = header(head_s, "content-type").unwrap_or("").split(';').next().unwrap_or("").to_string();
-        (status, mime)
-    };
-    // `remainder`: the unread rest of a response too large to buffer
-    // `resp_latin1`: the response head wasn't UTF-8 and is held as Latin-1 (sent back as the same bytes)
-    #[allow(clippy::type_complexity)]
-    let sent_at = std::time::Instant::now();
-    let (mut status, resp_head, resp_body, mut mime, remainder, resp_latin1): (String, String, Vec<u8>, String, Option<Box<dyn Read + Send>>, bool) =
-        match send_upstream_authed(sh, &cfg, at, &wire, &method, &path, method.eq_ignore_ascii_case("HEAD")) {
-            Ok(Upstream::Complete(text)) => {
-                // de-chunk first: history, the rules and the client all get the plain body,
-                // framed by Content-Length
-                let mut res = crate::codec::normalize_response(crate::codec::HttpResponse::parse(&text));
-                let head_s0 = res.head_text();
-                let (_, mime0) = describe(&head_s0);
-                // a compressed body that a response body rule or response interception is to
-                // display/rewrite has to be unpacked first so the user sees readable text
-                let body_rules = rules_now.iter().any(|r| r.enabled && !r.kind.is_request() && !r.kind.is_header() && !r.kind.is_first_line());
-                let will_intercept_resp = intercept_this_response || should_hold_response(sh, &mime0, &at.url(&path));
-                if body_rules || will_intercept_resp {
-                    if let Some(plain) = res.header("content-encoding").and_then(|ce| crate::http::unpack_body(ce, &res.body)) {
-                        res.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length"));
-                        res.headers.push(("Content-Length".into(), plain.len().to_string()));
-                        res.body = plain;
-                    }
-                }
-                let head_s = res.head_text();
-                let (status, mime) = describe(&head_s);
-                (status, head_s, res.body, mime, None, res.latin1)
-            }
-            Ok(Upstream::Large(prefix, unread)) => {
-                let prefix = crate::codec::skip_interim(&prefix).to_vec();
-                match prefix.windows(4).position(|w| w == b"\r\n\r\n") {
-                // forwarded as it comes (chunked or not): it can't be de-chunked or framed whole
-                Some(i) => {
-                    let (head_s, latin1) = crate::codec::decode_header_bytes(&prefix[..i + 4]);
-                    let (status, mime) = describe(&head_s);
-                    (status, head_s, prefix[i + 4..].to_vec(), mime, Some(unread), latin1)
-                }
-                None => fail(format!("The response head from {}:{} is larger than {} MiB", at.host, at.port, MAX_BUFFERED >> 20)),
-                }
-            }
-            Err(msg) => fail(msg),
-        };
-    let truncated = remainder.is_some();
-    // response rules apply to the headers, and to a body that was buffered whole and is text;
-    // a streamed (truncated) or binary body passes through unchanged, since it cannot be
-    // transformed as one piece. apply_collecting keeps Content-Length honest when a body rule
-    // changes the body's length.
-    let resp_head_lf = resp_head.replace("\r\n", "\n");
-    let (first, rest) = resp_head_lf.trim_end().split_once('\n').unwrap_or((resp_head_lf.trim_end(), ""));
-    let text_or_bytes = if !truncated {
-        String::from_utf8(resp_body).map_err(|e| e.into_bytes())
-    } else {
-        Err(resp_body)
-    };
-    let (rest2, resp_body) = match text_or_bytes {
-        Ok(text) => {
-            let (h, b, warns) = rewrite::apply_collecting(&rules_now, false, rest, &text);
-            for w in &warns {
-                log_warning(&sh.events, format!("Match & Replace: {w} on the response to {method} {}", at.url(&path)));
-            }
-            let (h, b) = if scripts_now.is_empty() {
-                (h, b)
-            } else {
-                let (sh_h, sh_b, script_msgs) = crate::script::run_response_hooks(
-                    &scripts_now,
-                    &req_url_for_scope,
-                    in_scope,
-                    first,
-                    &h,
-                    &b,
-                );
-                for msg in script_msgs {
-                    log(&sh.events, msg);
-                }
-                (sh_h, sh_b)
-            };
-            (h, b.into_bytes())
-        }
-        Err(resp_body) => {
-            let (h, _, warns) = rewrite::apply_collecting(&rules_now, false, rest, "");
-            for w in &warns {
-                log_warning(&sh.events, format!("Match & Replace: {w} on the response to {method} {}", at.url(&path)));
-            }
-            let h = if scripts_now.is_empty() {
-                h
-            } else {
-                let (sh_h, _, script_msgs) = crate::script::run_response_hooks(
-                    &scripts_now,
-                    &req_url_for_scope,
-                    in_scope,
-                    first,
-                    &h,
-                    "",
-                );
-                for msg in script_msgs {
-                    log(&sh.events, msg);
-                }
-                sh_h
-            };
-            (h, resp_body)
-        }
-    };
-    // Sanitize response headers after Match & Replace so rules cannot inject malformed/CRLF headers.
-    let mut kept_resp: Vec<String> = rest2
-        .lines()
-        .filter_map(|l| sanitize_header_line(l.trim_end_matches('\r')))
-        .collect();
-    if truncated {
-        // the total length isn't known yet: the response ends when the connection does
-        kept_resp.retain(|l| !l.to_ascii_lowercase().starts_with("connection:"));
-        kept_resp.push("Connection: close".into());
-    } else if keep_alive {
-        // frame the body ourselves so the connection can be reused
-        let has_cl = kept_resp.iter().any(|l| l.split(':').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("content-length")));
-        let chunked = kept_resp.iter().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
-        let code: u16 = status.split_whitespace().next().and_then(|c| c.parse().ok()).unwrap_or(0);
-        let bodyless = method.eq_ignore_ascii_case("HEAD") || code / 100 == 1 || code == 204 || code == 304;
-        kept_resp.retain(|l| !l.to_ascii_lowercase().starts_with("connection:"));
-        if !has_cl && !chunked && !bodyless {
-            kept_resp.push(format!("Content-Length: {}", resp_body.len()));
-        }
-        kept_resp.push("Connection: keep-alive".into());
-    }
-    let mut first = first.to_string();
-    let mut resp_body = resp_body;
-    if !truncated && (intercept_this_response || should_hold_response(sh, &mime, &at.url(&path))) {
-        let resp_text = std::str::from_utf8(&resp_body).ok().map(String::from);
-        let resp_placeholder = format!("[binary response body: {} bytes, forwarded unchanged; edits here are ignored]", resp_body.len());
-        let body_shown = resp_text.as_deref().unwrap_or(&resp_placeholder);
-        let resp_raw = if kept_resp.is_empty() {
-            format!("{}\n\n{body_shown}", strip_controls(&first))
-        } else {
-            format!("{}\n{}\n\n{body_shown}", strip_controls(&first), kept_resp.join("\n"))
-        };
-        let note = format!("{method} {path}");
-        match hold_item(sh, HeldKind::Response, resp_raw, at.url(&path), note, stop) {
-            Some(Decision::Forward(edited)) | Some(Decision::ForwardAndInterceptResponse(edited)) => {
-                let (ehead, ebody) = match (edited.find("\r\n\r\n"), edited.find("\n\n")) {
-                    (Some(a), Some(b)) if a <= b => (&edited[..a], &edited[a + 4..]),
-                    (Some(_), Some(b)) => (&edited[..b], &edited[b + 2..]),
-                    (Some(a), None) => (&edited[..a], &edited[a + 4..]),
-                    (None, Some(b)) => (&edited[..b], &edited[b + 2..]),
-                    (None, None) => (edited.as_str(), ""),
-                };
-                let mut elines = ehead.lines().map(|l| l.trim_end_matches('\r'));
-                if let Some(new_first) = elines.next() {
-                    if !new_first.trim().is_empty() {
-                        first = strip_controls(new_first);
-                    }
-                }
-                if resp_text.is_some() {
-                    resp_body = ebody.as_bytes().to_vec();
-                }
-                let fix_len = cfg.fix_length;
-                kept_resp = elines
-                    .filter(|l| !(fix_len && resp_text.is_some() && l.to_ascii_lowercase().starts_with("content-length:")))
-                    .filter_map(sanitize_header_line)
-                    .collect();
-                if fix_len && resp_text.is_some() {
-                    kept_resp.push(format!("Content-Length: {}", resp_body.len()));
-                }
-                let rebuilt = format!("{first}\n{}", kept_resp.join("\n"));
-                let (new_status, new_mime) = describe(&rebuilt);
-                status = new_status;
-                mime = new_mime;
-            }
-            _ => {
-                log(&sh.events, format!("Dropped response to {method} {}", at.url(&path)));
-                return false;
-            }
-        }
-    } else if truncated && intercept_this_response {
-        log_warning(&sh.events, format!("Response to {method} {} was streamed (too large to buffer for Intercept).", at.url(&path)));
-    }
-    let upstream_h2 = first.starts_with("HTTP/2 ");
-    let client_first = if let Some(rest) = first.strip_prefix("HTTP/2 ") {
-        format!("HTTP/1.1 {rest}")
-    } else {
-        first.clone()
-    };
-    let final_head = if kept_resp.is_empty() {
-        format!("{}\r\n\r\n", strip_controls(&client_first))
-    } else {
-        format!("{}\r\n{}\r\n\r\n", strip_controls(&client_first), kept_resp.join("\r\n"))
-    };
-    let client = io.get_mut();
-    let written = client.write_all(&crate::codec::encode_header_text(&final_head, resp_latin1)).is_ok()
-        && client.write_all(&resp_body).is_ok() && client.flush().is_ok();
-    let streamed = match remainder {
-        Some(r) if written => stream_rest(r, client, cfg.read_timeout()),
-        _ => 0,
-    };
-    let length = resp_body.len() + streamed as usize;
-
-    // what history keeps: the body decoded the way the tools' own responses are, so it can be
-    // read, searched and audited; at most the Settings body limit of it
-    let limit = cfg.body_limit.max(1);
-    let (shown_head, shown_body) = recorded_response(&final_head, &resp_body, truncated, length, limit);
-    // `at.url` spells the authority the socket went to; an edited Host header replaces it
-    let url = if host == at.host && edited_port.is_none() {
-        at.url(&path)
-    } else {
-        Target { https: at.https, host: host.clone(), port: edited_port.unwrap_or(at.port) }.url(&path)
-    };
-    // the whole exchange with the target, up to the last byte of the response the proxy read
-    let elapsed_ms = sent_at.elapsed().as_millis() as u64;
-    // worked out here, with the request as it was finally sent, so the table can filter and
-    // sort on it without re-reading every body each frame
-    let graphql = crate::graphql::operation_label(&raw);
-    // history keeps the body that went out: a binary one is in `raw` only as a note (Intercept
-    // edits text), so the note gives way to the bytes themselves
-    let recorded_request: crate::http::Message = match &text_body {
-        Some(_) => raw.into(),
-        None => match raw.strip_suffix(placeholder.as_str()) {
-            Some(head) => [head.as_bytes(), &body].concat().into(),
-            None => raw.into(),
+    let incoming = pipeline::IncomingRequest {
+        proto: pipeline::ClientProto::Http1 {
+            latin1,
+            keep_alive,
+            dechunked,
+            had_body: len > 0,
         },
+        method,
+        path,
+        headers_text: lines.join("\n"),
+        body,
     };
-    sh.recorder().record(|id| HttpEntry {
-        row: EntryRow {
-            id,
-            tool: "Proxy".into(),
-            method,
-            host: host.clone(),
-            path: path.clone(),
-            status,
-            length,
-            mime,
-            url,
-            truncated,
-            time: crate::http::now_ms(),
-            elapsed_ms,
-            graphql,
-            protocol: if upstream_h2 { "HTTP/2".into() } else { "HTTP/1.1".into() },
-            ..Default::default()
-        },
-        request: recorded_request,
-        // head and body separated by a blank line, as every other tool records them: the
-        // Pretty view, the Inspector and the Sequencer all find a response's body by it
-        response: [format!("{shown_head}\n\n").into_bytes(), shown_body].concat().into(),
-    });
-    // a streamed response ended the connection (it had no length to frame it by)
-    written && !truncated
+
+    match pipeline::run_exchange(sh, at, incoming, stop) {
+        pipeline::PipelineOutcome::DroppedRequest { method, path } => {
+            let msg = "Request dropped by the proxy.";
+            let _ = io.get_mut().write_all(
+                format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                    msg.len()
+                )
+                .as_bytes(),
+            );
+            let _ = io.get_mut().flush();
+            log(&sh.events, format!("Dropped {method} {}", at.url(&path)));
+            false
+        }
+        pipeline::PipelineOutcome::DroppedResponse { method, path } => {
+            log(&sh.events, format!("Dropped response to {method} {}", at.url(&path)));
+            false
+        }
+        pipeline::PipelineOutcome::Completed(mut resp) => {
+            let client_first = if let Some(rest) = resp.first.strip_prefix("HTTP/2 ") {
+                format!("HTTP/1.1 {rest}")
+            } else {
+                resp.first.clone()
+            };
+            let final_head = if resp.kept_headers.is_empty() {
+                format!("{}\r\n\r\n", strip_controls(&client_first))
+            } else {
+                format!("{}\r\n{}\r\n\r\n", strip_controls(&client_first), resp.kept_headers.join("\r\n"))
+            };
+            let client = io.get_mut();
+            let written = client
+                .write_all(&crate::codec::encode_header_text(&final_head, resp.resp_latin1))
+                .is_ok()
+                && client.write_all(&resp.body).is_ok()
+                && client.flush().is_ok();
+            let streamed = match resp.remainder.take() {
+                Some(r) if written => stream_rest(r, client, resp.read_timeout),
+                _ => 0,
+            };
+            let truncated = resp.truncated;
+            pipeline::record_completed(sh, at, resp, &final_head, false, streamed);
+            written && !truncated
+        }
+    }
 }
 
 

@@ -3128,4 +3128,629 @@ mod tests {
         assert!(s.write_timeout().ok().flatten().is_some(), "client write timeout must be set");
         let _ = accept.join();
     }
+
+    #[test]
+    fn extract_tls_sni_handles_multi_record_pq_sized_client_hello() {
+        // Build a synthetic ~2.2 KiB PQ-sized ClientHello (with a large fake key_share extension
+        // BEFORE the SNI extension) split across two TLS 0x16 Handshake records.
+        let sni_host = b"pq.example.test";
+        let mut sni_ext = Vec::new();
+        let list_len = (1 + 2 + sni_host.len()) as u16;
+        sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        sni_ext.extend_from_slice(&(2 + list_len).to_be_bytes());
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0x00); // host_name
+        sni_ext.extend_from_slice(&(sni_host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(sni_host);
+
+        let mut pq_ext = Vec::new();
+        let pq_payload = vec![0x42u8; 1800]; // simulates X25519MLKEM768 key_share
+        pq_ext.extend_from_slice(&0x0033u16.to_be_bytes());
+        pq_ext.extend_from_slice(&(pq_payload.len() as u16).to_be_bytes());
+        pq_ext.extend_from_slice(&pq_payload);
+
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&pq_ext);
+        exts.extend_from_slice(&sni_ext);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(0); // session_id len
+        body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites len
+        body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        body.push(1); // compression_methods len
+        body.push(0); // null compression
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let hs_len = body.len();
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        // Split the handshake message across 2 TLS records right inside the PQ extension.
+        let split = 1000usize;
+        let mut wire = Vec::new();
+        for chunk in [&hs[..split], &hs[split..]] {
+            wire.push(0x16);
+            wire.extend_from_slice(&[0x03, 0x01]);
+            wire.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            wire.extend_from_slice(chunk);
+        }
+        assert_eq!(extract_tls_sni(&wire).as_deref(), Some("pq.example.test"));
+    }
+
+    #[test]
+    fn fragmented_tls_client_hello_sni_peek_and_replay_succeeds_in_invisible_and_mitm() {
+        use crate::ca::{CertificateAuthority, TlsConfigCache};
+
+        let proxy_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let server_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let https_up = mock_https(server_ca.clone(), 2);
+
+        let sh = shared();
+        *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(proxy_ca.clone())));
+        sh.update_config(|c| {
+            c.verify_upstream_tls = false;
+            c.enable_http2 = false;
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls_pki_types::CertificateDer::from(proxy_ca.ca_cert_der.clone())).unwrap();
+        let client_cfg = client_config_with(roots);
+
+        // Helper that completes a real TLS ClientHello by dripping it in 2 TCP segments separated
+        // by a delay (simulating a multi-packet PQ ClientHello), then does an HTTP/1.1 request.
+        let send_fragmented_tls = |mut tcp: TcpStream, sni_host: &str, path: &str| -> (String, String) {
+            let sni = rustls_pki_types::ServerName::try_from(sni_host.to_string()).unwrap();
+            let mut conn = rustls::ClientConnection::new(client_cfg.clone(), sni).unwrap();
+            // Capture the ClientHello bytes rustls wants to write.
+            let mut hello = Vec::new();
+            conn.write_tls(&mut hello).unwrap();
+            assert!(hello.len() > 60, "expected real ClientHello bytes");
+            // Drip first 40 bytes (before SNI extension!), pause, then send the rest.
+            tcp.write_all(&hello[..40]).unwrap();
+            tcp.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            tcp.write_all(&hello[40..]).unwrap();
+            tcp.flush().unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            let tls = rustls::StreamOwned::new(conn, tcp);
+            let mut io = BufReader::new(tls);
+            https_round_trip(&mut io, &format!("GET {path} HTTP/1.1\r\nHost: {sni_host}\r\n\r\n"))
+        };
+
+        // 1. Invisible TLS listener with fragmented ClientHello (no redirect_host needed for cert minting;
+        //    we set redirect_port so the test connects to local mock_https while SNI supplies the cert host!).
+        let p_inv = free_port();
+        let inv_opts = ListenerOptions {
+            invisible: true,
+            redirect_host: "127.0.0.1".into(),
+            redirect_port: https_up,
+            force_tls: false,
+        };
+        let l_inv = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{p_inv}"),
+            inv_opts,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let tcp_inv = TcpStream::connect(("127.0.0.1", p_inv)).unwrap();
+        let _ = tcp_inv.set_read_timeout(Some(Duration::from_secs(5)));
+        let (h_inv, b_inv) = send_fragmented_tls(tcp_inv, "frag-inv.test", "/frag-inv");
+        assert!(h_inv.starts_with("HTTP/1.1 200 OK"), "{h_inv}");
+        assert!(b_inv.contains("got GET /frag-inv"), "{b_inv}");
+        assert_eq!(l_inv.shutdown(Duration::from_secs(2)), 0);
+
+        // 2. CONNECT MITM to IP with different SNI host, fragmented across 2 TCP segments.
+        //    Proxy MUST read full ClientHello to extract SNI "frag-mitm.test" and mint cert for it!
+        let p_mitm = free_port();
+        let l_mitm = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{p_mitm}"),
+            ListenerOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut tcp_mitm = TcpStream::connect(("127.0.0.1", p_mitm)).unwrap();
+        let _ = tcp_mitm.set_read_timeout(Some(Duration::from_secs(5)));
+        tcp_mitm
+            .write_all(format!("CONNECT 127.0.0.1:{https_up} HTTP/1.1\r\nHost: 127.0.0.1:{https_up}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut ch = Vec::new();
+        let mut b = [0u8; 1];
+        while !ch.ends_with(b"\r\n\r\n") {
+            tcp_mitm.read_exact(&mut b).unwrap();
+            ch.push(b[0]);
+        }
+        let (h_mitm, b_mitm) = send_fragmented_tls(tcp_mitm, "frag-mitm.test", "/frag-mitm");
+        assert!(h_mitm.starts_with("HTTP/1.1 200 OK"), "{h_mitm}");
+        assert!(b_mitm.contains("got GET /frag-mitm"), "{b_mitm}");
+        assert_eq!(l_mitm.shutdown(Duration::from_secs(2)), 0);
+    }
+
+    #[test]
+    fn proxied_h2_large_response_past_64k_window_respects_client_flow_control() {
+        use crate::ca::{CertificateAuthority, TlsConfigCache};
+
+        let server_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let server_tls = TlsConfigCache::new(server_ca.clone())
+            .get_server_config_alpn("127.0.0.1", true)
+            .unwrap();
+
+        let payload: Vec<u8> = (0..(160 * 1024)).map(|i| (i % 251) as u8).collect();
+        let payload_up = payload.clone();
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let up_handle = std::thread::spawn(move || {
+            let (mut tcp, _) = up_listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut conn = rustls::ServerConnection::new(server_tls).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            let tls = rustls::StreamOwned::new(conn, tcp);
+            let mut h2 = crate::h2::H2ServerConn::accept(tls, 1024 * 1024).unwrap();
+            if let Ok(Some(req)) = h2.next_request() {
+                h2.send_response(
+                    req.stream_id,
+                    200,
+                    &[
+                        ("content-type".into(), "application/octet-stream".into()),
+                        ("content-length".into(), payload_up.len().to_string()),
+                    ],
+                    &payload_up,
+                )
+                .unwrap();
+            }
+            let mut tls = h2.into_inner();
+            let _ = tls.flush();
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 256];
+            while tls.sock.read(&mut drain).unwrap_or(0) > 0 {}
+        });
+
+        let proxy_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let sh = shared();
+        *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(proxy_ca.clone())));
+        sh.update_config(|c| {
+            c.verify_upstream_tls = false;
+            c.enable_http2 = true;
+        });
+        let pp = free_port();
+        let listener = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{pp}"),
+            ListenerOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let mut sock = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
+        sock.write_all(format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut ch = Vec::new();
+        let mut b = [0u8; 1];
+        while !ch.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).unwrap();
+            ch.push(b[0]);
+        }
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls_pki_types::CertificateDer::from(proxy_ca.ca_cert_der.clone())).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut ccfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        ccfg.alpn_protocols = vec![b"h2".to_vec()];
+        let sni = rustls_pki_types::ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let mut cconn = rustls::ClientConnection::new(Arc::new(ccfg), sni).unwrap();
+        while cconn.is_handshaking() {
+            cconn.complete_io(&mut sock).unwrap();
+        }
+        let mut tls = rustls::StreamOwned::new(cconn, sock);
+
+        // Strict H2 client using default 65,535-byte connection & stream windows.
+        tls.write_all(crate::h2::CLIENT_PREFACE).unwrap();
+        crate::h2::write_settings(&mut tls, &[]).unwrap();
+        let req_hdrs = crate::h2::hpack_encode(&[
+            (":method".into(), "GET".into()),
+            (":scheme".into(), "https".into()),
+            (":authority".into(), format!("127.0.0.1:{up_port}")),
+            (":path".into(), "/big.bin".into()),
+        ]);
+        crate::h2::write_header_block(&mut tls, 1, &req_hdrs, true, crate::h2::DEFAULT_MAX_FRAME_SIZE).unwrap();
+        tls.flush().unwrap();
+
+        let mut conn_win: i64 = crate::h2::DEFAULT_INITIAL_WINDOW;
+        let mut stream_win: i64 = crate::h2::DEFAULT_INITIAL_WINDOW;
+        let mut got = Vec::new();
+        loop {
+            let f = crate::h2::read_frame(&mut tls).unwrap().expect("frame");
+            match f.frame_type {
+                crate::h2::FRAME_SETTINGS if (f.flags & crate::h2::FLAG_ACK) == 0 => {
+                    crate::h2::write_settings_ack(&mut tls).unwrap();
+                    tls.flush().unwrap();
+                }
+                crate::h2::FRAME_DATA if f.stream_id == 1 => {
+                    let n = f.payload.len() as i64;
+                    assert!(n <= conn_win && n <= stream_win, "proxy violated flow control: n={n} conn={conn_win} stream={stream_win}");
+                    conn_win -= n;
+                    stream_win -= n;
+                    got.extend_from_slice(&f.payload);
+                    if (f.flags & crate::h2::FLAG_END_STREAM) != 0 {
+                        break;
+                    }
+                    if conn_win <= 16_384 {
+                        crate::h2::write_window_update(&mut tls, 0, 32_768).unwrap();
+                        conn_win += 32_768;
+                    }
+                    if stream_win <= 16_384 {
+                        crate::h2::write_window_update(&mut tls, 1, 32_768).unwrap();
+                        stream_win += 32_768;
+                    }
+                    tls.flush().unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(got, payload);
+        drop(tls);
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+        up_handle.join().unwrap();
+    }
+
+    #[test]
+    fn rhai_hooks_decompress_gzip_responses_and_reconcile_content_length_in_h1_and_h2() {
+        use crate::ca::{CertificateAuthority, TlsConfigCache};
+        use flate2::{write::GzEncoder, Compression};
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"origin-body").unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        // 1. Plain HTTP/1.1 upstream returning gzipped body and echoing request body + Content-Length.
+        let gz_h1 = gz_bytes.clone();
+        let h1_up = TcpListener::bind("127.0.0.1:0").unwrap();
+        let h1_port = h1_up.local_addr().unwrap().port();
+        let seen_h1_req = Arc::new(Mutex::new(String::new()));
+        let seen_h1_bg = seen_h1_req.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = h1_up.accept() {
+                let mut br = BufReader::new(s.try_clone().unwrap());
+                let head = read_head(&mut br).unwrap();
+                let cl: usize = header(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut body = vec![0u8; cl];
+                let _ = br.read_exact(&mut body);
+                *seen_h1_bg.lock().unwrap() = format!("cl={cl} body={}", String::from_utf8_lossy(&body));
+                let resp_head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    gz_h1.len()
+                );
+                let _ = s.write_all(resp_head.as_bytes());
+                let _ = s.write_all(&gz_h1);
+            }
+        });
+
+        // 2. HTTPS + H2 upstream returning gzipped body and echoing request body + Content-Length.
+        let server_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let server_tls = TlsConfigCache::new(server_ca.clone())
+            .get_server_config_alpn("127.0.0.1", true)
+            .unwrap();
+        let gz_h2 = gz_bytes.clone();
+        let h2_up = TcpListener::bind("127.0.0.1:0").unwrap();
+        let h2_port = h2_up.local_addr().unwrap().port();
+        let seen_h2_req = Arc::new(Mutex::new(String::new()));
+        let seen_h2_bg = seen_h2_req.clone();
+        let h2_handle = std::thread::spawn(move || {
+            let (mut tcp, _) = h2_up.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut conn = rustls::ServerConnection::new(server_tls).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            let tls = rustls::StreamOwned::new(conn, tcp);
+            let mut h2 = crate::h2::H2ServerConn::accept(tls, 1024 * 1024).unwrap();
+            if let Ok(Some(req)) = h2.next_request() {
+                let cl = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                *seen_h2_bg.lock().unwrap() = format!("cl={cl} body={}", String::from_utf8_lossy(&req.body));
+                h2.send_response(
+                    req.stream_id,
+                    200,
+                    &[
+                        ("content-type".into(), "text/plain".into()),
+                        ("content-encoding".into(), "gzip".into()),
+                        ("content-length".into(), gz_h2.len().to_string()),
+                    ],
+                    &gz_h2,
+                )
+                .unwrap();
+            }
+            let mut tls = h2.into_inner();
+            let _ = tls.flush();
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 256];
+            while tls.sock.read(&mut drain).unwrap_or(0) > 0 {}
+        });
+
+        // Rhai script that mutates both request body and response body (changing lengths).
+        // Crucially, NO Match & Replace rules and Intercept OFF — only the Rhai script!
+        let script = crate::script::UserScript {
+            id: 1,
+            name: "mutate-both".into(),
+            enabled: true,
+            in_scope_only: false,
+            kind: crate::script::ScriptKind::TrafficHook,
+            source: r#"
+                fn on_request(req) {
+                    req.body = req.body + "-hooked-req";
+                    req
+                }
+                fn on_response(resp) {
+                    resp.body = resp.body + "-hooked-resp";
+                    resp
+                }
+            "#
+            .into(),
+            permissions: crate::script::ScriptPermissions {
+                read_traffic: true,
+                modify_traffic: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let proxy_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let sh = shared();
+        *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(proxy_ca.clone())));
+        sh.update_config(|c| {
+            c.verify_upstream_tls = false;
+            c.enable_http2 = true;
+            c.scripts = vec![script];
+        });
+        let pp = free_port();
+        let listener = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{pp}"),
+            ListenerOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        // Test H1.1 through proxy.
+        let req_h1 = format!(
+            "POST http://127.0.0.1:{h1_port}/hook HTTP/1.1\r\nHost: 127.0.0.1:{h1_port}\r\nContent-Length: 2\r\n\r\nhi"
+        );
+        let resp_h1 = String::from_utf8_lossy(&bytes_through(pp, req_h1.as_bytes())).into_owned();
+        let expected_resp_body = "origin-body-hooked-resp";
+        assert_eq!(*seen_h1_req.lock().unwrap(), "cl=13 body=hi-hooked-req");
+        assert!(
+            resp_h1.contains(&format!("Content-Length: {}", expected_resp_body.len())),
+            "H1.1 response Content-Length must be reconciled after Rhai on_response: {resp_h1:?}"
+        );
+        assert!(
+            resp_h1.ends_with(expected_resp_body),
+            "H1.1 response must be decompressed before Rhai on_response: {resp_h1:?}"
+        );
+        assert!(
+            !resp_h1.to_ascii_lowercase().contains("content-encoding:"),
+            "H1.1 decompressed response must not retain Content-Encoding: {resp_h1:?}"
+        );
+
+        // Test H2 through proxy.
+        let mut sock = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+        sock.write_all(format!("CONNECT 127.0.0.1:{h2_port} HTTP/1.1\r\nHost: 127.0.0.1:{h2_port}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut ch = Vec::new();
+        let mut b = [0u8; 1];
+        while !ch.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).unwrap();
+            ch.push(b[0]);
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls_pki_types::CertificateDer::from(proxy_ca.ca_cert_der.clone())).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut ccfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        ccfg.alpn_protocols = vec![b"h2".to_vec()];
+        let sni = rustls_pki_types::ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let mut cconn = rustls::ClientConnection::new(Arc::new(ccfg), sni).unwrap();
+        while cconn.is_handshaking() {
+            cconn.complete_io(&mut sock).unwrap();
+        }
+        let mut ctls = rustls::StreamOwned::new(cconn, sock);
+        let resp_h2 = crate::h2::exchange_client_stream(
+            &mut ctls,
+            "POST",
+            "https",
+            &format!("127.0.0.1:{h2_port}"),
+            "/hook",
+            &[],
+            b"hi",
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(*seen_h2_req.lock().unwrap(), "cl=13 body=hi-hooked-req");
+        assert_eq!(String::from_utf8_lossy(&resp_h2.body), expected_resp_body);
+        assert_eq!(
+            resp_h2.header_value("content-length"),
+            Some(expected_resp_body.len().to_string().as_str()),
+            "H2 response content-length must match mutated body: {:?}",
+            resp_h2.headers
+        );
+        assert_eq!(resp_h2.header_value("content-encoding"), None);
+
+        drop(ctls);
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+        h2_handle.join().unwrap();
+    }
+
+    #[test]
+    fn h2_intercept_preserves_target_on_host_edit_and_updates_response_content_length() {
+        use crate::ca::{CertificateAuthority, TlsConfigCache};
+
+        let server_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let server_tls = TlsConfigCache::new(server_ca.clone())
+            .get_server_config_alpn("127.0.0.1", true)
+            .unwrap();
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let seen_authority = Arc::new(Mutex::new(String::new()));
+        let seen_auth_bg = seen_authority.clone();
+        let up_handle = std::thread::spawn(move || {
+            let (mut tcp, _) = up_listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut conn = rustls::ServerConnection::new(server_tls).unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).unwrap();
+            }
+            let tls = rustls::StreamOwned::new(conn, tcp);
+            let mut h2 = crate::h2::H2ServerConn::accept(tls, 1024 * 1024).unwrap();
+            if let Ok(Some(req)) = h2.next_request() {
+                *seen_auth_bg.lock().unwrap() = req.authority.clone();
+                h2.send_response(
+                    req.stream_id,
+                    200,
+                    &[
+                        ("content-type".into(), "text/plain".into()),
+                        ("content-length".into(), "5".into()),
+                    ],
+                    b"short",
+                )
+                .unwrap();
+            }
+            let mut tls = h2.into_inner();
+            let _ = tls.flush();
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 256];
+            while tls.sock.read(&mut drain).unwrap_or(0) > 0 {}
+        });
+
+        let proxy_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let sh = shared();
+        *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(proxy_ca.clone())));
+        sh.intercept.store(true, Ordering::SeqCst);
+        sh.update_config(|c| {
+            c.verify_upstream_tls = false;
+            c.enable_http2 = true;
+            c.intercept_requests = true;
+            c.intercept_responses = true;
+            c.use_rules = false;
+        });
+        let pp = free_port();
+        let listener = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{pp}"),
+            ListenerOptions::default(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let client_handle = std::thread::spawn(move || {
+            let mut sock = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            sock.write_all(format!("CONNECT 127.0.0.1:{up_port} HTTP/1.1\r\nHost: 127.0.0.1:{up_port}\r\n\r\n").as_bytes())
+                .unwrap();
+            let mut ch = Vec::new();
+            let mut b = [0u8; 1];
+            while !ch.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).unwrap();
+                ch.push(b[0]);
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(rustls_pki_types::CertificateDer::from(proxy_ca.ca_cert_der.clone())).unwrap();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut ccfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            ccfg.alpn_protocols = vec![b"h2".to_vec()];
+            let sni = rustls_pki_types::ServerName::try_from("127.0.0.1".to_string()).unwrap();
+            let mut cconn = rustls::ClientConnection::new(Arc::new(ccfg), sni).unwrap();
+            while cconn.is_handshaking() {
+                cconn.complete_io(&mut sock).unwrap();
+            }
+            let mut ctls = rustls::StreamOwned::new(cconn, sock);
+            crate::h2::exchange_client_stream(
+                &mut ctls,
+                "GET",
+                "https",
+                &format!("127.0.0.1:{up_port}"),
+                "/vhost",
+                &[],
+                b"",
+                1024 * 1024,
+            )
+            .unwrap()
+        });
+
+        // 1. Wait for held H2 request, rewrite Host to an unresolvable vhost name — proxy MUST
+        //    still connect to `at` (127.0.0.1:up_port) just like H1.1, not reroute DNS!
+        let mut waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 200 {
+            std::thread::sleep(Duration::from_millis(15));
+            waited += 1;
+        }
+        let h_req = sh.held.lock().unwrap().remove(0);
+        assert_eq!(h_req.kind, HeldKind::Request);
+        let edited_req = h_req.raw.replace(&format!("Host: 127.0.0.1:{up_port}"), "Host: vhost.unresolvable.invalid");
+        h_req.reply.send(Decision::Forward(edited_req)).unwrap();
+
+        // 2. Wait for held H2 response, edit body to a much longer string — Content-Length MUST update!
+        waited = 0;
+        while sh.held.lock().unwrap().is_empty() && waited < 200 {
+            std::thread::sleep(Duration::from_millis(15));
+            waited += 1;
+        }
+        let h_resp = sh.held.lock().unwrap().remove(0);
+        assert_eq!(h_resp.kind, HeldKind::Response);
+        let edited_resp = h_resp.raw.replace("short", "much-longer-edited-h2-body");
+        h_resp.reply.send(Decision::Forward(edited_resp)).unwrap();
+
+        let resp = client_handle.join().unwrap();
+        assert_eq!(*seen_authority.lock().unwrap(), "vhost.unresolvable.invalid");
+        assert_eq!(String::from_utf8_lossy(&resp.body), "much-longer-edited-h2-body");
+        assert_eq!(
+            resp.header_value("content-length"),
+            Some("26"),
+            "edited H2 response must update content-length: {:?}",
+            resp.headers
+        );
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+        up_handle.join().unwrap();
+    }
 }
