@@ -29,17 +29,15 @@ jobs:
           set -euo pipefail
 
           INFRA_JOBS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '
-            [
-              .jobs[]
-              | select(
-                  .conclusion == "timed_out"
-                  or (
-                    .conclusion == "failure"
-                    and ([(.steps // [])[] | select(.conclusion == "failure")] | length == 0)
-                  )
-                )
-              | "\(.name) (\(.conclusion))"
-            ] | join(", ")
+            if ([(.jobs // [])[] | (.steps // [])[] | select(.conclusion == "failure")] | length) == 0 then
+              [
+                (.jobs // [])[]
+                | select(.conclusion == "timed_out" or .conclusion == "cancelled" or .conclusion == "failure")
+                | "\(.name) (\(.conclusion))"
+              ] | join(", ")
+            else
+              ""
+            end
           ')
 
           if [ -z "$INFRA_JOBS" ]; then
