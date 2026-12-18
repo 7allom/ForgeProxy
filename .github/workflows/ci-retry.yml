@@ -1,0 +1,51 @@
+name: CI Retry (Runner Infra)
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry-infra-failures:
+    name: Retry runner infrastructure failures
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-run failed jobs on runner/queue infra errors
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          INFRA_JOBS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '
+            [
+              .jobs[]
+              | select(
+                  .conclusion == "timed_out"
+                  or (
+                    .conclusion == "failure"
+                    and ([(.steps // [])[] | select(.conclusion == "failure")] | length == 0)
+                  )
+                )
+              | "\(.name) (\(.conclusion))"
+            ] | join(", ")
+          ')
+
+          if [ -z "$INFRA_JOBS" ]; then
+            echo "Run $RUN_ID (attempt $RUN_ATTEMPT) failed due to step failure(s); skipping auto-retry."
+            exit 0
+          fi
+
+          echo "Detected runner/queue infra failure(s) in run $RUN_ID (attempt $RUN_ATTEMPT): $INFRA_JOBS"
+          gh run rerun "$RUN_ID" --failed --repo "$REPO"
