@@ -110,7 +110,10 @@ forgeproxy intruder --req <file> (--wordlist <file> | --numbers <range> | --char
 | `--length <min[:max]>` | Lengths to generate with `--charset` (default `1`). |
 | `--prefix <text>` | Prefix prepended to each generated value with `--numbers` or `--charset`. |
 | `--target <url>` | Destination URL (defaults to the request's `Host` header). |
-| `--battering-ram` | Place the same value in every marked position at once instead of one at a time. |
+| `--attack-type <kind>` | Attack mode: `sniper` (default), `battering-ram`, `pitchfork`, or `cluster-bomb`. |
+| `--battering-ram` | Shortcut for `--attack-type battering-ram`: place the same value in every marked position at once. |
+| `--pitchfork` | Shortcut for `--attack-type pitchfork`: pair multiple input sets side by side (one per position). |
+| `--cluster-bomb` | Shortcut for `--attack-type cluster-bomb`: Cartesian product across multiple input sets. |
 | `--threads <n>` | Concurrent in-flight requests (default `10`). |
 | `--delay-ms <n>` | Minimum delay between requests across all threads. |
 | `--retries <n>` | Retries after a network failure (default `2`). |
@@ -142,8 +145,10 @@ forgeproxy repeat --req <file> [options]
 | `--req <path>` | Raw request file to send (required). |
 | `--target <url>` | Destination URL (defaults to `Host` header over plain HTTP). |
 | `--follow-redirects` | Follow `3xx` redirects. |
-| `--http2` | Send the request over HTTP/2 (`h2` ALPN over HTTPS). |
-| `--project <path>` | Apply the project's Match & Replace rules and record the exchange in it. |
+| `--http2` | Require HTTP/2 (`h2` ALPN over HTTPS). |
+| `--http1` | Force HTTP/1.1 instead of automatic HTTP/2 ALPN negotiation. |
+| `--update-content-length` | Recompute `Content-Length` from body size instead of keeping the file's explicit header verbatim. |
+| `--project <path>` | Apply the project's scoped Match & Replace and session rules and stream the exchange into it. |
 | `--json` | Print a JSON envelope instead of the raw response. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
 
@@ -172,15 +177,23 @@ forgeproxy proxy --project <file> [options]
 Measure the statistical randomness of a sample of tokens.
 
 ```bash
-forgeproxy sequence (--file <tokens> | --url <url> --extract <what> --count <n>) [options]
+forgeproxy sequence (--file <tokens> | (--url <url> | --req <file>) (--extract <what> | --cookie <name>) --count <n>) [options]
 ```
 
 | Flag | Description |
 | --- | --- |
 | `--file <path>` | Read tokens from `<path>`, one per line. |
 | `--url <url>` | Collect tokens by requesting `<url>` repeatedly. |
-| `--extract <what>` | Header name or regex with one capture group to extract each token. |
-| `--count <n>` | Number of tokens to collect from `--url`. |
+| `--req <path>` | Collect tokens by replaying this raw HTTP request repeatedly (supports any method/body). |
+| `--target <url>` | With `--req`, override the destination origin (defaults to the `Host` header). |
+| `--extract <what>` | Header name, `cookie:<name>`, or regex with one capture group to extract each token. |
+| `--cookie <name>` | Extract the named `Set-Cookie` value from each response. |
+| `--count <n>` | Number of tokens to collect. |
+| `--threads <n>` | Concurrent capture workers (defaults to `settings.json`). |
+| `--delay-ms <n>` | Minimum delay between requests across all threads. |
+| `--retries <n>` | Retries after a network failure (defaults to `settings.json`). |
+| `--no-backoff` | Disable automatic pause/retry on HTTP `429`/`503`. |
+| `--project <path>` | Stream captured exchanges into a `.forge` project file. |
 | `--json` | Print the analysis as JSON. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
 
@@ -228,7 +241,9 @@ forgeproxy discover <base-url> (--wordlist <file> | --numbers <range> | --charse
 | `--delay-ms <n>` | Minimum delay between requests across threads. |
 | `--retries <n>` | Retries after a network failure (default `2`). |
 | `--no-backoff` | Disable automatic `429`/`503` pause backoff. |
-| `--project <path>` | Use site-map names and session rules from this `.forge` file. |
+| `--no-sitemap` | Do not seed extra candidate names from the project's Site Map. |
+| `--ignore-scope` | Probe routes even when they fall outside the project's Target Scope. |
+| `--project <path>` | Use site-map names, scope, and session rules from this `.forge` file and stream exchanges into it. |
 | `--json` | Print discovered routes as JSON. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
 
