@@ -126,8 +126,10 @@ pub(super) fn sub_proxy_until(
     let effective = settings.with_overrides(&file.overrides);
     let shared = crate::proxy::Shared::headless(history.clone(), next_id.clone(), rules, &effective.headless_proxy_config(), tls, ws_messages.clone());
     *shared.ws_next_id.lock().unwrap_or_else(|e| e.into_inner()) = next_ws_id;
-    *shared.scope.lock().unwrap_or_else(|e| e.into_inner()) = file.scope();
-    *shared.tls_passthrough.lock().unwrap_or_else(|e| e.into_inner()) = file.tls_passthrough.clone();
+    shared.update_config(|c| {
+        c.scope = file.scope();
+        c.tls_passthrough = file.tls_passthrough.clone();
+    });
     if !crate::proxy::is_loopback_interface(host) {
         let _ = writeln!(err, "Warning: {}", crate::proxy::exposed_listener_warning(host));
     }

@@ -42,7 +42,7 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
     let tab_url = tab.url.clone();
     let http_version = tab.http_version;
     let (rep_host, _) = http::split_url(&tab_url);
-    let rep_in_scope = app.proxy.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(&tab_url);
+    let rep_in_scope = app.proxy.config().scope.is_in_scope(&tab_url);
     let scoped_rules = rewrite::filter_for_target(&app.mr_rules, &rep_host, rep_in_scope);
     Some(RepeaterSendSpec {
         tab_id,

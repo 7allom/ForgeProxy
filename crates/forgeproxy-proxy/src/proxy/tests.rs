@@ -13,34 +13,17 @@ mod tests {
             next_id: Arc::new(Mutex::new(0)),
             capture_paused: Arc::new(AtomicBool::new(false)),
             entry_limit: Arc::new(std::sync::atomic::AtomicUsize::new(crate::rules::MAX_RECORDED_REQUESTS)),
-            body_limit: Arc::new(std::sync::atomic::AtomicUsize::new(crate::rules::DEFAULT_BODY_LIMIT_KIB * 1024)),
             pause_when_full: Arc::new(AtomicBool::new(false)),
             intercept: Arc::new(AtomicBool::new(false)),
-            intercept_requests: Arc::new(AtomicBool::new(true)),
-            intercept_responses: Arc::new(AtomicBool::new(false)),
-            intercept_response_skip_media: Arc::new(AtomicBool::new(true)),
-            intercept_ws_c2s: Arc::new(AtomicBool::new(false)),
-            intercept_ws_s2c: Arc::new(AtomicBool::new(false)),
             held: Arc::new(Mutex::new(Vec::new())),
-            rules: Arc::new(Mutex::new(Vec::new())),
             events: Arc::new(Mutex::new(Default::default())),
             running: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
-            use_rules: Arc::new(AtomicBool::new(true)),
-            fix_length: Arc::new(AtomicBool::new(true)),
-            decrypt_https: Arc::new(AtomicBool::new(true)), // as in the app
-            intercept_only_in_scope: Arc::new(AtomicBool::new(false)),
-            scope: Arc::new(Mutex::new(crate::scope::TargetScope::default())),
-            tls_passthrough: Arc::new(Mutex::new(Vec::new())),
-            skip_extensions: Arc::new(Mutex::new(crate::rules::default_skip_extensions())),
-            read_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(120)),
-            upstream_proxy: Arc::new(Mutex::new(Default::default())),
-            platform_auth: Arc::new(Mutex::new(Vec::new())),
-            client_certs: Arc::new(Mutex::new(Vec::new())),
-            // strict in tests, so certificate failures stay visible (the app's default is off)
-            verify_upstream_tls: Arc::new(AtomicBool::new(true)),
-            enable_http2: Arc::new(AtomicBool::new(true)),
-            scripts: Arc::new(Mutex::new(Vec::new())),
+            config: Arc::new(RwLock::new(Arc::new(ProxyConfig {
+                // strict in tests, so certificate failures stay visible (the app's default is off)
+                verify_upstream_tls: true,
+                ..ProxyConfig::default()
+            }))),
             tls: Arc::new(Mutex::new(None)),
             upstream_tls: upstream_client_config(),
             ws_messages: Arc::new(Mutex::new(Vec::new())),
@@ -180,12 +163,14 @@ mod tests {
         assert_table!(cases, |case| {
             let sh = shared();
             sh.intercept.store(case.intercept, Ordering::SeqCst);
-            sh.use_rules.store(case.use_rules, Ordering::SeqCst);
-            *sh.skip_extensions.lock().unwrap() = case.skip_ext.iter().map(|s| s.to_string()).collect();
-            sh.intercept_only_in_scope.store(case.only_in_scope, Ordering::SeqCst);
-            for rule in &case.scope_include {
-                sh.scope.lock().unwrap().include.push(crate::scope::ScopeRule::new(*rule));
-            }
+            sh.update_config(|c| {
+                c.use_rules = case.use_rules;
+                c.skip_extensions = case.skip_ext.iter().map(|s| s.to_string()).collect();
+                c.intercept_only_in_scope = case.only_in_scope;
+                for rule in &case.scope_include {
+                    c.scope.include.push(crate::scope::ScopeRule::new(*rule));
+                }
+            });
             assert_eq!(
                 should_hold(&sh, case.path, case.url),
                 case.expected_hold,
@@ -228,11 +213,11 @@ mod tests {
     fn forwards_and_records_traffic() {
         let up = upstream();
         let sh = shared();
-        sh.rules.lock().unwrap().push(crate::rewrite::Rule {
+        sh.update_config(|c| c.rules.push(crate::rewrite::Rule {
             enabled: true, case_sensitive: true, kind: crate::rewrite::RuleType::ResponseHeader, regex: true,
             match_text: "^Set-Cookie.*$".into(), replace_text: String::new(), comment: String::new(),
             ..Default::default()
-        });
+        }));
         let pp = free_port();
         start(sh.clone(), format!("127.0.0.1:{pp}")).unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -437,12 +422,12 @@ mod tests {
     fn a_first_line_rule_rewrites_the_wire_and_the_recorded_metadata() {
         let (up, seen) = recording_upstream();
         let sh = shared();
-        sh.rules.lock().unwrap().push(crate::rewrite::Rule {
+        sh.update_config(|c| c.rules.push(crate::rewrite::Rule {
             enabled: true, case_sensitive: true, kind: crate::rewrite::RuleType::RequestFirstLine,
             regex: true, match_text: "^GET /api/v1/".into(), replace_text: "POST /api/v2/".into(),
             comment: String::new(),
             ..Default::default()
-        });
+        }));
         let pp = free_port();
         start(sh.clone(), format!("127.0.0.1:{pp}")).unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -478,10 +463,12 @@ mod tests {
     fn intercepting_proxy(only_in_scope: bool, include: Option<String>) -> (Shared, u16) {
         let sh = shared();
         sh.intercept.store(true, Ordering::SeqCst);
-        sh.intercept_only_in_scope.store(only_in_scope, Ordering::SeqCst);
-        if let Some(prefix) = include {
-            sh.scope.lock().unwrap().include.push(crate::scope::ScopeRule::new(prefix));
-        }
+        sh.update_config(|c| {
+            c.intercept_only_in_scope = only_in_scope;
+            if let Some(prefix) = include {
+                c.scope.include.push(crate::scope::ScopeRule::new(prefix));
+            }
+        });
         let pp = free_port();
         start(sh.clone(), format!("127.0.0.1:{pp}")).unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -545,7 +532,7 @@ mod tests {
         assert!(resp.contains("got GET /logo.png"), "{resp}");
         assert!(sh.held.lock().unwrap().is_empty());
         // rules off: the same request is held
-        sh.use_rules.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.use_rules = false);
         let target = format!("http://127.0.0.1:{up}/logo.png");
         let t = std::thread::spawn(move || through_proxy(pp, &target));
         let mut waited = 0;
@@ -580,7 +567,7 @@ mod tests {
         let up = length_echo();
         let sh = shared();
         sh.intercept.store(true, Ordering::SeqCst);
-        sh.use_rules.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.use_rules = false);
         let pp = free_port();
         start(sh.clone(), format!("127.0.0.1:{pp}")).unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -605,7 +592,7 @@ mod tests {
             t.join().unwrap()
         };
         assert!(send(&sh).contains("len=4"), "on: recalculated from the edited body");
-        sh.fix_length.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.fix_length = false);
         assert!(send(&sh).contains("len=2"), "off: the header goes out as written");
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -758,7 +745,7 @@ mod tests {
     /// A proxy that intercepts HTTPS with `ca`, trusting `upstream_root` for real servers.
     fn mitm_proxy(ca: Arc<CertificateAuthority>, upstream_root: Option<&CertificateAuthority>) -> (Shared, u16) {
         let mut sh = shared();
-        sh.decrypt_https.store(true, Ordering::SeqCst);
+        sh.update_config(|c| c.decrypt_https = true);
         *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(ca)));
         if let Some(root) = upstream_root {
             let mut roots = rustls::RootCertStore::empty();
@@ -866,11 +853,11 @@ mod tests {
         let up = mock_https(server_ca.clone(), 2);
         let (sh, pp) = mitm_proxy(proxy_ca.clone(), Some(&server_ca));
         // a request rule: add a header to every request
-        sh.rules.lock().unwrap().push(crate::rewrite::Rule {
+        sh.update_config(|c| c.rules.push(crate::rewrite::Rule {
             enabled: true, case_sensitive: true, kind: crate::rewrite::RuleType::RequestHeader, regex: false,
             match_text: String::new(), replace_text: "X-Forge: yes".into(), comment: String::new(),
             ..Default::default()
-        });
+        }));
         let tls = https_client(pp, &format!("127.0.0.1:{up}"), "127.0.0.1", &proxy_ca).expect("client trusts the proxy's certificate");
         let mut io = BufReader::new(tls);
         // two requests on one connection (keep-alive through the proxy)
@@ -995,7 +982,7 @@ mod tests {
         let h = sh.history.entries();
         assert!(h[0].truncated);
         assert_eq!(h[0].length, size);
-        let limit = sh.body_limit.load(Ordering::Relaxed);
+        let limit = sh.config().body_limit;
         assert!(h[0].response.text().contains("[Streamed to the client:") && h[0].response.bytes().len() < limit + 4096, "history keeps at most the body limit, and says it was streamed");
         drop(h);
         sh.stop.store(true, Ordering::SeqCst);
@@ -1073,7 +1060,7 @@ mod tests {
         let target = TcpListener::bind("127.0.0.1:0").unwrap();
         let tport = target.local_addr().unwrap().port();
         let (sh, pp) = mitm_proxy(Arc::new(CertificateAuthority::generate().unwrap()), None);
-        sh.decrypt_https.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.decrypt_https = false);
         let reply = raw_through(pp, &format!("CONNECT 127.0.0.1:{tport} HTTP/1.1\r\nHost: 127.0.0.1:{tport}\r\n\r\n"));
         assert!(reply.starts_with("HTTP/1.1 200 Connection established"));
         wait_for(|| !sh.history.entries().is_empty());
@@ -1220,7 +1207,7 @@ mod tests {
     #[test]
     fn passthrough_hosts_are_tunnelled_even_with_interception_on() {
         let (sh, pp) = mitm_proxy(Arc::new(CertificateAuthority::generate().unwrap()), None);
-        *sh.tls_passthrough.lock().unwrap() = vec!["127.0.0.1".to_string()];
+        sh.update_config(|c| c.tls_passthrough = vec!["127.0.0.1".to_string()]);
         let echo = tcp_echo();
         let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1248,7 +1235,7 @@ mod tests {
     fn unlisted_hosts_are_still_decrypted() {
         let proxy_ca = Arc::new(CertificateAuthority::generate().unwrap());
         let (sh, pp) = mitm_proxy(proxy_ca.clone(), None);
-        *sh.tls_passthrough.lock().unwrap() = vec!["*.example.com".to_string(), "other.test".to_string()];
+        sh.update_config(|c| c.tls_passthrough = vec!["*.example.com".to_string(), "other.test".to_string()]);
         assert!(https_client(pp, "127.0.0.1:9", "127.0.0.1", &proxy_ca).is_ok(), "127.0.0.1 isn't listed: the proxy completes TLS itself");
         sh.stop.store(true, Ordering::SeqCst);
     }
@@ -1488,7 +1475,7 @@ mod tests {
     fn a_quiet_connection_outlives_the_read_timeout() {
         let sh = shared();
         // far shorter than the wait below, so a connection bounded by it would be gone
-        sh.read_timeout_secs.store(1, Ordering::SeqCst);
+        sh.update_config(|c| c.read_timeout_secs = 1);
         let (target, received) = ws_target();
         let pp = running_proxy(&sh);
         let (mut c, head) = ws_through_proxy(pp, target);
@@ -1866,7 +1853,7 @@ mod tests {
         let (up, got) = capture_upstream(ok_response());
         let sh = shared();
         // a rule that would match the body's text if it were decoded lossily
-        sh.rules.lock().unwrap().push(body_rule("A", "B"));
+        sh.update_config(|c| c.rules.push(body_rule("A", "B")));
         let pp = running_proxy(&sh);
         let body: Vec<u8> = vec![0x00, 0xff, b'A', 0xfe, 0x80, b'\r', b'\n', b'A', 0xc3];
         let mut req = format!("POST http://127.0.0.1:{up}/up HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
@@ -1905,7 +1892,7 @@ mod tests {
     fn text_request_bodies_still_get_rules() {
         let (up, got) = capture_upstream(ok_response());
         let sh = shared();
-        sh.rules.lock().unwrap().push(body_rule("cat", "lion"));
+        sh.update_config(|c| c.rules.push(body_rule("cat", "lion")));
         let pp = running_proxy(&sh);
         let req = format!("POST http://127.0.0.1:{up}/ HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\ncat=café");
         bytes_through(pp, req.as_bytes());
@@ -2147,7 +2134,7 @@ mod tests {
         let sh = shared();
         sh.intercept.store(true, Ordering::SeqCst);
         // .png is no longer skipped; .json now is
-        *sh.skip_extensions.lock().unwrap() = vec!["json".into()];
+        sh.update_config(|c| c.skip_extensions = vec!["json".into()]);
         let pp = running_proxy(&sh);
         let resp = through_proxy(pp, &format!("http://127.0.0.1:{up}/data.json"));
         assert!(resp.contains("got GET /data.json"), "{resp}");
@@ -2166,7 +2153,7 @@ mod tests {
         let server_ca = Arc::new(CertificateAuthority::generate().unwrap());
         let up = mock_https(server_ca, 1);
         let (sh, pp) = mitm_proxy(proxy_ca.clone(), None);
-        sh.verify_upstream_tls.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.verify_upstream_tls = false);
         let tls = https_client(pp, &format!("127.0.0.1:{up}"), "127.0.0.1", &proxy_ca).unwrap();
         let mut io = BufReader::new(tls);
         let (head, body) = https_round_trip(&mut io, "GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
@@ -2184,7 +2171,7 @@ mod tests {
         let up = upstream();
         let (http_proxy, targets) = crate::upstream::mock::http_proxy();
         let sh = shared();
-        *sh.upstream_proxy.lock().unwrap() = via(crate::upstream::UpstreamProxyType::HttpConnect, http_proxy);
+        sh.update_config(|c| c.upstream_proxy = via(crate::upstream::UpstreamProxyType::HttpConnect, http_proxy));
         let pp = running_proxy(&sh);
         let resp = through_proxy(pp, &format!("http://127.0.0.1:{up}/routed"));
         assert!(resp.contains("got GET /routed"), "{resp}");
@@ -2200,7 +2187,7 @@ mod tests {
         let up = mock_https(server_ca.clone(), 1);
         let (socks, targets) = crate::upstream::mock::socks5_proxy();
         let (sh, pp) = mitm_proxy(proxy_ca.clone(), Some(&server_ca));
-        *sh.upstream_proxy.lock().unwrap() = via(crate::upstream::UpstreamProxyType::Socks5, socks);
+        sh.update_config(|c| c.upstream_proxy = via(crate::upstream::UpstreamProxyType::Socks5, socks));
         let tls = https_client(pp, &format!("127.0.0.1:{up}"), "127.0.0.1", &proxy_ca).unwrap();
         let mut io = BufReader::new(tls);
         let (head, body) = https_round_trip(&mut io, "GET /s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
@@ -2215,8 +2202,10 @@ mod tests {
         let echo = tcp_echo();
         let (http_proxy, targets) = crate::upstream::mock::http_proxy();
         let sh = shared();
-        sh.decrypt_https.store(false, Ordering::SeqCst);
-        *sh.upstream_proxy.lock().unwrap() = via(crate::upstream::UpstreamProxyType::HttpConnect, http_proxy);
+        sh.update_config(|c| {
+            c.decrypt_https = false;
+            c.upstream_proxy = via(crate::upstream::UpstreamProxyType::HttpConnect, http_proxy);
+        });
         let pp = running_proxy(&sh);
         let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -2236,7 +2225,7 @@ mod tests {
     fn a_misconfigured_upstream_proxy_never_connects_directly() {
         let (up, got) = capture_upstream(ok_response());
         let sh = shared();
-        *sh.upstream_proxy.lock().unwrap() = crate::upstream::UpstreamProxyConfig { enabled: true, host: String::new(), ..Default::default() };
+        sh.update_config(|c| c.upstream_proxy = crate::upstream::UpstreamProxyConfig { enabled: true, host: String::new(), ..Default::default() });
         let pp = running_proxy(&sh);
         let resp = String::from_utf8_lossy(&bytes_through(pp, format!("GET http://127.0.0.1:{up}/ HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())).into_owned();
         assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
@@ -2320,8 +2309,10 @@ mod tests {
         let up = upstream();
         let sh = shared();
         sh.intercept.store(true, Ordering::SeqCst);
-        sh.intercept_requests.store(false, Ordering::SeqCst);
-        sh.intercept_responses.store(true, Ordering::SeqCst);
+        sh.update_config(|c| {
+            c.intercept_requests = false;
+            c.intercept_responses = true;
+        });
         let pp = running_proxy(&sh);
         let t = std::thread::spawn(move || through_proxy(pp, &format!("http://127.0.0.1:{up}/profile")));
         let mut waited = 0;
@@ -2357,9 +2348,11 @@ mod tests {
         });
         let sh = shared();
         sh.intercept.store(true, Ordering::SeqCst);
-        sh.intercept_requests.store(false, Ordering::SeqCst);
-        sh.intercept_responses.store(true, Ordering::SeqCst);
-        sh.intercept_response_skip_media.store(true, Ordering::SeqCst);
+        sh.update_config(|c| {
+            c.intercept_requests = false;
+            c.intercept_responses = true;
+            c.intercept_response_skip_media = true;
+        });
         let pp = running_proxy(&sh);
         // With skip_media on, image/png passes straight through without holding
         let resp = through_proxy(pp, &format!("http://127.0.0.1:{up}/img.png"));
@@ -2367,7 +2360,7 @@ mod tests {
         assert!(sh.held.lock().unwrap().is_empty());
 
         // With skip_media off, image/png IS held
-        sh.intercept_response_skip_media.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.intercept_response_skip_media = false);
         let t = std::thread::spawn(move || through_proxy(pp, &format!("http://127.0.0.1:{up}/img.png")));
         let mut waited = 0;
         while sh.held.lock().unwrap().is_empty() && waited < 200 {
@@ -2386,8 +2379,10 @@ mod tests {
         let up = upstream();
         let sh = shared();
         sh.intercept.store(true, Ordering::SeqCst);
-        sh.intercept_requests.store(true, Ordering::SeqCst);
-        sh.intercept_responses.store(false, Ordering::SeqCst);
+        sh.update_config(|c| {
+            c.intercept_requests = true;
+            c.intercept_responses = false;
+        });
         let pp = running_proxy(&sh);
         let t = std::thread::spawn(move || through_proxy(pp, &format!("http://127.0.0.1:{up}/once")));
         let mut waited = 0;
@@ -2417,8 +2412,10 @@ mod tests {
         let up = upstream();
         let sh = shared();
         sh.intercept.store(true, Ordering::SeqCst);
-        sh.intercept_requests.store(false, Ordering::SeqCst);
-        sh.intercept_responses.store(true, Ordering::SeqCst);
+        sh.update_config(|c| {
+            c.intercept_requests = false;
+            c.intercept_responses = true;
+        });
         let pp = running_proxy(&sh);
         let t = std::thread::spawn(move || through_proxy(pp, &format!("http://127.0.0.1:{up}/secret")));
         let mut waited = 0;
@@ -2481,8 +2478,10 @@ mod tests {
 
         let sh = shared();
         sh.intercept.store(true, Ordering::SeqCst);
-        sh.intercept_ws_c2s.store(true, Ordering::SeqCst);
-        sh.intercept_ws_s2c.store(true, Ordering::SeqCst);
+        sh.update_config(|c| {
+            c.intercept_ws_c2s = true;
+            c.intercept_ws_s2c = true;
+        });
         let pp = running_proxy(&sh);
 
         let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
@@ -2583,7 +2582,7 @@ mod tests {
         let https_up = mock_https(server_ca.clone(), 1);
         let sh = shared();
         *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(ca.clone())));
-        sh.verify_upstream_tls.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.verify_upstream_tls = false);
 
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -2711,11 +2710,13 @@ mod tests {
         let proxy_ca = Arc::new(CertificateAuthority::generate().unwrap());
         let sh = shared();
         *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(proxy_ca.clone())));
-        sh.verify_upstream_tls.store(false, Ordering::SeqCst);
-        sh.enable_http2.store(true, Ordering::SeqCst);
         let mut mr = crate::rewrite::Rule::new(crate::rewrite::RuleType::RequestHeader);
         mr.replace_text = "X-MR-H2: rewritten".into();
-        sh.rules.lock().unwrap().push(mr);
+        sh.update_config(|c| {
+            c.verify_upstream_tls = false;
+            c.enable_http2 = true;
+            c.rules.push(mr);
+        });
 
         let pp = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2979,7 +2980,7 @@ mod tests {
         });
 
         let sh = shared();
-        sh.read_timeout_secs.store(1, Ordering::SeqCst);
+        sh.update_config(|c| c.read_timeout_secs = 1);
         let pp = free_port();
         let listener = listen_with(
             sh.clone(),
@@ -3023,7 +3024,7 @@ mod tests {
         });
 
         let sh = shared();
-        sh.decrypt_https.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.decrypt_https = false);
         let pp = free_port();
         let listener = listen_with(
             sh.clone(),
@@ -3075,7 +3076,7 @@ mod tests {
         });
 
         let sh = shared();
-        sh.decrypt_https.store(false, Ordering::SeqCst);
+        sh.update_config(|c| c.decrypt_https = false);
         let p1 = free_port();
         let p2 = free_port();
         let r1 = Arc::new(AtomicBool::new(false));

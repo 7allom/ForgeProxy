@@ -29,7 +29,7 @@ pub fn open_browser(app: &mut App) {
     }
     let port: u16 = app.proxy_port.trim().parse().unwrap_or(rules::PROXY_PORT);
     // with HTTPS interception on, let a Chromium-family browser trust the root CA by its key
-    let decrypting = app.proxy.decrypt_https.load(Ordering::SeqCst);
+    let decrypting = app.proxy.config().decrypt_https;
     let pin = app.ca.as_ref()
         .filter(|_| decrypting)
         .and_then(|ca| ca.spki_sha256_base64().ok());
@@ -365,16 +365,16 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.spacing_mut().interact_size.y = 22.0;
                 ui.label(RichText::new("Hold:").size(theme::FONT_CAPTION).color(p.disabled));
-                let mut toggle_flag = |label: &str, flag: &std::sync::atomic::AtomicBool, tip: &str| {
-                    let cur = flag.load(Ordering::SeqCst);
+                let cfg = app.proxy.config();
+                let mut toggle_flag = |label: &str, cur: bool, tip: &str, apply: fn(&mut proxy::ProxyConfig, bool)| {
                     if theme::pill(ui, p, label, cur).on_hover_text(tip).clicked() {
-                        flag.store(!cur, Ordering::SeqCst);
+                        app.proxy.update_config(|c| apply(c, !cur));
                     }
                 };
-                toggle_flag("Requests", &app.proxy.intercept_requests, "Hold outgoing HTTP requests while Intercept is on");
-                toggle_flag("Responses", &app.proxy.intercept_responses, "Hold incoming HTTP responses while Intercept is on");
-                toggle_flag("WS -> Server", &app.proxy.intercept_ws_c2s, "Hold client-to-server WebSocket messages while Intercept is on");
-                toggle_flag("WS -> Client", &app.proxy.intercept_ws_s2c, "Hold server-to-client WebSocket messages while Intercept is on");
+                toggle_flag("Requests", cfg.intercept_requests, "Hold outgoing HTTP requests while Intercept is on", |c, v| c.intercept_requests = v);
+                toggle_flag("Responses", cfg.intercept_responses, "Hold incoming HTTP responses while Intercept is on", |c, v| c.intercept_responses = v);
+                toggle_flag("WS -> Server", cfg.intercept_ws_c2s, "Hold client-to-server WebSocket messages while Intercept is on", |c, v| c.intercept_ws_c2s = v);
+                toggle_flag("WS -> Client", cfg.intercept_ws_s2c, "Hold server-to-client WebSocket messages while Intercept is on", |c, v| c.intercept_ws_s2c = v);
                 ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
                     .on_hover_text("Hold only items inside Target > Scope; others forward immediately");
                 let has_include = app.target_scope.include.iter().any(|r| {
@@ -1272,7 +1272,7 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(12.0);
     theme::section_title(ui, p, "HTTPS & HTTP/2", "How encrypted and multiplexed traffic is handled.");
     ui.add_space(4.0);
-    let decrypting = app.proxy.decrypt_https.load(Ordering::SeqCst) && app.tls_cache.is_some();
+    let decrypting = app.proxy.config().decrypt_https && app.tls_cache.is_some();
     let h2_state = if app.settings.protocol.enable_http2 { "enabled" } else { "disabled" };
     let text = if decrypting {
         format!("HTTPS interception is on (leaf certificates signed by the root CA). HTTP/2 (ALPN h2) is {h2_state}. Configure in Settings > Proxy and Settings > Network & TLS.")

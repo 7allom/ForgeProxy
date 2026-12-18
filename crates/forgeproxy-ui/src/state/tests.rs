@@ -35,7 +35,7 @@ mod close_tests {
     #[test]
     fn https_interception_is_on_by_default() {
         let (_, app) = new_app();
-        assert!(app.proxy.decrypt_https.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(app.proxy.config().decrypt_https);
     }
 
     #[test]
