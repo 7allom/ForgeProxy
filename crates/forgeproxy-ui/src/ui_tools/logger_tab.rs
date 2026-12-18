@@ -3,9 +3,9 @@ use super::*;
 // ---- HTTP history capture bar & unified traffic view ---------------------
 
 /// Capture switch and storage limits strip shown at the top of Proxy > HTTP history.
-/// `app.capture_paused` is shared across the proxy listener and all background tools.
+/// `app.global.capture_paused` is shared across the proxy listener and all background tools.
 pub fn capture_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let paused = app.capture_paused.load(std::sync::atomic::Ordering::Relaxed);
+    let paused = app.global.capture_paused.load(std::sync::atomic::Ordering::Relaxed);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let toggle_tip = if paused {
@@ -17,17 +17,17 @@ pub fn capture_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
             .on_hover_text(toggle_tip)
             .clicked()
         {
-            app.capture_paused.store(!paused, std::sync::atomic::Ordering::Relaxed);
+            app.global.capture_paused.store(!paused, std::sync::atomic::Ordering::Relaxed);
         }
         let mib = |n: u64| n >> 20;
-        let kept = app.settings.max_entries;
+        let kept = app.global.settings.max_entries;
         let (badge, col) = if paused { ("Capture paused", p.warning) } else { ("Capturing", p.success) };
         let limits = format!(
             "Controls recording across all tools (Proxy, Repeater, Intruder, Scanner, Sequencer). Keeps up to {kept} requests ({}). Proxy bodies up to {} MiB ({} MiB buffered); tools read up to {} KiB.",
-            if app.settings.pause_when_full { "pauses when full" } else { "rolling buffer" },
+            if app.global.settings.pause_when_full { "pauses when full" } else { "rolling buffer" },
             mib(crate::proxy::MAX_REQUEST_BODY),
             mib(crate::proxy::MAX_BUFFERED),
-            app.settings.max_body_kib
+            app.global.settings.max_body_kib
         );
         theme::status_badge(ui, p, badge, col).on_hover_text(&limits);
         theme::icon_help(ui, p).on_hover_text(limits);
@@ -144,6 +144,8 @@ struct TrafficKey {
     script_revision: u64,
     /// Single-select tool filter (`None` = All tools).
     tool_filter: Option<String>,
+    /// Invalidates the cache on project reset/open.
+    project_epoch: u64,
 }
 
 #[derive(Clone)]
@@ -159,12 +161,12 @@ struct TrafficRows {
 fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>, usize, bool) {
     let id = egui::Id::new("traffic_rows");
     let (hits, searching) = filter_hits(app, ctx);
-    let all = app.history.rows();
+    let all = app.global.history.rows();
     let key = TrafficKey {
         len: all.len(),
         first_id: all.front().map_or(0, |e| e.id),
         last_id: all.back().map_or(0, |e| e.id),
-        revision: app.history.revision(),
+        revision: app.global.history.revision(),
         filter: app.history_filter.clone(),
         scope: app.target_scope.clone(),
         skip: app.skip_extensions.clone(),
@@ -172,8 +174,9 @@ fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync
             hits.messages.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
             hits.expression.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
         ),
-        script_revision: app.script_revision,
+        script_revision: app.global.script_revision,
         tool_filter: app.history_tool_filter.clone(),
+        project_epoch: app.global.project_epoch,
     };
     if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
         return (c.rows, c.in_view, searching);
@@ -185,14 +188,14 @@ fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync
             None => true,
         })
         .collect();
-    let use_script_filters = crate::script::has_active_traffic_filters(&app.settings.scripts);
+    let use_script_filters = crate::script::has_active_traffic_filters(&app.global.settings.scripts);
     let mut rows: Vec<std::sync::Arc<crate::http::EntryRow>> = in_view
         .iter()
         .filter(|e| {
             app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, &hits)
                 && (!use_script_filters
                     || crate::script::run_traffic_filters(
-                        &app.settings.scripts,
+                        &app.global.settings.scripts,
                         e,
                         app.target_scope.is_in_scope(&e.url),
                     ))
@@ -211,11 +214,11 @@ fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync
 /// expression, starting or continuing them as needed, and whether either is still reading.
 pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHits, bool) {
     let repaint = ctx.clone();
-    let messages = app.message_search.hits(&app.history_filter, &app.history, move || repaint.request_repaint());
+    let messages = app.message_search.hits(&app.history_filter, &app.global.history, move || repaint.request_repaint());
     let expression = match app.history_filter.parsed_expression() {
         Some(Ok(expr)) if expr.needs_messages() => {
             let repaint = ctx.clone();
-            Some(app.expression_search.expression_hits(&app.history_filter.expression, expr, &app.history, move || repaint.request_repaint()))
+            Some(app.expression_search.expression_hits(&app.history_filter.expression, expr, &app.global.history, move || repaint.request_repaint()))
         }
         _ => None,
     };
@@ -228,8 +231,8 @@ pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHit
 pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     let (hist, in_view_len, searching) = traffic_rows(app, ui.ctx());
     let hist: &[std::sync::Arc<crate::http::EntryRow>] = &hist;
-    let history_handle = app.history.clone();
-    let tool_options = history_tool_options(&app.history);
+    let history_handle = app.global.history.clone();
+    let tool_options = history_tool_options(&app.global.history);
     let mut tool_filter = app.history_tool_filter.clone();
     crate::ui_proxy::filter_ribbon_with_trailing(app, ui, p, hist.len(), in_view_len, searching, |ui| {
         export_dropdown(ui, hist, &history_handle);
@@ -251,8 +254,9 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.label(RichText::new("Tool:").size(theme::FONT_CAPTION).color(p.disabled));
     });
     app.history_tool_filter = tool_filter;
-    if crate::script::has_active_traffic_filters(&app.settings.scripts) {
+    if crate::script::has_active_traffic_filters(&app.global.settings.scripts) {
         let names: Vec<&str> = app
+            .global
             .settings
             .scripts
             .iter()
@@ -265,8 +269,8 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .on_hover_text(format!("Active TrafficFilter scripts: {}\nClick to open Automation > Scripts", names.join(", ")))
                 .clicked()
             {
-                app.tab = Tab::Automation;
-                app.automation_subtab = 1;
+                app.global.tab = Tab::Automation;
+                app.global.automation_subtab = 1;
             }
         });
     }
@@ -278,7 +282,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut close_detail = false;
     // the open entry's request and response are read from the store (its cache, after the
     // first frame); no other row's are
-    let selected = app.history_sel.and_then(|id| app.history.load(id));
+    let selected = app.history_sel.and_then(|id| app.global.history.load(id));
 
     let avail = ui.available_height();
     if let Some(e) = selected {
@@ -296,7 +300,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                         if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane").clicked() {
                             close_detail = true;
                         }
-                        crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                        crate::ui_inspector::toggle_button(ui, &mut app.global.inspector);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
                             ui.label(bold(&e.method, theme::FONT_CAPTION).color(method_color(p, &e.method)));
@@ -339,12 +343,12 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     });
                 });
                 ui.add_space(4.0);
-                crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, "traffic_ann_hist");
+                crate::ui_proxy::annotation_bar(ui, p, &app.global.history, &e.row, "traffic_ann_hist");
                 ui.add_space(4.0);
                 let name = format!("{} #{}", actions::history_name(&e), e.id);
                 // Inspector sits outside any ScrollArea as a sibling right panel
                 let (req_t, resp_t) = (e.request.text(), e.response.text());
-                crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, view_tag, &e.id.to_string(), &req_t, Some(&resp_t));
+                crate::ui_inspector::inspector_panel(ui, p, &mut app.global.inspector, view_tag, &e.id.to_string(), &req_t, Some(&resp_t));
                 // Bound the message columns inside an auto_shrink([false, false]) ScrollArea so
                 // closing the Inspector (or dragging the splitter) never drifts the panel height.
                 egui::ScrollArea::vertical()
@@ -447,7 +451,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 if let Some(next_idx) = theme::table_arrow_nav(ui, hist.len(), cur_idx) {
                     clicked = Some((hist[next_idx].id, false));
                     scroll_to_idx = Some(next_idx);
-                } else if sel_id.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
+                } else if sel_id.is_some() && app.global.drawer.is_none() && theme::detail_escape_pressed(ui) {
                     close_detail = true;
                 }
             }
@@ -582,7 +586,7 @@ pub fn show_traffic_context_menu(
                         None => label.to_string(),
                     };
                     crate::ui_comparer::add(app, item_label, payload_text.as_bytes());
-                    app.tab = Tab::Comparer;
+                    app.global.tab = Tab::Comparer;
                     ui.close_menu();
                 }
             }
@@ -771,7 +775,7 @@ pub fn append_external_tools_menu_with_ctx(
     app: &mut App,
     ctx: crate::tooling::ToolContext,
 ) {
-    let tools = menu_external_tools(&app.settings);
+    let tools = menu_external_tools(&app.global.settings);
     if let Some(pick) = external_tools_menu_pick_with_options(ui, &tools) {
         actions::launch_external_tool(app, pick.index, ctx, pick.with_options);
     }
@@ -858,7 +862,7 @@ fn message_context_menu(
             .on_disabled_hover_text("Select some text first");
         }
         ui.separator();
-        let keys = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::FindInMessage);
+        let keys = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::FindInMessage);
         let find = ui.button("Find in message…");
         let find = match keys { Some(k) => find.on_hover_text(k), None => find };
         if find.clicked() {

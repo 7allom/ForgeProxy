@@ -19,8 +19,9 @@ pub fn add_text(app: &mut App, label: impl Into<String>, text: &str) {
 
 /// Add an item and select the two newest ones, ready to compare.
 fn push(app: &mut App, make: impl FnOnce(usize) -> ComparerItem) {
-    app.comparer_next_id += 1;
-    app.comparer_items.push(make(app.comparer_next_id));
+    app.project.comparer_next_id += 1;
+    let id = app.project.comparer_next_id;
+    app.project.comparer_items.push(make(id));
     let n = app.comparer_items.len();
     app.comparer_sel_b = Some(n - 1);
     app.comparer_sel_a = Some(n.saturating_sub(2));
@@ -120,7 +121,7 @@ pub fn comparer(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .on_hover_text("Swap Item 1 and Item 2 selections")
                 .clicked()
             {
-                std::mem::swap(&mut app.comparer_sel_a, &mut app.comparer_sel_b);
+                std::mem::swap(&mut app.project.comparer_sel_a, &mut app.project.comparer_sel_b);
             }
             if theme::plain_button(ui, p, "Paste", true)
                 .on_hover_text("Focus the paste box below (or add its contents if already filled)")
@@ -684,7 +685,7 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, Some("/dev/null".into()), Some(crate::state::Tab::Comparer), false);
-        app.force_exit = false;
+        app.global.force_exit = false;
         add_text(&mut app, "Resp A", "HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2026 00:00:00 GMT\r\n\r\n{\"role\":\"user\",\"ok\":true}\n");
         add_text(&mut app, "Resp B", "HTTP/1.1 200 OK\r\nDate: Tue, 02 Jan 2026 00:00:00 GMT\r\n\r\n{\"role\":\"admin\",\"ok\":true}\n");
         assert!(compare_selected(&mut app, DiffMode::Words));

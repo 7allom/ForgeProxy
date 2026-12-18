@@ -82,7 +82,7 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Target").color(p.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.checkbox(&mut app.int_update_host, "Update Host header to match target")
+            ui.checkbox(&mut app.global.int_update_host, "Update Host header to match target")
                 .on_hover_text("Off sends the Host header written below verbatim");
             let room = (ui.available_width() - ui.spacing().item_spacing.x).max(80.0);
             ui.add(egui::TextEdit::singleline(&mut app.int_target).desired_width(room));
@@ -110,13 +110,13 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
                 let positions = intruder::count_positions(&app.int_template);
                 let mut counts = Vec::with_capacity(set_count);
-                counts.push(input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads, &app.settings.scripts).unwrap_or(0));
+                counts.push(input_set_len(ui.ctx(), &app.int_source_a, &app.int_payloads, &app.global.settings.scripts).unwrap_or(0));
                 if set_count >= 2 {
-                    counts.push(input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b, &app.settings.scripts).unwrap_or(0));
+                    counts.push(input_set_len(ui.ctx(), &app.int_source_b, &app.int_payloads_b, &app.global.settings.scripts).unwrap_or(0));
                 }
                 for k in 2..set_count {
                     let cfg = &app.int_extra_sets[k - 2];
-                    counts.push(input_set_len(ui.ctx(), &cfg.source, &cfg.list, &app.settings.scripts).unwrap_or(0));
+                    counts.push(input_set_len(ui.ctx(), &cfg.source, &cfg.list, &app.global.settings.scripts).unwrap_or(0));
                 }
                 let active_count = counts.get(app.int_active_set).copied().unwrap_or(0);
                 let total = intruder::request_count_sets(app.int_attack, positions, &counts);
@@ -162,15 +162,15 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                 };
-                let set_idx = app.int_active_set;
+                let set_idx = app.project.int_active_set;
                 let salt = format!("set_{set_idx}");
-                let scripts_ref = &app.settings.scripts;
-                let msg = &mut app.int_msg;
+                let scripts_ref = &app.global.settings.scripts;
+                let msg = &mut app.project.int_msg;
                 let (source, list, rules): (&mut intruder::InputSource, &mut String, &mut Vec<intruder::ProcessingRule>) = match set_idx {
-                    0 => (&mut app.int_source_a, &mut app.int_payloads, &mut app.int_rules_a),
-                    1 => (&mut app.int_source_b, &mut app.int_payloads_b, &mut app.int_rules_b),
+                    0 => (&mut app.project.int_source_a, &mut app.project.int_payloads, &mut app.project.int_rules_a),
+                    1 => (&mut app.project.int_source_b, &mut app.project.int_payloads_b, &mut app.project.int_rules_b),
                     k => {
-                        let cfg = &mut app.int_extra_sets[k - 2];
+                        let cfg = &mut app.project.int_extra_sets[k - 2];
                         (&mut cfg.source, &mut cfg.list, &mut cfg.rules)
                     }
                 };
@@ -213,37 +213,37 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                     ui.add_space(4.0);
                     let kinds = intruder::ProcessingRule::KINDS;
-                    app.int_new_rule_kind = app.int_new_rule_kind.min(kinds.len() - 1);
+                    app.project.int_new_rule_kind = app.project.int_new_rule_kind.min(kinds.len() - 1);
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("int_new_rule_kind").width(135.0)
-                            .selected_text(kinds[app.int_new_rule_kind])
+                            .selected_text(kinds[app.project.int_new_rule_kind])
                             .show_ui(ui, |ui| {
                                 for (k, label) in kinds.iter().enumerate() {
-                                    ui.selectable_value(&mut app.int_new_rule_kind, k, *label);
+                                    ui.selectable_value(&mut app.project.int_new_rule_kind, k, *label);
                                 }
                             });
                         if theme::plain_button(ui, p, "Add", true).clicked() {
-                            let mut rule = intruder::ProcessingRule::of_kind(app.int_new_rule_kind);
+                            let mut rule = intruder::ProcessingRule::of_kind(app.project.int_new_rule_kind);
                             match &mut rule {
                                 intruder::ProcessingRule::Prefix { value } | intruder::ProcessingRule::Suffix { value } => {
-                                    *value = app.int_new_rule_arg1.clone();
+                                    *value = app.project.int_new_rule_arg1.clone();
                                 }
                                 intruder::ProcessingRule::RegexReplace { pattern, replacement } => {
-                                    *pattern = app.int_new_rule_arg1.clone();
-                                    *replacement = app.int_new_rule_arg2.clone();
+                                    *pattern = app.project.int_new_rule_arg1.clone();
+                                    *replacement = app.project.int_new_rule_arg2.clone();
                                 }
                                 _ => {}
                             }
                             rules.push(rule);
-                            app.int_new_rule_arg1.clear();
-                            app.int_new_rule_arg2.clear();
+                            app.project.int_new_rule_arg1.clear();
+                            app.project.int_new_rule_arg2.clear();
                         }
                     });
-                    if matches!(app.int_new_rule_kind, 0 | 1) {
-                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg1).desired_width(ui.available_width()).hint_text("Text to prepend or append"));
-                    } else if app.int_new_rule_kind == 14 {
-                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg1).desired_width(ui.available_width()).hint_text("Regex pattern"));
-                        ui.add(egui::TextEdit::singleline(&mut app.int_new_rule_arg2).desired_width(ui.available_width()).hint_text("Replacement"));
+                    if matches!(app.project.int_new_rule_kind, 0 | 1) {
+                        ui.add(egui::TextEdit::singleline(&mut app.project.int_new_rule_arg1).desired_width(ui.available_width()).hint_text("Text to prepend or append"));
+                    } else if app.project.int_new_rule_kind == 14 {
+                        ui.add(egui::TextEdit::singleline(&mut app.project.int_new_rule_arg1).desired_width(ui.available_width()).hint_text("Regex pattern"));
+                        ui.add(egui::TextEdit::singleline(&mut app.project.int_new_rule_arg2).desired_width(ui.available_width()).hint_text("Replacement"));
                     }
                 });
                 ui.add_space(8.0);
@@ -276,15 +276,15 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_label).desired_width(68.0).hint_text("Label"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::plain_button(ui, p, "Add", !app.int_new_grep_pattern.trim().is_empty()).clicked() {
-                                app.int_grep_match.push(intruder::GrepMatchRule {
-                                    label: app.int_new_grep_label.trim().to_string(),
-                                    pattern: app.int_new_grep_pattern.clone(),
-                                    regex: app.int_new_grep_regex,
-                                    case_sensitive: app.int_new_grep_case,
+                            if theme::plain_button(ui, p, "Add", !app.project.int_new_grep_pattern.trim().is_empty()).clicked() {
+                                app.project.int_grep_match.push(intruder::GrepMatchRule {
+                                    label: app.project.int_new_grep_label.trim().to_string(),
+                                    pattern: app.project.int_new_grep_pattern.clone(),
+                                    regex: app.project.int_new_grep_regex,
+                                    case_sensitive: app.project.int_new_grep_case,
                                 });
-                                app.int_new_grep_label.clear();
-                                app.int_new_grep_pattern.clear();
+                                app.project.int_new_grep_label.clear();
+                                app.project.int_new_grep_pattern.clear();
                             }
                             let pat_w = (ui.available_width() - 4.0).max(50.0);
                             ui.add(egui::TextEdit::singleline(&mut app.int_new_grep_pattern).desired_width(pat_w).hint_text("Match text or regex"));
@@ -313,13 +313,13 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_name).desired_width(68.0).hint_text("Column"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::plain_button(ui, p, "Add", !app.int_new_extract_pattern.trim().is_empty()).clicked() {
-                                app.int_grep_extract.push(intruder::GrepExtractRule {
-                                    name: app.int_new_extract_name.trim().to_string(),
-                                    pattern: app.int_new_extract_pattern.clone(),
+                            if theme::plain_button(ui, p, "Add", !app.project.int_new_extract_pattern.trim().is_empty()).clicked() {
+                                app.project.int_grep_extract.push(intruder::GrepExtractRule {
+                                    name: app.project.int_new_extract_name.trim().to_string(),
+                                    pattern: app.project.int_new_extract_pattern.clone(),
                                 });
-                                app.int_new_extract_name.clear();
-                                app.int_new_extract_pattern.clear();
+                                app.project.int_new_extract_name.clear();
+                                app.project.int_new_extract_pattern.clear();
                             }
                             let pat_w = (ui.available_width() - 4.0).max(50.0);
                             ui.add(egui::TextEdit::singleline(&mut app.int_new_extract_pattern).desired_width(pat_w).hint_text("Regex (group 1)"));
@@ -686,7 +686,7 @@ fn export_intruder_results(
                 .sort_column
                 .unwrap_or(crate::intruder::IntruderSortColumn::Request)
                 .to_store_sort();
-            let _ = app.history.for_each_intruder_result(
+            let _ = app.global.history.for_each_intruder_result(
                 app.int_attack_id,
                 &store_filter,
                 store_sort,
@@ -710,7 +710,7 @@ fn export_intruder_results(
             let mut w = crate::export::HarWriter::new(std::io::BufWriter::new(std::fs::File::create(&path)?))?;
             let mut count = 0usize;
             let mut failed = None;
-            app.history.for_each_where(|r| ids.contains(&r.id), |e| {
+            app.global.history.for_each_where(|r| ids.contains(&r.id), |e| {
                 if failed.is_none() {
                     if let Err(err) = w.add(&e) {
                         failed = Some(err);
@@ -736,7 +736,7 @@ fn export_intruder_results(
                 .sort_column
                 .unwrap_or(crate::intruder::IntruderSortColumn::Request)
                 .to_store_sort();
-            app.history
+            app.global.history
                 .for_each_intruder_result(
                     app.int_attack_id,
                     &store_filter,
@@ -779,7 +779,7 @@ fn export_intruder_results(
 }
 
 fn ensure_intruder_page(app: &mut App, offset: usize, limit: usize) {
-    let rev = app.history.intruder_revision();
+    let rev = app.global.history.intruder_revision();
     let attack_id = app.int_attack_id;
     let sort_col = app.int_sort.sort_column;
     let sort_desc = app.int_sort.sort_desc;
@@ -801,7 +801,7 @@ fn ensure_intruder_page(app: &mut App, offset: usize, limit: usize) {
     let store_sort = sort_col
         .unwrap_or(crate::intruder::IntruderSortColumn::Request)
         .to_store_sort();
-    if let Ok((total, rows)) = app.history.query_intruder_results_page(
+    if let Ok((total, rows)) = app.global.history.query_intruder_results_page(
         attack_id,
         &store_filter,
         store_sort,
@@ -829,7 +829,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
     let use_sqlite_pages = app.intruder_using_sqlite_pages();
     let mut attack_pick: Option<(usize, actions::SendTo)> = None;
     let mut attack_ext_pick: Option<(usize, crate::ui_tools::ExternalToolPick)> = None;
-    let menu_tools = menu_external_tools(&app.settings);
+    let menu_tools = menu_external_tools(&app.global.settings);
     let order = if use_sqlite_pages {
         ensure_intruder_page(app, 0, 64);
         Vec::new()
@@ -927,7 +927,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
     let mut row_click = None;
     let mut sort_click = None;
     let mut close_detail = false;
-    let detail = app.int_result_sel.map(|id| (id, app.history.load(id)));
+    let detail = app.int_result_sel.map(|id| (id, app.global.history.load(id)));
     let avail_after_header = ui.available_height().max(0.0);
     if let Some((_id, entry)) = detail {
         let int_tallest = (avail_after_header - 110.0).max(90.0);
@@ -945,7 +945,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                             if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane (Esc)").clicked() {
                                 close_detail = true;
                             }
-                            crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                            crate::ui_inspector::toggle_button(ui, &mut app.global.inspector);
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
                                 ui.label(bold(&e.method, theme::FONT_CAPTION).color(method_color(p, &e.method)));
@@ -982,7 +982,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                     });
                     ui.add_space(4.0);
                     let (req_t, resp_t) = (e.request.text(), e.response.text());
-                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, id_tag, &e.id.to_string(), &req_t, Some(&resp_t));
+                    crate::ui_inspector::inspector_panel(ui, p, &mut app.global.inspector, id_tag, &e.id.to_string(), &req_t, Some(&resp_t));
                     egui::ScrollArea::vertical()
                         .id_salt(("int_detail_scroll", id_tag))
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -1059,14 +1059,14 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                         row_click = Some((hid, false));
                         scroll_to_idx = Some(next_idx);
                     }
-                } else if app.int_result_sel.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
+                } else if app.int_result_sel.is_some() && app.global.drawer.is_none() && theme::detail_escape_pressed(ui) {
                     close_detail = true;
                 }
             } else if use_sqlite_pages
                 && !app.has_modal_or_overlay()
                 && (in_window || !app.show_attack)
                 && app.int_result_sel.is_some()
-                && app.drawer.is_none()
+                && app.global.drawer.is_none()
                 && theme::detail_escape_pressed(ui)
             {
                 close_detail = true;
@@ -1151,12 +1151,12 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
         app.int_sort.click_column(col);
     }
     if let Some((id, to)) = attack_pick {
-        if let Some(e) = app.history.load(id) {
+        if let Some(e) = app.global.history.load(id) {
             actions::send_to(app, &e, to);
         }
     }
     if let Some((id, tp)) = attack_ext_pick {
-        if let Some(e) = app.history.load(id) {
+        if let Some(e) = app.global.history.load(id) {
             let ctx = crate::tooling::tool_context(
                 &actions::entry_url(&e),
                 &actions::raw_request(&e),

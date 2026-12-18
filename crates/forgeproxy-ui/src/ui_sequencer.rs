@@ -157,7 +157,7 @@ fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.add_space(4.0);
             // the raw request is editable (monospace, multiline) until a capture is running, so
             // headers/cookies can be tweaked here before Start
-            let out = editor::message_editor(ui, p, "seq_template", &mut app.seq_template, !app.seq_running, false, 140.0);
+            let out = editor::message_editor(ui, p, "seq_template", &mut app.project.seq_template, !app.project.seq_running, false, 140.0);
             let seq_url = app.seq_origin.clone();
             let seq_req = app.seq_template.clone();
             match crate::ui_tools::attach_editable_context_menu(&out, &seq_req, app, crate::state::Tab::Sequencer, &seq_url, None, "Sequencer request") {
@@ -539,7 +539,7 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, Some("/dev/null".into()), Some(crate::state::Tab::Sequencer), false);
-        app.force_exit = false;
+        app.global.force_exit = false;
         app.seq_samples = (0..120).map(|i| format!("{:016x}", (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))).collect();
         app.seq_analysis = sequencer::analyze_tokens_with_format(&app.seq_samples, app.seq_format);
         app.seq_sub = TAB_ANALYSIS;

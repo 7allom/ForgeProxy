@@ -2,7 +2,7 @@ use super::*;
 
 /// Settings > Proxy > Storage and limits: the budget a long engagement runs within.
 pub(super) fn storage_limits(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let s = &mut app.settings;
+    let s = &mut app.global.settings;
     egui::Grid::new("storage_limits").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         theme::grid_label(ui, p, "Keep at most:");
         ui.horizontal_wrapped(|ui| {
@@ -61,7 +61,7 @@ pub(super) fn storage_limits(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// Settings > Proxy > Browser: what the Open browser button launches.
 pub(super) fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let s = &mut app.settings;
+    let s = &mut app.global.settings;
     let field_w = (ui.available_width() - 250.0).clamp(140.0, 320.0);
     egui::Grid::new("browser_profile").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         theme::grid_label(ui, p, "Browser:");
@@ -132,7 +132,7 @@ pub(super) fn browser_profile(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// Settings > Hotkeys: every action, the keys it carries, and the means to change them.
 pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let mut capturing: Option<String> = app.hotkey_capturing.clone();
+    let mut capturing: Option<String> = app.global.hotkey_capturing.clone();
     let note_id = egui::Id::new("hotkey_note");
     let mut note: String = ui.data(|d| d.get_temp(note_id)).unwrap_or_default();
 
@@ -154,9 +154,9 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
 
     ui.horizontal_wrapped(|ui| {
-        let customized = !app.settings.hotkeys.is_empty();
+        let customized = !app.global.settings.hotkeys.is_empty();
         if theme::plain_button(ui, p, "Reset all to defaults", customized).clicked() {
-            app.settings.hotkeys.clear();
+            app.global.settings.hotkeys.clear();
             note = "Every shortcut is back to its default.".into();
             capturing = None;
         }
@@ -169,8 +169,8 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     ui.add_space(4.0);
 
-    let clashing = crate::hotkeys::clashes(&app.settings.hotkeys);
-    let rows = crate::hotkeys::bindings(&app.settings.hotkeys);
+    let clashing = crate::hotkeys::clashes(&app.global.settings.hotkeys);
+    let rows = crate::hotkeys::bindings(&app.global.settings.hotkeys);
     const COLS: [(f32, f32); 3] = [(220.0, 0.6), (140.0, 0.4), (72.0, 0.0)];
     let height = 22.0 + (rows.len() as f32) * theme::WIDGET_ROW_HEIGHT + 4.0;
     let mut set: Option<(String, crate::hotkeys::Binding)> = None;
@@ -191,7 +191,7 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 p.strong
             };
             theme::cell_text(ui, cells[1], &shown, colour);
-            let changed = app.settings.hotkeys.contains_key(meta.id);
+            let changed = app.global.settings.hotkeys.contains_key(meta.id);
             let mut reset_clicked = false;
             if changed {
                 let r = ui.put(
@@ -237,18 +237,18 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     if let Some((id, binding)) = set {
         let default = crate::hotkeys::ACTIONS.iter().find(|a| a.id == id).map(|a| a.default);
         if default == Some(binding) {
-            app.settings.hotkeys.remove(&id);
+            app.global.settings.hotkeys.remove(&id);
         } else {
-            app.settings.hotkeys.insert(id, binding.label());
+            app.global.settings.hotkeys.insert(id, binding.label());
         }
     }
     if let Some(id) = reset {
-        app.settings.hotkeys.remove(&id);
+        app.global.settings.hotkeys.remove(&id);
         if capturing.as_deref() == Some(id.as_str()) {
             capturing = None;
         }
     }
-    app.hotkey_capturing = capturing;
+    app.global.hotkey_capturing = capturing;
     ui.data_mut(|d| d.insert_temp(note_id, note));
 }
 
@@ -256,7 +256,7 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
 pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.label(bold("Root CA certificate", theme::FONT_UI).color(p.strong));
     ui.add_space(2.0);
-    match (&app.ca, &app.ca_error) {
+    match (&app.global.ca, &app.global.ca_error) {
         (Some(ca), _) => {
             ui.add(egui::Label::new(RichText::new(format!("CN={} · SHA-256 {}", crate::ca::COMMON_NAME, ca.fingerprint())).size(theme::FONT_CAPTION).monospace().color(p.text)).wrap());
             ui.add(egui::Label::new(RichText::new(format!("Stored in {}", crate::ca::config_dir().display())).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
@@ -280,15 +280,15 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.label(RichText::new("Expires: unavailable").size(theme::FONT_CAPTION).color(p.disabled));
                 }
             }
-            if let Some(cache) = &app.tls_cache {
+            if let Some(cache) = &app.global.tls_cache {
                 ui.label(RichText::new(format!("Host certificates issued this session: {}", cache.len())).size(theme::FONT_CAPTION).color(p.disabled));
             }
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
                         "Phone / device download page: http://forgeproxy/ (via proxy) or http://{}:{}/",
-                        app.proxy_host.trim(),
-                        app.proxy_port.trim()
+                        app.global.proxy_host.trim(),
+                        app.global.proxy_port.trim()
                     ))
                     .size(theme::FONT_CAPTION)
                     .color(p.disabled),
@@ -299,15 +299,15 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
         (None, Some(e)) => { ui.label(RichText::new(format!("Unavailable: {e}")).size(theme::FONT_CAPTION).color(p.error)); }
         (None, None) => { ui.label(RichText::new("Not loaded.").size(theme::FONT_CAPTION).color(p.disabled)); }
     }
-    let have = app.ca.is_some();
+    let have = app.global.ca.is_some();
     ui.add_space(4.0);
-    let mut on = app.proxy.config().decrypt_https;
+    let mut on = app.global.proxy.config().decrypt_https;
     let cb = ui.add_enabled(have, egui::Checkbox::new(&mut on, "Intercept HTTPS (decrypt with this root CA)"))
         .on_hover_text("On: decrypt HTTPS for HTTP history, Intercept, and match-and-replace. Off: pass HTTPS through unopened.")
         .on_disabled_hover_text("Needs a root CA certificate");
     if cb.changed() {
-        app.proxy.update_config(|c| c.decrypt_https = on);
-        crate::proxy::log(&app.proxy.events, if on { "HTTPS interception turned on" } else { "HTTPS interception turned off" });
+        app.global.proxy.update_config(|c| c.decrypt_https = on);
+        crate::proxy::log(&app.global.proxy.events, if on { "HTTPS interception turned on" } else { "HTTPS interception turned off" });
     }
     let note = if on && have {
         "Install this certificate as a trusted root in your proxy browser to avoid TLS warnings. Remove it after testing."
@@ -319,7 +319,7 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
         theme::grid_label(ui, p, "Export folder:");
         let w = (ui.available_width() - 280.0).clamp(120.0, 260.0);
-        ui.add(egui::TextEdit::singleline(&mut app.ca_export_dir).desired_width(w));
+        ui.add(egui::TextEdit::singleline(&mut app.global.ca_export_dir).desired_width(w));
         if theme::plain_button(ui, p, "Browse…", true)
             .on_hover_text("Choose folder for exported CA certificate")
             .clicked()
@@ -328,13 +328,13 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .set_title("Choose CA export folder")
                 .pick_folder()
             {
-                app.ca_export_dir = dir.to_string_lossy().into_owned();
+                app.global.ca_export_dir = dir.to_string_lossy().into_owned();
             }
         }
         for (label, ext) in [("Export DER", "der"), ("Export PEM", "pem")] {
             if theme::plain_button(ui, p, label, have).on_hover_text(format!("Write forgeproxy-ca.{ext} (certificate only, never private key)")).clicked() {
-                if let Some(ca) = app.ca.clone() {
-                    let dir = app.ca_export_dir.trim();
+                if let Some(ca) = app.global.ca.clone() {
+                    let dir = app.global.ca_export_dir.trim();
                     let base = if dir.is_empty() {
                         crate::paths::documents_dir()
                     } else {
@@ -342,9 +342,9 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
                     };
                     let dest = base.join(format!("forgeproxy-ca.{ext}"));
                     let result = if ext == "der" { ca.export_cert_der(&dest) } else { ca.export_cert_pem(&dest) };
-                    app.ca_msg = match result {
-                        Ok(()) => { let m = format!("Exported the CA certificate to {}", dest.display()); crate::proxy::log(&app.proxy.events, m.clone()); m }
-                        Err(e) => { let m = format!("Couldn't export to {}: {e}", dest.display()); crate::proxy::log_error(&app.proxy.events, m.clone()); m }
+                    app.global.ca_msg = match result {
+                        Ok(()) => { let m = format!("Exported the CA certificate to {}", dest.display()); crate::proxy::log(&app.global.proxy.events, m.clone()); m }
+                        Err(e) => { let m = format!("Couldn't export to {}: {e}", dest.display()); crate::proxy::log_error(&app.global.proxy.events, m.clone()); m }
                     };
                 }
             }
@@ -354,7 +354,7 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.horizontal_wrapped(|ui| {
         let label = if have { "Regenerate CA certificate" } else { "Create a new CA certificate" };
         if theme::plain_button(ui, p, label, true).clicked() {
-            app.ca_confirm_regenerate = true;
+            app.global.ca_confirm_regenerate = true;
         }
         if theme::plain_button(ui, p, "Import CA…", true)
             .on_hover_text("Import an existing CA certificate (PEM) and matching private key (PEM)")
@@ -376,12 +376,12 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
             }
         }
-        if !app.ca_msg.is_empty() {
-            let col = if app.ca_msg.starts_with("Couldn't") { p.error } else { p.text };
-            ui.add(egui::Label::new(RichText::new(&app.ca_msg).size(theme::FONT_CAPTION).color(col)).wrap());
+        if !app.global.ca_msg.is_empty() {
+            let col = if app.global.ca_msg.starts_with("Couldn't") { p.error } else { p.text };
+            ui.add(egui::Label::new(RichText::new(&app.global.ca_msg).size(theme::FONT_CAPTION).color(col)).wrap());
         }
     });
-    if app.ca_confirm_regenerate {
+    if app.global.ca_confirm_regenerate {
         let modal = egui::Modal::new(egui::Id::new("ca_regenerate_confirm")).show(ui.ctx(), |ui| {
             ui.set_width(theme::modal_width(ui.ctx(), 420.0));
             ui.label(bold("Regenerate the root CA certificate?", theme::FONT_TITLE).color(p.strong));
@@ -398,9 +398,9 @@ pub(super) fn ca_controls(app: &mut App, ui: &mut Ui, p: &Palette) {
             choice
         });
         match modal.inner {
-            Some(true) => { app.ca_confirm_regenerate = false; app.regenerate_ca(); }
-            Some(false) => app.ca_confirm_regenerate = false,
-            None if modal.should_close() => app.ca_confirm_regenerate = false,
+            Some(true) => { app.global.ca_confirm_regenerate = false; app.regenerate_ca(); }
+            Some(false) => app.global.ca_confirm_regenerate = false,
+            None if modal.should_close() => app.global.ca_confirm_regenerate = false,
             None => {}
         }
     }

@@ -8,11 +8,11 @@ pub fn target(app: &mut App, ui: &mut Ui, p: &Palette) {
         2 => target_issues(app, ui, p),
         3 => target_discovery(app, ui, p),
         _ => {
-            if app.history.is_empty() {
+            if app.global.history.is_empty() {
                 let (_, open) = theme::empty_state(ui, p, EmptyIcon::SiteMap, "Site map URL view is empty",
                     "The site map shows the contents of your target applications and any issues found. \
                      Run a scan from the Dashboard or send requests from Repeater to populate it.", Some("New scan"));
-                if open { app.tab = Tab::Dashboard; app.show_new_scan = true; }
+                if open { app.global.tab = Tab::Dashboard; app.show_new_scan = true; }
             } else {
                 crate::ui_target::site_map(app, ui, p);
             }
@@ -21,6 +21,7 @@ pub fn target(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn target_scope(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let scope_before = app.target_scope.clone();
     egui::ScrollArea::vertical().id_salt("scope_page").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_max_width(ui.available_width());
         ui.add_space(6.0);
@@ -61,6 +62,9 @@ fn target_scope(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(8.0);
         ui.data_mut(|d| d.insert_temp(test_id, test));
     });
+    if app.target_scope != scope_before {
+        app.mark_config_dirty();
+    }
 }
 
 /// Inline editor for adding (index None) or editing an advanced scope rule.
@@ -110,7 +114,7 @@ fn advanced_scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
         let table_h = 22.0 + rows_h + 2.0;
         theme::fitted_table(ui, p, ("scope_table_advanced", exclude), table_h, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Enabled", w[0]), ("Protocol", w[1]), ("Host", w[2]), ("Port", w[3]), ("File", w[4])]);
-            let list = if exclude { &mut app.target_scope.exclude } else { &mut app.target_scope.include };
+            let list = if exclude { &mut app.project.target_scope.exclude } else { &mut app.project.target_scope.include };
             if list.is_empty() {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                     ui.label(RichText::new(if exclude { "No exclusions." } else { "No include rules: everything is in scope." }).size(theme::FONT_UI).color(p.disabled));
@@ -158,7 +162,7 @@ fn advanced_scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                                 );
                             }
                         }
-                        if resp.clicked() { app.scope_sel = Some((exclude, i)); }
+                        if resp.clicked() { app.project.scope_sel = Some((exclude, i)); }
                         if resp.double_clicked() { edit = Some(AdvancedScopeEdit { index: Some(i), ..of(&list[i]) }); }
                     }
                 });
@@ -278,7 +282,7 @@ fn scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
         let table_h = 22.0 + rows_h + 2.0;
         theme::fitted_table(ui, p, ("scope_table", exclude), table_h, &COLS, |ui, w| {
             theme::table_header(ui, p, &[("Enabled", w[0]), ("Prefix / Host / URL", w[1]), ("Subdomains", w[2])]);
-            let list = if exclude { &mut app.target_scope.exclude } else { &mut app.target_scope.include };
+            let list = if exclude { &mut app.project.target_scope.exclude } else { &mut app.project.target_scope.include };
             if list.is_empty() {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
                     ui.label(RichText::new(if exclude { "No exclusions." } else { "No include rules: everything is in scope." }).size(theme::FONT_UI).color(p.disabled));
@@ -302,7 +306,7 @@ fn scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                         }
                         let mut sub = list[i].subdomains;
                         if ui.put(cells[2], egui::Checkbox::without_text(&mut sub)).changed() { list[i].subdomains = sub; }
-                        if resp.clicked() { app.scope_sel = Some((exclude, i)); }
+                        if resp.clicked() { app.project.scope_sel = Some((exclude, i)); }
                         if resp.double_clicked() {
                             edit = Some(ScopeEdit { index: Some(i), text: list[i].prefix.clone(), subdomains: list[i].subdomains, error: String::new() });
                         }
@@ -385,7 +389,7 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
                 egui::ScrollArea::vertical().id_salt("issue_defs_rows").auto_shrink([false, false])
                     .show_rows(ui, theme::ROW_HEIGHT, defs.len(), |ui, range| {
                         for (i, (cwe, name, sev)) in defs.iter().enumerate().skip(range.start).take(range.len()) {
-                            let sel = app.issue_sel == i;
+                            let sel = app.global.issue_sel == i;
                             let sev = sev.label();
                             let r = theme::table_row(ui, p, &[
                                 ((*name).into(), w[0], None),
@@ -396,14 +400,14 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 egui::WidgetInfo::selected(egui::WidgetType::Button, true, sel, format!("{name} ({sev})"))
                             });
                             if r.clicked() {
-                                app.issue_sel = i;
+                                app.global.issue_sel = i;
                             }
                         }
                     });
             });
         });
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 4 })).show_inside(ui, |ui| {
-        let (cwe, name, sev) = defs[app.issue_sel.min(defs.len() - 1)];
+        let (cwe, name, sev) = defs[app.global.issue_sel.min(defs.len() - 1)];
         let sev = sev.label();
         let weakness = cwe_catalog::lookup(cwe);
         egui::ScrollArea::vertical().id_salt("issue_def_detail").auto_shrink([false, false]).show(ui, |ui| {
@@ -458,11 +462,11 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.label(RichText::new("Base URL").size(theme::FONT_CAPTION).color(p.disabled));
                 ui.add(egui::TextEdit::singleline(&mut app.disc_base_url).id_salt("disc_base_url").desired_width(ui.available_width()).hint_text("https://target.example/"));
                 ui.add_space(6.0);
-                if input_source_picker(ui, p, &mut app.disc_source, &app.settings.scripts, "disc") {
+                if input_source_picker(ui, p, &mut app.project.disc_source, &app.global.settings.scripts, "disc") {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                         egui::ScrollArea::vertical().id_salt("disc_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
                             ui.add(
-                                egui::TextEdit::multiline(&mut app.disc_list)
+                                egui::TextEdit::multiline(&mut app.project.disc_list)
                                     .id_salt("disc_list")
                                     .desired_rows(5)
                                     .desired_width(f32::INFINITY)
@@ -473,7 +477,7 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                     ui.add_space(4.0);
-                    payload_controls(ui, p, &mut app.disc_list, &mut app.disc_msg, "disc");
+                    payload_controls(ui, p, &mut app.project.disc_list, &mut app.project.disc_msg, "disc");
                 }
                 ui.add_space(6.0);
                 let sm_count = crate::discovery::site_map_names(&app.site_map).len();
@@ -533,7 +537,7 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add(egui::ProgressBar::new(frac).text(bar_txt).animate(app.disc_running));
                 ui.add_space(4.0);
             }
-            let detail = app.disc_sel.and_then(|id| (id != 0).then(|| app.history.load(id)).flatten());
+            let detail = app.disc_sel.and_then(|id| (id != 0).then(|| app.global.history.load(id)).flatten());
             if let Some(e) = detail {
                 let avail_h = ui.available_height().max(0.0);
                 let max_h = (avail_h * 0.65).max(80.0);
@@ -632,7 +636,7 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                 app.disc_sel = (app.disc_sel != Some(id)).then_some(id);
             }
             if let Some((id, to)) = send_pick {
-                if let Some(e) = app.history.load(id) {
+                if let Some(e) = app.global.history.load(id) {
                     actions::send_to(app, &e, to);
                 }
             }

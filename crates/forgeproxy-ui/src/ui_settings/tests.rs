@@ -80,8 +80,8 @@ mod tests {
 
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Dashboard).build_with_ctx();
         ctx.enable_accesskit();
-        app.show_settings = true;
-        app.settings_page = SettingsPage::Hotkeys;
+        app.global.show_settings = true;
+        app.global.settings_page = SettingsPage::Hotkeys;
 
         let frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput {
@@ -126,7 +126,7 @@ mod tests {
         frame(&ctx, &mut app, key(egui::Key::J, true, true));
         frame(&ctx, &mut app, vec![]);
         assert_eq!(
-            app.settings.hotkeys.get("send_to_repeater").map(String::as_str),
+            app.global.settings.hotkeys.get("send_to_repeater").map(String::as_str),
             Some("Ctrl+Shift+J"),
             "the keys pressed became the binding"
         );
@@ -138,7 +138,7 @@ mod tests {
         frame(&ctx, &mut app, key(egui::Key::C, true, false));
         frame(&ctx, &mut app, vec![]);
         assert_eq!(
-            app.settings.hotkeys.get("send_to_repeater").map(String::as_str),
+            app.global.settings.hotkeys.get("send_to_repeater").map(String::as_str),
             Some("Ctrl+Shift+J"),
             "Ctrl+C was refused"
         );
@@ -150,7 +150,7 @@ mod tests {
         frame(&ctx, &mut app, key(egui::Key::F, true, false));
         frame(&ctx, &mut app, vec![]);
         assert_eq!(
-            app.settings.hotkeys.get("send_to_repeater").map(String::as_str),
+            app.global.settings.hotkeys.get("send_to_repeater").map(String::as_str),
             Some("Ctrl+Shift+J"),
             "the keys that forward a held message were not taken"
         );
@@ -161,13 +161,13 @@ mod tests {
         click(&ctx, &mut app, row.center());
         frame(&ctx, &mut app, key(egui::Key::Escape, false, false));
         frame(&ctx, &mut app, vec![]);
-        assert_eq!(app.settings.hotkeys.get("send_to_repeater").map(String::as_str), Some("Ctrl+Shift+J"));
+        assert_eq!(app.global.settings.hotkeys.get("send_to_repeater").map(String::as_str), Some("Ctrl+Shift+J"));
 
         // and the reset puts every shortcut back
         let update = frame(&ctx, &mut app, vec![]);
         let reset_all = find(&update, "Reset all to defaults").expect("the reset button");
         click(&ctx, &mut app, reset_all.center());
-        assert!(app.settings.hotkeys.is_empty(), "every override is gone");
+        assert!(app.global.settings.hotkeys.is_empty(), "every override is gone");
         let update = frame(&ctx, &mut app, vec![]);
         assert!(find(&update, &format!("Send to Repeater ({}+R)", crate::hotkeys::COMMAND_KEY)).is_some(), "the row is back on its default");
     }
@@ -189,35 +189,35 @@ mod tests {
         };
 
         // the window is closed while a row is listening
-        app.show_settings = true;
-        app.settings_page = SettingsPage::Hotkeys;
-        app.hotkey_capturing = Some("send_to_repeater".into());
-        app.show_settings = false;
+        app.global.show_settings = true;
+        app.global.settings_page = SettingsPage::Hotkeys;
+        app.global.hotkey_capturing = Some("send_to_repeater".into());
+        app.global.show_settings = false;
         draw(&ctx, &mut app);
-        assert!(app.hotkey_capturing.is_none(), "closing the window ended the capture");
+        assert!(app.global.hotkey_capturing.is_none(), "closing the window ended the capture");
 
         // or the page is changed while a row is listening
-        app.show_settings = true;
-        app.settings_page = SettingsPage::Hotkeys;
-        app.hotkey_capturing = Some("send_to_repeater".into());
-        app.settings_page = SettingsPage::Display;
+        app.global.show_settings = true;
+        app.global.settings_page = SettingsPage::Hotkeys;
+        app.global.hotkey_capturing = Some("send_to_repeater".into());
+        app.global.settings_page = SettingsPage::Display;
         draw(&ctx, &mut app);
-        assert!(app.hotkey_capturing.is_none(), "leaving the page ended it too");
+        assert!(app.global.hotkey_capturing.is_none(), "leaving the page ended it too");
     }
 
     /// The External tools page is in the sidebar, findable by what it is for, says what is
     #[test]
     fn decrypt_https_and_interactor_default_server_sync_with_user_settings() {
         let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
-        assert!(app.settings.decrypt_https, "decrypt_https defaults to true");
-        app.proxy.update_config(|c| c.decrypt_https = false);
+        assert!(app.global.settings.decrypt_https, "decrypt_https defaults to true");
+        app.global.proxy.update_config(|c| c.decrypt_https = false);
         app.collect_user_settings();
-        assert!(!app.settings.decrypt_https, "collect_user_settings persists decrypt_https=false");
+        assert!(!app.global.settings.decrypt_https, "collect_user_settings persists decrypt_https=false");
 
-        app.settings.interactor_default_server = "relay.internal.example".into();
-        app.proxy.update_config(|c| c.decrypt_https = true);
+        app.global.settings.interactor_default_server = "relay.internal.example".into();
+        app.global.proxy.update_config(|c| c.decrypt_https = true);
         app.apply_user_settings();
-        assert!(!app.proxy.config().decrypt_https);
+        assert!(!app.global.proxy.config().decrypt_https);
         assert_eq!(app.interactor_server, "relay.internal.example");
 
         // Older settings.json without decrypt_https still defaults to true.
@@ -299,7 +299,7 @@ mod tests {
         let port = probe.local_addr().expect("local addr").port();
         drop(probe);
 
-        app.settings.extra_listeners.push(crate::proxy::ListenerConfig {
+        app.global.settings.extra_listeners.push(crate::proxy::ListenerConfig {
             id: 1,
             host: "127.0.0.1".into(),
             port,
@@ -307,7 +307,7 @@ mod tests {
         });
         assert!(crate::ui_proxy::start_extra_listener(&mut app, 0));
         assert!(
-            app.extra_listeners
+            app.global.extra_listeners
                 .iter()
                 .find(|r| r.id == 1)
                 .is_some_and(|r| r.running.load(std::sync::atomic::Ordering::SeqCst)),
@@ -316,7 +316,7 @@ mod tests {
 
         crate::ui_proxy::stop_extra_listener(&mut app, 0);
         assert!(
-            !app.extra_listeners
+            !app.global.extra_listeners
                 .iter()
                 .find(|r| r.id == 1)
                 .is_some_and(|r| r.running.load(std::sync::atomic::Ordering::SeqCst)),
@@ -332,8 +332,8 @@ mod tests {
 
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Dashboard).build_with_ctx();
         ctx.enable_accesskit();
-        app.show_settings = true;
-        app.settings_page = SettingsPage::Proxy;
+        app.global.show_settings = true;
+        app.global.settings_page = SettingsPage::Proxy;
 
         let run_frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput {
@@ -369,7 +369,7 @@ mod tests {
         let upd = run_frame(&ctx, &mut app, vec![]);
         let add_pos = find_button(&upd, "Add");
         let _ = click(&ctx, &mut app, add_pos);
-        assert_eq!(app.settings.extra_listeners.len(), 1, "Add creates one additional listener");
+        assert_eq!(app.global.settings.extra_listeners.len(), 1, "Add creates one additional listener");
 
         // Run an extra idle frame to verify selection persists across frames (regression test for
         // the Option<usize> vs usize IdTypeMap mismatch that reset selection to None every frame).
@@ -377,7 +377,7 @@ mod tests {
         let remove_pos = find_button(&upd, "Remove");
         click(&ctx, &mut app, remove_pos);
         assert!(
-            app.settings.extra_listeners.is_empty(),
+            app.global.settings.extra_listeners.is_empty(),
             "clicking Remove deletes the selected additional listener"
         );
     }

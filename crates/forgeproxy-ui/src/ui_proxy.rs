@@ -24,13 +24,13 @@ pub fn proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// Open the proxy browser (used by every "Open browser" button and the globe icon).
 pub fn open_browser(app: &mut App) {
-    if !app.proxy.running.load(Ordering::SeqCst) && !start_listener(app) {
+    if !app.global.proxy.running.load(Ordering::SeqCst) && !start_listener(app) {
         return;
     }
-    let port: u16 = app.proxy_port.trim().parse().unwrap_or(rules::PROXY_PORT);
+    let port: u16 = app.global.proxy_port.trim().parse().unwrap_or(rules::PROXY_PORT);
     // with HTTPS interception on, let a Chromium-family browser trust the root CA by its key
-    let decrypting = app.proxy.config().decrypt_https;
-    let pin = app.ca.as_ref()
+    let decrypting = app.global.proxy.config().decrypt_https;
+    let pin = app.global.ca.as_ref()
         .filter(|_| decrypting)
         .and_then(|ca| ca.spki_sha256_base64().ok());
     let unencrypted_warning = launch_warning(decrypting, pin.is_some());
@@ -38,24 +38,24 @@ pub fn open_browser(app: &mut App) {
     // a short status
     // Settings > Proxy > Browser: the binary, the profile, the extra flags and the page
     let profile = crate::browser::BrowserProfile {
-        binary: app.settings.browser_binary.clone(),
-        profile_dir: app.settings.browser_profile_dir.clone(),
-        extra_args: app.settings.browser_extra_args.clone(),
-        start_url: app.settings.browser_start_url.clone(),
+        binary: app.global.settings.browser_binary.clone(),
+        profile_dir: app.global.settings.browser_profile_dir.clone(),
+        extra_args: app.global.settings.browser_extra_args.clone(),
+        start_url: app.global.settings.browser_start_url.clone(),
     };
     let start = profile.url().to_string();
-    app.proxy_msg = match crate::browser::open_with(app.proxy_host.trim(), port, &start, pin.as_deref(), &profile) {
+    app.global.proxy_msg = match crate::browser::open_with(app.global.proxy_host.trim(), port, &start, pin.as_deref(), &profile) {
         Ok(m) => {
-            proxy::log(&app.proxy.events, m);
+            proxy::log(&app.global.proxy.events, m);
             match unencrypted_warning {
                 Some(w) => {
-                    proxy::log_warning(&app.proxy.events, w);
+                    proxy::log_warning(&app.global.proxy.events, w);
                     "Browser opened: HTTPS not intercepted (see Event log)".to_string()
                 }
                 None => "Browser opened (isolated profile)".to_string(),
             }
         }
-        Err(e) => { proxy::log_error(&app.proxy.events, e); "Couldn't open a browser (see Event log)".to_string() }
+        Err(e) => { proxy::log_error(&app.global.proxy.events, e); "Couldn't open a browser (see Event log)".to_string() }
     };
 }
 
@@ -76,25 +76,25 @@ fn launch_warning(decrypting: bool, have_pin: bool) -> Option<&'static str> {
 /// automatically try the next few ports so the workbench opens with a working listener without
 /// overwriting the user's saved port preference in `settings.json`.
 pub fn start_listener_at_startup(app: &mut App) -> bool {
-    let host = app.proxy_host.trim().to_string();
-    let port_str = app.proxy_port.trim().to_string();
+    let host = app.global.proxy_host.trim().to_string();
+    let port_str = app.global.proxy_port.trim().to_string();
     let addr = match port_str.parse::<u16>() {
         Ok(port) => crate::upstream::authority(&host, port),
         Err(_) => format!("{host}:{port_str}"),
     };
-    let opts = proxy::ListenerOptions { invisible: app.settings.proxy_invisible, ..Default::default() };
-    let first_err = match proxy::start_with(app.proxy.clone(), addr.clone(), opts.clone(), app.proxy.running.clone(), app.proxy.stop.clone()) {
+    let opts = proxy::ListenerOptions { invisible: app.global.settings.proxy_invisible, ..Default::default() };
+    let first_err = match proxy::start_with(app.global.proxy.clone(), addr.clone(), opts.clone(), app.global.proxy.running.clone(), app.global.proxy.stop.clone()) {
         Ok(()) => {
-            app.proxy_msg.clear();
-            if !proxy::is_loopback_interface(&app.proxy_host) {
-                proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&app.proxy_host));
+            app.global.proxy_msg.clear();
+            if !proxy::is_loopback_interface(&app.global.proxy_host) {
+                proxy::log_warning(&app.global.proxy.events, proxy::exposed_listener_warning(&app.global.proxy_host));
             }
             return true;
         }
         Err(e) => e,
     };
 
-    if app.cli_proxy_port.is_none() {
+    if app.global.cli_proxy_port.is_none() {
         if let Ok(base_port) = port_str.parse::<u16>() {
             match std::net::TcpListener::bind(&addr) {
                 Ok(probe) => {
@@ -111,25 +111,25 @@ pub fn start_listener_at_startup(app: &mut App) -> bool {
                         };
                         let cand_addr = crate::upstream::authority(&host, candidate);
                         if proxy::start_with(
-                            app.proxy.clone(),
+                            app.global.proxy.clone(),
                             cand_addr.clone(),
                             opts.clone(),
-                            app.proxy.running.clone(),
-                            app.proxy.stop.clone(),
+                            app.global.proxy.running.clone(),
+                            app.global.proxy.stop.clone(),
                         )
                         .is_ok()
                         {
                             let cand_str = candidate.to_string();
-                            app.proxy_port = cand_str.clone();
+                            app.global.proxy_port = cand_str.clone();
                             // Keep the fallback session-only so flush_user_settings() does not
                             // overwrite the user's saved default port in settings.json.
-                            app.cli_proxy_port = Some(cand_str);
-                            if !proxy::is_loopback_interface(&app.proxy_host) {
-                                proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&app.proxy_host));
+                            app.global.cli_proxy_port = Some(cand_str);
+                            if !proxy::is_loopback_interface(&app.global.proxy_host) {
+                                proxy::log_warning(&app.global.proxy.events, proxy::exposed_listener_warning(&app.global.proxy_host));
                             }
                             let msg = format!("Port {base_port} is in use — listening on {cand_addr}");
-                            proxy::log_warning(&app.proxy.events, msg.clone());
-                            app.proxy_msg = msg.clone();
+                            proxy::log_warning(&app.global.proxy.events, msg.clone());
+                            app.global.proxy_msg = msg.clone();
                             app.toast(theme::NoticeKind::Warning, msg);
                             return true;
                         }
@@ -140,27 +140,27 @@ pub fn start_listener_at_startup(app: &mut App) -> bool {
         }
     }
 
-    proxy::log_error(&app.proxy.events, first_err.clone());
-    app.proxy_msg = first_err;
+    proxy::log_error(&app.global.proxy.events, first_err.clone());
+    app.global.proxy_msg = first_err;
     false
 }
 
 pub fn start_listener(app: &mut App) -> bool {
-    let host = app.proxy_host.trim();
-    let port_str = app.proxy_port.trim();
+    let host = app.global.proxy_host.trim();
+    let port_str = app.global.proxy_port.trim();
     let addr = match port_str.parse::<u16>() {
         Ok(port) => crate::upstream::authority(host, port),
         Err(_) => format!("{host}:{port_str}"),
     };
-    let opts = proxy::ListenerOptions { invisible: app.settings.proxy_invisible, ..Default::default() };
-    if let Err(e) = proxy::start_with(app.proxy.clone(), addr, opts, app.proxy.running.clone(), app.proxy.stop.clone()) {
-        proxy::log_error(&app.proxy.events, e.clone());
-        app.proxy_msg = e;
+    let opts = proxy::ListenerOptions { invisible: app.global.settings.proxy_invisible, ..Default::default() };
+    if let Err(e) = proxy::start_with(app.global.proxy.clone(), addr, opts, app.global.proxy.running.clone(), app.global.proxy.stop.clone()) {
+        proxy::log_error(&app.global.proxy.events, e.clone());
+        app.global.proxy_msg = e;
         false
     } else {
-        app.proxy_msg.clear();
-        if !proxy::is_loopback_interface(&app.proxy_host) {
-            proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&app.proxy_host));
+        app.global.proxy_msg.clear();
+        if !proxy::is_loopback_interface(&app.global.proxy_host) {
+            proxy::log_warning(&app.global.proxy.events, proxy::exposed_listener_warning(&app.global.proxy_host));
         }
         true
     }
@@ -168,37 +168,37 @@ pub fn start_listener(app: &mut App) -> bool {
 
 /// Look up (or create) the runtime state for an additional listener by `id`.
 pub fn extra_listener_runtime(app: &mut App, id: u64) -> usize {
-    if let Some(i) = app.extra_listeners.iter().position(|l| l.id == id) {
+    if let Some(i) = app.global.extra_listeners.iter().position(|l| l.id == id) {
         return i;
     }
-    app.extra_listeners.push(crate::state::ExtraListenerRuntime::new(id));
-    app.extra_listeners.len() - 1
+    app.global.extra_listeners.push(crate::state::ExtraListenerRuntime::new(id));
+    app.global.extra_listeners.len() - 1
 }
 
 /// Start an additional listener configured at `settings.extra_listeners[idx]`.
 pub fn start_extra_listener(app: &mut App, idx: usize) -> bool {
-    let Some(cfg) = app.settings.extra_listeners.get(idx).cloned() else { return false };
+    let Some(cfg) = app.global.settings.extra_listeners.get(idx).cloned() else { return false };
     let rt_idx = extra_listener_runtime(app, cfg.id);
     // Stop any previous thread and allocate fresh flags so an exiting accept loop
     // from an earlier run can never overwrite the new listener's `running` flag.
-    app.extra_listeners[rt_idx].stop.store(true, Ordering::SeqCst);
+    app.global.extra_listeners[rt_idx].stop.store(true, Ordering::SeqCst);
     let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    app.extra_listeners[rt_idx].running = running.clone();
-    app.extra_listeners[rt_idx].stop = stop.clone();
+    app.global.extra_listeners[rt_idx].running = running.clone();
+    app.global.extra_listeners[rt_idx].stop = stop.clone();
     let addr = crate::upstream::authority(cfg.host.trim(), cfg.port);
     let opts = proxy::ListenerOptions::from(&cfg);
-    match proxy::start_with(app.proxy.clone(), addr, opts, running, stop) {
+    match proxy::start_with(app.global.proxy.clone(), addr, opts, running, stop) {
         Ok(()) => {
-            app.extra_listeners[rt_idx].error.clear();
+            app.global.extra_listeners[rt_idx].error.clear();
             if !proxy::is_loopback_interface(&cfg.host) {
-                proxy::log_warning(&app.proxy.events, proxy::exposed_listener_warning(&cfg.host));
+                proxy::log_warning(&app.global.proxy.events, proxy::exposed_listener_warning(&cfg.host));
             }
             true
         }
         Err(e) => {
-            proxy::log_error(&app.proxy.events, e.clone());
-            app.extra_listeners[rt_idx].error = e;
+            proxy::log_error(&app.global.proxy.events, e.clone());
+            app.global.extra_listeners[rt_idx].error = e;
             false
         }
     }
@@ -206,8 +206,8 @@ pub fn start_extra_listener(app: &mut App, idx: usize) -> bool {
 
 /// Stop an additional listener configured at `settings.extra_listeners[idx]`.
 pub fn stop_extra_listener(app: &mut App, idx: usize) {
-    let Some(id) = app.settings.extra_listeners.get(idx).map(|c| c.id) else { return };
-    if let Some(rt) = app.extra_listeners.iter().find(|l| l.id == id) {
+    let Some(id) = app.global.settings.extra_listeners.get(idx).map(|c| c.id) else { return };
+    if let Some(rt) = app.global.extra_listeners.iter().find(|l| l.id == id) {
         rt.stop.store(true, Ordering::SeqCst);
         rt.running.store(false, Ordering::SeqCst);
     }
@@ -224,18 +224,18 @@ struct HeldSummary {
 /// item reached the front); clear the editor when the queue is empty. Returns the front
 /// item's summary, or None when nothing is held.
 fn sync_held(app: &mut App) -> Option<HeldSummary> {
-    let held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+    let held = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
     match held.first() {
         Some(h) => {
-            if app.held_loaded != Some(h.id) {
-                app.held_edit = h.raw.clone();
-                app.held_loaded = Some(h.id);
+            if app.project.held_loaded != Some(h.id) {
+                app.project.held_edit = h.raw.clone();
+                app.project.held_loaded = Some(h.id);
             }
             Some(HeldSummary { kind: h.kind, url: h.url.clone(), note: h.note.clone() })
         }
         None => {
-            if app.held_loaded.take().is_some() {
-                app.held_edit.clear();
+            if app.project.held_loaded.take().is_some() {
+                app.project.held_edit.clear();
             }
             None
         }
@@ -299,7 +299,7 @@ fn queue_pill_label(idx: usize, kind: HeldKind, url: &str, multi_host: bool) -> 
 
 fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
     let (held_count, front_kind, queue_preview): (usize, Option<HeldKind>, Vec<(HeldKind, String)>) = {
-        let held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
         let front = held.first().map(|h| h.kind);
         let preview = held.iter().take(6).map(|h| (h.kind, h.url.clone())).collect();
         (held.len(), front, preview)
@@ -316,7 +316,7 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = theme::TOOLBAR_H;
                 ui.spacing_mut().button_padding.y = 3.0;
-                let on = app.proxy.intercept.load(Ordering::SeqCst);
+                let on = app.global.proxy.intercept.load(Ordering::SeqCst);
                 let (txt, col, tc) = if on { ("Intercept on", p.accent, p.accent_text) } else { ("Intercept off", p.header, p.text) };
                 let toggle = egui::Button::new(if on { bold(txt, theme::FONT_UI).color(tc) } else { RichText::new(txt).size(theme::FONT_UI).color(tc) })
                     .fill(col)
@@ -341,20 +341,20 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if held_count > 0 && !matches!(front_kind, Some(HeldKind::WebSocket(_))) {
-                        crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                        crate::ui_inspector::toggle_button(ui, &mut app.global.inspector);
                     }
                     if theme::plain_button(ui, p, "Open browser", true).clicked() { open_browser(app); }
-                    if !app.proxy_msg.is_empty() {
-                        let is_err = app.proxy_msg.to_ascii_lowercase().contains("could not")
-                            || app.proxy_msg.to_ascii_lowercase().contains("failed")
-                            || app.proxy_msg.to_ascii_lowercase().contains("error")
-                            || app.proxy_msg.to_ascii_lowercase().contains("cannot");
+                    if !app.global.proxy_msg.is_empty() {
+                        let is_err = app.global.proxy_msg.to_ascii_lowercase().contains("could not")
+                            || app.global.proxy_msg.to_ascii_lowercase().contains("failed")
+                            || app.global.proxy_msg.to_ascii_lowercase().contains("error")
+                            || app.global.proxy_msg.to_ascii_lowercase().contains("cannot");
                         let msg_col = if is_err { p.error } else { p.disabled };
                         let room = (ui.available_width() - 8.0).clamp(0.0, 320.0);
                         if room > 40.0 {
                             ui.allocate_ui_with_layout(egui::vec2(room, theme::TOOLBAR_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add(egui::Label::new(RichText::new(&app.proxy_msg).size(theme::FONT_CAPTION).color(msg_col)).truncate())
-                                    .on_hover_text(&app.proxy_msg);
+                                ui.add(egui::Label::new(RichText::new(&app.global.proxy_msg).size(theme::FONT_CAPTION).color(msg_col)).truncate())
+                                    .on_hover_text(&app.global.proxy_msg);
                             });
                         }
                     }
@@ -365,18 +365,22 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.spacing_mut().interact_size.y = 22.0;
                 ui.label(RichText::new("Hold:").size(theme::FONT_CAPTION).color(p.disabled));
-                let cfg = app.proxy.config();
+                let cfg = app.global.proxy.config();
                 let mut toggle_flag = |label: &str, cur: bool, tip: &str, apply: fn(&mut proxy::ProxyConfig, bool)| {
                     if theme::pill(ui, p, label, cur).on_hover_text(tip).clicked() {
-                        app.proxy.update_config(|c| apply(c, !cur));
+                        app.global.proxy.update_config(|c| apply(c, !cur));
                     }
                 };
                 toggle_flag("Requests", cfg.intercept_requests, "Hold outgoing HTTP requests while Intercept is on", |c, v| c.intercept_requests = v);
                 toggle_flag("Responses", cfg.intercept_responses, "Hold incoming HTTP responses while Intercept is on", |c, v| c.intercept_responses = v);
                 toggle_flag("WS -> Server", cfg.intercept_ws_c2s, "Hold client-to-server WebSocket messages while Intercept is on", |c, v| c.intercept_ws_c2s = v);
                 toggle_flag("WS -> Client", cfg.intercept_ws_s2c, "Hold server-to-client WebSocket messages while Intercept is on", |c, v| c.intercept_ws_s2c = v);
-                ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
-                    .on_hover_text("Hold only items inside Target > Scope; others forward immediately");
+                if ui.checkbox(&mut app.intercept_only_in_scope, "Only in scope")
+                    .on_hover_text("Hold only items inside Target > Scope; others forward immediately")
+                    .changed()
+                {
+                    app.mark_config_dirty();
+                }
                 let has_include = app.target_scope.include.iter().any(|r| {
                     r.enabled && (!r.prefix.trim().is_empty() || (app.target_scope.advanced && r.has_parts()))
                 });
@@ -401,7 +405,7 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
     // look at the queue again rather than trusting `held_count`
     if let Some(front) = sync_held(app) {
         let (live_held_count, live_queue_preview): (usize, Vec<(HeldKind, String)>) = {
-            let held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+            let held = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
             (held.len(), held.iter().take(6).map(|h| (h.kind, h.url.clone())).collect())
         };
         if live_held_count > 1 {
@@ -481,9 +485,9 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
             HeldKind::Request | HeldKind::Response => {
                 if front.kind == HeldKind::Request {
-                    crate::ui_inspector::inspector_panel_editable(ui, p, &mut app.inspector, "intercept", &held, &mut app.held_edit, None);
+                    crate::ui_inspector::inspector_panel_editable(ui, p, &mut app.global.inspector, "intercept", &held, &mut app.project.held_edit, None);
                 } else {
-                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "intercept", &held, "", Some(&app.held_edit));
+                    crate::ui_inspector::inspector_panel(ui, p, &mut app.global.inspector, "intercept", &held, "", Some(&app.project.held_edit));
                 }
                 let out = editor::message_editor(ui, p, "held", &mut app.held_edit, true, false, (ui.available_height() - 4.0).max(80.0));
                 let cur = app.held_edit.clone();
@@ -495,7 +499,7 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
         return;
     }
-    let on = app.proxy.intercept.load(Ordering::SeqCst);
+    let on = app.global.proxy.intercept.load(Ordering::SeqCst);
     let (title, text, cta) = if on {
         (
             "Intercept is on",
@@ -520,8 +524,8 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 pub fn toggle_intercept(app: &mut App) {
-    let on = !app.proxy.intercept.load(Ordering::SeqCst);
-    app.proxy.intercept.store(on, Ordering::SeqCst);
+    let on = !app.global.proxy.intercept.load(Ordering::SeqCst);
+    app.global.proxy.intercept.store(on, Ordering::SeqCst);
     if !on {
         forward_all(app);
     }
@@ -530,55 +534,55 @@ pub fn toggle_intercept(app: &mut App) {
 /// Forward the front item: as edited when the editor holds it, otherwise unchanged (say,
 /// Ctrl+F from another tab before it was ever shown).
 pub fn forward(app: &mut App) {
-    let mut held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
     if !held.is_empty() {
         let h = held.remove(0);
-        let text = if app.held_loaded == Some(h.id) { app.held_edit.clone() } else { h.raw };
+        let text = if app.project.held_loaded == Some(h.id) { app.project.held_edit.clone() } else { h.raw };
         let _ = h.reply.send(Decision::Forward(text));
     }
-    app.held_loaded = None;
-    app.held_edit.clear();
+    app.project.held_loaded = None;
+    app.project.held_edit.clear();
 }
 
 /// Forward the front request and hold its response when the server answers.
 pub fn forward_and_intercept_response(app: &mut App) {
-    let mut held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
     if !held.is_empty() {
         let h = held.remove(0);
-        let text = if app.held_loaded == Some(h.id) { app.held_edit.clone() } else { h.raw };
+        let text = if app.project.held_loaded == Some(h.id) { app.project.held_edit.clone() } else { h.raw };
         let _ = h.reply.send(Decision::ForwardAndInterceptResponse(text));
     }
-    app.held_loaded = None;
-    app.held_edit.clear();
+    app.project.held_loaded = None;
+    app.project.held_edit.clear();
 }
 
 /// Forward every waiting item (the open editor's item as edited, the rest unchanged).
 pub fn forward_all(app: &mut App) {
-    for h in app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-        let text = if app.held_loaded == Some(h.id) { app.held_edit.clone() } else { h.raw };
+    for h in app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        let text = if app.project.held_loaded == Some(h.id) { app.project.held_edit.clone() } else { h.raw };
         let _ = h.reply.send(Decision::Forward(text));
     }
-    app.held_loaded = None;
-    app.held_edit.clear();
+    app.project.held_loaded = None;
+    app.project.held_edit.clear();
 }
 
 /// Drop every waiting item.
 pub fn drop_all(app: &mut App) {
-    for h in app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+    for h in app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
         let _ = h.reply.send(Decision::Drop);
     }
-    app.held_loaded = None;
-    app.held_edit.clear();
+    app.project.held_loaded = None;
+    app.project.held_edit.clear();
 }
 
 pub fn drop_held(app: &mut App) {
-    let mut held = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner());
     if !held.is_empty() {
         let h = held.remove(0);
         let _ = h.reply.send(Decision::Drop);
     }
-    app.held_loaded = None;
-    app.held_edit.clear();
+    app.project.held_loaded = None;
+    app.project.held_edit.clear();
 }
 
 /// Proxy > WebSockets: the frames captured on upgraded connections, and the payload of the
@@ -637,8 +641,8 @@ fn sort_ws_messages(messages: &mut [std::sync::Arc<crate::websocket::WsMessage>]
 }
 
 fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let messages = app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let any_open = !app.proxy.ws_live.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let messages = app.global.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let any_open = !app.global.proxy.ws_live.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     // a connection that has opened but said nothing yet is still worth a composer
     if messages.is_empty() && !any_open {
         let (_, open) = theme::empty_state(
@@ -828,7 +832,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                 if let Some(next_idx) = theme::table_arrow_nav(ui, filtered_messages.len(), cur_idx) {
                     clicked = Some(filtered_messages[next_idx].id);
                     scroll_to_idx = Some(next_idx);
-                } else if sel.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
+                } else if sel.is_some() && app.global.drawer.is_none() && theme::detail_escape_pressed(ui) {
                     close_ws = true;
                 }
             }
@@ -890,7 +894,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     if let Some((entry_id, host, path, payload, is_bin, tls)) = send_to_ws_replay {
         let resolved_tls = tls.or_else(|| {
-            app.history.row(entry_id).and_then(|e| {
+            app.global.history.row(entry_id).and_then(|e| {
                 if e.url.starts_with("https://") || e.url.starts_with("wss://") {
                     Some(true)
                 } else if e.url.starts_with("http://") || e.url.starts_with("ws://") {
@@ -909,7 +913,7 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// Only the thread relaying a connection may write to it, so what is composed here is handed
 /// to that thread rather than sent from the interface.
 fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let links = app.proxy.ws_live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let links = app.global.proxy.ws_live.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let target_id = egui::Id::new("ws_compose_target_entry");
     let mut picked_entry: Option<usize> = ui.ctx().data(|d| d.get_temp(target_id));
     if picked_entry.is_some_and(|eid| !links.iter().any(|l| l.entry_id == eid)) {
@@ -921,7 +925,7 @@ fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
         .and_then(|eid| links.iter().find(|l| l.entry_id == eid).cloned())
         .or_else(|| {
             app.ws_sel.and_then(|id| {
-                let messages = app.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let messages = app.global.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let entry = messages.iter().find(|m| m.id == id)?.entry_id;
                 links.iter().find(|l| l.entry_id == entry).cloned()
             })
@@ -1012,10 +1016,10 @@ fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.label(RichText::new(&app.ws_compose_msg).size(theme::FONT_CAPTION).color(p.warning));
                     }
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut app.ws_compose)
+                        egui::TextEdit::singleline(&mut app.project.ws_compose)
                             .id_salt("ws_compose_input")
                             .desired_width(ui.available_width().max(80.0))
-                            .hint_text(if app.ws_compose_binary {
+                            .hint_text(if app.project.ws_compose_binary {
                                 "Hex bytes (e.g. 48 65 6c 6c 6f) — Enter to send"
                             } else {
                                 "Message to send (Enter to send)…"
@@ -1076,7 +1080,7 @@ fn direction_color(p: &Palette, d: crate::websocket::Direction) -> egui::Color32
 fn history(app: &mut App, ui: &mut Ui, p: &Palette) {
     crate::ui_tools::capture_toolbar(app, ui, p);
     ui.add_space(4.0);
-    if app.history.is_empty() {
+    if app.global.history.is_empty() {
         let (_, open) = theme::empty_state(ui, p, EmptyIcon::History, "HTTP history is empty",
             "This shows all HTTP traffic between the proxy browser and your target applications, even while intercept is off.", Some("Open browser"));
         if open { open_browser(app); }
@@ -1102,24 +1106,26 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
     let mut editing: bool = ui.data(|d| d.get_temp(editing_id)).unwrap_or(false);
     let n = app.mr_rules.len();
     let sel = app.mr_sel.filter(|&i| i < n);
+    let mut dirty = false;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             if theme::side_button(ui, p, "Add", true).clicked() {
                 app.mr_rules.push(rewrite::Rule::new(RuleType::RequestHeader));
                 app.mr_sel = Some(app.mr_rules.len() - 1);
                 editing = true;
+                dirty = true;
             }
             if edit_button && theme::side_button(ui, p, "Edit", sel.is_some()).clicked() {
                 editing = !editing;
             }
             if theme::side_button(ui, p, "Remove", sel.is_some()).clicked() {
-                if let Some(i) = sel { app.mr_rules.remove(i); app.mr_sel = None; editing = false; }
+                if let Some(i) = sel { app.mr_rules.remove(i); app.mr_sel = None; editing = false; dirty = true; }
             }
             if theme::side_button(ui, p, "Up", sel.is_some_and(|i| i > 0)).clicked() {
-                if let Some(i) = sel { app.mr_rules.swap(i, i - 1); app.mr_sel = Some(i - 1); }
+                if let Some(i) = sel { app.mr_rules.swap(i, i - 1); app.mr_sel = Some(i - 1); dirty = true; }
             }
             if theme::side_button(ui, p, "Down", sel.is_some_and(|i| i + 1 < n)).clicked() {
-                if let Some(i) = sel { app.mr_rules.swap(i, i + 1); app.mr_sel = Some(i + 1); }
+                if let Some(i) = sel { app.mr_rules.swap(i, i + 1); app.mr_sel = Some(i + 1); dirty = true; }
             }
         });
         // (minimum width, share of the spare width) for Enabled, Item, Match, Replace, Type,
@@ -1138,6 +1144,9 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
                     let cb_resp = cb_ui
                         .centered_and_justified(|ui| ui.checkbox(&mut r.enabled, ""))
                         .inner;
+                    if cb_resp.changed() {
+                        dirty = true;
+                    }
                     theme::cell_text(ui, cells[1], r.kind.label(), fg);
                     theme::cell_text(ui, cells[2], &r.match_text, fg);
                     theme::cell_text(ui, cells[3], &r.replace_text, fg);
@@ -1162,44 +1171,52 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
         let field_w = (ui.available_width() - 150.0).clamp(160.0, 440.0);
         let r = &mut app.mr_rules[i];
         egui::Grid::new(("mr_edit", id)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            theme::grid_label(ui, p, "Enabled:"); ui.checkbox(&mut r.enabled, ""); ui.end_row();
+            theme::grid_label(ui, p, "Enabled:"); if ui.checkbox(&mut r.enabled, "").changed() { dirty = true; } ui.end_row();
             theme::grid_label(ui, p, "Type:");
             egui::ComboBox::from_id_salt(("mr_type", id)).selected_text(r.kind.label()).show_ui(ui, |ui| {
                 for t in RuleType::ALL {
                     if ui.selectable_value(&mut r.kind, t, t.label()).clicked() {
                         r.case_sensitive = t.starts_case_sensitive();
+                        dirty = true;
                     }
                 }
             });
             ui.end_row();
             theme::grid_label(ui, p, "Match:");
-            ui.add(egui::TextEdit::singleline(&mut r.match_text).id_salt((id, i, "match")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
-                .on_hover_text("Header rules run line by line; blank adds a new header. First-line rules see e.g. \"GET /path HTTP/1.1\".");
+            if ui.add(egui::TextEdit::singleline(&mut r.match_text).id_salt((id, i, "match")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
+                .on_hover_text("Header rules run line by line; blank adds a new header. First-line rules see e.g. \"GET /path HTTP/1.1\".")
+                .changed() { dirty = true; }
             ui.end_row();
             theme::grid_label(ui, p, "Replace:");
-            ui.add(egui::TextEdit::singleline(&mut r.replace_text).id_salt((id, i, "replace")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
-                .on_hover_text("Leave blank to remove matching header lines");
+            if ui.add(egui::TextEdit::singleline(&mut r.replace_text).id_salt((id, i, "replace")).desired_width(field_w).font(FontId::monospace(theme::FONT_CODE)))
+                .on_hover_text("Leave blank to remove matching header lines")
+                .changed() { dirty = true; }
             ui.end_row();
-            theme::grid_label(ui, p, "Regex match:"); ui.checkbox(&mut r.regex, ""); ui.end_row();
+            theme::grid_label(ui, p, "Regex match:"); if ui.checkbox(&mut r.regex, "").changed() { dirty = true; } ui.end_row();
             theme::grid_label(ui, p, "Case sensitive:");
-            ui.checkbox(&mut r.case_sensitive, "")
-                .on_hover_text("Off ignores case (e.g. user-agent matches User-Agent)");
+            if ui.checkbox(&mut r.case_sensitive, "")
+                .on_hover_text("Off ignores case (e.g. user-agent matches User-Agent)")
+                .changed() { dirty = true; }
             ui.end_row();
             theme::grid_label(ui, p, "In scope only:");
-            ui.checkbox(&mut r.in_scope_only, "")
-                .on_hover_text("Only apply this rule to requests matching Target Scope");
+            if ui.checkbox(&mut r.in_scope_only, "")
+                .on_hover_text("Only apply this rule to requests matching Target Scope")
+                .changed() { dirty = true; }
             ui.end_row();
             theme::grid_label(ui, p, "Host filter:");
-            ui.add(
+            if ui.add(
                 egui::TextEdit::singleline(&mut r.host_pattern)
                     .id_salt((id, i, "host"))
                     .desired_width(field_w)
                     .font(FontId::monospace(theme::FONT_CODE))
                     .hint_text("Any host (or e.g. api.example.com / *.example.com)"),
-            );
+            ).changed() { dirty = true; }
             ui.end_row();
-            theme::grid_label(ui, p, "Comment:"); ui.add(egui::TextEdit::singleline(&mut r.comment).id_salt((id, i, "comment")).desired_width(field_w)); ui.end_row();
+            theme::grid_label(ui, p, "Comment:"); if ui.add(egui::TextEdit::singleline(&mut r.comment).id_salt((id, i, "comment")).desired_width(field_w)).changed() { dirty = true; } ui.end_row();
         });
+    }
+    if dirty {
+        app.mark_config_dirty();
     }
     ui.data_mut(|d| d.insert_temp(editing_id, editing));
 }
@@ -1208,14 +1225,14 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(8.0);
     theme::section_title(ui, p, "Proxy listener", "The proxy receives requests from your browser here. \"Open browser\" starts a browser already set to use it.");
     ui.add_space(8.0);
-    let running = app.proxy.running.load(Ordering::SeqCst);
+    let running = app.global.proxy.running.load(Ordering::SeqCst);
     ui.horizontal_wrapped(|ui| {
         ui.label("Interface:");
-        ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.proxy_host).desired_width(130.0));
+        ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.global.proxy_host).desired_width(130.0));
         ui.label(":");
-        ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.proxy_port).desired_width(60.0));
+        ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.global.proxy_port).desired_width(60.0));
         if running {
-            if theme::plain_button(ui, p, "Stop", true).clicked() { app.proxy.stop.store(true, Ordering::SeqCst); }
+            if theme::plain_button(ui, p, "Stop", true).clicked() { app.global.proxy.stop.store(true, Ordering::SeqCst); }
             theme::status_badge(ui, p, "Running", p.success);
         } else {
             if theme::primary_button(ui, p, "Start").clicked() { start_listener(app); }
@@ -1223,24 +1240,25 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
         if theme::plain_button(ui, p, "Open browser", true).clicked() { open_browser(app); }
         if theme::plain_button(ui, p, "All proxy settings…", true).clicked() {
-            app.show_settings = true;
-            app.settings_page = crate::state::SettingsPage::Proxy;
+            app.global.show_settings = true;
+            app.global.settings_page = crate::state::SettingsPage::Proxy;
         }
     });
-    if !app.proxy_msg.is_empty() {
+    if !app.global.proxy_msg.is_empty() {
         ui.add_space(6.0);
-        let kind = theme::infer_notice_kind(&app.proxy_msg);
-        if theme::status_banner(ui, p, kind, &app.proxy_msg) {
-            app.proxy_msg.clear();
+        let kind = theme::infer_notice_kind(&app.global.proxy_msg);
+        if theme::status_banner(ui, p, kind, &app.global.proxy_msg) {
+            app.global.proxy_msg.clear();
         }
     }
-    if !app.settings.extra_listeners.is_empty() {
+    if !app.global.settings.extra_listeners.is_empty() {
         ui.add_space(12.0);
         theme::section_title(ui, p, "Additional listeners", "Configured in Settings > Proxy.");
         ui.add_space(4.0);
         let mut extra_toggle: Option<(usize, bool)> = None;
-        for (idx, l) in app.settings.extra_listeners.iter().enumerate() {
+        for (idx, l) in app.global.settings.extra_listeners.iter().enumerate() {
             let live = app
+                .global
                 .extra_listeners
                 .iter()
                 .find(|rt| rt.id == l.id)
@@ -1272,8 +1290,8 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(12.0);
     theme::section_title(ui, p, "HTTPS & HTTP/2", "How encrypted and multiplexed traffic is handled.");
     ui.add_space(4.0);
-    let decrypting = app.proxy.config().decrypt_https && app.tls_cache.is_some();
-    let h2_state = if app.settings.protocol.enable_http2 { "enabled" } else { "disabled" };
+    let decrypting = app.global.proxy.config().decrypt_https && app.global.tls_cache.is_some();
+    let h2_state = if app.global.settings.protocol.enable_http2 { "enabled" } else { "disabled" };
     let text = if decrypting {
         format!("HTTPS interception is on (leaf certificates signed by the root CA). HTTP/2 (ALPN h2) is {h2_state}. Configure in Settings > Proxy and Settings > Network & TLS.")
     } else {
@@ -1300,8 +1318,8 @@ pub fn filter_ribbon_with_trailing(
     searching: bool,
     trailing: impl FnOnce(&mut Ui),
 ) {
-    let expr_mode = app.history_expr_mode || !app.history_filter.expression.is_empty();
-    let f = &mut app.history_filter;
+    let expr_mode = app.project.history_expr_mode || !app.project.history_filter.expression.is_empty();
+    let f = &mut app.project.history_filter;
     egui::Frame::new()
         .fill(p.panel)
         .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
@@ -1342,7 +1360,7 @@ pub fn filter_ribbon_with_trailing(
                     .clicked()
                 {
                     let next = !expr_mode;
-                    app.history_expr_mode = next;
+                    app.project.history_expr_mode = next;
                     if next {
                         f.search_term.clear();
                     } else {
@@ -1405,7 +1423,7 @@ pub fn filter_ribbon_with_trailing(
                 }
                 if !f.is_default_filter() && theme::plain_button(ui, p, "Reset", true).on_hover_text("Reset filters").clicked() {
                     f.reset_filter();
-                    app.history_expr_mode = false;
+                    app.project.history_expr_mode = false;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
             });
@@ -1625,7 +1643,7 @@ pub fn scope_menu_pick_for(
     }
     ui.separator();
     // the row's messages are read from the store only while its menu is open
-    let full = app.history.load(e.id);
+    let full = app.global.history.load(e.id);
     if ui.add_enabled(full.is_some(), egui::Button::new("Copy as cURL")).on_hover_text("Copy the request as a curl command").clicked() {
         if let Some(full) = &full {
             ui.ctx().copy_text(crate::actions::entry_as_curl(full));
@@ -1674,15 +1692,15 @@ pub fn scope_menu_apply(app: &mut App, e: &crate::http::EntryRow, prefix: &str, 
         RowAction::AddToScope => app.target_scope.add(prefix),
         RowAction::RemoveFromScope => app.target_scope.remove(prefix, &crate::actions::entry_url(e)),
         RowAction::Highlight(h) => {
-            app.history.set_highlight(e.id, h);
+            app.global.history.set_highlight(e.id, h);
         }
         RowAction::Send(to) => {
-            if let Some(full) = app.history.load(e.id) {
+            if let Some(full) = app.global.history.load(e.id) {
                 crate::actions::send_to(app, &full, to);
             }
         }
         RowAction::AddManualFinding => {
-            if let Some(full) = app.history.load(e.id) {
+            if let Some(full) = app.global.history.load(e.id) {
                 let draft = crate::state::ManualFindingDraft::from_exchange(
                     &crate::actions::entry_url(e),
                     &e.method,
@@ -1762,16 +1780,16 @@ mod tests {
         ctx.enable_accesskit();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
-        app.tab = crate::state::Tab::Proxy;
+        app.global.tab = crate::state::Tab::Proxy;
         app.proxy_sub = 0;
-        app.proxy.intercept.store(true, Ordering::SeqCst);
+        app.global.proxy.intercept.store(true, Ordering::SeqCst);
         (ctx, app)
     }
 
     fn hold(app: &App, path: &str) -> Receiver<Decision> {
         let (tx, rx) = channel();
         let raw = format!("GET {path} HTTP/1.1\nHost: shop.test\n\n");
-        app.proxy.held.lock().unwrap().push(Held {
+        app.global.proxy.held.lock().unwrap().push(Held {
             id: crate::proxy::next_held_id(),
             kind: HeldKind::Request,
             raw,
@@ -1819,8 +1837,8 @@ mod tests {
         assert!(app.held_edit.contains("/cart"), "the held request is shown");
         // the toolbar button empties the queue mid-frame; the view below must cope
         click(&ctx, &mut app, "Intercept on");
-        assert!(!app.proxy.intercept.load(Ordering::SeqCst));
-        assert!(app.proxy.held.lock().unwrap().is_empty());
+        assert!(!app.global.proxy.intercept.load(Ordering::SeqCst));
+        assert!(app.global.proxy.held.lock().unwrap().is_empty());
         assert!(matches!(rx.try_recv(), Ok(Decision::Forward(raw)) if raw.contains("/cart")), "released unchanged");
         assert_eq!(app.held_loaded, None);
         assert!(app.held_edit.is_empty());
@@ -1835,7 +1853,7 @@ mod tests {
         let rx = hold(&app, "/two");
         click(&ctx, &mut app, "Drop");
         assert!(matches!(rx.try_recv(), Ok(Decision::Drop)));
-        assert!(app.proxy.held.lock().unwrap().is_empty());
+        assert!(app.global.proxy.held.lock().unwrap().is_empty());
         assert_eq!(app.held_loaded, None);
     }
 
@@ -1845,7 +1863,7 @@ mod tests {
         let _rx = hold(&app, "/a");
         frame(&ctx, &mut app, vec![]);
         assert!(app.held_loaded.is_some());
-        app.proxy.held.lock().unwrap().clear();
+        app.global.proxy.held.lock().unwrap().clear();
         frame(&ctx, &mut app, vec![]);
         assert_eq!(app.held_loaded, None);
         assert!(app.held_edit.is_empty());
@@ -1927,7 +1945,7 @@ mod tests {
         let entry = crate::test_utils::HttpFixture::get("shop.test", "/orders")
             .with_response("200 OK", "{\"orders\":[]}")
             .into_history_entry(1, "Proxy");
-        app.history.push(entry);
+        app.global.history.push(entry);
         (ctx, app)
     }
 
@@ -1967,7 +1985,7 @@ mod tests {
     #[test]
     fn a_history_row_offers_the_programs_the_user_registered() {
         let (ctx, mut app) = history_app();
-        app.settings.external_tools = vec![
+        app.global.settings.external_tools = vec![
             tool("Header survey"),
             crate::tooling::ExternalTool { command: String::new(), ..tool("Unfinished") },
         ];
@@ -1990,7 +2008,7 @@ mod tests {
         let inline_max = crate::ui_tools::MENU_TOOLS_INLINE_MAX;
         assert_table!([inline_max, inline_max + 1], |idx, count| {
             let (ctx, mut app) = history_app();
-            app.settings.external_tools = (1..=count).map(|n| tool(&format!("Survey {n}"))).collect();
+            app.global.settings.external_tools = (1..=count).map(|n| tool(&format!("Survey {n}"))).collect();
             let open = history_row_menu(&ctx, &mut app);
             let grouped = open.iter().any(|l| l == crate::ui_tools::MENU_TOOLS_SUBMENU);
             let listed = open.iter().filter(|l| l.starts_with("Survey ")).count();
@@ -2015,7 +2033,7 @@ mod tests {
     fn ws_app() -> (egui::Context, App) {
         let (ctx, mut app) = intercept_app();
         app.proxy_sub = 2; // WebSockets
-        app.history.push(crate::http::HttpEntry {
+        app.global.history.push(crate::http::HttpEntry {
             row: crate::http::EntryRow {
                 id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/socket".into(),
                 status: "101 Switching Protocols".into(), length: 0, mime: String::new(),
@@ -2028,7 +2046,7 @@ mod tests {
             (1usize, crate::websocket::Direction::ClientToServer, "{\"type\":\"subscribe\"}"),
             (2, crate::websocket::Direction::ServerToClient, "{\"type\":\"data\"}"),
         ] {
-            app.proxy.ws_messages.lock().unwrap().push(std::sync::Arc::new(crate::websocket::WsMessage {
+            app.global.proxy.ws_messages.lock().unwrap().push(std::sync::Arc::new(crate::websocket::WsMessage {
                 id, entry_id: 1, host: "shop.test".into(), path: "/socket".into(), tls: Some(false), direction,
                 opcode: crate::websocket::Opcode::Text, frames: 1, compressed: false, truncated: false,
                 length: payload.len(), payload: payload.into(), time: 1000 + id as u64, 
@@ -2100,7 +2118,7 @@ mod tests {
         crate::actions::send_ws_to_replay(&mut app, "127.0.0.1:3001", "/socket.io/?EIO=4", "42[\"hi\"]", false, Some(false));
         assert_eq!(app.ws_rep_url, "ws://127.0.0.1:3001/socket.io/?EIO=4");
         assert!(app.rep_ws_mode);
-        assert_eq!(app.tab, crate::state::Tab::Repeater);
+        assert_eq!(app.global.tab, crate::state::Tab::Repeater);
 
         crate::actions::send_ws_to_replay(&mut app, "example.com:8443", "/ws", "hello", false, Some(true));
         assert_eq!(app.ws_rep_url, "wss://example.com:8443/ws");
@@ -2122,7 +2140,7 @@ mod tests {
 
         // a connection opens
         let (tx, rx) = std::sync::mpsc::channel();
-        app.proxy.ws_live.lock().unwrap().push(crate::websocket::LiveLink {
+        app.global.proxy.ws_live.lock().unwrap().push(crate::websocket::LiveLink {
             link_id: crate::websocket::next_link_id(), entry_id: 1, host: "shop.test".into(), path: "/socket".into(), opened: 1000, send: tx,
         });
         app.ws_compose = "{\"type\":\"ping\"}".into();
@@ -2142,7 +2160,7 @@ mod tests {
     fn the_composer_will_not_send_text_that_is_not_hex_as_binary() {
         let (ctx, mut app) = ws_app();
         let (tx, rx) = std::sync::mpsc::channel();
-        app.proxy.ws_live.lock().unwrap().push(crate::websocket::LiveLink {
+        app.global.proxy.ws_live.lock().unwrap().push(crate::websocket::LiveLink {
             link_id: crate::websocket::next_link_id(), entry_id: 1, host: "shop.test".into(), path: "/socket".into(), opened: 1000, send: tx,
         });
         app.ws_compose_binary = true;
@@ -2179,7 +2197,7 @@ mod tests {
         let (ctx, mut app) = intercept_app();
         app.proxy_sub = 1; // HTTP history
         for (id, op) in [(1, "query Me"), (2, "mutation SignIn")] {
-            app.history.push(crate::http::HttpEntry {
+            app.global.history.push(crate::http::HttpEntry {
                 row: crate::http::EntryRow {
                     id, tool: "Proxy".into(), method: "POST".into(), url: "http://shop.test/graphql".into(),
                     host: "shop.test".into(), path: "/graphql".into(), status: "200 OK".into(), length: 0,
@@ -2205,7 +2223,7 @@ mod tests {
         app.proxy_sub = 1; // HTTP history
         for (id, path, status, length) in [(1, "/a", "404 Not Found", 30), (2, "/logo.png", "200 OK", 500), (3, "/b", "200 OK", 10)] {
             let (host, path) = ("shop.test".to_string(), path.to_string());
-            app.history.push(crate::http::HttpEntry {
+            app.global.history.push(crate::http::HttpEntry {
                 row: crate::http::EntryRow {
                     id, tool: "Proxy".into(), method: "GET".into(), url: format!("http://{host}{path}"), host, path, status: status.into(), length,
                     mime: "HTML".into(), truncated: false, time: id as u64 * 1000, elapsed_ms: 0, graphql: String::new(), ..Default::default()
@@ -2221,7 +2239,7 @@ mod tests {
         assert_eq!((app.history_filter.sort_column, app.history_filter.sort_ascending), (Some(crate::history::HistorySortColumn::Length), true));
         click(&ctx, &mut app, "Length");
         assert!(!app.history_filter.sort_ascending);
-        let ids: Vec<usize> = app.history.entries().iter().map(|e| e.id).collect();
+        let ids: Vec<usize> = app.global.history.entries().iter().map(|e| e.id).collect();
         assert_eq!(ids, [1, 2, 3], "sorting the table never reorders the recorded history");
         // pills: toggle Hide static off to reveal static asset, then hide 4xx
         click(&ctx, &mut app, "Hide static");
@@ -2278,24 +2296,24 @@ mod tests {
 
         // Explicit --port is respected and fails without silently switching ports.
         let mut pinned = crate::test_utils::MockAppBuilder::new().build();
-        pinned.proxy_host = "127.0.0.1".into();
-        pinned.proxy_port = busy_port.to_string();
-        pinned.cli_proxy_port = Some(busy_port.to_string());
+        pinned.global.proxy_host = "127.0.0.1".into();
+        pinned.global.proxy_port = busy_port.to_string();
+        pinned.global.cli_proxy_port = Some(busy_port.to_string());
         assert!(!start_listener_at_startup(&mut pinned));
-        assert_eq!(pinned.proxy_port, busy_port.to_string());
+        assert_eq!(pinned.global.proxy_port, busy_port.to_string());
 
         // Without an explicit --port, startup falls back to a nearby free port, notifies,
         // and keeps the fallback session-only (cli_proxy_port set so settings.json stays intact).
         let mut app = crate::test_utils::MockAppBuilder::new().build();
-        app.proxy_host = "127.0.0.1".into();
-        app.proxy_port = busy_port.to_string();
-        app.cli_proxy_port = None;
+        app.global.proxy_host = "127.0.0.1".into();
+        app.global.proxy_port = busy_port.to_string();
+        app.global.cli_proxy_port = None;
         assert!(start_listener_at_startup(&mut app));
-        assert_ne!(app.proxy_port, busy_port.to_string());
-        assert_eq!(app.cli_proxy_port.as_deref(), Some(app.proxy_port.as_str()));
-        assert!(app.proxy_msg.contains(&busy_port.to_string()));
-        assert!(app.pending_toasts.iter().any(|(k, _)| *k == theme::NoticeKind::Warning));
-        app.proxy.stop.store(true, Ordering::SeqCst);
+        assert_ne!(app.global.proxy_port, busy_port.to_string());
+        assert_eq!(app.global.cli_proxy_port.as_deref(), Some(app.global.proxy_port.as_str()));
+        assert!(app.global.proxy_msg.contains(&busy_port.to_string()));
+        assert!(app.global.pending_toasts.iter().any(|(k, _)| *k == theme::NoticeKind::Warning));
+        app.global.proxy.stop.store(true, Ordering::SeqCst);
         drop(blocker);
     }
 

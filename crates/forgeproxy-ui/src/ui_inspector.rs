@@ -970,9 +970,9 @@ mod ui_tests {
         ctx.enable_accesskit();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
-        app.tab = crate::state::Tab::Proxy;
+        app.global.tab = crate::state::Tab::Proxy;
         app.proxy_sub = 1;
-        app.history.push(crate::http::HttpEntry {
+        app.global.history.push(crate::http::HttpEntry {
             row: crate::http::EntryRow {
                 id: 1, tool: "Proxy".into(), method: "GET".into(), host: "shop.test".into(), path: "/".into(),
                 status: "200 OK".into(), length: response.len(), mime: "application/octet-stream".into(), url: "http://shop.test/".into(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
@@ -1011,13 +1011,13 @@ mod ui_tests {
             let (ctx, mut app) = app_on_history(request, response);
             all_modes(&ctx, &mut app);
             // Ctrl+Shift+N hides the Inspector, and shows it again
-            let shown = app.inspector.show_inspector;
+            let shown = app.global.inspector.show_inspector;
             let ctrl_shift_n = || egui::Event::Key { key: egui::Key::N, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT };
             frame(&ctx, &mut app, vec![ctrl_shift_n()]);
-            assert_eq!(app.inspector.show_inspector, !shown);
+            assert_eq!(app.global.inspector.show_inspector, !shown);
             all_modes(&ctx, &mut app);
             frame(&ctx, &mut app, vec![ctrl_shift_n()]);
-            assert_eq!(app.inspector.show_inspector, shown);
+            assert_eq!(app.global.inspector.show_inspector, shown);
             all_modes(&ctx, &mut app);
         }
     }
@@ -1029,7 +1029,7 @@ mod ui_tests {
     fn the_inspector_lists_a_graphql_operation_and_its_variables() {
         let request = "POST /graphql HTTP/1.1\nHost: shop.test\nContent-Type: application/json\n\n                       {\"query\":\"mutation Pay($amount: Int!) { pay }\",\"variables\":{\"amount\":500}}";
         let (ctx, mut app) = app_on_history(request, "HTTP/1.1 200 OK\n\nok");
-        app.inspector.show_inspector = true;
+        app.global.inspector.show_inspector = true;
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
         let nodes = &update.expect("accesskit").nodes;
@@ -1042,7 +1042,7 @@ mod ui_tests {
     #[test]
     fn clicking_an_inspector_row_feeds_the_auto_decoder() {
         let (ctx, mut app) = app_on_history("GET /?token=aGVsbG8gd29ybGQ%3D HTTP/1.1\nHost: shop.test\n\n", "HTTP/1.1 200 OK\nContent-Type: text/plain\n\nok");
-        app.inspector.show_inspector = true;
+        app.global.inspector.show_inspector = true;
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
         let nodes = &update.expect("accesskit").nodes;
@@ -1092,11 +1092,11 @@ mod ui_tests {
     /// History with two entries, the first selected, the Inspector shown.
     fn two_entries() -> (egui::Context, App) {
         let (ctx, mut app) = app_on_history("GET /?q=first HTTP/1.1\nHost: a.test\n\n", "HTTP/1.1 200 OK\nX-Token: one\n\nfirst body text");
-        let mut second = app.history.entries().remove(0);
+        let mut second = app.global.history.entries().remove(0);
         second.id = 2;
         second.request = "GET /?q=second HTTP/1.1\nHost: a.test\n\n".into();
-        app.history.push(second);
-        app.inspector.show_inspector = true;
+        app.global.history.push(second);
+        app.global.inspector.show_inspector = true;
         (ctx, app)
     }
 
@@ -1112,10 +1112,10 @@ mod ui_tests {
         // pick again, then go to another tab and back
         click_text(&ctx, &mut app, "second");
         assert!(picked(&ctx).is_some());
-        app.tab = crate::state::Tab::Repeater;
+        app.global.tab = crate::state::Tab::Repeater;
         frame(&ctx, &mut app, vec![]);
         assert_eq!(picked(&ctx), None, "another tab starts empty");
-        app.tab = crate::state::Tab::Proxy;
+        app.global.tab = crate::state::Tab::Proxy;
         frame(&ctx, &mut app, vec![]);
         assert_eq!(picked(&ctx), None);
         // a sub-tab change counts too
@@ -1157,7 +1157,7 @@ mod ui_tests {
         ctx.enable_accesskit();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
-        app.inspector.show_inspector = true;
+        app.global.inspector.show_inspector = true;
         app.rep_mut().request = "GET /?q=tabone HTTP/1.1\nHost: a.test\n\n".into();
         crate::actions::send_to_repeater(&mut app, "GET", "http://a.test/", "GET /?q=tabtwo HTTP/1.1\nHost: a.test\n\n");
         app.active_repeater_tab = 0;

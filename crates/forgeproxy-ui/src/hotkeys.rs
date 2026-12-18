@@ -282,27 +282,27 @@ pub fn label_for(overrides: &std::collections::BTreeMap<String, String>, action:
 }
 
 fn selected(app: &App) -> Option<std::sync::Arc<crate::http::HttpEntry>> {
-    let id = match app.tab {
+    let id = match app.global.tab {
         Tab::Target => app.target_selected_history_id.or(app.history_sel)?,
         _ => app.history_sel?,
     };
-    app.history.load(id)
+    app.global.history.load(id)
 }
 
 pub fn handle(app: &mut App, ctx: &egui::Context) {
     // the shortcut editor is waiting for keys: they are being offered as a binding, not
     // pressed to do something, and consuming them here would make a shortcut that is already
     // in use impossible to move
-    if app.hotkey_capturing.is_some() {
+    if app.global.hotkey_capturing.is_some() {
         return;
     }
     // do not fire workspace shortcuts behind a blocking modal dialog
     let modal_open = app.show_new_scan
-        || app.automation_import.is_some()
-        || app.project_dialog.is_some()
-        || app.show_exit_save_dialog
-        || app.show_new_project_dialog
-        || app.ca_confirm_regenerate
+        || app.global.automation_import.is_some()
+        || app.global.project_dialog.is_some()
+        || app.global.show_exit_save_dialog
+        || app.global.show_new_project_dialog
+        || app.global.ca_confirm_regenerate
         || app.decoder_pending_delete.is_some();
     if modal_open {
         return;
@@ -311,12 +311,12 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     // the tab, and the rest of this frame's keys belong to the tab they were pressed on.
     // While the command palette is open, only its own toggle shortcut is honoured.
     // While Settings is open (without the palette on top), only OpenSettings (Ctrl/Cmd+,) is honoured.
-    let fired: Vec<Action> = bindings(&app.settings.hotkeys)
+    let fired: Vec<Action> = bindings(&app.global.settings.hotkeys)
         .into_iter()
         .filter(|(a, _)| {
-            if app.show_palette {
+            if app.global.show_palette {
                 a.action == Action::CommandPalette
-            } else if app.show_settings {
+            } else if app.global.show_settings {
                 a.action == Action::OpenSettings
             } else {
                 true
@@ -334,65 +334,65 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
 ///
 /// Public because the shell's navigation rail, the View menu and the command palette all
 /// switch tools by asking for the same action a shortcut would, rather than each assigning
-/// `app.tab` for itself. There is one dispatch, and this is it.
+/// `app.global.tab` for itself. There is one dispatch, and this is it.
 pub fn perform(app: &mut App, action: Action) {
     match action {
-        Action::GoTo(tab) => app.tab = tab,
+        Action::GoTo(tab) => app.global.tab = tab,
         Action::SendToRepeater => send_somewhere(app, SendTo::Repeater),
         Action::SendToIntruder => send_somewhere(app, SendTo::Intruder),
         Action::SendToOrganizer => send_somewhere(app, SendTo::Organizer),
         Action::ToggleIntercept => ui_proxy::toggle_intercept(app),
         Action::ForwardHeld => {
-            let has_held = app.tab == Tab::Proxy
+            let has_held = app.global.tab == Tab::Proxy
                 && app.proxy_sub == 0
-                && !app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                && !app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             if has_held {
                 ui_proxy::forward(app);
             } else {
-                app.find_in_message = true;
+                app.global.find_in_message = true;
             }
         }
         Action::DropHeld => ui_proxy::drop_held(app),
-        Action::ToggleInspector => app.inspector.show_inspector = !app.inspector.show_inspector,
+        Action::ToggleInspector => app.global.inspector.show_inspector = !app.global.inspector.show_inspector,
         // the pane is found by the window, which this has no hold of: see `App::update`
-        Action::FindInMessage => app.find_in_message = true,
+        Action::FindInMessage => app.global.find_in_message = true,
         Action::SaveProject => crate::ui_core::save_project(app),
-        Action::OpenSettings => app.show_settings = !app.show_settings,
+        Action::OpenSettings => app.global.show_settings = !app.global.show_settings,
         Action::OpenDocs => actions::open_docs(app),
-        Action::ToggleRail => app.rail_collapsed = !app.rail_collapsed,
+        Action::ToggleRail => app.global.rail_collapsed = !app.global.rail_collapsed,
         Action::ToggleDrawer => {
-            app.drawer = if app.drawer.is_some() {
+            app.global.drawer = if app.global.drawer.is_some() {
                 None
             } else {
                 Some(crate::state::DrawerTab::EventLog)
             };
         }
         Action::CommandPalette => {
-            app.show_palette = !app.show_palette;
-            app.palette_query.clear();
+            app.global.show_palette = !app.global.show_palette;
+            app.global.palette_query.clear();
         }
         Action::SendRequest => {
-            if app.tab == Tab::Repeater && app.rep().can_send() {
+            if app.global.tab == Tab::Repeater && app.rep().can_send() {
                 actions::send_repeater(app);
             }
         }
         Action::NextTab | Action::PreviousTab => {
-            let idx = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
+            let idx = Tab::ALL.iter().position(|t| *t == app.global.tab).unwrap_or(0);
             let step = if action == Action::NextTab { 1 } else { Tab::ALL.len() - 1 };
-            app.tab = Tab::ALL[(idx + step) % Tab::ALL.len()];
+            app.global.tab = Tab::ALL[(idx + step) % Tab::ALL.len()];
         }
     }
 }
 
 /// Whether the current tab has a message that `SendTo*` hotkeys / palette commands can act on.
 pub fn has_sendable_message(app: &App) -> bool {
-    if app.tab == Tab::Repeater {
+    if app.global.tab == Tab::Repeater {
         return !app.rep().request.trim().is_empty();
     }
-    if app.tab == Tab::Proxy && app.proxy_sub == 0 {
-        return !app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if app.global.tab == Tab::Proxy && app.proxy_sub == 0 {
+        return !app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     }
-    if app.tab == Tab::Organizer {
+    if app.global.tab == Tab::Organizer {
         return app.org_sel.is_some_and(|id| app.organizer.iter().any(|it| it.id == id));
     }
     selected(app).is_some()
@@ -407,7 +407,7 @@ fn send_somewhere(app: &mut App, to: SendTo) {
         SendTo::Organizer => "Organizer",
         _ => return,
     };
-    if app.tab == Tab::Repeater {
+    if app.global.tab == Tab::Repeater {
         let tab = app.rep().clone();
         if tab.request.trim().is_empty() {
             return;
@@ -421,8 +421,8 @@ fn send_somewhere(app: &mut App, to: SendTo) {
         app.toast(crate::theme::NoticeKind::Info, format!("Sent to {dest}"));
         return;
     }
-    if app.tab == Tab::Proxy && app.proxy_sub == 0 {
-        let held_req = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).first().map(|h| (h.id, h.url.clone(), h.raw.clone()));
+    if app.global.tab == Tab::Proxy && app.proxy_sub == 0 {
+        let held_req = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).first().map(|h| (h.id, h.url.clone(), h.raw.clone()));
         if let Some((id, url, raw)) = held_req {
             let req = if app.held_loaded == Some(id) && !app.held_edit.trim().is_empty() {
                 app.held_edit.clone()
@@ -440,7 +440,7 @@ fn send_somewhere(app: &mut App, to: SendTo) {
             return;
         }
     }
-    if app.tab == Tab::Organizer {
+    if app.global.tab == Tab::Organizer {
         if let Some(it) = app.org_sel.and_then(|id| app.organizer.iter().find(|it| it.id == id)).cloned() {
             let url = actions::org_item_url(&it);
             let req = actions::org_item_request(&it);

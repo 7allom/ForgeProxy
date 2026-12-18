@@ -109,18 +109,18 @@ fn page_visible(info: &PageInfo, query: &str) -> bool {
 const SIDEBAR_W: f32 = 170.0;
 
 pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
-    if !app.show_settings {
+    if !app.global.show_settings {
         // a capture left open by a window that was closed would hold every shortcut down
-        app.hotkey_capturing = None;
-        app.ca_confirm_regenerate = false;
+        app.global.hotkey_capturing = None;
+        app.global.ca_confirm_regenerate = false;
         return;
     }
     // and so would one left behind by walking off the page it belongs to
-    if app.settings_page != SettingsPage::Hotkeys {
-        app.hotkey_capturing = None;
+    if app.global.settings_page != SettingsPage::Hotkeys {
+        app.global.hotkey_capturing = None;
     }
-    if app.settings_page != SettingsPage::Proxy {
-        app.ca_confirm_regenerate = false;
+    if app.global.settings_page != SettingsPage::Proxy {
+        app.global.ca_confirm_regenerate = false;
     }
     let search_id = egui::Id::new("settings_search");
     let mut search: String = ctx.data(|d| d.get_temp(search_id)).unwrap_or_default();
@@ -147,8 +147,12 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
         d.insert_temp(search_id, search);
     });
     if !open {
-        app.show_settings = false;
+        app.global.show_settings = false;
     }
+    // Settings widgets edit `settings`, `overrides`, and proxy rules directly via `&mut`;
+    // mark config dirty while the Settings window is open so effective settings, proxy
+    // config snapshots, and debounced disk persistence stay immediately in sync.
+    app.mark_config_dirty();
 }
 
 fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette, search: &mut String) {
@@ -196,7 +200,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette, search: &mut String) {
 
 /// Sidebar row with the highlight pill when it's the open page.
 fn nav_item(app: &mut App, ui: &mut Ui, p: &Palette, info: &PageInfo) {
-    let selected = app.settings_page == info.page;
+    let selected = app.global.settings_page == info.page;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), theme::ROW_HEIGHT + 2.0), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, info.name));
     if selected {
@@ -216,7 +220,7 @@ fn nav_item(app: &mut App, ui: &mut Ui, p: &Palette, info: &PageInfo) {
         );
     }
     if resp.clicked() {
-        app.settings_page = info.page;
+        app.global.settings_page = info.page;
     }
 }
 
@@ -243,23 +247,24 @@ fn set_override(app: &mut App, title: &str, project: bool) {
     match title {
         "Theme" => {
             app.overrides.theme = project.then(|| app.eff().theme);
-            app.cli_theme = None;
+            app.global.cli_theme = None;
         }
-        "Connection timeouts" => app.overrides.proxy_read_timeout_secs = project.then_some(app.settings.proxy_read_timeout_secs),
-        "Connections" => app.overrides.http_timeout_secs = project.then_some(app.settings.http_timeout_secs),
-        "Upstream proxy" => app.overrides.upstream_proxy = project.then(|| app.settings.upstream_proxy.clone()),
-        "Platform authentication" => app.overrides.platform_auth = project.then(|| app.settings.platform_auth.clone()),
-        "Client TLS certificates" => app.overrides.client_certs = project.then(|| app.settings.client_certs.clone()),
-        "Upstream TLS" => app.overrides.verify_upstream_tls = project.then_some(app.settings.protocol.verify_upstream_tls),
+        "Connection timeouts" => app.overrides.proxy_read_timeout_secs = project.then_some(app.global.settings.proxy_read_timeout_secs),
+        "Connections" => app.overrides.http_timeout_secs = project.then_some(app.global.settings.http_timeout_secs),
+        "Upstream proxy" => app.overrides.upstream_proxy = project.then(|| app.global.settings.upstream_proxy.clone()),
+        "Platform authentication" => app.overrides.platform_auth = project.then(|| app.global.settings.platform_auth.clone()),
+        "Client TLS certificates" => app.overrides.client_certs = project.then(|| app.global.settings.client_certs.clone()),
+        "Upstream TLS" => app.overrides.verify_upstream_tls = project.then_some(app.global.settings.protocol.verify_upstream_tls),
         _ => {}
     }
+    app.mark_config_dirty();
 }
 
 fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
     let q = search.trim().to_ascii_lowercase();
-    if !q.is_empty() && !page_visible(info(app.settings_page), &q) {
+    if !q.is_empty() && !page_visible(info(app.global.settings_page), &q) {
         if let Some(first_match) = PAGES.iter().find(|pg| page_visible(pg, &q)) {
-            app.settings_page = first_match.page;
+            app.global.settings_page = first_match.page;
         } else {
             ui.add_space(24.0);
             ui.centered_and_justified(|ui| {
@@ -268,7 +273,7 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
             return;
         }
     }
-    let info = info(app.settings_page);
+    let info = info(app.global.settings_page);
     let card_matches = |c: &Card| -> bool {
         !q.is_empty()
             && (c.title.to_ascii_lowercase().contains(&q) || c.description.to_ascii_lowercase().contains(&q))
@@ -294,7 +299,7 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
         });
     });
     ui.separator();
-    let focus = app.settings_focus.take();
+    let focus = app.global.settings_focus.take();
     // vertical only: cards fit the pane's width (wide tables scroll inside their own area)
     egui::ScrollArea::vertical().id_salt(("settings_page_scroll", info.group, info.name)).hscroll(false).auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 12, top: 0, bottom: 12 }).show(ui, |ui| {
@@ -357,8 +362,8 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
                             .color(p.disabled),
                     );
                     if theme::plain_button(ui, p, "Open Authentication settings", true).clicked() {
-                        app.settings_page = SettingsPage::Authentication;
-                        app.settings_focus = Some("Scanner form login");
+                        app.global.settings_page = SettingsPage::Authentication;
+                        app.global.settings_focus = Some("Scanner form login");
                     }
                 });
             }
@@ -453,14 +458,14 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
     match (page, title) {
         (SettingsPage::Proxy, "Proxy listeners") => proxy_listeners(app, ui, p),
         (SettingsPage::Proxy, "Request interception rules") => {
-            let cfg = app.proxy.config();
+            let cfg = app.global.proxy.config();
             let mut req_on = cfg.intercept_requests;
             if ui.checkbox(&mut req_on, "Intercept HTTP requests").changed() {
-                app.proxy.update_config(|c| c.intercept_requests = req_on);
+                app.global.proxy.update_config(|c| c.intercept_requests = req_on);
             }
             let mut rules = cfg.use_rules;
             if ui.checkbox(&mut rules, "Skip extensions listed under Skipped file extensions below").changed() {
-                app.proxy.update_config(|c| c.use_rules = rules);
+                app.global.proxy.update_config(|c| c.use_rules = rules);
             }
             if !rules {
                 ui.label(RichText::new("Rules off: Intercept holds every request.").size(theme::FONT_CAPTION).color(p.disabled));
@@ -468,25 +473,25 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.add_space(4.0);
             let mut resp_on = cfg.intercept_responses;
             if ui.checkbox(&mut resp_on, "Intercept HTTP responses").on_hover_text("Hold responses from servers before they reach the browser").changed() {
-                app.proxy.update_config(|c| c.intercept_responses = resp_on);
+                app.global.proxy.update_config(|c| c.intercept_responses = resp_on);
             }
             let mut skip_media = cfg.intercept_response_skip_media;
             if ui.checkbox(&mut skip_media, "Skip media/binary responses (images, fonts, audio, video, octet-stream)").changed() {
-                app.proxy.update_config(|c| c.intercept_response_skip_media = skip_media);
+                app.global.proxy.update_config(|c| c.intercept_response_skip_media = skip_media);
             }
             ui.add_space(4.0);
             let mut ws_c2s = cfg.intercept_ws_c2s;
             if ui.checkbox(&mut ws_c2s, "Intercept WebSocket client -> server messages").changed() {
-                app.proxy.update_config(|c| c.intercept_ws_c2s = ws_c2s);
+                app.global.proxy.update_config(|c| c.intercept_ws_c2s = ws_c2s);
             }
             let mut ws_s2c = cfg.intercept_ws_s2c;
             if ui.checkbox(&mut ws_s2c, "Intercept WebSocket server -> client messages").changed() {
-                app.proxy.update_config(|c| c.intercept_ws_s2c = ws_s2c);
+                app.global.proxy.update_config(|c| c.intercept_ws_s2c = ws_s2c);
             }
             ui.add_space(4.0);
             let mut fix = cfg.fix_length;
             if ui.checkbox(&mut fix, "Automatically update Content-Length header").on_hover_text("Recalculate Content-Length from the body of each forwarded request or response").changed() {
-                app.proxy.update_config(|c| c.fix_length = fix);
+                app.global.proxy.update_config(|c| c.fix_length = fix);
             }
         }
         (SettingsPage::Proxy, "HTTP match and replace rules") => ui_proxy::rules_editor(app, ui, p, "mr_settings", true),
@@ -495,7 +500,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::Proxy, "Connection timeouts") => {
             let timeout = match &mut app.overrides.proxy_read_timeout_secs {
                 Some(v) => v,
-                None => &mut app.settings.proxy_read_timeout_secs,
+                None => &mut app.global.settings.proxy_read_timeout_secs,
             };
             ui.horizontal(|ui| {
                 theme::grid_label(ui, p, "Proxy read timeout:");
@@ -524,25 +529,25 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                     .selected_text(&cur_name)
                     .width(190.0)
                     .show_ui(ui, |ui| {
-                        for (idx, prof) in app.scan_profiles.iter().enumerate() {
-                            ui.selectable_value(&mut app.active_scan_profile, idx, &prof.name);
+                        for (idx, prof) in app.project.scan_profiles.iter().enumerate() {
+                            ui.selectable_value(&mut app.project.active_scan_profile, idx, &prof.name);
                         }
                     });
-                ui.add(egui::TextEdit::singleline(&mut app.new_profile_name).desired_width(140.0).hint_text("New profile name"));
-                if theme::plain_button(ui, p, "Add", !app.new_profile_name.trim().is_empty()).clicked() {
-                    let mut p_new = app.scan_profiles[app.active_scan_profile].clone();
-                    p_new.name = app.new_profile_name.trim().to_string();
-                    app.scan_profiles.push(p_new);
-                    app.active_scan_profile = app.scan_profiles.len() - 1;
-                    app.new_profile_name.clear();
+                ui.add(egui::TextEdit::singleline(&mut app.project.new_profile_name).desired_width(140.0).hint_text("New profile name"));
+                if theme::plain_button(ui, p, "Add", !app.project.new_profile_name.trim().is_empty()).clicked() {
+                    let mut p_new = app.project.scan_profiles[app.project.active_scan_profile].clone();
+                    p_new.name = app.project.new_profile_name.trim().to_string();
+                    app.project.scan_profiles.push(p_new);
+                    app.project.active_scan_profile = app.project.scan_profiles.len() - 1;
+                    app.project.new_profile_name.clear();
                 }
-                if theme::plain_button(ui, p, "Delete", app.scan_profiles.len() > 1).clicked() {
-                    app.scan_profiles.remove(app.active_scan_profile);
-                    app.active_scan_profile = app.active_scan_profile.min(app.scan_profiles.len() - 1);
+                if theme::plain_button(ui, p, "Delete", app.project.scan_profiles.len() > 1).clicked() {
+                    app.project.scan_profiles.remove(app.project.active_scan_profile);
+                    app.project.active_scan_profile = app.project.active_scan_profile.min(app.project.scan_profiles.len() - 1);
                 }
             });
             ui.add_space(6.0);
-            let prof = &mut app.scan_profiles[app.active_scan_profile];
+            let prof = &mut app.project.scan_profiles[app.project.active_scan_profile];
             egui::Grid::new("settings_profile_fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 theme::grid_label(ui, p, "Intensity:");
                 ui.horizontal_wrapped(|ui| {
@@ -570,8 +575,8 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Enabled checks:").size(theme::FONT_CAPTION).color(p.disabled));
-                ui.add(egui::TextEdit::singleline(&mut app.scan_check_filter).desired_width(180.0).hint_text("Filter checks…"));
-                let needle_now = app.scan_check_filter.trim().to_ascii_lowercase();
+                ui.add(egui::TextEdit::singleline(&mut app.project.scan_check_filter).desired_width(180.0).hint_text("Filter checks…"));
+                let needle_now = app.project.scan_check_filter.trim().to_ascii_lowercase();
                 let matching_names: Vec<&str> = crate::scan::ALL_CHECKS
                     .iter()
                     .filter(|&&(cwe, name, _)| {
@@ -601,7 +606,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 ui.label(RichText::new(format!("{}/{} active", crate::scan::ALL_CHECKS.len().saturating_sub(disabled_count), crate::scan::ALL_CHECKS.len())).size(theme::FONT_CAPTION).color(p.disabled));
             });
             ui.add_space(4.0);
-            let needle = app.scan_check_filter.trim().to_ascii_lowercase();
+            let needle = app.project.scan_check_filter.trim().to_ascii_lowercase();
             theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical()
@@ -629,13 +634,13 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::Scanner | SettingsPage::Intruder, "Retries and backing off") => {
             egui::Grid::new(("settings_pool", title)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 theme::grid_label(ui, p, "Retries on network failure:");
-                ui.add(egui::DragValue::new(&mut app.settings.pool_retries).range(0..=10));
+                ui.add(egui::DragValue::new(&mut app.global.settings.pool_retries).range(0..=10));
                 ui.end_row();
                 theme::grid_label(ui, p, "Longest pause:");
-                ui.add(egui::DragValue::new(&mut app.settings.pool_max_backoff_secs).range(1..=600).suffix(" s"));
+                ui.add(egui::DragValue::new(&mut app.global.settings.pool_max_backoff_secs).range(1..=600).suffix(" s"));
                 ui.end_row();
             });
-            ui.checkbox(&mut app.settings.pool_back_off, "Pause and retry when the target answers 429 or 503")
+            ui.checkbox(&mut app.global.settings.pool_back_off, "Pause and retry when the target answers 429 or 503")
                 .on_hover_text("Every request waits: for the Retry-After the target gave, or a pause that doubles each time");
             ui.add_space(2.0);
             ui.label(RichText::new("A request that got no response is tried again after 0.5 s, then 1 s, 2 s…; the delay between requests applies across every worker.").size(theme::FONT_CAPTION).color(p.disabled));
@@ -643,20 +648,20 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::Intruder, "Attack execution") => {
             egui::Grid::new("settings_intruder_exec").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 theme::grid_label(ui, p, "Concurrent connections:");
-                ui.add(egui::Slider::new(&mut app.int_concurrency, 1..=50));
+                ui.add(egui::Slider::new(&mut app.global.int_concurrency, 1..=50));
                 ui.end_row();
                 theme::grid_label(ui, p, "Delay between requests:");
-                ui.add(egui::DragValue::new(&mut app.int_delay_ms).range(0..=60000).suffix(" ms"));
+                ui.add(egui::DragValue::new(&mut app.global.int_delay_ms).range(0..=60000).suffix(" ms"));
                 ui.end_row();
             });
             ui.add_space(4.0);
-            ui.checkbox(&mut app.int_update_host, "Update Host header to match target")
+            ui.checkbox(&mut app.global.int_update_host, "Update Host header to match target")
                 .on_hover_text("Off: send the Host header written in the request template");
         }
         (SettingsPage::Repeater, "Connections") => {
             let timeout = match &mut app.overrides.http_timeout_secs {
                 Some(v) => v,
-                None => &mut app.settings.http_timeout_secs,
+                None => &mut app.global.settings.http_timeout_secs,
             };
             ui.horizontal(|ui| {
                 theme::grid_label(ui, p, "HTTP client timeout:");
@@ -668,20 +673,20 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.label(RichText::new("Raise for slow or time-based tests.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Repeater, "Message modification") => {
-            ui.checkbox(&mut app.rep_unpack, "Unpack compressed responses")
+            ui.checkbox(&mut app.global.rep_unpack, "Unpack compressed responses")
                 .on_hover_text("Decompress gzip and deflate response bodies. Brotli is shown as received.");
             ui.label(RichText::new("Content-Length is calculated from the body and requests use CRLF line endings.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         (SettingsPage::Repeater, "Redirects") => {
             ui.horizontal(|ui| {
-                ui.radio_value(&mut app.rep_follow, false, "Never");
-                ui.radio_value(&mut app.rep_follow, true, "Always").on_hover_text("Follow up to 5 redirects");
+                ui.radio_value(&mut app.global.rep_follow, false, "Never");
+                ui.radio_value(&mut app.global.rep_follow, true, "Always").on_hover_text("Follow up to 5 redirects");
             });
         }
         (SettingsPage::Sequencer, "Live capture") => {
             ui.horizontal(|ui| {
                 theme::grid_label(ui, p, "Capture threads:");
-                ui.add(egui::Slider::new(&mut app.sequencer_threads, 1..=20));
+                ui.add(egui::Slider::new(&mut app.global.sequencer_threads, 1..=20));
             });
         }
         (SettingsPage::NetworkConnections, "Upstream proxy") => upstream_proxy(app, ui, p),
@@ -694,7 +699,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::NetworkTls, "Upstream TLS") => {
             let verify = match &mut app.overrides.verify_upstream_tls {
                 Some(v) => v,
-                None => &mut app.settings.protocol.verify_upstream_tls,
+                None => &mut app.global.settings.protocol.verify_upstream_tls,
             };
             ui.checkbox(verify, "Verify upstream server certificates")
                 .on_hover_text("On: require a trusted certificate matching the host. Off: accept any certificate (e.g. self-signed targets).");
@@ -706,9 +711,9 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_CAPTION).color(col)).wrap());
         }
         (SettingsPage::NetworkTls, "HTTP/2") => {
-            ui.checkbox(&mut app.settings.protocol.enable_http2, "Enable HTTP/2 (ALPN h2)")
+            ui.checkbox(&mut app.global.settings.protocol.enable_http2, "Enable HTTP/2 (ALPN h2)")
                 .on_hover_text("Negotiate HTTP/2 over TLS ALPN with browsers and upstream servers, and in Repeater Auto mode.");
-            let h2_note = if app.settings.protocol.enable_http2 {
+            let h2_note = if app.global.settings.protocol.enable_http2 {
                 "ALPN advertises h2 and http/1.1 on both browser and upstream TLS connections."
             } else {
                 "HTTP/2 disabled; all TLS connections advertise http/1.1 only."
@@ -722,7 +727,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 for z in [0.8_f32, 1.0, 1.25, 1.5] {
                     let on = (zoom - z).abs() < 0.01;
                     if pill(ui, p, &format!("{z}x"), on).clicked() {
-                        app.settings.zoom_factor = z;
+                        app.global.settings.zoom_factor = z;
                         ui.ctx().set_zoom_factor(z);
                     }
                 }
@@ -731,9 +736,9 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         (SettingsPage::Display, "Editor font size") => {
             ui.horizontal(|ui| {
                 theme::grid_label(ui, p, "Font size:");
-                ui.add(egui::DragValue::new(&mut app.settings.editor_font_size).range(crate::state::UserSettings::FONT_RANGE).speed(0.25).fixed_decimals(1).suffix(" pt"));
-                if theme::plain_button(ui, p, "Reset", (app.settings.editor_font_size - crate::editor::DEFAULT_FONT).abs() > 0.01).clicked() {
-                    app.settings.editor_font_size = crate::editor::DEFAULT_FONT;
+                ui.add(egui::DragValue::new(&mut app.global.settings.editor_font_size).range(crate::state::UserSettings::FONT_RANGE).speed(0.25).fixed_decimals(1).suffix(" pt"));
+                if theme::plain_button(ui, p, "Reset", (app.global.settings.editor_font_size - crate::editor::DEFAULT_FONT).abs() > 0.01).clicked() {
+                    app.global.settings.editor_font_size = crate::editor::DEFAULT_FONT;
                 }
             });
         }
@@ -744,12 +749,12 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 theme::grid_label(ui, p, "Relay:");
                 let w = (ui.available_width() - 90.0).clamp(120.0, 240.0);
                 ui.add(
-                    egui::TextEdit::singleline(&mut app.settings.interactor_default_server)
+                    egui::TextEdit::singleline(&mut app.global.settings.interactor_default_server)
                         .desired_width(w)
                         .hint_text("relay.example.com"),
                 );
-                if theme::plain_button(ui, p, "Clear", !app.settings.interactor_default_server.is_empty()).clicked() {
-                    app.settings.interactor_default_server.clear();
+                if theme::plain_button(ui, p, "Clear", !app.global.settings.interactor_default_server.is_empty()).clicked() {
+                    app.global.settings.interactor_default_server.clear();
                 }
             });
         }
@@ -757,25 +762,25 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.horizontal(|ui| {
                 theme::grid_label(ui, p, "Poll every:");
                 ui.add(
-                    egui::DragValue::new(&mut app.settings.interactor_poll_secs)
+                    egui::DragValue::new(&mut app.global.settings.interactor_poll_secs)
                         .range(crate::state::UserSettings::INTERACTOR_POLL_RANGE)
                         .speed(0.25)
                         .suffix(" s"),
                 );
-                let changed = app.settings.interactor_poll_secs != crate::state::DEFAULT_INTERACTOR_POLL_SECS;
+                let changed = app.global.settings.interactor_poll_secs != crate::state::DEFAULT_INTERACTOR_POLL_SECS;
                 if theme::plain_button(ui, p, "Reset", changed).clicked() {
-                    app.settings.interactor_poll_secs = crate::state::DEFAULT_INTERACTOR_POLL_SECS;
+                    app.global.settings.interactor_poll_secs = crate::state::DEFAULT_INTERACTOR_POLL_SECS;
                 }
             });
         }
         (SettingsPage::Display, "Default message view") => {
-            let mut mode = app.settings.default_message_view;
+            let mut mode = app.global.settings.default_message_view;
             ui.horizontal(|ui| {
                 for m in crate::viewer::MessageViewMode::ALL {
                     ui.radio_value(&mut mode, m, m.label());
                 }
             });
-            app.settings.default_message_view = mode;
+            app.global.settings.default_message_view = mode;
         }
         (SettingsPage::Display, "Theme") => {
             let mut mode = app.eff().theme;

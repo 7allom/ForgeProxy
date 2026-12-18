@@ -71,7 +71,7 @@ pub fn interactor(app: &mut App, ui: &mut Ui, p: &Palette) {
     actions::interactor_auto_poll_tick(app, ui.ctx());
     // a protocol filter whose protocol is no longer here would leave the table showing
     // nothing at all, so it is dropped before any of it is measured or drawn
-    app.interactor_view.reconcile(&app.interactor_interactions);
+    app.project.interactor_view.reconcile(&app.project.interactor_interactions);
 
     let mut action = None;
     theme::section_title(ui, p, "Interactor",
@@ -136,7 +136,7 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
             actions::poll_interactor(app);
         }
         if theme::pill(ui, p, "Auto-poll", app.interactor_auto_poll)
-            .on_hover_text(format!("Poll every {}s while open", app.settings.interactor_poll_secs.max(1)))
+            .on_hover_text(format!("Poll every {}s while open", app.global.settings.interactor_poll_secs.max(1)))
             .clicked()
         {
             if app.interactor_auto_poll {
@@ -155,7 +155,7 @@ fn interactor_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
         {
             app.interactor_interactions.clear();
             app.interactor_sel = None;
-            app.interactor_view.reconcile(&app.interactor_interactions);
+            app.project.interactor_view.reconcile(&app.project.interactor_interactions);
             app.interactor_msg = "Interactions cleared.".into();
         }
     });
@@ -543,7 +543,7 @@ fn interactor_apply(app: &mut App, action: InteractorRowAction) {
                 app.interactor_sel = None;
             }
             // that may have been the last interaction of its protocol
-            app.interactor_view.reconcile(&app.interactor_interactions);
+            app.project.interactor_view.reconcile(&app.project.interactor_interactions);
         }
         InteractorRowAction::Repeater(_) => actions::send_interactor_to_repeater(app, &hit),
         InteractorRowAction::Organizer(_) => actions::send_interactor_to_organizer(app, &hit),

@@ -15,7 +15,7 @@ struct RepeaterSendSpec {
     req: crate::repeater::RepeaterSendRequest,
     env: crate::repeater::RepeaterEnv,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    tx: std::sync::mpsc::Sender<Job>,
+    tx: crate::state::JobSender,
     events: crate::proxy::Events,
 }
 
@@ -46,20 +46,20 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
             raw_bytes,
             target_url: tab_url,
             http_version,
-            follow_redirects: app.rep_follow,
-            unpack_response: app.rep_unpack,
+            follow_redirects: app.global.rep_follow,
+            unpack_response: app.global.rep_unpack,
             preserve_content_length,
         },
         env: crate::repeater::RepeaterEnv {
             match_replace: app.mr_rules.clone(),
-            scope: app.proxy.config().scope.clone(),
+            scope: app.global.proxy.config().scope.clone(),
             send_options: app.send_options(),
             session: Some(app.session.clone()),
             recorder: Some(app.recorder()),
         },
         cancel,
-        tx: app.tx.clone(),
-        events: app.proxy.events.clone(),
+        tx: app.global.tx.clone(),
+        events: app.global.proxy.events.clone(),
     })
 }
 
@@ -153,7 +153,7 @@ pub fn start_discovery(app: &mut App) {
         concurrency: app.disc_concurrency.clamp(1, 32),
         delay_ms: app.disc_delay_ms,
         respect_scope: app.disc_respect_scope,
-        scripts: app.settings.scripts.clone(),
+        scripts: app.global.settings.scripts.clone(),
     };
     if let Err(e) = crate::discovery::normalize_dir_url(&cfg.base_url) {
         app.disc_msg = e;
@@ -183,11 +183,11 @@ pub fn start_discovery(app: &mut App) {
     app.disc_running = true;
     app.disc_max_shown = cfg.max_requests;
     let scope = app.target_scope.clone();
-    let pool_opts = app.settings.pool(cfg.concurrency, cfg.delay_ms);
+    let pool_opts = app.global.settings.pool(cfg.concurrency, cfg.delay_ms);
     let send_opts = app.send_options();
     let session = Some(app.session.clone());
     let recorder = Some(app.recorder());
-    let tx = app.tx.clone();
+    let tx = app.global.tx.clone();
 
     std::thread::spawn(move || {
         let tx_hit = tx.clone();
@@ -223,7 +223,7 @@ pub fn send_to_repeater(app: &mut App, method: &str, url: &str, request: &str) {
     let method = request_method(request).unwrap_or_else(|| method.to_string());
     app.add_repeater_tab(&method, &full_url, request);
     app.rep_ws_mode = false;
-    app.tab = crate::state::Tab::Repeater;
+    app.global.tab = crate::state::Tab::Repeater;
 }
 
 /// Open WebSocket Replay pre-filled with a captured WebSocket endpoint and message (C12).
@@ -242,7 +242,7 @@ pub fn send_ws_to_replay(app: &mut App, host: &str, path: &str, payload: &str, b
     app.ws_rep_draft = payload.to_string();
     app.ws_rep_binary = binary;
     app.rep_ws_mode = true;
-    app.tab = crate::state::Tab::Repeater;
+    app.global.tab = crate::state::Tab::Repeater;
 }
 
 /// Connect WebSocket Replay to `app.ws_rep_url` with optional custom handshake headers (C12).
@@ -255,7 +255,7 @@ pub fn ws_replay_connect(app: &mut App) {
     app.ws_rep_connecting = true;
     app.ws_rep_connected = false;
     app.ws_rep_status = "Connecting...".into();
-    let tx = app.tx.clone();
+    let tx = app.global.tx.clone();
     let opts = app.send_options();
     match crate::websocket::connect_client(url, custom_headers, opts, move |event| {
         let _ = tx.send(Job::WsReplay { conn_id, event });
@@ -313,7 +313,7 @@ pub fn ws_iterator_start(app: &mut App) {
         app.ws_iter_msg = "Mark at least one §position§ in the message draft".into();
         return;
     }
-    let set = match app.ws_iter_source.build_with_scripts(&app.ws_iter_list, &app.settings.scripts) {
+    let set = match app.ws_iter_source.build_with_scripts(&app.ws_iter_list, &app.global.settings.scripts) {
         Ok(s) if !s.is_empty() => s,
         Ok(_) => {
             app.ws_iter_msg = "Input iteration set is empty".into();
@@ -342,7 +342,7 @@ pub fn ws_iterator_start(app: &mut App) {
     app.ws_iter_msg.clear();
     let delay_ms = app.ws_iter_delay_ms;
     let binary = app.ws_rep_binary;
-    let tx = app.tx.clone();
+    let tx = app.global.tx.clone();
 
     std::thread::spawn(move || {
         for i in 0..total {
@@ -434,7 +434,7 @@ pub fn intruder_export_config(app: &App) -> intruder::AttackConfig {
         target: app.int_target.clone(),
         template: app.int_template.clone(),
         attack_type: app.int_attack,
-        update_host: app.int_update_host,
+        update_host: app.global.int_update_host,
         payload_encoding: app.int_payload_encoding,
         sets,
         grep_match: app.int_grep_match.clone(),
@@ -453,7 +453,7 @@ pub fn intruder_apply_config(app: &mut App, cfg: intruder::AttackConfig) {
         app.int_template = cfg.template;
     }
     app.int_attack = cfg.attack_type;
-    app.int_update_host = cfg.update_host;
+    app.global.int_update_host = cfg.update_host;
     app.int_payload_encoding = cfg.payload_encoding;
     let mut it = cfg.sets.into_iter();
     let s0 = it.next().unwrap_or_default();
@@ -481,7 +481,7 @@ pub fn attack_problem(app: &App) -> Option<String> {
     if positions == 0 {
         return Some("Mark at least one payload position with § (Add § or Auto §)".into());
     }
-    let set_problem = |source: &intruder::InputSource, list: &str, which: &str| match source.build_with_scripts(list, &app.settings.scripts) {
+    let set_problem = |source: &intruder::InputSource, list: &str, which: &str| match source.build_with_scripts(list, &app.global.settings.scripts) {
         Err(e) => Some(e),
         Ok(set) if set.is_empty() => Some(match source {
             intruder::InputSource::List => format!("Enter at least one payload{which}"),
@@ -527,7 +527,7 @@ pub fn reset_attack(app: &mut App) {
     app.int_errors = 0;
     app.int_store_backed = false;
     app.int_page_cache.clear();
-    app.history.clear_intruder_results(None);
+    app.global.history.clear_intruder_results(None);
     app.int_total = 0;
     app.int_result_sel = None;
 }
@@ -554,7 +554,7 @@ pub fn start_attack(app: &mut App) {
     let mut built_sets = Vec::with_capacity(configs.len());
     let mut built_rules = Vec::with_capacity(configs.len());
     for (idx, cfg) in configs.into_iter().enumerate() {
-        match cfg.source.build_with_scripts(&cfg.list, &app.settings.scripts) {
+        match cfg.source.build_with_scripts(&cfg.list, &app.global.settings.scripts) {
             Ok(set) => {
                 built_sets.push(set);
                 built_rules.push(cfg.rules);
@@ -589,28 +589,28 @@ pub fn start_attack(app: &mut App) {
     let grep_match = app.int_grep_match.clone();
     let grep_extract = app.int_grep_extract.clone();
     app.int_result_extract_names = grep_extract.iter().map(|r| r.display_name().to_string()).collect();
-    let workers = app.int_concurrency.max(1).min(total);
+    let workers = app.global.int_concurrency.max(1).min(total);
     let cfg = intruder::IntruderRunConfig {
         attack_id: attack,
         origin: origin_of(app.int_target.trim()),
         plan: Arc::new(plan),
-        update_host: app.int_update_host,
+        update_host: app.global.int_update_host,
         preserve_content_length: false,
         compare_baseline: app.int_compare_baseline,
         grep_match,
         grep_extract,
         workers,
-        pool_settings: app.settings.pool(workers, app.int_delay_ms),
+        pool_settings: app.global.settings.pool(workers, app.global.int_delay_ms),
         send_options: app.send_options(),
         session: Some(app.session.clone()),
         recorder: Some(app.recorder()),
-        store: Some(app.history.clone()),
+        store: Some(app.global.history.clone()),
         stop,
         pause,
     };
-    let tx = app.tx.clone();
-    let tx_done = app.tx.clone();
-    let events = app.proxy.events.clone();
+    let tx = app.global.tx.clone();
+    let tx_done = app.global.tx.clone();
+    let events = app.global.proxy.events.clone();
     std::thread::spawn(move || {
         intruder::run_attack(
             cfg,
@@ -635,7 +635,7 @@ pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
     app.sess_msg = format!("Running macro '{}'...", macro_def.name);
     let opts = app.send_options();
     let session = app.session.clone();
-    let tx = app.tx.clone();
+    let tx = app.global.tx.clone();
     std::thread::spawn(move || {
         let mut jar = session.lock().unwrap_or_else(|e| e.into_inner()).cookie_jar.clone();
         let msg = match macro_def.run(&mut jar, &opts) {
@@ -658,27 +658,27 @@ pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
 /// Send a single background HTTP GET against `url` using `rule` so users can verify a
 /// Platform authentication rule in Settings without stalling the UI thread.
 pub fn test_platform_auth(app: &mut App, mut rule: crate::auth::PlatformAuthRule, url: String) {
-    if app.pa_test_running {
+    if app.global.pa_test_running {
         return;
     }
     let url = url.trim().to_string();
     let low = url.to_ascii_lowercase();
     if !low.starts_with("http://") && !low.starts_with("https://") {
-        app.pa_test_msg = "Enter a full http:// or https:// URL to test.".into();
+        app.global.pa_test_msg = "Enter a full http:// or https:// URL to test.".into();
         return;
     }
     let (authority, path) = crate::http::split_url(&url);
     let host = crate::http::split_host_port(&authority).0;
     rule.enabled = true;
     if crate::auth::matching_auth_for(std::slice::from_ref(&rule), &host, &path).is_none() {
-        app.pa_test_msg = format!("Rule does not match host '{host}' and path '{path}'.");
+        app.global.pa_test_msg = format!("Rule does not match host '{host}' and path '{path}'.");
         return;
     }
-    app.pa_test_running = true;
-    app.pa_test_msg = format!("Testing {} auth against {url}...", rule.scheme.label());
+    app.global.pa_test_running = true;
+    app.global.pa_test_msg = format!("Testing {} auth against {url}...", rule.scheme.label());
     let mut opts = app.send_options();
     opts.net.platform_auth = vec![rule.clone()];
-    let tx = app.tx.clone();
+    let tx = app.global.tx.clone();
     std::thread::spawn(move || {
         let r = http::send("GET", &url, &[], "", false, true, &opts);
         let msg = if let Some(err) = r.error {
@@ -721,7 +721,7 @@ pub fn test_scanner_login(app: &mut App, url: String) {
     app.scan_login_test_running = true;
     app.scan_login_test_msg = format!("Testing form login at {target}...");
     let opts = app.send_options();
-    let tx = app.tx.clone();
+    let tx = app.global.tx.clone();
     std::thread::spawn(move || {
         let msg = match scan::test_login(&target, &login, &opts) {
             Ok(ok) => ok,
@@ -737,7 +737,7 @@ pub fn test_scanner_login(app: &mut App, url: String) {
 pub fn audit_traffic_passively(app: &mut App) {
     // the checks run on a worker that reads the store one entry at a time: a full store is tens
     // of thousands of responses on disk, and the window has to keep drawing meanwhile
-    let store = app.history.clone();
+    let store = app.global.history.clone();
     let id = crate::state::next_task_id();
     let n = store.len();
     app.tasks.push(Task {
@@ -754,10 +754,10 @@ pub fn audit_traffic_passively(app: &mut App) {
     });
     app.task_sel = app.tasks.len() - 1;
     app.task_sub = 0;
-    app.tab = crate::state::Tab::Dashboard;
+    app.global.tab = crate::state::Tab::Dashboard;
     app.dash_sub = 2;
-    let tx = app.tx.clone();
-    let scripts = app.settings.scripts.clone();
+    let tx = app.global.tx.clone();
+    let scripts = app.global.settings.scripts.clone();
     let scope = (app.target_scope != crate::scope::TargetScope::default()).then(|| app.target_scope.clone());
     std::thread::spawn(move || {
         let mut found = Vec::new();
@@ -778,7 +778,7 @@ pub fn start_scan(app: &mut App, url: String, crawl: bool) {
 pub fn scan_request(app: &mut App, url: &str, raw: &str) {
     let base = crate::insertion::BaseRequest::from_raw(url, raw);
     start_scan_of(app, url.to_string(), false, Some(base), None);
-    app.tab = crate::state::Tab::Dashboard;
+    app.global.tab = crate::state::Tab::Dashboard;
     app.dash_sub = 2;
 }
 
@@ -789,14 +789,14 @@ pub fn scan_branch(app: &mut App, branch_url: &str) {
     branch_scope.include.push(crate::scope::ScopeRule::new(branch_url));
     branch_scope.exclude = app.target_scope.exclude.clone();
     start_scan_of(app, branch_url.to_string(), true, None, Some(branch_scope));
-    app.tab = crate::state::Tab::Dashboard;
+    app.global.tab = crate::state::Tab::Dashboard;
     app.dash_sub = 2;
 }
 
 /// Open Target > Discovery pre-filled with `branch_url`.
 pub fn discover_branch(app: &mut App, branch_url: &str) {
     app.disc_base_url = branch_url.to_string();
-    app.tab = crate::state::Tab::Target;
+    app.global.tab = crate::state::Tab::Target;
     app.target_sub = 3;
 }
 
@@ -837,7 +837,7 @@ pub fn import_api_into_history(app: &mut App, path: &std::path::Path, base_overr
     }
     sync_site_map(app);
     let msg = format!("Imported {count} endpoint(s) from {} ({})", path.display(), outcome.format.label());
-    crate::proxy::log(&app.proxy.events, msg.clone());
+    crate::proxy::log(&app.global.proxy.events, msg.clone());
     Ok(msg)
 }
 
@@ -871,7 +871,7 @@ fn start_scan_of(
     });
     app.task_sel = app.tasks.len() - 1;
     app.task_sub = 0;
-    let (tx, rec) = (app.tx.clone(), app.recorder());
+    let (tx, rec) = (app.global.tx.clone(), app.recorder());
     let opts = app.send_options();
     let (relay, token) = (app.interactor_server.clone(), app.interactor_token.clone());
     let (intensity, depth, max_pages, delay_ms, disabled_checks) = match profile {
@@ -883,14 +883,14 @@ fn start_scan_of(
             p.disabled_checks.into_iter().collect::<std::collections::HashSet<_>>(),
         ),
         None => (
-            app.settings.scan_intensity,
-            app.settings.scan_depth,
-            app.settings.scan_max_pages,
-            app.settings.scan_delay_ms,
+            app.global.settings.scan_intensity,
+            app.global.settings.scan_depth,
+            app.global.settings.scan_max_pages,
+            app.global.settings.scan_delay_ms,
             std::collections::HashSet::new(),
         ),
     };
-    let pool = app.settings.pool(1, delay_ms);
+    let pool = app.global.settings.pool(1, delay_ms);
     // A branch override or user-configured scope bounds the crawl and probes; an empty default
     // scope leaves the same-origin rule to do the bounding.
     let scope = scope_override
@@ -905,8 +905,8 @@ fn start_scan_of(
     let login = login.is_set().then_some(login);
     let session = app.session.clone();
     let browser_crawl = crawl && app.new_scan_browser_crawl;
-    let browser_binary = app.settings.browser_binary.clone();
-    let scripts = app.settings.scripts.clone();
+    let browser_binary = app.global.settings.browser_binary.clone();
+    let scripts = app.global.settings.scripts.clone();
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         // Out-of-band wiring: built here on the worker so the relay key pair is made off the
@@ -986,7 +986,7 @@ pub fn send_text_to_decoder(app: &mut App, text: String) {
     app.dec_hex_error = None;
     app.dec_blocks = vec![DecBlock { text, hex: false, label: None }];
     app.dec_view = 0;
-    app.tab = Tab::Decoder;
+    app.global.tab = Tab::Decoder;
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1063,7 +1063,7 @@ pub fn send_to_intruder(app: &mut App, url: &str, request: &str) {
     // results of the previous attack belong to the previous request
     reset_attack(app);
     app.int_sel = None;
-    app.tab = crate::state::Tab::Intruder;
+    app.global.tab = crate::state::Tab::Intruder;
 }
 
 /// "Send to Sequencer": populates the Sequencer live-capture request template and target origin,
@@ -1080,7 +1080,7 @@ pub fn send_to_sequencer(app: &mut App, url: &str, request: &str) {
     app.seq_analysis = None;
     app.seq_message.clear();
     app.seq_sub = 0;
-    app.tab = crate::state::Tab::Sequencer;
+    app.global.tab = crate::state::Tab::Sequencer;
 }
 
 /// "Send to Organizer": files the request/response in the Organizer's inbox, selects it and
@@ -1111,7 +1111,7 @@ pub fn send_to_organizer(app: &mut App, url: &str, request: &str, response: &str
     });
     app.org_collection = crate::organizer::INBOX;
     app.org_sel = Some(id);
-    app.tab = Tab::Organizer;
+    app.global.tab = Tab::Organizer;
 }
 
 /// Full raw HTTP request for an Organizer item (synthesizing a minimal HTTP/1.1 request if
@@ -1187,7 +1187,7 @@ fn record_site_map_baseline(app: &mut App, origin: &str, id: usize, status: u16,
         return;
     }
     let norm_mime = normalized_mime(mime);
-    let list = app.site_map_baselines.entry(origin.to_string()).or_default();
+    let list = app.project.site_map_baselines.entry(origin.to_string()).or_default();
     if list.len() >= SITE_MAP_MAX_BASELINES_PER_ORIGIN {
         return;
     }
@@ -1199,7 +1199,7 @@ fn record_site_map_baseline(app: &mut App, origin: &str, id: usize, status: u16,
     if tol_match {
         return;
     }
-    let Some(entry) = app.history.load(id) else {
+    let Some(entry) = app.global.history.load(id) else {
         return;
     };
     let body_sample = response_body_sample(&entry.response.text());
@@ -1231,7 +1231,7 @@ fn is_duplicate_fallback_response(app: &App, origin: &str, id: usize, status: u1
     if candidates.is_empty() {
         return false;
     }
-    let Some(entry) = app.history.load(id) else {
+    let Some(entry) = app.global.history.load(id) else {
         return false;
     };
     let cand_body = response_body_sample(&entry.response.text());
@@ -1258,13 +1258,13 @@ pub fn sync_site_map(app: &mut App) {
         mime: String,
     }
     let (rebuild, min_id, snapshot) = {
-        let hist = app.history.rows();
+        let hist = app.global.history.rows();
         let first_id = hist.front().map(|e| e.id).unwrap_or(0);
         let last_id = hist.back().map(|e| e.id).unwrap_or(0);
         // `site_map_cursor` tracks the last indexed HttpEntry::id so ring-buffer eviction
         // (where `hist.len()` stays constant) still indexes newly arriving entries, while a
         // project reset/load (cursor == 0 or last_id < cursor) triggers a clean rebuild.
-        let rebuild = app.site_map_cursor == 0 || last_id < app.site_map_cursor;
+        let rebuild = app.project.site_map_cursor == 0 || last_id < app.project.site_map_cursor;
         let to_row = |e: &std::sync::Arc<http::EntryRow>| SyncRow {
             url: entry_url(e),
             id: e.id,
@@ -1276,14 +1276,14 @@ pub fn sync_site_map(app: &mut App) {
         };
         let snap: Vec<SyncRow> = if rebuild {
             hist.iter().map(to_row).collect()
-        } else if last_id > app.site_map_cursor {
+        } else if last_id > app.project.site_map_cursor {
             // ids are strictly monotonic, so binary search directly to the first unseen entry
-            let start = hist.partition_point(|e| e.id <= app.site_map_cursor);
+            let start = hist.partition_point(|e| e.id <= app.project.site_map_cursor);
             hist.range(start..).map(to_row).collect()
         } else {
             Vec::new()
         };
-        app.site_map_cursor = last_id;
+        app.project.site_map_cursor = last_id;
         (rebuild, first_id, snap)
     };
     if rebuild {
@@ -1324,7 +1324,8 @@ pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
             // Preserve non-UTF-8 binary request body bytes verbatim when loading from history.
             let (_, body_bytes) = http::split_head_body_bytes(e.request.bytes());
             if !body_bytes.is_empty() && std::str::from_utf8(body_bytes).is_err() {
-                if let Some(tab) = app.repeater_tabs.get_mut(app.active_repeater_tab) {
+                let active = app.project.active_repeater_tab;
+                if let Some(tab) = app.project.repeater_tabs.get_mut(active) {
                     tab.raw_body = Some(body_bytes.to_vec());
                 }
             }
@@ -1333,11 +1334,11 @@ pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
         SendTo::Sequencer => send_to_sequencer(app, &entry_url(e), &raw_request(e)),
         SendTo::Comparer => {
             crate::ui_comparer::add(app, format!("{} #{} (Response)", history_name(e), e.id), e.response.bytes());
-            app.tab = Tab::Comparer;
+            app.global.tab = Tab::Comparer;
         }
         SendTo::ComparerRequest => {
             crate::ui_comparer::add(app, format!("{} #{} (Request)", history_name(e), e.id), raw_request(e).as_bytes());
-            app.tab = Tab::Comparer;
+            app.global.tab = Tab::Comparer;
         }
         SendTo::Decoder => {
             let text = if !e.request.text().trim().is_empty() { raw_request(e) } else { e.response.text().into_owned() };
@@ -1350,7 +1351,10 @@ pub fn send_to(app: &mut App, e: &HttpEntry, to: SendTo) {
                 last.note = e.note_summary();
             }
         }
-        SendTo::Scope => app.target_scope.add(&scope_prefix(e)),
+        SendTo::Scope => {
+            app.target_scope.add(&scope_prefix(e));
+            app.mark_config_dirty();
+        }
         SendTo::Scanner => scan_request(app, &entry_url(e), &raw_request(e)),
         SendTo::External(i) => run_external_tool(app, i, &entry_url(e), &raw_request(e), &e.response.text()),
     }
@@ -1380,10 +1384,10 @@ pub fn send_message_to(app: &mut App, to: SendTo, url: &str, request: &str, resp
 
 /// Active ForgeProxy HTTP listener URL (e.g. `http://127.0.0.1:8080`) when running.
 pub fn active_proxy_url(app: &App) -> Option<String> {
-    if !app.proxy.running.load(std::sync::atomic::Ordering::SeqCst) {
+    if !app.global.proxy.running.load(std::sync::atomic::Ordering::SeqCst) {
         return None;
     }
-    let raw_host = app.proxy_host.trim();
+    let raw_host = app.global.proxy_host.trim();
     let host = match raw_host {
         "" | "0.0.0.0" => "127.0.0.1".to_string(),
         "::" => "[::1]".to_string(),
@@ -1391,6 +1395,7 @@ pub fn active_proxy_url(app: &App) -> Option<String> {
         h => h.to_string(),
     };
     let port: u16 = app
+        .global
         .proxy_port
         .trim()
         .parse()
@@ -1401,7 +1406,7 @@ pub fn active_proxy_url(app: &App) -> Option<String> {
 /// Path to ForgeProxy's CA certificate PEM when available.
 pub fn ca_cert_path(app: &App) -> Option<String> {
     let cert_path = crate::ca::config_dir().join(crate::ca::CERT_FILE);
-    if app.ca.is_some() || cert_path.is_file() {
+    if app.global.ca.is_some() || cert_path.is_file() {
         Some(cert_path.to_string_lossy().into_owned())
     } else {
         None
@@ -1429,7 +1434,7 @@ pub fn dispatch_tool_with_context(
                 app.toast(crate::theme::NoticeKind::Warning, msg);
                 return;
             }
-            let id = crate::tooling::run_tracked(tool, ctx, &app.runs, &app.event_log);
+            let id = crate::tooling::run_tracked(tool, ctx, &app.runs, &app.global.event_log);
             app.automation_run_sel = Some(id);
             app.toast(
                 crate::theme::NoticeKind::Info,
@@ -1437,7 +1442,7 @@ pub fn dispatch_tool_with_context(
             );
         }
         crate::tooling::ToolLaunchMode::Terminal => {
-            match crate::tooling::launch_in_system_terminal(tool, ctx, &app.runs, &app.event_log) {
+            match crate::tooling::launch_in_system_terminal(tool, ctx, &app.runs, &app.global.event_log) {
                 Ok(id) => {
                     app.automation_run_sel = Some(id);
                     app.toast(
@@ -1464,6 +1469,7 @@ pub fn launch_external_tool(
     force_modal: bool,
 ) {
     let Some(tool) = app
+        .global
         .settings
         .external_tools
         .get(index)
@@ -1485,7 +1491,7 @@ pub fn launch_external_tool(
 /// Open a zero-config interactive native terminal pre-populated with ForgeProxy context variables.
 pub fn open_in_terminal(app: &mut App, mut ctx: crate::tooling::ToolContext) {
     enrich_tool_context(app, &mut ctx);
-    match crate::tooling::open_interactive_terminal(&ctx, &app.event_log) {
+    match crate::tooling::open_interactive_terminal(&ctx, &app.global.event_log) {
         Ok(term) => {
             app.toast(
                 crate::theme::NoticeKind::Info,
@@ -1506,7 +1512,7 @@ pub fn synthetic_get_request(url: &str) -> String {
 }
 
 /// Resolve `(method, full_url, raw_request, raw_response)` for a finding, resolving
-/// `entry_id` from `app.history` when `finding.request`/`finding.response` are empty and falling
+/// `entry_id` from `app.global.history` when `finding.request`/`finding.response` are empty and falling
 /// back to a synthetic `GET` request only when no captured exchange is available.
 pub fn finding_request_context(
     app: &App,
@@ -1516,7 +1522,7 @@ pub fn finding_request_context(
     let has_req = !finding.request.trim().is_empty();
     let has_resp = !finding.response.trim().is_empty();
     let linked = if !has_req || !has_resp {
-        finding.entry_id.and_then(|id| app.history.load(id))
+        finding.entry_id.and_then(|id| app.global.history.load(id))
     } else {
         None
     };
@@ -1611,11 +1617,11 @@ fn finding_fallback_url(
 /// Jump to `Proxy > HTTP history` and select/scroll to `entry_id`, clearing any active tool or
 /// message filter that would hide that row.
 pub fn open_in_http_history(app: &mut App, entry_id: usize) {
-    app.tab = crate::state::Tab::Proxy;
+    app.global.tab = crate::state::Tab::Proxy;
     app.proxy_sub = 1;
     app.history_sel = Some(entry_id);
     app.history_scroll_to = Some(entry_id);
-    if let Some(row) = app.history.row(entry_id) {
+    if let Some(row) = app.global.history.row(entry_id) {
         if app.history_tool_filter.as_deref().is_some_and(|t| t != row.tool) {
             app.history_tool_filter = None;
         }
@@ -1651,11 +1657,11 @@ pub fn run_external_tool(app: &mut App, index: usize, url: &str, request: &str, 
 /// from, or the most recent recorded one for the same address, or the address alone.
 pub fn automation_context(app: &App) -> crate::tooling::ToolContext {
     let url = app.automation_target.trim().to_string();
-    let picked = app.automation_source.filter(|id| app.history.row(*id).is_some());
+    let picked = app.automation_source.filter(|id| app.global.history.row(*id).is_some());
     let id = picked.or_else(|| {
-        (!url.is_empty()).then(|| app.history.rows().iter().rev().find(|e| entry_url(e) == url).map(|e| e.id)).flatten()
+        (!url.is_empty()).then(|| app.global.history.rows().iter().rev().find(|e| entry_url(e) == url).map(|e| e.id)).flatten()
     });
-    let mut ctx = match id.and_then(|id| app.history.load(id)) {
+    let mut ctx = match id.and_then(|id| app.global.history.load(id)) {
         Some(e) => {
             let target = if url.is_empty() { entry_url(&e) } else { url };
             tool_context(&target, &raw_request(&e), &e.response.text())
@@ -1674,22 +1680,22 @@ pub fn run_automation_selection(app: &mut App) {
         app.automation_msg = "Give a target address before running anything.".into();
         return;
     }
-    let started = match app.automation_sel {
+    let started = match app.global.automation_sel {
         crate::ui_automation::AutomationSel::Program(i) => {
-            match app.settings.external_tools.get(i).filter(|t| t.is_runnable()) {
+            match app.global.settings.external_tools.get(i).filter(|t| t.is_runnable()) {
                 Some(tool) => match tool.launch_mode {
                     crate::tooling::ToolLaunchMode::Console => {
                         if let Err(e) = crate::tooling::tokenize_strict(&tool.args) {
                             app.automation_msg = format!("Error: {e}");
                             None
                         } else {
-                            let id = crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log);
+                            let id = crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.global.event_log);
                             app.automation_msg = format!("Running {}.", tool.display_name());
                             Some(id)
                         }
                     }
                     crate::tooling::ToolLaunchMode::Terminal => {
-                        match crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.event_log) {
+                        match crate::tooling::launch_in_system_terminal(tool, &ctx, &app.runs, &app.global.event_log) {
                             Ok(id) => {
                                 app.automation_msg = format!("Launched {} in system terminal.", tool.display_name());
                                 Some(id)
@@ -1724,8 +1730,8 @@ pub fn rerun_automation(app: &mut App, id: u64) {
     let ctx = run.context.clone();
     let started = match &run.origin {
         crate::tooling::RunOrigin::Program(name) => {
-            match app.settings.external_tools.iter().find(|t| t.name.trim() == name && t.is_runnable()) {
-                Some(tool) => Some(crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.event_log)),
+            match app.global.settings.external_tools.iter().find(|t| t.name.trim() == name && t.is_runnable()) {
+                Some(tool) => Some(crate::tooling::run_tracked(tool, &ctx, &app.runs, &app.global.event_log)),
                 None => {
                     app.automation_msg = format!("There is no registered program called \"{name}\" any more.");
                     None
@@ -1811,7 +1817,7 @@ pub fn drain_tool_findings(app: &mut App) {
         app.runs.record_imported(id, added, lines);
     }
     for run in app.runs.take_finished_unpersisted() {
-        let _ = app.history.insert_tool_run(&run);
+        let _ = app.global.history.insert_tool_run(&run);
     }
 }
 
@@ -1833,7 +1839,7 @@ pub fn start_sequencer(app: &mut App) {
     app.seq_stop = stop.clone();
     app.seq_running = true;
     app.seq_message.clear();
-    let threads = app.sequencer_threads.max(1);
+    let threads = app.global.sequencer_threads.max(1);
     let cfg = crate::sequencer::SequencerCaptureConfig {
         raw_request: app.seq_template.as_bytes().to_vec(),
         origin: app.seq_origin.clone(),
@@ -1841,13 +1847,13 @@ pub fn start_sequencer(app: &mut App) {
         target_samples: app.seq_target_samples.max(1).min(crate::sequencer::MAX_TOKENS),
         initial_count: app.seq_samples.len(),
         threads,
-        pool_settings: app.settings.pool(threads, 0),
+        pool_settings: app.global.settings.pool(threads, 0),
         send_options: app.send_options(),
         recorder: Some(app.recorder()),
         stop,
     };
-    let tx = app.tx.clone();
-    let tx_done = app.tx.clone();
+    let tx = app.global.tx.clone();
+    let tx_done = app.global.tx.clone();
     std::thread::spawn(move || {
         crate::sequencer::run_capture(cfg, move |ev| match ev {
             crate::sequencer::SequencerEvent::Token(t) => {
@@ -1904,7 +1910,7 @@ pub fn register_interactor(app: &mut App) {
     }
     app.interactor_registering = true;
     let (tx, server_list, token, opts) = (
-        app.tx.clone(),
+        app.global.tx.clone(),
         app.interactor_server.trim().to_string(),
         app.interactor_token.clone(),
         app.send_options(),
@@ -1934,7 +1940,7 @@ pub fn poll_interactor(app: &mut App) {
     let session = app.interactor_session.clone();
     let token = app.interactor_token.clone();
     let opts = app.send_options();
-    let tx = app.tx.clone();
+    let tx = app.global.tx.clone();
     std::thread::spawn(move || {
         let res = crate::interactor::run_poll(session, &server, &token, &payloads, &opts);
         let _ = tx.send(Job::InteractorPoll(res));
@@ -1963,7 +1969,7 @@ pub fn interactor_auto_poll_tick(app: &mut App, ctx: &eframe::egui::Context) {
         return;
     }
     // Settings > Interactor: how long to wait between polls
-    let every = Duration::from_secs(app.settings.interactor_poll_secs.max(1));
+    let every = Duration::from_secs(app.global.settings.interactor_poll_secs.max(1));
     let due = app.interactor_last_poll.is_none_or(|t| t.elapsed() >= every);
     if due && !app.interactor_polling {
         app.interactor_last_poll = Some(std::time::Instant::now());

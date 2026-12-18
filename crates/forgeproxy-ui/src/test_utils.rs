@@ -87,7 +87,7 @@ impl MockAppBuilder {
         }
         if !self.history_entries.is_empty() {
             for entry in self.history_entries {
-                app.history.push(entry);
+                app.global.history.push(entry);
             }
         }
         (ctx, app)
