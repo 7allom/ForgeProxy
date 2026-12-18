@@ -3,7 +3,7 @@ use super::*;
 // ---- the outer shell -----------------------------------------------------------------------
 //
 // The workstation shell is a navigation rail down the left, one slim command bar across the
-// top, and the open tool as an inset card on the canvas. The geometry it is laid out to lives
+// top, and the open tool filling the workspace edge to edge between hairlines. The geometry it is laid out to lives
 // here with everything else, so the shell and the tools round, inset and shade alike.
 
 /// The rail with room for a group caption and a label beside every icon.
@@ -16,8 +16,6 @@ pub const RAIL_LABELS_MIN: f32 = 1200.0;
 pub const RAIL_OVERLAY_MAX: f32 = 820.0;
 /// One rail row, tall enough to hit comfortably without spreading twelve of them off-screen.
 pub const RAIL_ROW_H: f32 = 28.0;
-/// The gutter of canvas left around the tool card on every side.
-pub const CARD_GUTTER: i8 = 10;
 /// The command bar's height, which is the whole of the chrome above the work.
 pub const COMMAND_BAR_H: f32 = 34.0;
 /// Every control that sits in a bar -- the command bar's chips and buttons, a tool's
@@ -198,9 +196,7 @@ pub fn paint_tool_icon(painter: &egui::Painter, centre: egui::Pos2, icon: ToolIc
     }
 }
 
-/// The app's own mark: a diamond of the accent inside a square of the raised surface. The
-/// window icon is the same shape, so the mark in the bar and the one in the task bar agree.
-/// Crisp 64x64 RGBA PNG derived from `assets/logo.png`, shared between the top bar and window icon.
+/// Crisp 64x64 RGBA PNG derived from `assets/logo.png`, used for the window icon.
 pub const LOGO_ICON_PNG: &[u8] = include_bytes!("../../../../assets/logo-icon.png");
 
 /// Decode the bundled app logo icon to `(rgba, width, height)`.
@@ -285,19 +281,6 @@ pub fn paint_chevrons(painter: &egui::Painter, centre: egui::Pos2, left: bool, c
         painter.line_segment([tip + egui::vec2(-dir * 3.0, -3.5), tip], s);
         painter.line_segment([tip + egui::vec2(-dir * 3.0, 3.5), tip], s);
     }
-}
-
-/// The frame the open tool is drawn in: the workspace surface, inset from the canvas on every
-/// side, with one hairline around it and the shared corner.
-///
-/// This is what replaced a full-bleed pane meeting the chrome with no edge at all. The canvas
-/// showing around it is [`Palette::deep`], so the card reads as a sheet laid on the desk.
-pub fn tool_card(p: &Palette) -> egui::Frame {
-    egui::Frame::new()
-        .fill(p.panel)
-        .stroke(Stroke::new(1.0_f32, p.border_subtle))
-        .corner_radius(egui::CornerRadius::same(CORNER))
-        .inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 8 })
 }
 
 /// Compact operational indicator drawn on a navigation rail item.

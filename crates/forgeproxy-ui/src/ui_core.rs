@@ -1,12 +1,12 @@
 //! The workstation shell: the command bar, the navigation rail, the status bar, the bottom
-//! drawer, the card the open tool is drawn in, and the project dialogs; plus shared row
+//! drawer, the workspace the open tool is drawn in, and the project dialogs; plus shared row
 //! helpers.
 //!
 //! The shell is one strip across the top and one rail down the left. Tools are chosen on the
 //! rail, grouped, with the accent as a bar down the open row; the views *within* a tool are
 //! chosen on a segmented bar in its own card header, and only the four tools that have more
-//! than one view draw one. The work itself sits on the canvas as an inset card rather than
-//! running flush to the window's edges.
+//! than one view draw one. The work itself fills the workspace edge to edge, separated from
+//! the command bar, rail and status bar by 1px hairlines.
 //!
 //! Nothing here switches tools by hand: the rail asks [`crate::hotkeys::perform`] for the same
 //! `GoTo` action a shortcut would, so the rail, the shortcuts, the View menu and the command
