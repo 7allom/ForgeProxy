@@ -178,8 +178,13 @@ pub fn stop_running_work(app: &mut App) {
     for t in &app.tasks {
         t.request_stop();
     }
+    for t in &mut app.repeater_tabs {
+        t.cancel_send();
+    }
     app.int_stop
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    app.int_pause
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     app.int_attack_id += 1;
     app.int_running = false;
     app.seq_stop
@@ -282,6 +287,10 @@ pub fn reset(app: &mut App) {
     app.int_result_extract_names.clear();
     app.int_filter = Default::default();
     app.int_results.clear();
+    app.int_done = 0;
+    app.int_errors = 0;
+    app.int_store_backed = false;
+    app.int_page_cache.clear();
     app.int_result_sel = None;
     app.interactor_server = default_relay(app);
     app.interactor_token.clear();
@@ -435,6 +444,10 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.int_result_extract_names.clear();
     app.int_filter = Default::default();
     app.int_results.clear();
+    app.int_done = 0;
+    app.int_errors = 0;
+    app.int_store_backed = false;
+    app.int_page_cache.clear();
     app.int_result_sel = None;
     app.interactor_server = match f.interactor_server {
         Some(named) => named,

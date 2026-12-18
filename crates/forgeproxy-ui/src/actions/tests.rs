@@ -1272,4 +1272,96 @@ mod tests {
             app.pending_toasts
         );
     }
+
+    #[test]
+    fn intruder_pause_resume_and_sqlite_persistence_work_through_shared_engine() {
+        let (port, seen) = test_http_server();
+        let (ctx, mut app) = test_app();
+        app.int_target = format!("http://127.0.0.1:{port}");
+        app.int_template = "GET /p?x=§v§ HTTP/1.1\nHost: 127.0.0.1\n\n".into();
+        app.int_attack = intruder::AttackType::Sniper;
+        app.int_payloads = (1..=6).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+        app.int_concurrency = 1;
+        app.int_delay_ms = 20;
+        start_attack(&mut app);
+        let attack_id = app.int_attack_id;
+        toggle_pause_attack(&mut app);
+        assert!(app.intruder_paused());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let paused_seen = seen.lock().unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            seen.lock().unwrap().len() <= paused_seen + 1,
+            "paused attack should not keep advancing ({paused_seen} -> {})",
+            seen.lock().unwrap().len()
+        );
+        toggle_pause_attack(&mut app);
+        assert!(!app.intruder_paused());
+        drain_attack(&ctx, &mut app, 6);
+        assert_eq!(app.intruder_done_count(), 6);
+        assert_eq!(app.history.intruder_result_counts(attack_id), (6, 0));
+    }
+
+    #[test]
+    fn repeater_cancel_aborts_in_flight_socket_and_skips_history_recording() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rel_srv = release.clone();
+        let srv = std::thread::spawn(move || {
+            if let Ok((_s, _)) = l.accept() {
+                while !rel_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+
+        let (_ctx, mut app) = test_app();
+        app.repeater_tabs[0].url = format!("http://127.0.0.1:{port}/hang");
+        app.repeater_tabs[0].request = format!("GET /hang HTTP/1.1\nHost: 127.0.0.1:{port}\n\n");
+        send_repeater(&mut app);
+        assert!(app.repeater_tabs[0].waiting);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        app.repeater_tabs[0].cancel_send();
+        assert!(!app.repeater_tabs[0].waiting);
+        assert_eq!(app.repeater_tabs[0].status_text, "Cancelled");
+        // Give the worker thread time to wake from CANCEL_POLL and exit cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        srv.join().unwrap();
+        assert_eq!(app.history.len(), 0, "cancelled Repeater request must not write to SQLite history");
+    }
+
+    #[test]
+    fn intruder_switches_to_bounded_sqlite_pages_past_in_memory_cap() {
+        let (ctx, mut app) = test_app();
+        app.int_attack_id = 9;
+        app.int_total = crate::state::MAX_IN_MEMORY_INT_RESULTS + 5;
+        app.int_store_backed = true;
+        app.int_running = true;
+        for i in 1..=(crate::state::MAX_IN_MEMORY_INT_RESULTS + 5) {
+            let r = crate::intruder::IntResult {
+                request: i,
+                payload: format!("p{i}"),
+                status: "200 OK".into(),
+                length: 10,
+                elapsed_ms: 1,
+                history_id: 0,
+                ..Default::default()
+            };
+            app.history.insert_intruder_result(r.to_stored(9));
+            let _ = app.tx.send(Job::Intruder { attack: 9, result: r });
+        }
+        let _ = app.tx.send(Job::IntruderDone { attack: 9 });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        assert_eq!(app.intruder_done_count(), crate::state::MAX_IN_MEMORY_INT_RESULTS + 5);
+        assert!(app.intruder_using_sqlite_pages());
+        assert!(app.int_results.is_empty(), "in-memory Vec must clear once past RAM cap");
+        assert_eq!(
+            app.history.intruder_result_counts(9),
+            (crate::state::MAX_IN_MEMORY_INT_RESULTS + 5, 0)
+        );
+    }
 }

@@ -10,6 +10,35 @@ use eframe::egui;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+/// Maximum Intruder result rows retained in RAM before seamlessly switching the results table to
+/// SQLite-paged queries (`Store::query_intruder_results_page`).
+pub const MAX_IN_MEMORY_INT_RESULTS: usize = 2_000;
+
+/// Small cached page of SQLite-backed Intruder rows for the visible scroll viewport.
+#[derive(Clone, Debug, Default)]
+pub struct IntruderPageCache {
+    pub rev: u64,
+    pub attack_id: u64,
+    pub filter: crate::intruder::IntruderFilter,
+    pub sort_col: Option<crate::intruder::IntruderSortColumn>,
+    pub sort_desc: bool,
+    pub offset: usize,
+    pub limit: usize,
+    pub total: usize,
+    pub rows: Vec<IntResult>,
+}
+
+impl IntruderPageCache {
+    pub fn clear(&mut self) {
+        self.rev = u64::MAX;
+        self.attack_id = 0;
+        self.offset = 0;
+        self.limit = 0;
+        self.total = 0;
+        self.rows.clear();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
     Dashboard, Target, Proxy, Intruder, Repeater, Interactor, Sequencer,
@@ -492,9 +521,18 @@ pub struct App {
     pub int_running: bool,
     /// Requests the current attack will send (progress bar total).
     pub int_total: usize,
+    /// Total completed results for the active attack (accurate even after switching to SQLite pages).
+    pub int_done: usize,
+    /// Total error results for the active attack.
+    pub int_errors: usize,
+    /// True while the active attack's rows are persisted in `history`'s SQLite `intruder_results`.
+    pub int_store_backed: bool,
+    /// Cached visible window of SQLite-backed Intruder results for large runs.
+    pub int_page_cache: IntruderPageCache,
     /// Bumped by every new attack, so late results from an older one are ignored.
     pub int_attack_id: u64,
     pub int_stop: Arc<std::sync::atomic::AtomicBool>,
+    pub int_pause: Arc<std::sync::atomic::AtomicBool>,
     pub show_attack: bool,
     /// "Update Host header to match target": send the target's host instead of the template's.
     pub int_update_host: bool,
@@ -980,8 +1018,13 @@ impl App {
             int_results: Vec::new(),
             int_running: false,
             int_total: 0,
+            int_done: 0,
+            int_errors: 0,
+            int_store_backed: false,
+            int_page_cache: IntruderPageCache::default(),
             int_attack_id: 0,
             int_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            int_pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             show_attack: false,
             int_update_host: true,
             int_payload_encoding: crate::intruder::PayloadEncoding::default(),
@@ -1219,6 +1262,36 @@ impl App {
     /// Increment the findings revision counter so derived UI caches (e.g. Site Map insights) invalidate.
     pub fn bump_findings_rev(&mut self) {
         self.findings_rev = self.findings_rev.wrapping_add(1);
+    }
+
+    /// Number of completed results in the current Intruder attack (accurate even when rows are
+    /// paged from SQLite past [`MAX_IN_MEMORY_INT_RESULTS`]).
+    pub fn intruder_done_count(&self) -> usize {
+        if self.int_store_backed {
+            self.int_done
+        } else {
+            self.int_results.len()
+        }
+    }
+
+    /// Number of error results in the current Intruder attack.
+    pub fn intruder_error_count(&self) -> usize {
+        if self.int_store_backed {
+            self.int_errors
+        } else {
+            self.int_results.iter().filter(|r| !r.error.is_empty()).count()
+        }
+    }
+
+    /// True once an active SQLite-backed Intruder run has moved past [`MAX_IN_MEMORY_INT_RESULTS`]
+    /// and renders rows from bounded SQLite pages instead of an in-memory `Vec`.
+    pub fn intruder_using_sqlite_pages(&self) -> bool {
+        self.int_store_backed && self.int_done > MAX_IN_MEMORY_INT_RESULTS
+    }
+
+    /// True while an Intruder attack is running and paused.
+    pub fn intruder_paused(&self) -> bool {
+        self.int_running && self.int_pause.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Copy the persisted former-session settings into the live `App`/proxy fields (on startup).
@@ -1671,13 +1744,23 @@ impl eframe::App for App {
                 }
                 Job::Intruder { attack, result } => {
                     if attack == self.int_attack_id {
-                        self.int_results.push(result);
-                        intruder_dirty = true;
+                        self.int_done += 1;
+                        if !result.error.is_empty() {
+                            self.int_errors += 1;
+                        }
+                        if !self.int_store_backed || self.int_done <= MAX_IN_MEMORY_INT_RESULTS {
+                            self.int_results.push(result);
+                            intruder_dirty = true;
+                        } else if !self.int_results.is_empty() {
+                            self.int_results.clear();
+                            self.int_results.shrink_to_fit();
+                        }
                     }
                 }
                 Job::IntruderDone { attack } => {
                     if attack == self.int_attack_id {
                         self.int_running = false;
+                        self.int_pause.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
                 Job::ScanProgress { task, requests, line } => {
