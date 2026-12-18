@@ -44,12 +44,23 @@ pub const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5;
 /// Default RFC 9113 limits.
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
 pub const DEFAULT_INITIAL_WINDOW: i64 = 65_535;
+/// Maximum RFC 9113 flow-control window size (`2^31 - 1`).
+pub const MAX_WINDOW_SIZE: i64 = 0x7fff_ffff;
+/// Maximum concurrent open client streams advertised and enforced by [`H2ServerConn`].
+const MAX_CONCURRENT_STREAMS: usize = 100;
 /// Generous receive window advertised to peers (1 MiB) so responses and uploads stream smoothly.
 pub const LOCAL_WINDOW_SIZE: u32 = 1024 * 1024;
 /// Maximum single frame payload accepted from a peer (256 KiB cap prevents OOM).
 const MAX_ACCEPTED_FRAME_LEN: usize = 256 * 1024;
 /// Maximum assembled header block length (256 KiB).
 const MAX_HEADER_BLOCK_LEN: usize = 256 * 1024;
+
+/// RFC 9113 §7 HTTP/2 error codes.
+pub const ERR_NO_ERROR: u32 = 0x0;
+pub const ERR_PROTOCOL_ERROR: u32 = 0x1;
+pub const ERR_FLOW_CONTROL_ERROR: u32 = 0x3;
+pub const ERR_REFUSED_STREAM: u32 = 0x7;
+pub const ERR_CANCEL: u32 = 0x8;
 
 /// Hop-by-hop headers forbidden in HTTP/2 messages (RFC 9113 §8.2.2).
 const H2_FORBIDDEN_HEADERS: &[&str] = &[
@@ -575,6 +586,13 @@ pub fn write_rst_stream<W: Write>(w: &mut W, stream_id: u32, error_code: u32) ->
     write_frame(w, FRAME_RST_STREAM, 0, stream_id, &error_code.to_be_bytes())
 }
 
+pub fn write_goaway<W: Write>(w: &mut W, last_stream_id: u32, error_code: u32) -> io::Result<()> {
+    let mut payload = [0u8; 8];
+    payload[0..4].copy_from_slice(&(last_stream_id & 0x7fff_ffff).to_be_bytes());
+    payload[4..8].copy_from_slice(&error_code.to_be_bytes());
+    write_frame(w, FRAME_GOAWAY, 0, 0, &payload)
+}
+
 /// Strip RFC 9113 padding and optional PRIORITY fields from a HEADERS payload.
 fn strip_headers_payload(flags: u8, payload: &[u8]) -> Result<&[u8], String> {
     let mut start = 0usize;
@@ -792,23 +810,52 @@ pub fn exchange_client_stream<S: Read + Write>(
     let mut body_sent = 0usize;
     let mut peer_max_frame = DEFAULT_MAX_FRAME_SIZE;
     let mut peer_conn_window: i64 = DEFAULT_INITIAL_WINDOW;
+    let mut peer_initial_stream_window: i64 = DEFAULT_INITIAL_WINDOW;
     let mut peer_stream_window: i64 = DEFAULT_INITIAL_WINDOW;
 
-    if has_body {
-        let allow = peer_conn_window.min(peer_stream_window).max(0) as usize;
-        let to_send = body.len().min(allow);
-        let mut off = 0usize;
-        while off < to_send {
-            let next = (off + peer_max_frame).min(to_send);
-            let fin = next == body.len();
-            write_frame(stream, FRAME_DATA, if fin { FLAG_END_STREAM } else { 0 }, 1, &body[off..next])
-                .map_err(|e| format!("HTTP/2 DATA write failed: {e}"))?;
-            let chunk = (next - off) as i64;
-            peer_conn_window -= chunk;
-            peer_stream_window -= chunk;
-            off = next;
+    let flush_req_body = |stream: &mut S,
+                          body_sent: &mut usize,
+                          peer_conn_window: &mut i64,
+                          peer_stream_window: &mut i64,
+                          peer_max_frame: usize|
+     -> Result<bool, String> {
+        if *body_sent >= body.len() {
+            return Ok(false);
         }
-        body_sent = to_send;
+        let allow = (*peer_conn_window).min(*peer_stream_window).max(0) as usize;
+        if allow == 0 {
+            return Ok(false);
+        }
+        let target = (*body_sent + allow).min(body.len());
+        let mut wrote_any = false;
+        while *body_sent < target {
+            let next = (*body_sent + peer_max_frame).min(target);
+            let fin = next == body.len();
+            write_frame(
+                stream,
+                FRAME_DATA,
+                if fin { FLAG_END_STREAM } else { 0 },
+                1,
+                &body[*body_sent..next],
+            )
+            .map_err(|e| format!("HTTP/2 DATA write failed: {e}"))?;
+            let chunk = (next - *body_sent) as i64;
+            *peer_conn_window -= chunk;
+            *peer_stream_window -= chunk;
+            *body_sent = next;
+            wrote_any = true;
+        }
+        Ok(wrote_any)
+    };
+
+    if has_body {
+        let _ = flush_req_body(
+            stream,
+            &mut body_sent,
+            &mut peer_conn_window,
+            &mut peer_stream_window,
+            peer_max_frame,
+        )?;
     }
     stream.flush().map_err(|e| format!("HTTP/2 flush failed: {e}"))?;
 
@@ -818,7 +865,8 @@ pub fn exchange_client_stream<S: Read + Write>(
     let mut resp_headers: Vec<(String, String)> = Vec::new();
     let mut resp_body: Vec<u8> = Vec::new();
     let mut truncated = false;
-    let mut pending_header_block: Option<(u32, bool, Vec<u8>)> = None;
+    // (stream_id, end_stream, is_push_promise, promised_stream_id, header_block_bytes)
+    let mut pending_header_block: Option<(u32, bool, bool, u32, Vec<u8>)> = None;
     let mut conn_received_since_update = 0u32;
     let mut stream_received_since_update = 0u32;
 
@@ -831,7 +879,7 @@ pub fn exchange_client_stream<S: Read + Write>(
         };
 
         // Handle CONTINUATION reassembly if a header block is open.
-        if let Some((sid, end_stream, mut buf)) = pending_header_block.take() {
+        if let Some((sid, end_stream, is_push, promised, mut buf)) = pending_header_block.take() {
             if frame.frame_type != FRAME_CONTINUATION || frame.stream_id != sid {
                 return Err("Expected HTTP/2 CONTINUATION frame".into());
             }
@@ -840,11 +888,14 @@ pub fn exchange_client_stream<S: Read + Write>(
             }
             buf.extend_from_slice(&frame.payload);
             if (frame.flags & FLAG_END_HEADERS) == 0 {
-                pending_header_block = Some((sid, end_stream, buf));
+                pending_header_block = Some((sid, end_stream, is_push, promised, buf));
                 continue;
             }
             let decoded = decoder.decode(&buf)?;
-            if sid == 1 {
+            if is_push {
+                let _ = write_rst_stream(stream, promised, ERR_CANCEL);
+                let _ = stream.flush();
+            } else if sid == 1 {
                 apply_client_headers(&decoded, &mut status_code, &mut resp_headers);
                 if end_stream {
                     break;
@@ -856,22 +907,47 @@ pub fn exchange_client_stream<S: Read + Write>(
         match frame.frame_type {
             FRAME_SETTINGS => {
                 if (frame.flags & FLAG_ACK) == 0 {
+                    if frame.stream_id != 0 || frame.payload.len() % 6 != 0 {
+                        let _ = write_goaway(stream, 0, ERR_PROTOCOL_ERROR);
+                        let _ = stream.flush();
+                        return Err("Malformed HTTP/2 SETTINGS frame from peer".into());
+                    }
                     for chunk in frame.payload.chunks_exact(6) {
                         let id = u16::from_be_bytes([chunk[0], chunk[1]]);
                         let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                         match id {
-                            SETTINGS_HEADER_TABLE_SIZE => decoder.set_protocol_max_table_size(val as usize),
+                            // RFC 9113 §6.5.2: peer's SETTINGS_HEADER_TABLE_SIZE bounds OUR encoder
+                            // (which is stateless / 0 dynamic entries), never our decoder's table limit.
+                            SETTINGS_HEADER_TABLE_SIZE => {}
                             SETTINGS_MAX_FRAME_SIZE if (16_384..=16_777_215).contains(&val) => {
                                 peer_max_frame = val as usize;
                             }
                             SETTINGS_INITIAL_WINDOW_SIZE => {
-                                let delta = val as i64 - DEFAULT_INITIAL_WINDOW;
+                                if val as i64 > MAX_WINDOW_SIZE {
+                                    let _ = write_goaway(stream, 0, ERR_FLOW_CONTROL_ERROR);
+                                    let _ = stream.flush();
+                                    return Err("Peer SETTINGS_INITIAL_WINDOW_SIZE exceeded 2^31-1".into());
+                                }
+                                let delta = val as i64 - peer_initial_stream_window;
+                                peer_initial_stream_window = val as i64;
                                 peer_stream_window += delta;
+                                if peer_stream_window > MAX_WINDOW_SIZE {
+                                    let _ = write_goaway(stream, 0, ERR_FLOW_CONTROL_ERROR);
+                                    let _ = stream.flush();
+                                    return Err("Peer HTTP/2 stream window overflowed".into());
+                                }
                             }
                             _ => {}
                         }
                     }
                     let _ = write_settings_ack(stream);
+                    let _ = flush_req_body(
+                        stream,
+                        &mut body_sent,
+                        &mut peer_conn_window,
+                        &mut peer_stream_window,
+                        peer_max_frame,
+                    )?;
                     let _ = stream.flush();
                 }
             }
@@ -882,47 +958,52 @@ pub fn exchange_client_stream<S: Read + Write>(
                 }
             }
             FRAME_WINDOW_UPDATE => {
-                if frame.payload.len() >= 4 {
-                    let inc = (u32::from_be_bytes([
-                        frame.payload[0],
-                        frame.payload[1],
-                        frame.payload[2],
-                        frame.payload[3],
-                    ]) & 0x7fff_ffff) as i64;
-                    if frame.stream_id == 0 {
-                        peer_conn_window += inc;
-                    } else if frame.stream_id == 1 {
-                        peer_stream_window += inc;
-                    }
-                    // Send any remaining request body bytes now permitted by the peer's window.
-                    if body_sent < body.len() {
-                        let allow = peer_conn_window.min(peer_stream_window).max(0) as usize;
-                        let target = (body_sent + allow).min(body.len());
-                        while body_sent < target {
-                            let next = (body_sent + peer_max_frame).min(target);
-                            let fin = next == body.len();
-                            write_frame(
-                                stream,
-                                FRAME_DATA,
-                                if fin { FLAG_END_STREAM } else { 0 },
-                                1,
-                                &body[body_sent..next],
-                            )
-                            .map_err(|e| format!("HTTP/2 DATA resume failed: {e}"))?;
-                            let chunk = (next - body_sent) as i64;
-                            peer_conn_window -= chunk;
-                            peer_stream_window -= chunk;
-                            body_sent = next;
-                        }
+                if frame.payload.len() != 4 {
+                    let _ = write_goaway(stream, 0, ERR_PROTOCOL_ERROR);
+                    let _ = stream.flush();
+                    return Err("Malformed HTTP/2 WINDOW_UPDATE frame from peer".into());
+                }
+                let inc = (u32::from_be_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]) & 0x7fff_ffff) as i64;
+                if inc == 0 {
+                    let _ = write_goaway(stream, 0, ERR_PROTOCOL_ERROR);
+                    let _ = stream.flush();
+                    return Err("Peer sent zero HTTP/2 WINDOW_UPDATE increment".into());
+                }
+                if frame.stream_id == 0 {
+                    peer_conn_window += inc;
+                    if peer_conn_window > MAX_WINDOW_SIZE {
+                        let _ = write_goaway(stream, 0, ERR_FLOW_CONTROL_ERROR);
                         let _ = stream.flush();
+                        return Err("Peer HTTP/2 connection window overflowed".into());
                     }
+                } else if frame.stream_id == 1 {
+                    peer_stream_window += inc;
+                    if peer_stream_window > MAX_WINDOW_SIZE {
+                        let _ = write_rst_stream(stream, 1, ERR_FLOW_CONTROL_ERROR);
+                        let _ = stream.flush();
+                        return Err("Peer HTTP/2 stream window overflowed".into());
+                    }
+                }
+                if flush_req_body(
+                    stream,
+                    &mut body_sent,
+                    &mut peer_conn_window,
+                    &mut peer_stream_window,
+                    peer_max_frame,
+                )? {
+                    let _ = stream.flush();
                 }
             }
             FRAME_HEADERS => {
                 let frag = strip_headers_payload(frame.flags, &frame.payload)?;
                 let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
                 if (frame.flags & FLAG_END_HEADERS) == 0 {
-                    pending_header_block = Some((frame.stream_id, end_stream, frag.to_vec()));
+                    pending_header_block = Some((frame.stream_id, end_stream, false, 0, frag.to_vec()));
                     continue;
                 }
                 let decoded = decoder.decode(frag)?;
@@ -975,10 +1056,16 @@ pub fn exchange_client_stream<S: Read + Write>(
                 // Keep HPACK dynamic table synced even though ENABLE_PUSH=0, then reject stream.
                 let mut start = 0usize;
                 let mut end = frame.payload.len();
-                if (frame.flags & FLAG_PADDED) != 0 && !frame.payload.is_empty() {
+                if (frame.flags & FLAG_PADDED) != 0 {
+                    if frame.payload.is_empty() {
+                        return Err("Padded PUSH_PROMISE frame missing pad length".into());
+                    }
                     let pad = frame.payload[0] as usize;
                     start += 1;
-                    end = end.saturating_sub(pad);
+                    if start + pad > end {
+                        return Err("PUSH_PROMISE pad length exceeds payload".into());
+                    }
+                    end -= pad;
                 }
                 if start + 4 <= end {
                     let promised = u32::from_be_bytes([
@@ -987,9 +1074,14 @@ pub fn exchange_client_stream<S: Read + Write>(
                         frame.payload[start + 2],
                         frame.payload[start + 3],
                     ]);
-                    let _ = decoder.decode(&frame.payload[start + 4..end]);
-                    let _ = write_rst_stream(stream, promised, 0x8); // CANCEL
-                    let _ = stream.flush();
+                    let frag = &frame.payload[start + 4..end];
+                    if (frame.flags & FLAG_END_HEADERS) == 0 {
+                        pending_header_block = Some((frame.stream_id, false, true, promised, frag.to_vec()));
+                    } else {
+                        let _ = decoder.decode(frag)?;
+                        let _ = write_rst_stream(stream, promised, ERR_CANCEL);
+                        let _ = stream.flush();
+                    }
                 }
             }
             FRAME_RST_STREAM if frame.stream_id == 1 => {
@@ -1004,6 +1096,21 @@ pub fn exchange_client_stream<S: Read + Write>(
                 return Err(format!("Peer reset HTTP/2 stream 1 (error code {code:#x})"));
             }
             FRAME_GOAWAY => {
+                let last_stream_id = if frame.payload.len() >= 4 {
+                    u32::from_be_bytes([
+                        frame.payload[0] & 0x7f,
+                        frame.payload[1],
+                        frame.payload[2],
+                        frame.payload[3],
+                    ])
+                } else {
+                    0
+                };
+                // Per RFC 9113 §6.8, if last_stream_id >= 1 the server may still complete
+                // stream 1 before closing the connection.
+                if last_stream_id >= 1 {
+                    continue;
+                }
                 if let Some(st) = status_code {
                     return Ok(H2Response { status_code: st, headers: resp_headers, body: resp_body, truncated });
                 }
@@ -1078,12 +1185,18 @@ struct PendingStream {
 
 /// Blocking HTTP/2 server connection for the MITM proxy.
 /// Handles the client preface, SETTINGS/PING/WINDOW_UPDATE negotiation, HPACK decoding,
-/// stream assembly, and response frame serialization.
+/// stream assembly, peer flow-control send windows, and response frame serialization.
 pub struct H2ServerConn<S: Read + Write> {
     stream: S,
     decoder: HpackDecoder,
     peer_max_frame: usize,
+    peer_conn_send_window: i64,
+    peer_initial_stream_window: i64,
+    stream_send_windows: HashMap<u32, i64>,
     pending: HashMap<u32, PendingStream>,
+    ready_requests: VecDeque<H2Request>,
+    pending_header_block: Option<(u32, bool, Vec<u8>)>,
+    last_stream_id: u32,
     conn_received: u32,
     max_req_body: usize,
     closed: bool,
@@ -1103,7 +1216,7 @@ impl<S: Read + Write> H2ServerConn<S> {
         write_settings(
             &mut stream,
             &[
-                (SETTINGS_MAX_CONCURRENT_STREAMS, 100),
+                (SETTINGS_MAX_CONCURRENT_STREAMS, MAX_CONCURRENT_STREAMS as u32),
                 (SETTINGS_INITIAL_WINDOW_SIZE, LOCAL_WINDOW_SIZE),
                 (SETTINGS_MAX_FRAME_SIZE, DEFAULT_MAX_FRAME_SIZE as u32),
             ],
@@ -1117,130 +1230,214 @@ impl<S: Read + Write> H2ServerConn<S> {
             stream,
             decoder: HpackDecoder::default(),
             peer_max_frame: DEFAULT_MAX_FRAME_SIZE,
+            peer_conn_send_window: DEFAULT_INITIAL_WINDOW,
+            peer_initial_stream_window: DEFAULT_INITIAL_WINDOW,
+            stream_send_windows: HashMap::new(),
             pending: HashMap::new(),
+            ready_requests: VecDeque::new(),
+            pending_header_block: None,
+            last_stream_id: 0,
             conn_received: 0,
             max_req_body,
             closed: false,
         })
     }
 
+    /// Process a single incoming frame, updating connection/stream flow-control windows,
+    /// replying to control frames, and queuing any completed requests into `ready_requests`.
+    fn process_incoming_frame(&mut self, frame: Frame) -> Result<(), String> {
+        if let Some((sid, end_stream, mut buf)) = self.pending_header_block.take() {
+            if frame.frame_type != FRAME_CONTINUATION || frame.stream_id != sid {
+                let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_PROTOCOL_ERROR);
+                let _ = self.stream.flush();
+                return Err("Expected CONTINUATION frame from HTTP/2 client".into());
+            }
+            if buf.len() + frame.payload.len() > MAX_HEADER_BLOCK_LEN {
+                let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_PROTOCOL_ERROR);
+                let _ = self.stream.flush();
+                return Err("Client HTTP/2 header block exceeded limit".into());
+            }
+            buf.extend_from_slice(&frame.payload);
+            if (frame.flags & FLAG_END_HEADERS) == 0 {
+                self.pending_header_block = Some((sid, end_stream, buf));
+                return Ok(());
+            }
+            if let Some(req) = self.finish_header_block(sid, end_stream, &buf)? {
+                self.ready_requests.push_back(req);
+            }
+            return Ok(());
+        }
+
+        match frame.frame_type {
+            FRAME_SETTINGS => {
+                if (frame.flags & FLAG_ACK) == 0 {
+                    if frame.stream_id != 0 || frame.payload.len() % 6 != 0 {
+                        let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_PROTOCOL_ERROR);
+                        let _ = self.stream.flush();
+                        return Err("Malformed HTTP/2 SETTINGS frame from client".into());
+                    }
+                    for chunk in frame.payload.chunks_exact(6) {
+                        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                        match id {
+                            // RFC 9113 §6.5.2: peer's SETTINGS_HEADER_TABLE_SIZE bounds OUR encoder
+                            // (which is stateless / 0 dynamic entries), never our decoder's table limit.
+                            SETTINGS_HEADER_TABLE_SIZE => {}
+                            SETTINGS_MAX_FRAME_SIZE if (16_384..=16_777_215).contains(&val) => {
+                                self.peer_max_frame = val as usize;
+                            }
+                            SETTINGS_INITIAL_WINDOW_SIZE => {
+                                if val as i64 > MAX_WINDOW_SIZE {
+                                    let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_FLOW_CONTROL_ERROR);
+                                    let _ = self.stream.flush();
+                                    return Err("Client SETTINGS_INITIAL_WINDOW_SIZE exceeded 2^31-1".into());
+                                }
+                                let delta = val as i64 - self.peer_initial_stream_window;
+                                self.peer_initial_stream_window = val as i64;
+                                for win in self.stream_send_windows.values_mut() {
+                                    *win += delta;
+                                    if *win > MAX_WINDOW_SIZE {
+                                        let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_FLOW_CONTROL_ERROR);
+                                        let _ = self.stream.flush();
+                                        return Err("Client HTTP/2 stream window overflowed after SETTINGS".into());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = write_settings_ack(&mut self.stream);
+                    let _ = self.stream.flush();
+                }
+            }
+            FRAME_WINDOW_UPDATE => {
+                if frame.payload.len() != 4 {
+                    let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_PROTOCOL_ERROR);
+                    let _ = self.stream.flush();
+                    return Err("Malformed HTTP/2 WINDOW_UPDATE frame from client".into());
+                }
+                let inc = (u32::from_be_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]) & 0x7fff_ffff) as i64;
+                if inc == 0 {
+                    if frame.stream_id == 0 {
+                        let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_PROTOCOL_ERROR);
+                        let _ = self.stream.flush();
+                        return Err("Client sent zero connection WINDOW_UPDATE increment".into());
+                    }
+                    let _ = self.reset_stream(frame.stream_id, ERR_PROTOCOL_ERROR);
+                    return Ok(());
+                }
+                if frame.stream_id == 0 {
+                    self.peer_conn_send_window += inc;
+                    if self.peer_conn_send_window > MAX_WINDOW_SIZE {
+                        let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_FLOW_CONTROL_ERROR);
+                        let _ = self.stream.flush();
+                        return Err("Client HTTP/2 connection send window overflowed".into());
+                    }
+                } else if let Some(win) = self.stream_send_windows.get_mut(&frame.stream_id) {
+                    *win += inc;
+                    if *win > MAX_WINDOW_SIZE {
+                        let _ = self.reset_stream(frame.stream_id, ERR_FLOW_CONTROL_ERROR);
+                    }
+                }
+            }
+            FRAME_PING => {
+                if (frame.flags & FLAG_ACK) == 0 {
+                    let _ = write_ping_ack(&mut self.stream, &frame.payload);
+                    let _ = self.stream.flush();
+                }
+            }
+            FRAME_HEADERS => {
+                let frag = strip_headers_payload(frame.flags, &frame.payload)?;
+                let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
+                if (frame.flags & FLAG_END_HEADERS) == 0 {
+                    self.pending_header_block = Some((frame.stream_id, end_stream, frag.to_vec()));
+                    return Ok(());
+                }
+                if let Some(req) = self.finish_header_block(frame.stream_id, end_stream, frag)? {
+                    self.ready_requests.push_back(req);
+                }
+            }
+            FRAME_DATA => {
+                let wire_len = frame.payload.len() as u32;
+                let data = strip_data_payload(frame.flags, &frame.payload)?;
+                let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
+                if wire_len > 0 {
+                    self.conn_received += wire_len;
+                    if self.conn_received >= LOCAL_WINDOW_SIZE / 2 {
+                        let _ = write_window_update(&mut self.stream, 0, self.conn_received);
+                        self.conn_received = 0;
+                        let _ = self.stream.flush();
+                    }
+                }
+                if let Some(st) = self.pending.get_mut(&frame.stream_id) {
+                    if st.body.len() + data.len() <= self.max_req_body {
+                        st.body.extend_from_slice(data);
+                    } else {
+                        let sid = frame.stream_id;
+                        self.pending.remove(&sid);
+                        let _ = self.send_response(sid, 413, &[("content-type".into(), "text/plain".into())], b"Payload Too Large");
+                        return Ok(());
+                    }
+                    st.received_bytes += wire_len;
+                    if !end_stream && st.received_bytes >= LOCAL_WINDOW_SIZE / 2 {
+                        let _ = write_window_update(&mut self.stream, frame.stream_id, st.received_bytes);
+                        st.received_bytes = 0;
+                        let _ = self.stream.flush();
+                    }
+                    if end_stream {
+                        if let Some(done) = self.pending.remove(&frame.stream_id) {
+                            self.ready_requests.push_back(H2Request {
+                                stream_id: frame.stream_id,
+                                method: done.method,
+                                scheme: done.scheme,
+                                authority: done.authority,
+                                path: done.path,
+                                headers: done.headers,
+                                body: done.body,
+                            });
+                        }
+                    }
+                }
+            }
+            FRAME_RST_STREAM => {
+                self.pending.remove(&frame.stream_id);
+                self.stream_send_windows.remove(&frame.stream_id);
+                self.ready_requests.retain(|r| r.stream_id != frame.stream_id);
+            }
+            FRAME_GOAWAY => {
+                self.closed = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Read frames until the next complete client HTTP/2 request arrives (END_STREAM), or return
     /// `Ok(None)` when the client closes cleanly or sends `GOAWAY`.
     pub fn next_request(&mut self) -> Result<Option<H2Request>, String> {
+        if let Some(req) = self.ready_requests.pop_front() {
+            return Ok(Some(req));
+        }
         if self.closed {
             return Ok(None);
         }
-        let mut pending_header_block: Option<(u32, bool, Vec<u8>)> = None;
 
         loop {
             let Some(frame) = read_frame(&mut self.stream).map_err(|e| format!("HTTP/2 read error: {e}"))? else {
                 self.closed = true;
                 return Ok(None);
             };
-
-            if let Some((sid, end_stream, mut buf)) = pending_header_block.take() {
-                if frame.frame_type != FRAME_CONTINUATION || frame.stream_id != sid {
-                    return Err("Expected CONTINUATION frame from HTTP/2 client".into());
-                }
-                if buf.len() + frame.payload.len() > MAX_HEADER_BLOCK_LEN {
-                    return Err("Client HTTP/2 header block exceeded limit".into());
-                }
-                buf.extend_from_slice(&frame.payload);
-                if (frame.flags & FLAG_END_HEADERS) == 0 {
-                    pending_header_block = Some((sid, end_stream, buf));
-                    continue;
-                }
-                if let Some(req) = self.finish_header_block(sid, end_stream, &buf)? {
-                    return Ok(Some(req));
-                }
-                continue;
+            self.process_incoming_frame(frame)?;
+            if let Some(req) = self.ready_requests.pop_front() {
+                return Ok(Some(req));
             }
-
-            match frame.frame_type {
-                FRAME_SETTINGS => {
-                    if (frame.flags & FLAG_ACK) == 0 {
-                        for chunk in frame.payload.chunks_exact(6) {
-                            let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-                            let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
-                            match id {
-                                SETTINGS_HEADER_TABLE_SIZE => self.decoder.set_protocol_max_table_size(val as usize),
-                                SETTINGS_MAX_FRAME_SIZE if (16_384..=16_777_215).contains(&val) => {
-                                    self.peer_max_frame = val as usize;
-                                }
-                                _ => {}
-                            }
-                        }
-                        let _ = write_settings_ack(&mut self.stream);
-                        let _ = self.stream.flush();
-                    }
-                }
-                FRAME_PING => {
-                    if (frame.flags & FLAG_ACK) == 0 {
-                        let _ = write_ping_ack(&mut self.stream, &frame.payload);
-                        let _ = self.stream.flush();
-                    }
-                }
-                FRAME_HEADERS => {
-                    let frag = strip_headers_payload(frame.flags, &frame.payload)?;
-                    let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
-                    if (frame.flags & FLAG_END_HEADERS) == 0 {
-                        pending_header_block = Some((frame.stream_id, end_stream, frag.to_vec()));
-                        continue;
-                    }
-                    if let Some(req) = self.finish_header_block(frame.stream_id, end_stream, frag)? {
-                        return Ok(Some(req));
-                    }
-                }
-                FRAME_DATA => {
-                    let wire_len = frame.payload.len() as u32;
-                    let data = strip_data_payload(frame.flags, &frame.payload)?;
-                    let end_stream = (frame.flags & FLAG_END_STREAM) != 0;
-                    if wire_len > 0 {
-                        self.conn_received += wire_len;
-                        if self.conn_received >= LOCAL_WINDOW_SIZE / 2 {
-                            let _ = write_window_update(&mut self.stream, 0, self.conn_received);
-                            self.conn_received = 0;
-                            let _ = self.stream.flush();
-                        }
-                    }
-                    if let Some(st) = self.pending.get_mut(&frame.stream_id) {
-                        if st.body.len() + data.len() <= self.max_req_body {
-                            st.body.extend_from_slice(data);
-                        } else {
-                            let sid = frame.stream_id;
-                            self.pending.remove(&sid);
-                            let _ = self.send_response(sid, 413, &[("content-type".into(), "text/plain".into())], b"Payload Too Large");
-                            continue;
-                        }
-                        st.received_bytes += wire_len;
-                        if !end_stream && st.received_bytes >= LOCAL_WINDOW_SIZE / 2 {
-                            let _ = write_window_update(&mut self.stream, frame.stream_id, st.received_bytes);
-                            st.received_bytes = 0;
-                            let _ = self.stream.flush();
-                        }
-                        if end_stream {
-                            if let Some(done) = self.pending.remove(&frame.stream_id) {
-                                return Ok(Some(H2Request {
-                                    stream_id: frame.stream_id,
-                                    method: done.method,
-                                    scheme: done.scheme,
-                                    authority: done.authority,
-                                    path: done.path,
-                                    headers: done.headers,
-                                    body: done.body,
-                                }));
-                            }
-                        }
-                    }
-                }
-                FRAME_RST_STREAM => {
-                    self.pending.remove(&frame.stream_id);
-                }
-                FRAME_GOAWAY => {
-                    self.closed = true;
-                    return Ok(None);
-                }
-                _ => {}
+            if self.closed {
+                return Ok(None);
             }
         }
     }
@@ -1274,6 +1471,17 @@ impl<S: Read + Write> H2ServerConn<S> {
             }
             return Ok(None);
         }
+
+        self.last_stream_id = self.last_stream_id.max(stream_id);
+        let active_streams = self.pending.len() + self.ready_requests.len();
+        if active_streams >= MAX_CONCURRENT_STREAMS {
+            let _ = write_rst_stream(&mut self.stream, stream_id, ERR_REFUSED_STREAM);
+            let _ = self.stream.flush();
+            return Ok(None);
+        }
+        self.stream_send_windows
+            .entry(stream_id)
+            .or_insert(self.peer_initial_stream_window);
 
         let mut method = String::new();
         let mut scheme = String::from("https");
@@ -1325,7 +1533,10 @@ impl<S: Read + Write> H2ServerConn<S> {
         Ok(None)
     }
 
-    /// Send an HTTP/2 response (`HEADERS` + `DATA` with `END_STREAM`) on `stream_id`.
+    /// Send an HTTP/2 response (`HEADERS` + flow-controlled `DATA` with `END_STREAM`) on `stream_id`.
+    /// Respects both the peer's connection send window and per-stream send window, reading
+    /// incoming `WINDOW_UPDATE` / control frames (and queuing any interleaved client streams)
+    /// whenever either window reaches zero.
     pub fn send_response(
         &mut self,
         stream_id: u32,
@@ -1333,20 +1544,76 @@ impl<S: Read + Write> H2ServerConn<S> {
         headers: &[(String, String)],
         body: &[u8],
     ) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "HTTP/2 connection closed"));
+        }
+        self.stream_send_windows
+            .entry(stream_id)
+            .or_insert(self.peer_initial_stream_window);
         let mut h2_hdrs = Vec::with_capacity(headers.len() + 2);
         h2_hdrs.push((":status".into(), status_code.to_string()));
         h2_hdrs.extend(sanitize_h2_headers(headers));
         let block = hpack_encode(&h2_hdrs);
         let has_body = !body.is_empty();
         write_header_block(&mut self.stream, stream_id, &block, !has_body, self.peer_max_frame)?;
-        if has_body {
-            write_data_body(&mut self.stream, stream_id, body, self.peer_max_frame)?;
+        if !has_body {
+            self.stream_send_windows.remove(&stream_id);
+            return self.stream.flush();
         }
+
+        let mut offset = 0usize;
+        while offset < body.len() {
+            let Some(&stream_win) = self.stream_send_windows.get(&stream_id) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    format!("HTTP/2 stream {stream_id} was reset by peer"),
+                ));
+            };
+            let avail = self.peer_conn_send_window.min(stream_win);
+            if avail > 0 {
+                let to_send = (body.len() - offset).min(avail as usize);
+                let mut sent_now = 0usize;
+                while sent_now < to_send {
+                    let chunk = (to_send - sent_now).min(self.peer_max_frame);
+                    let next = offset + chunk;
+                    let flags = if next == body.len() { FLAG_END_STREAM } else { 0 };
+                    write_frame(&mut self.stream, FRAME_DATA, flags, stream_id, &body[offset..next])?;
+                    self.peer_conn_send_window -= chunk as i64;
+                    if let Some(w) = self.stream_send_windows.get_mut(&stream_id) {
+                        *w -= chunk as i64;
+                    }
+                    offset = next;
+                    sent_now += chunk;
+                }
+            } else {
+                // Flush pending DATA frames so the peer can process them and grant WINDOW_UPDATE.
+                self.stream.flush()?;
+                let Some(frame) = read_frame(&mut self.stream)? else {
+                    self.closed = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Peer closed HTTP/2 connection while waiting for WINDOW_UPDATE",
+                    ));
+                };
+                self.process_incoming_frame(frame)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+                if self.closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "Peer sent HTTP/2 GOAWAY while waiting for WINDOW_UPDATE",
+                    ));
+                }
+            }
+        }
+        self.stream_send_windows.remove(&stream_id);
         self.stream.flush()
     }
 
     /// Reset a stream (e.g. when the user drops an intercepted request/response).
     pub fn reset_stream(&mut self, stream_id: u32, error_code: u32) -> io::Result<()> {
+        self.pending.remove(&stream_id);
+        self.stream_send_windows.remove(&stream_id);
+        self.ready_requests.retain(|r| r.stream_id != stream_id);
         write_rst_stream(&mut self.stream, stream_id, error_code)?;
         self.stream.flush()
     }
@@ -1462,10 +1729,13 @@ pub fn send_http2_request(
         .header_value("content-type")
         .map(|ct| ct.split(';').next().unwrap_or("").trim().to_string())
         .unwrap_or_default();
-    let raw_bytes = if unpack && !encoding.is_empty() && !h2_resp.truncated {
-        crate::http::unpack_body(&encoding, &h2_resp.body).unwrap_or_else(|| h2_resp.body.clone())
+    let (raw_bytes, unpacked) = if unpack && !encoding.is_empty() && !h2_resp.truncated {
+        match crate::http::unpack_body(&encoding, &h2_resp.body) {
+            Some(plain) => (plain, true),
+            None => (h2_resp.body.clone(), false),
+        }
     } else {
-        h2_resp.body.clone()
+        (h2_resp.body.clone(), false)
     };
     let length = raw_bytes.len();
     let (body_str, raw_body) = match String::from_utf8(raw_bytes) {
@@ -1475,12 +1745,23 @@ pub fn send_http2_request(
             (String::from_utf8_lossy(&bytes).into_owned(), Some(bytes))
         }
     };
-    let headers_str = h2_resp
-        .headers
-        .iter()
-        .map(|(k, v)| format!("{k}: {v}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut header_lines = Vec::with_capacity(h2_resp.headers.len() + 1);
+    let mut wrote_cl = false;
+    for (k, v) in &h2_resp.headers {
+        if unpacked && k.eq_ignore_ascii_case("content-encoding") {
+            continue;
+        }
+        if unpacked && k.eq_ignore_ascii_case("content-length") {
+            header_lines.push(format!("{k}: {length}"));
+            wrote_cl = true;
+            continue;
+        }
+        header_lines.push(format!("{k}: {v}"));
+    }
+    if unpacked && !wrote_cl {
+        header_lines.push(format!("content-length: {length}"));
+    }
+    let headers_str = header_lines.join("\n");
 
     crate::http::SendResult {
         status: h2_resp.status_line(),
@@ -1653,5 +1934,387 @@ mod tests {
         assert_eq!(resp.body, b"echo:{\"hello\":\"h2\"}");
         drop(client);
         srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn h2_server_enforces_peer_connection_and_stream_flow_control_windows() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 200 KiB payload — > 3x the RFC 9113 default 65,535-byte window.
+        let expected: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_srv = expected.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let _ = sock.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut srv = H2ServerConn::accept(sock, 1024 * 1024).unwrap();
+            let req1 = srv.next_request().unwrap().expect("req 1");
+            assert_eq!(req1.stream_id, 1);
+            srv.send_response(
+                req1.stream_id,
+                200,
+                &[
+                    ("content-type".into(), "application/octet-stream".into()),
+                    ("content-length".into(), expected_srv.len().to_string()),
+                ],
+                &expected_srv,
+            )
+            .unwrap();
+            // Stream 3 was sent by client while server was waiting for WINDOW_UPDATE on stream 1.
+            let req2 = srv.next_request().unwrap().expect("req 3 queued during flow-control wait");
+            assert_eq!(req2.stream_id, 3);
+            assert_eq!(req2.path, "/queued");
+            srv.send_response(req2.stream_id, 200, &[], b"queued-ok").unwrap();
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = client.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        client.write_all(CLIENT_PREFACE).unwrap();
+        // Advertise a tight per-stream initial window (16 KiB) while connection window stays default 65,535.
+        write_settings(&mut client, &[(SETTINGS_INITIAL_WINDOW_SIZE, 16_384)]).unwrap();
+        let req1_hdrs = hpack_encode(&[
+            (":method".into(), "GET".into()),
+            (":scheme".into(), "https".into()),
+            (":authority".into(), "flow.test".into()),
+            (":path".into(), "/large".into()),
+        ]);
+        write_header_block(&mut client, 1, &req1_hdrs, true, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        client.flush().unwrap();
+
+        let mut conn_win: i64 = DEFAULT_INITIAL_WINDOW;
+        let mut stream1_win: i64 = 16_384;
+        let mut got1 = Vec::new();
+        let mut sent_stream3 = false;
+        let mut dec = HpackDecoder::default();
+        loop {
+            let frame = read_frame(&mut client).unwrap().expect("frame from server");
+            match frame.frame_type {
+                FRAME_SETTINGS if (frame.flags & FLAG_ACK) == 0 => {
+                    write_settings_ack(&mut client).unwrap();
+                    client.flush().unwrap();
+                }
+                FRAME_HEADERS if frame.stream_id == 1 => {
+                    let hdrs = dec.decode(strip_headers_payload(frame.flags, &frame.payload).unwrap()).unwrap();
+                    assert!(hdrs.iter().any(|(k, v)| k == ":status" && v == "200"));
+                }
+                FRAME_DATA if frame.stream_id == 1 => {
+                    let n = frame.payload.len() as i64;
+                    assert!(
+                        n <= conn_win && n <= stream1_win,
+                        "server violated flow control: data={n}, conn_win={conn_win}, stream_win={stream1_win}"
+                    );
+                    conn_win -= n;
+                    stream1_win -= n;
+                    got1.extend_from_slice(strip_data_payload(frame.flags, &frame.payload).unwrap());
+                    if (frame.flags & FLAG_END_STREAM) != 0 {
+                        break;
+                    }
+                    // Interleave stream 3 right when stream 1 blocks on window exhaustion.
+                    if !sent_stream3 && stream1_win == 0 {
+                        sent_stream3 = true;
+                        let req3_hdrs = hpack_encode(&[
+                            (":method".into(), "GET".into()),
+                            (":scheme".into(), "https".into()),
+                            (":authority".into(), "flow.test".into()),
+                            (":path".into(), "/queued".into()),
+                        ]);
+                        write_header_block(&mut client, 3, &req3_hdrs, true, DEFAULT_MAX_FRAME_SIZE).unwrap();
+                    }
+                    if stream1_win <= 4096 {
+                        write_window_update(&mut client, 1, 16_384).unwrap();
+                        stream1_win += 16_384;
+                    }
+                    if conn_win <= 16_384 {
+                        write_window_update(&mut client, 0, 32_768).unwrap();
+                        conn_win += 32_768;
+                    }
+                    client.flush().unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(got1.len(), expected.len());
+        assert_eq!(got1, expected);
+
+        // Now receive stream 3's response.
+        let mut got3 = Vec::new();
+        loop {
+            let frame = read_frame(&mut client).unwrap().expect("stream 3 frame");
+            if frame.frame_type == FRAME_DATA && frame.stream_id == 3 {
+                got3.extend_from_slice(strip_data_payload(frame.flags, &frame.payload).unwrap());
+                if (frame.flags & FLAG_END_STREAM) != 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(got3, b"queued-ok");
+        drop(client);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn h2_server_send_response_times_out_when_peer_withholds_window_update() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_handle = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+            let _ = sock.set_write_timeout(Some(std::time::Duration::from_millis(250)));
+            let mut srv = H2ServerConn::accept(sock, 1024 * 1024).unwrap();
+            let req = srv.next_request().unwrap().expect("req");
+            let big = vec![b'x'; 80 * 1024];
+            let err = srv.send_response(req.stream_id, 200, &[], &big);
+            assert!(err.is_err(), "server must fail instead of violating window or hanging forever");
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        client.write_all(CLIENT_PREFACE).unwrap();
+        write_settings(&mut client, &[(SETTINGS_INITIAL_WINDOW_SIZE, 8192)]).unwrap();
+        let req_hdrs = hpack_encode(&[
+            (":method".into(), "GET".into()),
+            (":scheme".into(), "https".into()),
+            (":authority".into(), "stall.test".into()),
+            (":path".into(), "/stall".into()),
+        ]);
+        write_header_block(&mut client, 1, &req_hdrs, true, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        client.flush().unwrap();
+
+        // Drain only the first 8192 bytes, never send WINDOW_UPDATE.
+        let mut received = 0usize;
+        while let Ok(Some(f)) = read_frame(&mut client) {
+            if f.frame_type == FRAME_DATA && f.stream_id == 1 {
+                received += f.payload.len();
+                assert!(received <= 8192, "server sent {received} bytes past 8192 window");
+            }
+        }
+        assert_eq!(received, 8192);
+        srv_handle.join().unwrap();
+    }
+
+    #[test]
+    fn hpack_settings_header_table_size_does_not_mutate_local_decoder_limit() {
+        // Case 1: Peer advertises SETTINGS_HEADER_TABLE_SIZE=0, then sends headers using
+        // dynamic table indexing (which is valid against OUR advertised 4096-byte decoder limit).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut srv = H2ServerConn::accept(sock, 1024 * 1024).unwrap();
+            let r1 = srv.next_request().unwrap().expect("req 1");
+            assert_eq!(r1.authority, "www.example.com");
+            let r2 = srv.next_request().unwrap().expect("req 2 using dynamic table");
+            assert_eq!(r2.authority, "www.example.com");
+            assert!(r2.headers.iter().any(|(k, v)| k == "cache-control" && v == "no-cache"));
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.write_all(CLIENT_PREFACE).unwrap();
+        write_settings(&mut client, &[(SETTINGS_HEADER_TABLE_SIZE, 0)]).unwrap();
+        // RFC 7541 Appendix C.4.1 + C.4.2 (inserts :authority=www.example.com, then references index 62).
+        let req1 = hex_bytes("8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff");
+        let req2 = hex_bytes("8286 84be 5886 a8eb 1064 9cbf");
+        write_header_block(&mut client, 1, &req1, true, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        write_header_block(&mut client, 3, &req2, true, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        client.flush().unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        let mut drain = [0u8; 256];
+        while client.read(&mut drain).unwrap_or(0) > 0 {}
+        srv_handle.join().unwrap();
+
+        // Case 2: Hostile peer advertises SETTINGS_HEADER_TABLE_SIZE=u32::MAX and attempts a
+        // dynamic table size update of 65536 (exceeding our 4096 decoder limit) -> MUST fail.
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = std::thread::spawn(move || {
+            let (sock, _) = listener2.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut srv = H2ServerConn::accept(sock, 1024 * 1024).unwrap();
+            let res = srv.next_request();
+            assert!(res.is_err(), "decoder must reject table size update > 4096 even if peer advertised u32::MAX");
+        });
+        let mut c2 = std::net::TcpStream::connect(addr2).unwrap();
+        c2.write_all(CLIENT_PREFACE).unwrap();
+        write_settings(&mut c2, &[(SETTINGS_HEADER_TABLE_SIZE, u32::MAX)]).unwrap();
+        let mut oversized_update = Vec::new();
+        encode_int(&mut oversized_update, 5, 0x20, 65_536);
+        write_header_block(&mut c2, 1, &oversized_update, true, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        c2.flush().unwrap();
+        let _ = c2.shutdown(std::net::Shutdown::Write);
+        let mut drain2 = [0u8; 256];
+        while c2.read(&mut drain2).unwrap_or(0) > 0 {}
+        srv2.join().unwrap();
+    }
+
+    #[test]
+    fn h2_client_handles_initial_window_delta_and_goaway_last_stream_id() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let body_sent = vec![b'a'; 80 * 1024];
+        let body_expected = body_sent.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut preface = [0u8; 24];
+            sock.read_exact(&mut preface).unwrap();
+            // Send server SETTINGS with initial window = 100 KiB so client's remaining >64 KiB body can resume!
+            write_settings(&mut sock, &[(SETTINGS_INITIAL_WINDOW_SIZE, 100 * 1024)]).unwrap();
+            write_window_update(&mut sock, 0, 100 * 1024).unwrap();
+            // Also send GOAWAY with last_stream_id = 1 (stream 1 is still allowed to complete!).
+            let mut goaway = Vec::new();
+            goaway.extend_from_slice(&1u32.to_be_bytes());
+            goaway.extend_from_slice(&0u32.to_be_bytes());
+            write_frame(&mut sock, FRAME_GOAWAY, 0, 0, &goaway).unwrap();
+            sock.flush().unwrap();
+
+            let mut received = Vec::new();
+            loop {
+                let f = read_frame(&mut sock).unwrap().expect("client frame");
+                if f.frame_type == FRAME_DATA && f.stream_id == 1 {
+                    received.extend_from_slice(&f.payload);
+                    if (f.flags & FLAG_END_STREAM) != 0 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(received.len(), body_expected.len());
+            let resp_hdrs = hpack_encode(&[(":status".into(), "200".into())]);
+            write_header_block(&mut sock, 1, &resp_hdrs, false, DEFAULT_MAX_FRAME_SIZE).unwrap();
+            write_data_body(&mut sock, 1, b"uploaded-ok", DEFAULT_MAX_FRAME_SIZE).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let resp = exchange_client_stream(
+            &mut client,
+            "POST",
+            "https",
+            "delta.test",
+            "/upload",
+            &[],
+            &body_sent,
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, b"uploaded-ok");
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn h2_server_enforces_max_concurrent_streams() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut conn = H2ServerConn::accept(sock, 1024 * 1024).unwrap();
+            // Stream 1 ends last so we observe the 101st open stream get refused first.
+            let req = conn.next_request().unwrap().expect("completed stream 1");
+            assert_eq!(req.stream_id, 1);
+            conn.send_response(1, 200, &[], b"ok").unwrap();
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        client.write_all(CLIENT_PREFACE).unwrap();
+        write_settings(&mut client, &[]).unwrap();
+        let req_hdrs = hpack_encode(&[
+            (":method".into(), "POST".into()),
+            (":scheme".into(), "https".into()),
+            (":authority".into(), "limit.test".into()),
+            (":path".into(), "/open".into()),
+        ]);
+        // Open MAX_CONCURRENT_STREAMS (100) pending streams without END_STREAM.
+        for i in 0..MAX_CONCURRENT_STREAMS {
+            let sid = (i as u32) * 2 + 1;
+            write_header_block(&mut client, sid, &req_hdrs, false, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        }
+        // Open the 101st stream — must be refused with RST_STREAM(REFUSED_STREAM).
+        let refused_sid = (MAX_CONCURRENT_STREAMS as u32) * 2 + 1;
+        write_header_block(&mut client, refused_sid, &req_hdrs, true, DEFAULT_MAX_FRAME_SIZE).unwrap();
+        // Close stream 1 so server completes.
+        write_frame(&mut client, FRAME_DATA, FLAG_END_STREAM, 1, b"").unwrap();
+        client.flush().unwrap();
+
+        let mut saw_refused = false;
+        let mut saw_stream1_done = false;
+        while !saw_refused || !saw_stream1_done {
+            let f = read_frame(&mut client).unwrap().expect("frame from server");
+            if f.frame_type == FRAME_RST_STREAM && f.stream_id == refused_sid {
+                let code = u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]);
+                assert_eq!(code, ERR_REFUSED_STREAM);
+                saw_refused = true;
+            }
+            if f.frame_type == FRAME_DATA && f.stream_id == 1 && (f.flags & FLAG_END_STREAM) != 0 {
+                saw_stream1_done = true;
+            }
+        }
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn h2_client_handles_push_promise_continuation_and_peer_table_size_zero() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut preface = [0u8; 24];
+            sock.read_exact(&mut preface).unwrap();
+            // Peer advertises SETTINGS_HEADER_TABLE_SIZE=0, then sends PUSH_PROMISE + CONTINUATION
+            // that inserts into our decoder's dynamic table, followed by HEADERS referencing it.
+            write_settings(&mut sock, &[(SETTINGS_HEADER_TABLE_SIZE, 0)]).unwrap();
+            // PUSH_PROMISE for stream 2, split across PUSH_PROMISE + CONTINUATION:
+            // literal-with-incremental-indexing: x-pushed=yes
+            let mut push_hpack = Vec::new();
+            push_hpack.push(0x40); // literal with incremental indexing, new name
+            encode_str(&mut push_hpack, "x-pushed");
+            encode_str(&mut push_hpack, "yes");
+            let split = push_hpack.len() / 2;
+            let mut pp_payload = Vec::new();
+            pp_payload.extend_from_slice(&2u32.to_be_bytes());
+            pp_payload.extend_from_slice(&push_hpack[..split]);
+            write_frame(&mut sock, FRAME_PUSH_PROMISE, 0, 1, &pp_payload).unwrap();
+            write_frame(&mut sock, FRAME_CONTINUATION, FLAG_END_HEADERS, 1, &push_hpack[split..]).unwrap();
+
+            // Response HEADERS referencing static :status=200 (0x88) + dynamic index 62 (0xbe = x-pushed: yes)
+            let resp_block = vec![0x88, 0xbe];
+            write_header_block(&mut sock, 1, &resp_block, false, DEFAULT_MAX_FRAME_SIZE).unwrap();
+            write_data_body(&mut sock, 1, b"synced", DEFAULT_MAX_FRAME_SIZE).unwrap();
+            sock.flush().unwrap();
+
+            // Expect client to RST_STREAM the promised stream 2 with CANCEL.
+            let mut saw_cancel = false;
+            while let Ok(Some(f)) = read_frame(&mut sock) {
+                if f.frame_type == FRAME_RST_STREAM && f.stream_id == 2 {
+                    let code = u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]);
+                    assert_eq!(code, ERR_CANCEL);
+                    saw_cancel = true;
+                    break;
+                }
+            }
+            assert!(saw_cancel, "client should cancel promised stream 2");
+        });
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let resp = exchange_client_stream(&mut client, "GET", "https", "push.test", "/", &[], b"", 1024 * 1024).unwrap();
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.header_value("x-pushed"), Some("yes"));
+        assert_eq!(resp.body, b"synced");
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        srv.join().unwrap();
     }
 }
