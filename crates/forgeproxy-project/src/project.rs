@@ -240,6 +240,16 @@ fn write_with(file: &ProjectFile, path: &str, fresh: bool) -> Result<(), String>
 /// be opened.
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+fn check_version(version: u32, path: &std::path::Path) -> Result<(), String> {
+    if version > FORMAT {
+        return Err(format!(
+            "Cannot open {}: project format version {version} is newer than this version of ForgeProxy supports (format {FORMAT}). Please upgrade ForgeProxy.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Read a project file: everything but its traffic from a format-2 file (`next_entry_id` says
 /// where its numbering stands), and everything, traffic included, from a format-1 one.
 pub fn read(path: &str) -> Result<ProjectFile, String> {
@@ -254,6 +264,7 @@ pub fn read(path: &str) -> Result<ProjectFile, String> {
     // parsed as it is read, so the file's text is never held in memory beside what it becomes
     let file = std::fs::File::open(path).map_err(|e| format!("Couldn't read {path}: {e}"))?;
     let mut f: ProjectFile = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| format!("Not a project file: {e}"))?;
+    check_version(f.version, p)?;
     f.next_entry_id = f.next_entry_id.max(f.history.iter().map(|e| e.id).max().unwrap_or(0));
     Ok(f)
 }
@@ -275,6 +286,7 @@ fn read_database(p: &std::path::Path) -> Result<ProjectFile, String> {
         Some(json) => serde_json::from_str(json).map_err(|e| format!("Not a project file: {e}"))?,
         None => ProjectFile::fresh(&p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()),
     };
+    check_version(f.version, p)?;
     f.websocket_messages = stored
         .websocket_messages
         .iter()
@@ -310,6 +322,7 @@ pub fn migrate(path: &str) -> Result<(), String> {
     let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(input));
     let rest = V1Project { sink: &mut sink }.deserialize(&mut de).and_then(|v| de.end().map(|()| v)).map_err(|e| format!("Not a project file: {e}"))?;
     let mut file: ProjectFile = serde_json::from_value(serde_json::Value::Object(rest)).map_err(|e| format!("Not a project file: {e}"))?;
+    check_version(file.version, p)?;
     file.next_entry_id = file.next_entry_id.max(max_id);
     let (meta, ws) = meta_parts(&file)?;
     writer.finish(&meta, &ws)
@@ -417,5 +430,49 @@ pub fn default_path(name: &str) -> String {
 /// name exactly as typed).
 pub fn with_extension(path: std::path::PathBuf) -> std::path::PathBuf {
     if path.extension().is_some() { path } else { path.with_extension(EXTENSION) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn future_project_version_is_rejected_for_sqlite_and_json_formats() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-ver-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Format-2 SQLite project with version > FORMAT.
+        let db_path = dir.join("future_v2.forge");
+        let mut meta = serde_json::to_value(ProjectFile::fresh("future")).unwrap();
+        meta["version"] = serde_json::json!(FORMAT + 1);
+        let w = crate::store::ProjectWriter::create(&db_path, true).unwrap();
+        w.finish(&meta.to_string(), &[]).unwrap();
+
+        let err = read(&db_path.display().to_string())
+            .err()
+            .expect("future format-2 project must be rejected");
+        assert!(
+            err.contains(&format!("version {}", FORMAT + 1)) && err.contains(&format!("format {FORMAT}")),
+            "{err}"
+        );
+
+        // 2. Format-1 JSON project with version > FORMAT (read and migrate both reject, leaving file intact).
+        let json_path = dir.join("future_v1.forge");
+        let raw = meta.to_string();
+        std::fs::write(&json_path, &raw).unwrap();
+
+        let err_read = read(&json_path.display().to_string())
+            .err()
+            .expect("future JSON project read must be rejected");
+        assert!(err_read.contains(&format!("version {}", FORMAT + 1)), "{err_read}");
+
+        let err_mig = migrate(&json_path.display().to_string())
+            .expect_err("future JSON project migrate must be rejected");
+        assert!(err_mig.contains(&format!("version {}", FORMAT + 1)), "{err_mig}");
+        assert_eq!(std::fs::read_to_string(&json_path).unwrap(), raw, "file is left untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
