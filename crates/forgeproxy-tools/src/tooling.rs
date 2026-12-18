@@ -1734,6 +1734,18 @@ pub fn run_tool_streaming(
     ctx: &ToolContext,
     out: &mut dyn std::io::Write,
 ) -> HeadlessOutcome {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    run_tool_streaming_cancellable(tool, ctx, &never, out)
+}
+
+/// Like [`run_tool_streaming`], forwarding `stop` (e.g. Ctrl+C) to [`RunLog::request_cancel`] so
+/// child processes are terminated and temporary `StepFiles` are cleaned up promptly.
+pub fn run_tool_streaming_cancellable(
+    tool: &ExternalTool,
+    ctx: &ToolContext,
+    stop: &std::sync::atomic::AtomicBool,
+    out: &mut dyn std::io::Write,
+) -> HeadlessOutcome {
     let runs = RunLog::new(None);
     let events: crate::events::Events = Default::default();
     let id = runs.begin(
@@ -1745,7 +1757,7 @@ pub fn run_tool_streaming(
         let (tool, ctx, runs, events) = (tool.clone(), ctx.clone(), runs.clone(), events.clone());
         std::thread::spawn(move || run_tool_blocking(&tool, &ctx, &runs, id, &events))
     };
-    stream_until_done(&runs, id, worker, out)
+    stream_until_done(&runs, id, worker, stop, out)
 }
 
 /// Pass run `id`'s output on to `out` until it has finished, then say what it came to.
@@ -1753,10 +1765,12 @@ fn stream_until_done(
     runs: &RunLog,
     id: u64,
     worker: std::thread::JoinHandle<()>,
+    stop: &std::sync::atomic::AtomicBool,
     out: &mut dyn std::io::Write,
 ) -> HeadlessOutcome {
     // Logical byte position already passed on from `run.combined_text()`, accounting for tail trimming.
     let mut sent_total = 0usize;
+    let mut cancel_sent = false;
     let mut pass_on = |run: &ToolRun, out: &mut dyn std::io::Write| {
         let combined = run.combined_text();
         let logical_end = run.combined_dropped.saturating_add(combined.len());
@@ -1777,6 +1791,10 @@ fn stream_until_done(
         sent_total = logical_end;
     };
     loop {
+        if !cancel_sent && stop.load(std::sync::atomic::Ordering::SeqCst) {
+            runs.request_cancel(id);
+            cancel_sent = true;
+        }
         let Some(run) = runs.get(id) else { break };
         pass_on(&run, out);
         if run.status.finished() {

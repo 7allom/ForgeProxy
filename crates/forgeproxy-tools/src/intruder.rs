@@ -2,6 +2,8 @@
 //! (Sniper, Battering ram, Pitchfork, Cluster bomb). The template marks each payload
 //! position with § on both sides, like the original (ProjectDefaults intercept rules use §).
 
+pub use crate::intruder_engine::{run_attack, IntruderRunConfig, IntruderRunSummary};
+
 /// One row of the Intruder attack results.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IntResult {
@@ -17,6 +19,40 @@ pub struct IntResult {
     /// The request/response as recorded in history, or 0 when it was not recorded because
     /// Logger's capture was paused.
     pub history_id: usize,
+}
+
+impl IntResult {
+    pub fn to_stored(&self, attack_id: u64) -> crate::store::StoredIntruderResult {
+        crate::store::StoredIntruderResult {
+            attack_id,
+            request: self.request,
+            payload: self.payload.clone(),
+            status: self.status.clone(),
+            status_code: crate::http::status_code(&self.status),
+            length: self.length,
+            elapsed_ms: self.elapsed_ms,
+            differs_from_baseline: self.differs_from_baseline,
+            grep_matches: self.grep_matches.clone(),
+            extracts: self.extracts.clone(),
+            error: self.error.clone(),
+            history_id: self.history_id,
+        }
+    }
+
+    pub fn from_stored(s: crate::store::StoredIntruderResult) -> Self {
+        Self {
+            request: s.request,
+            payload: s.payload,
+            status: s.status,
+            length: s.length,
+            elapsed_ms: s.elapsed_ms,
+            differs_from_baseline: s.differs_from_baseline,
+            grep_matches: s.grep_matches,
+            extracts: s.extracts,
+            error: s.error,
+            history_id: s.history_id,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -55,6 +91,23 @@ pub enum IntruderSortColumn {
     Error,
 }
 
+impl IntruderSortColumn {
+    pub fn to_store_sort(self) -> crate::store::IntruderStoreSort {
+        use crate::store::IntruderStoreSort as S;
+        match self {
+            Self::Request => S::Request,
+            Self::Payload => S::Payload,
+            Self::StatusCode => S::StatusCode,
+            Self::Length => S::Length,
+            Self::ElapsedMs => S::ElapsedMs,
+            Self::DiffersBaseline => S::DiffersBaseline,
+            Self::GrepMatches => S::GrepMatches,
+            Self::Extract(i) => S::Extract(i),
+            Self::Error => S::Error,
+        }
+    }
+}
+
 /// Filter applied to the Intruder attack results table (A11).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IntruderFilter {
@@ -66,6 +119,17 @@ pub struct IntruderFilter {
     pub matched_only: bool,
     /// Optional status filter: e.g. `200`, `2xx`, `4xx`, `!404`, or comma-separated list.
     pub status_filter: String,
+}
+
+impl IntruderFilter {
+    pub fn to_store_filter(&self) -> crate::store::IntruderStoreFilter {
+        crate::store::IntruderStoreFilter {
+            search: self.search.clone(),
+            differs_only: self.differs_only,
+            matched_only: self.matched_only,
+            status_filter: self.status_filter.clone(),
+        }
+    }
 }
 
 impl IntruderFilter {
@@ -1302,6 +1366,12 @@ impl AttackPlan {
         Self::with_sets(kind, template, sets)
     }
 
+    /// True when the template explicitly marked `Content-Length` as a payload position so the
+    /// sender must preserve the filled-in `Content-Length` header verbatim on the wire.
+    pub fn preserves_content_length(&self) -> bool {
+        !self.sync_cl
+    }
+
     /// The baseline request: every marked position left at its template default.
     pub fn baseline_request(&self) -> String {
         let values = vec![None; self.defaults.len()];
@@ -1381,10 +1451,26 @@ impl AttackPlan {
 /// target; with `update_host` the HTTP client writes the target's host as the Host header,
 /// otherwise the request's own Host header (if it has one) is sent as written.
 pub fn dispatch_headers(raw: &str, update_host: bool) -> Vec<(String, String)> {
-    let (_, _, mut headers, _) = crate::http::parse_raw_request(raw);
+    dispatch_headers_preserving(raw, update_host, false)
+}
+
+/// Like [`dispatch_headers`], additionally preserving an explicit `Content-Length` header when
+/// `preserve_content_length` is true (e.g. when `Content-Length` is a marked payload position).
+pub fn dispatch_headers_preserving(
+    raw: &str,
+    update_host: bool,
+    preserve_content_length: bool,
+) -> Vec<(String, String)> {
+    let parts = crate::http::parse_raw_request_bytes(raw.as_bytes());
+    let mut headers = parts.headers;
     if !update_host {
-        if let Some(host) = crate::http::host_header(raw) {
+        if let Some(host) = parts.host {
             headers.insert(0, ("Host".to_string(), host));
+        }
+    }
+    if preserve_content_length {
+        if let Some(cl) = parts.content_length {
+            headers.push(("Content-Length".to_string(), cl));
         }
     }
     headers

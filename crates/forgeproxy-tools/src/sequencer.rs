@@ -655,6 +655,201 @@ pub fn sequence_warning(tokens: &[String]) -> Option<String> {
     })
 }
 
+// =========================================================================
+// Shared headless Sequencer capture engine (GUI & CLI)
+// =========================================================================
+
+/// Configuration for one multi-threaded Sequencer token capture run.
+pub struct SequencerCaptureConfig {
+    /// Raw HTTP request bytes to replay (supports any method, headers, and binary bodies).
+    pub raw_request: Vec<u8>,
+    /// Target origin (`scheme://host[:port]`) used when the request line carries a relative path.
+    pub origin: String,
+    /// Where in each response to extract the token (Cookie, Header, FormField, or Regex).
+    pub location: TokenLocation,
+    /// Total target sample count (capped to [`MAX_TOKENS`]).
+    pub target_samples: usize,
+    /// Samples already collected prior to this run (allows resuming/appending in GUI).
+    pub initial_count: usize,
+    pub threads: usize,
+    pub pool_settings: crate::pool::PoolSettings,
+    pub send_options: crate::http::SendOptions,
+    pub recorder: Option<crate::store::Recorder>,
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Live event emitted by [`run_capture`] as samples arrive or fail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SequencerEvent {
+    Token(String),
+    Miss { status: String },
+}
+
+/// Summary of a completed or stopped Sequencer capture run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SequencerCaptureSummary {
+    pub collected: usize,
+    pub stopped: bool,
+    pub missed: bool,
+}
+
+/// Replay `cfg.raw_request` concurrently through [`crate::pool::ResourcePool`] with one reusable
+/// `ureq::Agent` per worker thread, extracting tokens until `target_samples` are collected,
+/// `stop` is raised, or consecutive misses exceed the threshold.
+pub fn run_capture(
+    cfg: SequencerCaptureConfig,
+    on_event: impl Fn(SequencerEvent) + Send + Sync + 'static,
+) -> SequencerCaptureSummary {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let parts = crate::http::parse_raw_request_bytes(&cfg.raw_request);
+    let url = if parts.path.starts_with("http://") || parts.path.starts_with("https://") {
+        parts.path.clone()
+    } else {
+        let origin = cfg.origin.trim_end_matches('/');
+        let rel = if parts.path.is_empty() {
+            "/".to_string()
+        } else if parts.path.starts_with('/') {
+            parts.path.clone()
+        } else {
+            format!("/{}", parts.path)
+        };
+        format!("{origin}{rel}")
+    };
+    let mut headers = parts.headers;
+    if let Some(host) = parts.host {
+        headers.insert(0, ("Host".to_string(), host));
+    }
+    let method = parts.method;
+    let body = parts.body;
+    let target = cfg.target_samples.clamp(1, MAX_TOKENS);
+    let threads = cfg.threads.max(1);
+    let pool = crate::pool::ResourcePool::new(cfg.pool_settings);
+    let count = Arc::new(AtomicUsize::new(cfg.initial_count));
+    let collected = Arc::new(AtomicUsize::new(0));
+    let missed = Arc::new(AtomicBool::new(false));
+    let on_event = Arc::new(on_event);
+    let raw_msg = crate::http::Message::from(cfg.raw_request);
+
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let stop = cfg.stop.clone();
+        let count = count.clone();
+        let collected = collected.clone();
+        let missed = missed.clone();
+        let pool = pool.clone();
+        let on_event = on_event.clone();
+        let recorder = cfg.recorder.clone();
+        let opts = cfg.send_options.clone();
+        let location = cfg.location.clone();
+        let method = method.clone();
+        let url = url.clone();
+        let headers = headers.clone();
+        let body = body.clone();
+        let raw_msg = raw_msg.clone();
+
+        handles.push(std::thread::spawn(move || {
+            let agent = crate::http::agent_for_url(false, &opts, &url);
+            const MAX_MISSES: u32 = 5;
+            const WAKE: Duration = Duration::from_millis(50);
+            let mut misses = 0u32;
+            while !stop.load(Ordering::SeqCst) {
+                let reserved = loop {
+                    let cur = count.load(Ordering::SeqCst);
+                    if cur >= target {
+                        break false;
+                    }
+                    if count
+                        .compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        break true;
+                    }
+                };
+                if !reserved {
+                    break;
+                }
+                let sent_at = Instant::now();
+                let r = pool.send(&stop, || match &agent {
+                    Ok(a) => crate::http::send_with_bytes(
+                        a,
+                        &method,
+                        &url,
+                        &headers,
+                        &body,
+                        true,
+                        false,
+                        &opts,
+                        Some(&stop),
+                    ),
+                    Err(_) => crate::http::send_raw_bytes(
+                        &method,
+                        &url,
+                        &headers,
+                        &body,
+                        crate::http::RawSendConfig {
+                            follow_redirects: false,
+                            unpack: true,
+                            preserve_content_length: false,
+                            cancel: Some(&stop),
+                        },
+                        &opts,
+                    ),
+                });
+                if stop.load(Ordering::SeqCst) {
+                    count.fetch_sub(1, Ordering::SeqCst);
+                    break;
+                }
+                if let Some(rec) = &recorder {
+                    let _ = crate::store::record_bg_full_message(
+                        rec,
+                        "Sequencer",
+                        &method,
+                        &url,
+                        raw_msg.clone(),
+                        sent_at.elapsed(),
+                        &r,
+                    );
+                }
+                let full = r.raw_response();
+                match extract_token(&location, &full) {
+                    Some(tok) => {
+                        misses = 0;
+                        collected.fetch_add(1, Ordering::Relaxed);
+                        on_event(SequencerEvent::Token(tok));
+                    }
+                    None => {
+                        count.fetch_sub(1, Ordering::SeqCst);
+                        misses += 1;
+                        if misses >= MAX_MISSES {
+                            missed.store(true, Ordering::SeqCst);
+                            on_event(SequencerEvent::Miss { status: r.status.clone() });
+                            break;
+                        }
+                        let mut rem = Duration::from_millis(200 * u64::from(misses));
+                        while !rem.is_zero() && !stop.load(Ordering::SeqCst) {
+                            let step = rem.min(WAKE);
+                            std::thread::sleep(step);
+                            rem = rem.saturating_sub(step);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+
+    SequencerCaptureSummary {
+        collected: collected.load(Ordering::Relaxed),
+        stopped: cfg.stop.load(Ordering::SeqCst),
+        missed: missed.load(Ordering::SeqCst),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1147,5 +1342,77 @@ mod tests {
         let random = prng_tokens(200, 16, b"abcdefghijklmnopqrstuvwxyz012345", 0xCAFE_BABE_1234_5678);
         assert!(transition_warning(&random).is_none());
         assert!(token_compression_ratio(&random) > 0.55, "random tokens resist compression: {}", token_compression_ratio(&random));
+    }
+
+    #[test]
+    fn run_capture_collects_cookie_tokens_from_post_request_with_pool_pacing() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        let counter = Arc::new(AtomicUsize::new(0));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let cnt_srv = counter.clone();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = stop_srv.clone();
+        let srv = std::thread::spawn(move || {
+            let _ = l.set_nonblocking(true);
+            while !stop_srv_bg.load(Ordering::SeqCst) {
+                if let Ok((mut s, _)) = l.accept() {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /issue ") {
+                        let id = cnt_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=tok{id:04}; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+
+        let rec = crate::store::Recorder::new(50);
+        let tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tok_cb = tokens.clone();
+        let summary = run_capture(
+            SequencerCaptureConfig {
+                raw_request: b"POST /issue HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\n\r\ngo".to_vec(),
+                origin: format!("http://127.0.0.1:{port}"),
+                location: TokenLocation::Cookie("sid".into()),
+                target_samples: 8,
+                initial_count: 0,
+                threads: 3,
+                pool_settings: crate::pool::PoolSettings {
+                    concurrency: 3,
+                    delay_ms: 0,
+                    retries: 0,
+                    back_off: false,
+                    max_backoff_secs: 5,
+                },
+                send_options: crate::http::SendOptions::default(),
+                recorder: Some(rec.clone()),
+                stop: Arc::new(AtomicBool::new(false)),
+            },
+            move |ev| {
+                if let SequencerEvent::Token(t) = ev {
+                    tok_cb.lock().unwrap().push(t);
+                }
+            },
+        );
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+
+        assert_eq!(summary.collected, 8);
+        assert!(!summary.stopped);
+        assert!(!summary.missed);
+        assert_eq!(tokens.lock().unwrap().len(), 8);
+        assert_eq!(rec.history.len(), 8);
     }
 }

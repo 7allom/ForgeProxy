@@ -1,9 +1,28 @@
-//! Repeater tabs: each holds a request, its address bar and its last response. The tab
-//! operations (add, duplicate, close, rename) keep two rules: there is always at least one
-//! tab, and `active_repeater_tab` always points at one.
+//! Repeater tabs and shared headless execution engine: each tab holds a request, its address
+//! bar, optional raw binary body bytes, and its last response. Both GUI and CLI execute requests
+//! through [`execute_repeater`] so protocol negotiation, redirects, platform auth, scoped Match &
+//! Replace, session rules, custom `Content-Length`, cancellation, and parallel group sync behave
+//! identically everywhere.
 
 use crate::view_mode::MessageViewMode;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+fn default_true() -> bool {
+    true
+}
+
+/// Runtime-only cancellation handle kept on [`RepeaterTab`] without breaking `PartialEq` or serde.
+#[derive(Clone, Debug, Default)]
+pub struct CancelSlot(pub Option<Arc<AtomicBool>>);
+
+impl PartialEq for CancelSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
 
 /// Maximum exchanges kept per Repeater tab so memory stays bounded.
 pub const MAX_TAB_HISTORY: usize = 50;
@@ -83,6 +102,13 @@ pub struct RepeaterTab {
     /// Preferred HTTP protocol version (Auto / HTTP/1.1 / HTTP/2).
     #[serde(default)]
     pub http_version: HttpVersion,
+    /// When true (default), auto-syncs `Content-Length` to the body length before sending.
+    /// Uncheck to send custom/mismatched `Content-Length` headers verbatim.
+    #[serde(default = "default_true")]
+    pub update_content_length: bool,
+    /// Optional raw binary body bytes when a non-UTF-8 request was loaded into this tab.
+    #[serde(skip)]
+    pub raw_body: Option<Vec<u8>>,
     /// Per-tab send history for back/forward navigation (A13).
     #[serde(default)]
     pub history: Vec<RepeaterExchange>,
@@ -95,6 +121,9 @@ pub struct RepeaterTab {
     /// Monotonic send generation so cancelling or re-sending ignores late responses.
     #[serde(skip)]
     pub send_gen: u64,
+    /// Cooperative cancel token for the active in-flight send worker.
+    #[serde(skip)]
+    pub cancel: CancelSlot,
 }
 
 fn cap_history_text(s: &str) -> String {
@@ -121,11 +150,28 @@ impl RepeaterTab {
             status_text: String::new(),
             group: None,
             http_version: HttpVersion::Auto,
+            update_content_length: true,
+            raw_body: None,
             history: Vec::new(),
             history_pos: None,
             waiting: false,
             send_gen: 0,
+            cancel: CancelSlot::default(),
         }
+    }
+
+    /// Raw request bytes to send on the wire, preserving [`Self::raw_body`] if present.
+    pub fn raw_request_bytes(&self) -> Vec<u8> {
+        let Some(bin_body) = &self.raw_body else {
+            return self.request.as_bytes().to_vec();
+        };
+        let (head, _) = crate::http::split_head_body(&self.request);
+        let sep = if head.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
+        let mut out = Vec::with_capacity(head.len() + sep.len() + bin_body.len());
+        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(sep.as_bytes());
+        out.extend_from_slice(bin_body);
+        out
     }
 
     /// Record a completed exchange in this tab's bounded send history and point `history_pos` to it.
@@ -178,8 +224,12 @@ impl RepeaterTab {
         true
     }
 
-    /// Cancel an in-flight request by bumping `send_gen` so any late reply is ignored.
+    /// Cancel an in-flight request: signals the worker's cancel flag (aborting socket I/O,
+    /// login-macro retries, and SQLite recording) and bumps `send_gen` so late replies are ignored.
     pub fn cancel_send(&mut self) {
+        if let Some(flag) = self.cancel.0.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
         if self.waiting {
             self.waiting = false;
             self.send_gen = self.send_gen.wrapping_add(1);
@@ -216,5 +266,564 @@ pub fn next_title(tabs: &[RepeaterTab]) -> String {
 /// The tabs a new project starts with: the example request in tab "1".
 pub fn default_tabs() -> Vec<RepeaterTab> {
     vec![RepeaterTab::example(1)]
+}
+
+// =========================================================================
+// Shared headless Repeater execution engine & deadlock-safe parallel gate
+// =========================================================================
+
+struct GateState {
+    remaining: usize,
+    released: bool,
+}
+
+/// Deadlock-safe, cancellable synchronization gate for [`GroupSendMode::Parallel`].
+///
+/// Unlike `std::sync::Barrier`, if any worker thread exits early, panics, or is cancelled before
+/// reaching the gate, its [`GateParticipant`] drops and releases all sibling participants cleanly.
+pub struct CancellableSyncGate {
+    state: Mutex<GateState>,
+    cv: Condvar,
+}
+
+impl CancellableSyncGate {
+    /// Allocate a gate and one RAII [`GateParticipant`] per worker thread.
+    pub fn new(participants: usize) -> Vec<GateParticipant> {
+        let gate = Arc::new(Self {
+            state: Mutex::new(GateState {
+                remaining: participants,
+                released: participants == 0,
+            }),
+            cv: Condvar::new(),
+        });
+        (0..participants)
+            .map(|_| GateParticipant {
+                gate: gate.clone(),
+                disarmed: false,
+            })
+            .collect()
+    }
+}
+
+/// RAII participant handle for [`CancellableSyncGate`]. Dropping without arriving decrements the
+/// remaining participant count and wakes waiting siblings so panics/early exits never deadlock.
+pub struct GateParticipant {
+    gate: Arc<CancellableSyncGate>,
+    disarmed: bool,
+}
+
+impl GateParticipant {
+    /// Arrive at the gate and wait until all active participants arrive, `cancel` turns true, or
+    /// `timeout` expires. Returns `true` if released normally, `false` if cancelled/timed out.
+    pub fn arrive_and_wait(mut self, cancel: &AtomicBool, timeout: Duration) -> bool {
+        self.disarmed = true;
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.remaining > 0 {
+            st.remaining -= 1;
+        }
+        if st.remaining == 0 {
+            st.released = true;
+            self.gate.cv.notify_all();
+            return !cancel.load(Ordering::SeqCst);
+        }
+        let deadline = Instant::now() + timeout;
+        const SLICE: Duration = Duration::from_millis(25);
+        while !st.released {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = self
+                .gate
+                .cv
+                .wait_timeout(st, rem.min(SLICE))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+        !cancel.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for GateParticipant {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.remaining > 0 {
+            st.remaining -= 1;
+        }
+        if st.remaining == 0 {
+            st.released = true;
+        }
+        self.gate.cv.notify_all();
+    }
+}
+
+/// Input specification for one Repeater request execution.
+#[derive(Clone, Debug)]
+pub struct RepeaterSendRequest {
+    /// Raw HTTP request bytes (head + optional binary body).
+    pub raw_bytes: Vec<u8>,
+    /// Target URL hint (GUI address bar or CLI `--target`). May be empty when `Host` is present.
+    pub target_url: String,
+    pub http_version: HttpVersion,
+    pub follow_redirects: bool,
+    pub unpack_response: bool,
+    /// When true, preserves an explicit `Content-Length` header verbatim on the wire.
+    pub preserve_content_length: bool,
+}
+
+/// Shared execution environment for Repeater (Match & Replace, scope, transport, session, recorder).
+pub struct RepeaterEnv {
+    pub match_replace: Vec<crate::rewrite::Rule>,
+    pub scope: crate::scope::TargetScope,
+    pub send_options: crate::http::SendOptions,
+    pub session: Option<Arc<Mutex<crate::session::SessionManager>>>,
+    pub recorder: Option<crate::store::Recorder>,
+}
+
+/// Result of executing one Repeater request.
+#[derive(Clone, Debug)]
+pub struct RepeaterOutcome {
+    pub method: String,
+    pub url: String,
+    /// Exact raw bytes sent (with Match & Replace and session mutations applied).
+    pub sent_request: crate::http::Message,
+    pub result: crate::http::SendResult,
+    pub elapsed_ms: u128,
+    pub cancelled: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Ensure a logged raw request carrying a non-empty body records the `Content-Length` header that
+/// the HTTP sender writes on the wire (when not preserving an explicit header or `Transfer-Encoding`).
+fn ensure_wire_content_length_bytes(raw: Vec<u8>, body_len: usize) -> Vec<u8> {
+    if body_len == 0 {
+        return raw;
+    }
+    let Some((split_idx, sep)) = crate::http::find_head_body_sep(&raw) else {
+        return raw;
+    };
+    let head = String::from_utf8_lossy(&raw[..split_idx]);
+    let has_framing = head.lines().skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(k, _)| {
+            k.trim().eq_ignore_ascii_case("content-length")
+                || k.trim().eq_ignore_ascii_case("transfer-encoding")
+        })
+    });
+    if has_framing {
+        return raw;
+    }
+    let line_sep = if sep == b"\r\n\r\n" { "\r\n" } else { "\n" };
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    out.extend_from_slice(&raw[..split_idx]);
+    out.extend_from_slice(format!("{line_sep}Content-Length: {body_len}").as_bytes());
+    out.extend_from_slice(sep);
+    out.extend_from_slice(&raw[split_idx + sep.len()..]);
+    out
+}
+
+/// Execute one Repeater request end-to-end: scoped Match & Replace, Host and optional custom
+/// `Content-Length` preservation, session handling, H1/H2/Auto dispatch with redirects and
+/// platform auth, cooperative cancellation, and SQLite recording.
+pub fn execute_repeater(
+    req: &RepeaterSendRequest,
+    env: &RepeaterEnv,
+    cancel: &AtomicBool,
+    gate: Option<GateParticipant>,
+) -> RepeaterOutcome {
+    let mut warnings = Vec::new();
+    let (head_raw, body_raw) = crate::http::split_head_body_bytes(&req.raw_bytes);
+    let head_str = String::from_utf8_lossy(head_raw).into_owned();
+    let initial_url = crate::http::repeater_target(&head_str, &req.target_url);
+    let (rep_host, _) = crate::http::split_url(&initial_url);
+    let in_scope = env.scope.is_in_scope(&initial_url);
+    let scoped_rules = crate::rewrite::filter_for_target(&env.match_replace, &rep_host, in_scope);
+
+    // Apply first-line Match & Replace only to the request head so binary bodies are never mangled.
+    let head_after_first = crate::rewrite::apply_first_line_of(&scoped_rules, &head_str);
+    let url = crate::http::repeater_target(&head_after_first, &req.target_url);
+    let sep = crate::http::find_head_body_sep(&req.raw_bytes)
+        .map(|(_, s)| s)
+        .unwrap_or(b"\n\n");
+    let mut rebuilt_for_parse = Vec::with_capacity(head_after_first.len() + sep.len() + body_raw.len());
+    rebuilt_for_parse.extend_from_slice(head_after_first.as_bytes());
+    rebuilt_for_parse.extend_from_slice(sep);
+    rebuilt_for_parse.extend_from_slice(body_raw);
+    let parsed = crate::http::parse_raw_request_bytes(&rebuilt_for_parse);
+    let method = parsed.method;
+    let mut headers = parsed.headers;
+    if let Some(host) = parsed.host.clone() {
+        headers.insert(0, ("Host".to_string(), host));
+    }
+    if req.preserve_content_length {
+        if let Some(cl) = parsed.content_length.clone() {
+            headers.push(("Content-Length".to_string(), cl));
+        }
+    }
+
+    let orig_htext = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (htext, body_bytes, body_changed) = match std::str::from_utf8(&parsed.body) {
+        Ok(body_utf8) => {
+            let (h2, b2) = crate::rewrite::apply(&scoped_rules, true, &orig_htext, body_utf8);
+            let changed = b2 != body_utf8;
+            (h2, b2.into_bytes(), changed)
+        }
+        Err(_) => {
+            // Binary request body: rewrite headers only and keep raw bytes intact.
+            let (h2, _) = crate::rewrite::apply(&scoped_rules, true, &orig_htext, "");
+            (h2, parsed.body, false)
+        }
+    };
+    let mut hv = crate::http::parse_headers(&htext);
+    let hv_before_session = hv.clone();
+
+    let (session_active, sent_gen) = env.session.as_ref().map_or((false, 0u64), |s| {
+        let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+        if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
+            (
+                true,
+                mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv),
+            )
+        } else {
+            (false, 0)
+        }
+    });
+
+    if let Some(g) = gate {
+        if !g.arrive_and_wait(cancel, env.send_options.timeout) {
+            return RepeaterOutcome {
+                method,
+                url,
+                sent_request: crate::http::Message::from(rebuilt_for_parse),
+                result: crate::http::SendResult {
+                    status: "— (cancelled)".into(),
+                    version: String::new(),
+                    body: "Cancelled".into(),
+                    raw_body: None,
+                    elapsed: Duration::ZERO,
+                    headers: String::new(),
+                    length: 0,
+                    mime: String::new(),
+                    error: Some("Cancelled".into()),
+                },
+                elapsed_ms: 0,
+                cancelled: true,
+                warnings,
+            };
+        }
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return RepeaterOutcome {
+            method,
+            url,
+            sent_request: crate::http::Message::from(rebuilt_for_parse),
+            result: crate::http::SendResult {
+                status: "— (cancelled)".into(),
+                version: String::new(),
+                body: "Cancelled".into(),
+                raw_body: None,
+                elapsed: Duration::ZERO,
+                headers: String::new(),
+                length: 0,
+                mime: String::new(),
+                error: Some("Cancelled".into()),
+            },
+            elapsed_ms: 0,
+            cancelled: true,
+            warnings,
+        };
+    }
+
+    let raw_cfg = crate::http::RawSendConfig {
+        follow_redirects: req.follow_redirects,
+        unpack: req.unpack_response,
+        preserve_content_length: req.preserve_content_length,
+        cancel: Some(cancel),
+    };
+    let dispatch = |hdrs: &[(String, String)]| -> crate::http::SendResult {
+        match req.http_version {
+            HttpVersion::Http2 => crate::h2::send_http2_request_with(
+                &method,
+                &url,
+                hdrs,
+                &body_bytes,
+                raw_cfg,
+                false,
+                &env.send_options,
+            ),
+            HttpVersion::Auto if env.send_options.net.enable_http2 && url.starts_with("https://") => {
+                crate::h2::send_http2_request_with(
+                    &method,
+                    &url,
+                    hdrs,
+                    &body_bytes,
+                    raw_cfg,
+                    true,
+                    &env.send_options,
+                )
+            }
+            _ => crate::http::send_raw_bytes(
+                &method,
+                &url,
+                hdrs,
+                &body_bytes,
+                raw_cfg,
+                &env.send_options,
+            ),
+        }
+    };
+
+    let started = Instant::now();
+    let mut r = dispatch(&hv);
+    if session_active && !cancel.load(Ordering::SeqCst) {
+        if let Some(sess) = env.session.as_ref() {
+            let should_retry = match crate::session::on_response_shared(
+                sess,
+                crate::session::SessionTool::Repeater,
+                &url,
+                &r,
+                sent_gen,
+                &env.send_options,
+                Some(cancel),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    warnings.push(format!("Session rule: {e}"));
+                    false
+                }
+            };
+            if should_retry && !cancel.load(Ordering::SeqCst) {
+                sess.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv);
+                r = dispatch(&hv);
+            }
+        }
+    }
+
+    let elapsed = started.elapsed();
+    let elapsed_ms = elapsed.as_millis();
+
+    let sent_bytes: Vec<u8> = if htext == orig_htext && !body_changed && hv == hv_before_session {
+        if req.preserve_content_length {
+            rebuilt_for_parse
+        } else {
+            let synced = crate::http::sync_content_length_bytes(rebuilt_for_parse);
+            ensure_wire_content_length_bytes(synced, body_bytes.len())
+        }
+    } else {
+        let first_line = head_after_first
+            .lines()
+            .next()
+            .unwrap_or("GET / HTTP/1.1")
+            .trim_end_matches('\r');
+        let mut wire = String::from(first_line);
+        if !hv.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            if let Some(host) = &parsed.host {
+                wire.push_str("\nHost: ");
+                wire.push_str(host);
+            }
+        }
+        let has_te = hv
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
+        let mut wrote_cl = false;
+        for (k, v) in &hv {
+            if k.eq_ignore_ascii_case("content-length") {
+                if !req.preserve_content_length {
+                    continue;
+                }
+                wrote_cl = true;
+            }
+            wire.push('\n');
+            wire.push_str(k);
+            wire.push_str(": ");
+            wire.push_str(v);
+        }
+        if !body_bytes.is_empty() && !has_te && !wrote_cl {
+            wire.push_str(&format!("\nContent-Length: {}", body_bytes.len()));
+        }
+        wire.push_str("\n\n");
+        let mut out = wire.into_bytes();
+        out.extend_from_slice(&body_bytes);
+        out
+    };
+    let sent_message = crate::http::Message::from(sent_bytes);
+
+    if cancel.load(Ordering::SeqCst) {
+        return RepeaterOutcome {
+            method,
+            url,
+            sent_request: sent_message,
+            result: r,
+            elapsed_ms,
+            cancelled: true,
+            warnings,
+        };
+    }
+
+    if !scoped_rules.is_empty() && r.error.is_none() {
+        let (rh, rb) = crate::rewrite::apply(&scoped_rules, false, &r.headers, &r.body);
+        let body_rewritten = rb != r.body;
+        r.headers = rh;
+        r.body = rb;
+        if body_rewritten {
+            r.raw_body = None;
+            r.length = r.body.len();
+        }
+    }
+
+    if let Some(rec) = &env.recorder {
+        let _ = crate::store::record_bg_full_message(
+            rec,
+            "Repeater",
+            &method,
+            &url,
+            sent_message.clone(),
+            elapsed,
+            &r,
+        );
+    }
+
+    RepeaterOutcome {
+        method,
+        url,
+        sent_request: sent_message,
+        result: r,
+        elapsed_ms,
+        cancelled: false,
+        warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn parallel_sync_gate_releases_siblings_when_participant_drops_early() {
+        let mut parts = CancellableSyncGate::new(3);
+        let p0 = parts.remove(0);
+        let p1 = parts.remove(0);
+        let p2 = parts.remove(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let c0 = cancel.clone();
+        let t0 = std::thread::spawn(move || p0.arrive_and_wait(&c0, Duration::from_secs(5)));
+        let c1 = cancel.clone();
+        let t1 = std::thread::spawn(move || p1.arrive_and_wait(&c1, Duration::from_secs(5)));
+        // Participant 2 exits/panics without ever calling arrive_and_wait.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(p2);
+
+        let started = Instant::now();
+        assert!(t0.join().unwrap());
+        assert!(t1.join().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(2), "must not deadlock on dropped sibling");
+    }
+
+    #[test]
+    fn execute_repeater_preserves_binary_body_custom_cl_and_cancels_without_recording() {
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let rec_srv = received.clone();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = s.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some((i, sep)) = crate::http::find_head_body_sep(&buf) {
+                        if buf.len() >= i + sep.len() + 5 {
+                            break;
+                        }
+                    }
+                }
+                rec_srv.lock().unwrap().push(buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+
+        let rec = crate::store::Recorder::new(50);
+        let mut raw = format!("POST /bin HTTP/1.1\r\nHost: vhost.test\r\nContent-Length: 77\r\n\r\n").into_bytes();
+        raw.extend_from_slice(&[0x00, 0xfe, 0xff, 0x0d, 0x0a]);
+        let req = RepeaterSendRequest {
+            raw_bytes: raw,
+            target_url: format!("http://127.0.0.1:{port}/bin"),
+            http_version: HttpVersion::Http11,
+            follow_redirects: false,
+            unpack_response: true,
+            preserve_content_length: true,
+        };
+        let env = RepeaterEnv {
+            match_replace: Vec::new(),
+            scope: crate::scope::TargetScope::default(),
+            send_options: crate::http::SendOptions::default(),
+            session: None,
+            recorder: Some(rec.clone()),
+        };
+        let cancel = AtomicBool::new(false);
+        let outcome = execute_repeater(&req, &env, &cancel, None);
+        srv.join().unwrap();
+
+        assert!(!outcome.cancelled);
+        assert_eq!(outcome.result.error, None);
+        assert_eq!(outcome.result.status, "200 OK");
+        assert_eq!(rec.history.len(), 1);
+        let wire = received.lock().unwrap()[0].clone();
+        let (head, body) = crate::http::split_head_body_bytes(&wire);
+        let head_text = String::from_utf8_lossy(head);
+        assert!(head_text.contains("Host: vhost.test\r\n"), "explicit Host kept: {head_text}");
+        assert!(head_text.contains("Content-Length: 77\r\n"), "custom CL kept: {head_text}");
+        assert_eq!(body, &[0x00, 0xfe, 0xff, 0x0d, 0x0a]);
+
+        // Now verify cancelled send does NOT record into SQLite history.
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        let release = Arc::new(AtomicBool::new(false));
+        let rel_srv = release.clone();
+        let srv2 = std::thread::spawn(move || {
+            if let Ok((_s, _)) = l2.accept() {
+                while !rel_srv.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let c_bg = cancel2.clone();
+        let kicker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            c_bg.store(true, Ordering::SeqCst);
+        });
+        let req2 = RepeaterSendRequest {
+            raw_bytes: b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
+            target_url: format!("http://127.0.0.1:{port2}/slow"),
+            http_version: HttpVersion::Http11,
+            follow_redirects: false,
+            unpack_response: true,
+            preserve_content_length: false,
+        };
+        let out2 = execute_repeater(&req2, &env, &cancel2, None);
+        release.store(true, Ordering::SeqCst);
+        kicker.join().unwrap();
+        srv2.join().unwrap();
+        assert!(out2.cancelled);
+        assert_eq!(rec.history.len(), 1, "cancelled request must not be recorded in SQLite");
+    }
 }
 
