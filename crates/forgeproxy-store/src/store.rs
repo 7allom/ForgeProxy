@@ -110,6 +110,21 @@ impl Recorder {
     }
 }
 
+/// Default Site Map eligibility for a tool when callers do not supply an explicit flag.
+pub fn default_site_map_eligibility(tool: &str) -> Option<bool> {
+    if tool.eq_ignore_ascii_case("Intruder") {
+        Some(false)
+    } else if tool.eq_ignore_ascii_case("Proxy")
+        || tool.eq_ignore_ascii_case("Repeater")
+        || tool.eq_ignore_ascii_case("Sequencer")
+        || tool.eq_ignore_ascii_case("Discovery")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Record a request sent by a tool, storing `request` verbatim: the full raw HTTP request
 /// (request line, headers and body) actually sent.
 pub fn record_bg_full(
@@ -121,7 +136,40 @@ pub fn record_bg_full(
     elapsed: Duration,
     r: &http::SendResult,
 ) -> usize {
-    record_bg_full_message(rec, tool, method, url, request.into(), elapsed, r)
+    record_bg_full_message_with_eligibility(
+        rec,
+        tool,
+        method,
+        url,
+        request.into(),
+        elapsed,
+        r,
+        default_site_map_eligibility(tool),
+    )
+}
+
+/// Same as [`record_bg_full`] with an explicit [`EntryRow::site_map_eligible`] flag.
+#[allow(clippy::too_many_arguments)]
+pub fn record_bg_full_with_eligibility(
+    rec: &Recorder,
+    tool: &str,
+    method: &str,
+    url: &str,
+    request: String,
+    elapsed: Duration,
+    r: &http::SendResult,
+    site_map_eligible: Option<bool>,
+) -> usize {
+    record_bg_full_message_with_eligibility(
+        rec,
+        tool,
+        method,
+        url,
+        request.into(),
+        elapsed,
+        r,
+        site_map_eligible,
+    )
 }
 
 /// Byte-safe counterpart to [`record_bg_full`] that stores binary request payloads losslessly in
@@ -134,6 +182,30 @@ pub fn record_bg_full_message(
     request: Message,
     elapsed: Duration,
     r: &http::SendResult,
+) -> usize {
+    record_bg_full_message_with_eligibility(
+        rec,
+        tool,
+        method,
+        url,
+        request,
+        elapsed,
+        r,
+        default_site_map_eligibility(tool),
+    )
+}
+
+/// Byte-safe counterpart to [`record_bg_full_with_eligibility`].
+#[allow(clippy::too_many_arguments)]
+pub fn record_bg_full_message_with_eligibility(
+    rec: &Recorder,
+    tool: &str,
+    method: &str,
+    url: &str,
+    request: Message,
+    elapsed: Duration,
+    r: &http::SendResult,
+    site_map_eligible: Option<bool>,
 ) -> usize {
     let (host, path) = http::split_url(url);
     let graphql = crate::graphql::operation_label(&request.text());
@@ -157,6 +229,7 @@ pub fn record_bg_full_message(
             } else {
                 r.version.clone()
             },
+            site_map_eligible,
             ..Default::default()
         },
         request,
@@ -1450,6 +1523,11 @@ impl Store {
     /// Set an entry's tags.
     pub fn set_tags(&self, id: usize, tags: Vec<String>) -> bool {
         self.update_row(id, |r| r.tags = tags)
+    }
+
+    /// Update an entry's Site Map eligibility flag and persist the updated row to SQLite.
+    pub fn set_site_map_eligible(&self, id: usize, eligible: Option<bool>) -> bool {
+        self.update_row(id, |r| r.site_map_eligible = eligible)
     }
 
     /// Add an entry to a store that keeps at most `limit`. Once full, either the oldest entries

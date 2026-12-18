@@ -6,7 +6,7 @@
 //! tree. Nodes are built lazily from history on the UI thread, so the map never duplicates the
 //! request bodies — it holds only history ids that point back into the shared history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Maximum distinct origin roots retained in a [`SiteMap`].
 pub const MAX_SITEMAP_ORIGINS: usize = 2_000;
@@ -301,6 +301,419 @@ impl SiteMap {
         out.dedup();
         out
     }
+
+    /// Incrementally sync recorded exchanges from `store` into this Site Map.
+    ///
+    /// Tracks `cursor` (the last indexed `EntryRow::id`) so ring-buffer eviction still indexes
+    /// newly arriving entries, while a project reset/load (`*cursor == 0 || last_id < *cursor`)
+    /// rebuilds the tree and `baselines` from scratch.
+    pub fn sync_from_store(
+        &mut self,
+        store: &crate::store::Store,
+        cursor: &mut usize,
+        baselines: &mut SiteMapBaselines,
+        confirmed_entry_ids: &HashSet<usize>,
+    ) {
+        struct SyncRow {
+            url: String,
+            path: String,
+            id: usize,
+            tool: String,
+            method: String,
+            status: String,
+            status_code: Option<u16>,
+            length: usize,
+            mime: String,
+            site_map_eligible: Option<bool>,
+        }
+
+        let (rebuild, min_id, snapshot) = {
+            let hist = store.rows();
+            let first_id = hist.front().map(|e| e.id).unwrap_or(0);
+            let last_id = hist.back().map(|e| e.id).unwrap_or(0);
+            let rebuild = *cursor == 0 || last_id < *cursor;
+            let to_row = |e: &std::sync::Arc<crate::http::EntryRow>| SyncRow {
+                url: crate::http::entry_url(e),
+                path: e.path.clone(),
+                id: e.id,
+                tool: e.tool.clone(),
+                method: e.method.clone(),
+                status: e.status.clone(),
+                status_code: e.status_code(),
+                length: e.length,
+                mime: e.mime.clone(),
+                site_map_eligible: e.site_map_eligible,
+            };
+            let snap: Vec<SyncRow> = if rebuild {
+                hist.iter().map(to_row).collect()
+            } else if last_id > *cursor {
+                let start = hist.partition_point(|e| e.id <= *cursor);
+                hist.range(start..).map(to_row).collect()
+            } else {
+                Vec::new()
+            };
+            *cursor = last_id;
+            (rebuild, first_id, snap)
+        };
+
+        if rebuild {
+            *self = SiteMap::default();
+            baselines.clear();
+        } else if min_id > 1 {
+            self.prune_before(min_id);
+        }
+
+        for row in snapshot {
+            let origin = origin_for(&row.url);
+            let node_url = node_url_for(&row.url);
+            let is_root = node_url == origin;
+            let already_known = self.contains_url(&row.url);
+
+            let admit = match row.site_map_eligible {
+                Some(true) => true,
+                Some(false) => false,
+                None => legacy_entry_admitted(
+                    &row.tool,
+                    &row.path,
+                    row.id,
+                    row.status_code,
+                    row.length,
+                    &row.mime,
+                    &origin,
+                    is_root,
+                    already_known,
+                    store,
+                    baselines,
+                    confirmed_entry_ids,
+                ),
+            };
+
+            if admit {
+                self.insert_url(&row.url, row.id, &row.method, Some(&row.status));
+            }
+            // Record origin baselines from root responses, 404 responses, and admitted entries
+            // so subsequent legacy/crawler fallback responses can be identified reliably.
+            if let Some(code) = row.status_code {
+                if admit || is_root || code == 404 {
+                    record_site_map_baseline(store, baselines, &origin, row.id, code, row.length, &row.mime);
+                }
+            }
+        }
+    }
+
+    /// Build a fresh [`SiteMap`] from all eligible rows currently in `store`.
+    pub fn rebuild_from_store(
+        store: &crate::store::Store,
+        confirmed_entry_ids: &HashSet<usize>,
+    ) -> Self {
+        let mut map = SiteMap::default();
+        let mut cursor = 0usize;
+        let mut baselines = SiteMapBaselines::new();
+        map.sync_from_store(store, &mut cursor, &mut baselines, confirmed_entry_ids);
+        map
+    }
+}
+
+/// Per-origin response samples kept for Site Map soft-404 / fallback deduplication.
+pub type SiteMapBaselines = HashMap<String, Vec<ResponseSample>>;
+
+/// Compact response fingerprint kept per origin for Site Map soft-404 / fallback deduplication.
+#[derive(Clone, Debug)]
+pub struct ResponseSample {
+    pub status: u16,
+    pub length: usize,
+    pub mime: String,
+    pub body_sample: String,
+}
+
+const SITE_MAP_MAX_BASELINES_PER_ORIGIN: usize = 16;
+const SITE_MAP_SAMPLE_BYTES: usize = 4096;
+
+/// Returns `true` when a finding's insertion point refers to a mutated URL path segment or
+/// filename, so active injection payloads in the path do not create fake Site Map nodes.
+pub fn is_mutated_path_finding(finding: &crate::findings::Finding) -> bool {
+    finding.point.starts_with("URL path segment ")
+        || finding.point.starts_with("URL path filename ")
+}
+
+/// Collect history entry IDs backed by confirmed (non-false-positive) findings whose URL
+/// represents a real endpoint rather than a mutated path-segment injection probe.
+pub fn confirmed_finding_entry_ids<'a>(
+    findings: impl IntoIterator<Item = &'a crate::findings::Finding>,
+) -> HashSet<usize> {
+    findings
+        .into_iter()
+        .filter(|f| !f.is_false_positive() && !is_mutated_path_finding(f))
+        .filter_map(|f| f.entry_id)
+        .filter(|&id| id > 0)
+        .collect()
+}
+
+/// Extract up to `SITE_MAP_SAMPLE_BYTES` of the HTTP response body (after headers) at a UTF-8 boundary.
+fn response_body_sample(raw_response: &str) -> String {
+    let body = raw_response
+        .split_once("\r\n\r\n")
+        .or_else(|| raw_response.split_once("\n\n"))
+        .map_or(raw_response, |(_, b)| b);
+    if body.len() <= SITE_MAP_SAMPLE_BYTES {
+        return body.to_string();
+    }
+    let mut end = SITE_MAP_SAMPLE_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body[..end].to_string()
+}
+
+fn normalized_mime(mime: &str) -> String {
+    mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// Fast zero-dependency similarity score in `[0.0, 1.0]` between two response body samples
+/// using Sørensen–Dice over trimmed lines (or whitespace tokens for single-line / minified bodies).
+pub fn body_similarity(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let lines_a: Vec<&str> = a.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let lines_b: Vec<&str> = b.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines_a.len() >= 5 && lines_b.len() >= 5 {
+        return dice_similarity(&lines_a, &lines_b);
+    }
+    let toks_a: Vec<&str> = a.split_whitespace().collect();
+    let toks_b: Vec<&str> = b.split_whitespace().collect();
+    if toks_a.len() >= 6 && toks_b.len() >= 6 {
+        return dice_similarity(&toks_a, &toks_b);
+    }
+    // Fallback for single-token minified payloads: compare fixed 32-byte UTF-8-safe slices.
+    let chunks_a = fixed_chunks(a, 32);
+    let chunks_b = fixed_chunks(b, 32);
+    dice_similarity(&chunks_a, &chunks_b)
+}
+
+fn dice_similarity<'a>(a: &[&'a str], b: &[&'a str]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut counts: HashMap<&'a str, usize> = HashMap::with_capacity(a.len());
+    for &item in a {
+        *counts.entry(item).or_insert(0) += 1;
+    }
+    let mut common = 0usize;
+    for &item in b {
+        if let Some(c) = counts.get_mut(item) {
+            if *c > 0 {
+                *c -= 1;
+                common += 1;
+            }
+        }
+    }
+    (2.0 * common as f64) / (a.len() + b.len()) as f64
+}
+
+fn fixed_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < s.len() {
+        let mut end = (start + max_bytes).min(s.len());
+        while end > start && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            break;
+        }
+        out.push(&s[start..end]);
+        start = end;
+    }
+    out
+}
+
+fn record_site_map_baseline(
+    store: &crate::store::Store,
+    baselines: &mut SiteMapBaselines,
+    origin: &str,
+    id: usize,
+    status: u16,
+    length: usize,
+    mime: &str,
+) {
+    let min_len = if status == 404 { 32 } else { 128 };
+    if length < min_len {
+        return;
+    }
+    let norm_mime = normalized_mime(mime);
+    let list = baselines.entry(origin.to_string()).or_default();
+    if list.len() >= SITE_MAP_MAX_BASELINES_PER_ORIGIN {
+        return;
+    }
+    let tol_match = list.iter().any(|s| {
+        s.status == status
+            && s.mime == norm_mime
+            && s.length.abs_diff(length) <= (s.length / 20).max(64)
+    });
+    if tol_match {
+        return;
+    }
+    let Some(entry) = store.load(id) else {
+        return;
+    };
+    let body_sample = response_body_sample(&entry.response.text());
+    if body_sample.len() < min_len {
+        return;
+    }
+    list.push(ResponseSample { status, length, mime: norm_mime, body_sample });
+}
+
+fn is_duplicate_fallback_response(
+    store: &crate::store::Store,
+    baselines: &SiteMapBaselines,
+    origin: &str,
+    id: usize,
+    status: u16,
+    length: usize,
+    mime: &str,
+) -> bool {
+    let min_len = if status == 404 { 32 } else { 128 };
+    if length < min_len {
+        return false;
+    }
+    let Some(samples) = baselines.get(origin) else {
+        return false;
+    };
+    let norm_mime = normalized_mime(mime);
+    let candidates: Vec<&ResponseSample> = samples
+        .iter()
+        .filter(|s| {
+            s.status == status
+                && s.mime == norm_mime
+                && s.length.abs_diff(length) <= (s.length / 20).max(64)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let Some(entry) = store.load(id) else {
+        return false;
+    };
+    let cand_body = response_body_sample(&entry.response.text());
+    if cand_body.len() < min_len {
+        return false;
+    }
+    candidates
+        .iter()
+        .any(|s| body_similarity(&s.body_sample, &cand_body) >= 0.94)
+}
+
+/// Heuristic for legacy `.forge` Scanner entries saved before explicit `site_map_eligible`
+/// tagging: detects synthetic exposed-file probes, backup guesses, nonce canaries, and
+/// mutated path-segment injection URLs.
+fn looks_like_synthetic_scanner_probe(path: &str) -> bool {
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    let low = clean.to_ascii_lowercase();
+    const EXPOSED_SUFFIXES: &[&str] = &[
+        "/.git/head",
+        "/.git/config",
+        "/.svn/entries",
+        "/.hg/requires",
+        "/.env",
+        "/.env.local",
+        "/.env.production",
+    ];
+    if EXPOSED_SUFFIXES.iter().any(|suf| low.ends_with(suf)) {
+        return true;
+    }
+    if low.contains("%22%3c")
+        || low.contains("%3cscript")
+        || low.contains("<script")
+        || low.contains("../")
+        || low.contains("%2e%2e")
+        || low.contains("..%2f")
+        || low.contains("{{")
+        || low.contains("${")
+    {
+        return true;
+    }
+    if let Some(last_seg) = low.rsplit('/').next().filter(|s| !s.is_empty()) {
+        if last_seg.ends_with(".bak")
+            || last_seg.ends_with('~')
+            || last_seg.ends_with(".orig")
+            || last_seg.ends_with(".old")
+        {
+            return true;
+        }
+        // Random nonce canary generated by `insertion::nonce()` ("fp" + 10 lowercase alnum).
+        let stem = last_seg.split('.').next().unwrap_or(last_seg);
+        if stem.len() == 12
+            && stem.starts_with("fp")
+            && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && stem.bytes().any(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Eligibility rules for legacy `.forge` entries (`site_map_eligible == None`).
+#[allow(clippy::too_many_arguments)]
+fn legacy_entry_admitted(
+    tool: &str,
+    path: &str,
+    id: usize,
+    status_code: Option<u16>,
+    length: usize,
+    mime: &str,
+    origin: &str,
+    is_root: bool,
+    already_known: bool,
+    store: &crate::store::Store,
+    baselines: &SiteMapBaselines,
+    confirmed_entry_ids: &HashSet<usize>,
+) -> bool {
+    if tool.is_empty()
+        || tool.eq_ignore_ascii_case("Proxy")
+        || tool.eq_ignore_ascii_case("Repeater")
+        || tool.eq_ignore_ascii_case("Sequencer")
+    {
+        return true;
+    }
+    if tool.eq_ignore_ascii_case("Intruder") {
+        return false;
+    }
+    let Some(code) = status_code else {
+        return false;
+    };
+    if tool.eq_ignore_ascii_case("Discovery") {
+        if matches!(code, 400 | 404 | 410 | 429 | 500..=599) {
+            return false;
+        }
+        if !is_root
+            && !already_known
+            && is_duplicate_fallback_response(store, baselines, origin, id, code, length, mime)
+        {
+            return false;
+        }
+        return true;
+    }
+    // Scanner (and any other automated probe tool) in legacy projects:
+    if matches!(code, 404 | 410) {
+        return false;
+    }
+    if !is_root && !already_known {
+        if is_duplicate_fallback_response(store, baselines, origin, id, code, length, mime) {
+            return false;
+        }
+        if looks_like_synthetic_scanner_probe(path) && !confirmed_entry_ids.contains(&id) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Extract distinct query parameter names from a URL (e.g. `https://a.test/x?id=1&sort=asc`).
@@ -1017,5 +1430,85 @@ mod tests {
         assert!(map.node_count() < before_nodes);
         let remaining_api = map.collect_history_ids("https://busy.test/api");
         assert!(remaining_api.iter().all(|&id| id >= 100));
+    }
+
+    #[test]
+    fn site_map_eligibility_and_sqlite_reload_matrix() {
+        let dir = std::env::temp_dir().join(format!(
+            "fp-sitemap-elig-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("project.forge");
+
+        let spa_shell = format!(
+            "<!doctype html><html><head><title>SPA</title></head><body><div id=\"app\"></div><!-- {} --></body></html>",
+            "a".repeat(300)
+        );
+        let mk = |id: usize, tool: &str, path: &str, status: &str, mime: &str, body: &str, eligible: Option<bool>| {
+            let mut e = HttpFixture::get("app.test", path)
+                .with_tls(true)
+                .with_response(status, body)
+                .into_history_entry(id, tool);
+            e.row.mime = mime.to_string();
+            e.row.length = body.len();
+            e.row.site_map_eligible = eligible;
+            e
+        };
+
+        let store = crate::store::Store::at(&db_path).expect("create sqlite store");
+        // Proxy & Repeater SPA routes (identical HTML to root) MUST be kept.
+        store.push(mk(1, "Proxy", "/", "200 OK", "text/html", &spa_shell, Some(true)));
+        store.push(mk(2, "Proxy", "/dashboard", "200 OK", "text/html", &spa_shell, Some(true)));
+        store.push(mk(3, "Repeater", "/settings", "200 OK", "text/html", &spa_shell, Some(true)));
+        // Intruder fuzzing MUST be excluded from Site Map (still in Store).
+        store.push(mk(4, "Intruder", "/fuzz-1", "200 OK", "text/plain", "interesting", Some(false)));
+        store.push(mk(5, "Intruder", "/legacy-fuzz", "200 OK", "text/plain", "interesting", None));
+        // Confirmed Route Discovery hit MUST be included.
+        store.push(mk(6, "Discovery", "/admin", "200 OK", "text/html", "<h1>Admin</h1>", Some(true)));
+        // Speculative active scanner probes MUST be excluded; promoted hit MUST be included.
+        store.push(mk(7, "Scanner", "/.git/HEAD", "404 Not Found", "text/plain", "not found", Some(false)));
+        store.push(mk(8, "Scanner", "/.env", "200 OK", "text/plain", "DB_PASS=secret\n", Some(false)));
+        assert!(store.set_site_map_eligible(8, Some(true)));
+        // Legacy untagged entries (site_map_eligible == None):
+        store.push(mk(9, "Proxy", "/legacy-spa-route", "200 OK", "text/html", &spa_shell, None));
+        store.push(mk(10, "Scanner", "/legacy-404", "404 Not Found", "text/plain", "nope", None));
+        store.push(mk(11, "Scanner", "/legacy-soft-404", "200 OK", "text/html", &spa_shell, None));
+        store.push(mk(12, "Scanner", "/index.php.bak", "200 OK", "text/plain", "unconfirmed bak", None));
+        store.push(mk(13, "Scanner", "/.env.local", "200 OK", "text/plain", "SECRET=confirmed\n", None));
+        store.push(mk(14, "Scanner", "/%22%3cprobe%3e/users", "200 OK", "text/html", "<html>reflected</html>", None));
+        store.flush();
+        drop(store);
+
+        // Reload from SQLite and rebuild Site Map with confirmed findings.
+        let reloaded = crate::store::Store::at(&db_path).expect("reopen sqlite store");
+        assert_eq!(reloaded.len(), 14, "all requests remain recorded in HTTP history");
+
+        let mut confirmed_env = crate::findings::Finding::default();
+        confirmed_env.entry_id = Some(13);
+        confirmed_env.point = "/.env.local".into();
+
+        let mut mutated_path_finding = crate::findings::Finding::default();
+        mutated_path_finding.entry_id = Some(14);
+        mutated_path_finding.point = "URL path segment \"users\"".into();
+
+        let confirmed_ids = confirmed_finding_entry_ids([&confirmed_env, &mutated_path_finding]);
+        assert!(confirmed_ids.contains(&13));
+        assert!(!confirmed_ids.contains(&14), "mutated path-segment finding must not promote fake path");
+
+        let map = SiteMap::rebuild_from_store(&reloaded, &confirmed_ids);
+        let origin = "https://app.test";
+        for kept in ["/", "/dashboard", "/settings", "/admin", "/.env", "/legacy-spa-route", "/.env.local"] {
+            let full = if kept == "/" { origin.to_string() } else { format!("{origin}{kept}") };
+            assert!(map.contains_url(&full), "expected {full} in rebuilt SiteMap");
+        }
+        for dropped in ["/fuzz-1", "/legacy-fuzz", "/.git/HEAD", "/legacy-404", "/legacy-soft-404", "/index.php.bak", "/%22%3cprobe%3e/users"] {
+            let full = format!("{origin}{dropped}");
+            assert!(!map.contains_url(&full), "expected {full} to be excluded from rebuilt SiteMap");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
