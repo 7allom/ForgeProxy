@@ -1,16 +1,50 @@
 use super::*;
 
+/// Maximum early TLS ClientHello bytes buffered while peeking SNI (handles hybrid PQ
+/// ClientHellos such as X25519MLKEM768 across multiple TCP segments or TLS records).
+const MAX_CLIENT_HELLO_BUF: usize = 32 * 1024;
+
 /// Parse the Server Name Indication (SNI, extension type 0x0000) hostname out of a raw TLS
-/// ClientHello record (RFC 5246 / RFC 8446). Returns `None` if the bytes are truncated or
-/// carry no DNS hostname SNI.
+/// ClientHello handshake (RFC 5246 / RFC 8446), supporting both single-record and multi-record
+/// TLS 1.3 ClientHellos (e.g. hybrid post-quantum key shares). Returns `None` if the bytes are
+/// truncated or carry no DNS hostname SNI.
 pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
     // TLS record header (5 bytes): type 0x16 (Handshake), version (2), length (2)
     if buf.len() < 5 || buf[0] != 0x16 {
         return None;
     }
-    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    let rec = buf.get(5..5 + rec_len.min(buf.len() - 5))?;
-    // Handshake header (4 bytes): type 0x01 (ClientHello), length (3)
+    let first_rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    let first_avail = (buf.len() - 5).min(first_rec_len);
+    let first_rec = buf.get(5..5 + first_avail)?;
+    if first_rec.len() < 4 || first_rec[0] != 0x01 {
+        return None;
+    }
+    let hs_len = ((first_rec[1] as usize) << 16) | ((first_rec[2] as usize) << 8) | (first_rec[3] as usize);
+    let total_hs_needed = 4usize.checked_add(hs_len)?;
+
+    // Fast path: full ClientHello fits in the first TLS record (zero allocation).
+    // Multi-record path: concatenate contiguous 0x16 Handshake record payloads.
+    let assembled: Vec<u8>;
+    let rec: &[u8] = if first_avail >= total_hs_needed || first_rec_len > first_avail {
+        first_rec
+    } else {
+        let mut hs = Vec::with_capacity(total_hs_needed.min(MAX_CLIENT_HELLO_BUF));
+        let mut pos = 0usize;
+        while pos + 5 <= buf.len() && buf[pos] == 0x16 && hs.len() < total_hs_needed && hs.len() < MAX_CLIENT_HELLO_BUF {
+            let rlen = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+            let start = pos + 5;
+            let avail = (buf.len() - start).min(rlen);
+            let take = avail.min(MAX_CLIENT_HELLO_BUF - hs.len());
+            hs.extend_from_slice(&buf[start..start + take]);
+            if avail < rlen {
+                break;
+            }
+            pos = start + rlen;
+        }
+        assembled = hs;
+        &assembled
+    };
+
     if rec.len() < 4 || rec[0] != 0x01 {
         return None;
     }
@@ -59,6 +93,105 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
     None
 }
 
+/// True when `buf` holds enough TLS handshake bytes to inspect the entire ClientHello
+/// (or is not a ClientHello record, or reached [`MAX_CLIENT_HELLO_BUF`]).
+fn tls_client_hello_complete(buf: &[u8]) -> bool {
+    if buf.len() >= MAX_CLIENT_HELLO_BUF {
+        return true;
+    }
+    if buf.is_empty() {
+        return false;
+    }
+    if buf[0] != 0x16 {
+        return true;
+    }
+    if buf.len() < 5 {
+        return false;
+    }
+    // Walk contiguous 0x16 TLS records, accumulating handshake payload bytes.
+    let mut pos = 0usize;
+    let mut hs_total = 0usize;
+    let mut hs_header = [0u8; 4];
+    let mut hs_header_len = 0usize;
+    while pos + 5 <= buf.len() && buf[pos] == 0x16 {
+        let rlen = u16::from_be_bytes([buf[pos + 3], buf[pos + 4]]) as usize;
+        let start = pos + 5;
+        let avail = (buf.len() - start).min(rlen);
+        if hs_header_len < 4 {
+            let need = (4 - hs_header_len).min(avail);
+            hs_header[hs_header_len..hs_header_len + need].copy_from_slice(&buf[start..start + need]);
+            hs_header_len += need;
+        }
+        hs_total += avail;
+        if avail < rlen {
+            // Current TLS record is still incomplete.
+            return false;
+        }
+        pos = start + rlen;
+        if hs_header_len == 4 {
+            if hs_header[0] != 0x01 {
+                return true;
+            }
+            let want = 4 + (((hs_header[1] as usize) << 16) | ((hs_header[2] as usize) << 8) | (hs_header[3] as usize));
+            if hs_total >= want {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Read additional TCP segments until a complete TLS ClientHello (including multi-packet PQ
+/// ClientHellos) is buffered, bounded by [`MAX_CLIENT_HELLO_BUF`], `timeout`, and `stop`.
+fn read_tls_client_hello(
+    stream: &mut TcpStream,
+    mut buf: Vec<u8>,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Vec<u8> {
+    if tls_client_hello_complete(&buf) {
+        return buf;
+    }
+    let _ = stream.set_read_timeout(Some(STOP_POLL));
+    let started = std::time::Instant::now();
+    let mut tmp = [0u8; 4096];
+    while !tls_client_hello_complete(&buf) {
+        if stop.load(Ordering::SeqCst) || started.elapsed() >= timeout {
+            break;
+        }
+        let room = MAX_CLIENT_HELLO_BUF.saturating_sub(buf.len());
+        if room == 0 {
+            break;
+        }
+        let want = room.min(tmp.len());
+        match stream.read(&mut tmp[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if is_timeout(&e) => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = stream.set_read_timeout(Some(timeout));
+    buf
+}
+
+/// Replay all pre-read ClientHello bytes into a `rustls::ServerConnection` in a loop so no
+/// buffered bytes are dropped when `read_tls` consumes only a prefix per call.
+fn feed_all_tls(conn: &mut rustls::ServerConnection, mut early: &[u8]) -> Result<(), String> {
+    while !early.is_empty() {
+        let before = early.len();
+        let n = conn
+            .read_tls(&mut early)
+            .map_err(|e| format!("TLS early-byte replay failed: {e}"))?;
+        conn.process_new_packets()
+            .map_err(|e| format!("TLS handshake packet error: {e}"))?;
+        if n == 0 && early.len() == before {
+            return Err("TLS early-byte replay stalled before draining buffer".into());
+        }
+    }
+    Ok(())
+}
+
 /// Configure both read and write timeouts on an accepted client socket.
 pub(super) fn configure_client_timeouts(client: &TcpStream, timeout: Duration) {
     let _ = client.set_read_timeout(Some(timeout));
@@ -66,7 +199,15 @@ pub(super) fn configure_client_timeouts(client: &TcpStream, timeout: Duration) {
 }
 
 /// Handle a direct TLS connection arriving on an invisible/transparent listener (no CONNECT).
-fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni: Option<String>, stop: Arc<AtomicBool>) {
+fn invisible_tls(
+    sh: Shared,
+    mut client: TcpStream,
+    opts: &ListenerOptions,
+    sni: Option<String>,
+    early: Vec<u8>,
+    stop: Arc<AtomicBool>,
+) {
+    let cfg_snap = sh.config();
     let cert_host = sni
         .clone()
         .filter(|s| !s.trim().is_empty())
@@ -84,12 +225,23 @@ fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni:
     };
     let dest_port = if opts.redirect_port != 0 { opts.redirect_port } else { 443 };
     let Some(cert_host) = cert_host else { return };
+    if should_passthrough_tls(&cert_host, &cfg_snap.tls_passthrough)
+        || should_passthrough_tls(&dest_host, &cfg_snap.tls_passthrough)
+    {
+        log(&sh.events, format!("Invisible TLS passthrough enabled for {cert_host}; tunneling opaque TCP"));
+        if let Ok(upstream) = sh.connect_target(&cfg_snap, &dest_host, dest_port) {
+            upstream_io::relay_raw_tunnel(client, upstream, &early, cfg_snap.read_timeout(), stop);
+        } else {
+            log_error(&sh.events, format!("Invisible TLS passthrough connect to {dest_host}:{dest_port} failed."));
+        }
+        return;
+    }
     let tls_cache = sh.tls.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(cache) = tls_cache else {
         log_error(&sh.events, format!("Invisible TLS to {dest_host}:{dest_port} requires a loaded root CA."));
         return;
     };
-    let enable_h2 = sh.config().enable_http2;
+    let enable_h2 = cfg_snap.enable_http2;
     let cfg = match cache.get_server_config_alpn(&cert_host, enable_h2) {
         Ok(c) => c,
         Err(e) => {
@@ -98,6 +250,10 @@ fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni:
         }
     };
     let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
+    if let Err(e) = feed_all_tls(&mut conn, &early) {
+        log_error(&sh.events, format!("Invisible TLS handshake failed for {cert_host}: {e}"));
+        return;
+    }
     while conn.is_handshaking() {
         if let Err(e) = conn.complete_io(&mut client) {
             log_error(&sh.events, format!("Invisible TLS handshake failed for {cert_host}: {e}"));
@@ -120,23 +276,23 @@ fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni:
     let _ = io.get_mut().flush();
 }
 
-pub(super) fn handle_with(sh: Shared, client: TcpStream, opts: &ListenerOptions, stop: Arc<AtomicBool>) {
+pub(super) fn handle_with(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, stop: Arc<AtomicBool>) {
     let timeout = sh.read_timeout();
     configure_client_timeouts(&client, timeout);
     if opts.invisible {
         let _ = client.set_read_timeout(Some(STOP_POLL));
         let started = std::time::Instant::now();
-        let mut peek = [0u8; 4096];
+        let mut first_byte = [0u8; 1];
         loop {
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            match client.peek(&mut peek) {
+            match client.peek(&mut first_byte) {
                 Ok(n) => {
-                    if n > 0 && peek[0] == 0x16 {
-                        let _ = client.set_read_timeout(Some(timeout));
-                        let sni = extract_tls_sni(&peek[..n]);
-                        invisible_tls(sh, client, opts, sni, stop);
+                    if n > 0 && first_byte[0] == 0x16 {
+                        let early = read_tls_client_hello(&mut client, Vec::new(), timeout, &stop);
+                        let sni = extract_tls_sni(&early);
+                        invisible_tls(sh, client, opts, sni, early, stop);
                         return;
                     }
                     break;
@@ -252,9 +408,11 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
         return;
     }
     // If the ClientHello carries a TLS SNI hostname that differs from the CONNECT authority
-    // (for instance, CONNECT to a bare IP address with a virtual-host SNI), mint a leaf cert
-    // for the SNI hostname so certificate verification succeeds cleanly.
-    let early = reader.buffer().to_vec();
+    // (for instance, CONNECT to a bare IP address with a virtual-host SNI), read the complete
+    // ClientHello across TCP segments/records and mint a leaf cert for the SNI hostname.
+    let initial = reader.buffer().to_vec();
+    let mut sock = reader.into_inner();
+    let early = read_tls_client_hello(&mut sock, initial, sh.read_timeout(), &stop);
     let mut cfg = cfg;
     if let Some(sni) = extract_tls_sni(&early) {
         if !sni.eq_ignore_ascii_case(&host) {
@@ -264,8 +422,8 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
         }
     }
     let Ok(mut conn) = rustls::ServerConnection::new(cfg) else { return };
-    let mut sock = reader.into_inner();
-    if !early.is_empty() && (conn.read_tls(&mut early.as_slice()).is_err() || conn.process_new_packets().is_err()) {
+    if let Err(e) = feed_all_tls(&mut conn, &early) {
+        log_error(&sh.events, format!("TLS handshake with the client failed for {host}: {e}"));
         return;
     }
     while conn.is_handshaking() {
@@ -320,8 +478,8 @@ pub(super) fn parse_wire_request_bytes(wire: &[u8]) -> (String, String, Vec<(Str
 }
 
 /// Serve decrypted HTTP/2 streams on a TLS connection whose ALPN negotiated `h2`.
-/// Applies Match & Replace, Request/Response Intercept, Platform Auth, upstream H2/H1.1
-/// routing, and history recording (tagged `HTTP/2`).
+/// Delegates Match & Replace, Rhai hooks, Request/Response Intercept, Platform Auth, upstream
+/// routing, and history recording to the unified [`pipeline`] module.
 pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at: &Target, stop: &AtomicBool) {
     let mut h2 = match crate::h2::H2ServerConn::accept(stream, MAX_REQUEST_BODY as usize) {
         Ok(c) => c,
@@ -340,10 +498,12 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
             }
         };
         let sid = req.stream_id;
-        let mut method = req.method;
-        let mut path = if req.path.is_empty() { "/".into() } else { req.path };
         let authority = if req.authority.is_empty() {
-            if at.port == 443 { at.host.clone() } else { crate::upstream::authority(&at.host, at.port) }
+            if at.port == 443 {
+                at.host.clone()
+            } else {
+                crate::upstream::authority(&at.host, at.port)
+            }
         } else {
             req.authority
         };
@@ -355,343 +515,45 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
             }
         }
         lines.push("Connection: close".into());
-        let headers_text = lines.join("\n");
-        let text_body = std::str::from_utf8(&req.body).ok().map(String::from);
-        let placeholder = format!("[binary request body: {} bytes, forwarded unchanged; edits here are ignored]", req.body.len());
 
-        let cfg = sh.config();
-        let req_url_for_scope = at.url(&path);
-        let in_scope = cfg.scope.is_in_scope(&req_url_for_scope);
-        let rules_now = rewrite::filter_for_target(&cfg.rules, &at.host, in_scope);
+        let incoming = pipeline::IncomingRequest {
+            proto: pipeline::ClientProto::Http2,
+            method: req.method,
+            path: req.path,
+            headers_text: lines.join("\n"),
+            body: req.body,
+        };
 
-        let (headers_text, body_text, req_warnings) = match &text_body {
-            Some(t) => rewrite::apply_collecting(&rules_now, true, &headers_text, t),
-            None => {
-                let (h, _, w) = rewrite::apply_collecting(&rules_now, true, &headers_text, "");
-                (h, placeholder.clone(), w)
+        match pipeline::run_exchange(sh, at, incoming, stop) {
+            pipeline::PipelineOutcome::DroppedRequest { method, path } => {
+                log(&sh.events, format!("Dropped HTTP/2 {method} {}", at.url(&path)));
+                let _ = h2.reset_stream(sid, crate::h2::ERR_CANCEL);
             }
-        };
-        for w in &req_warnings {
-            log_warning(&sh.events, format!("Match & Replace: {w} on {method} {}", at.url(&path)));
-        }
-        let scripts_now = &cfg.scripts;
-        let (headers_text, body_text) = if scripts_now.is_empty() {
-            (headers_text, body_text)
-        } else {
-            let (h, b, script_msgs) = match &text_body {
-                Some(_) => crate::script::run_request_hooks(
-                    &scripts_now,
-                    &req_url_for_scope,
-                    in_scope,
-                    &method,
-                    &path,
-                    &headers_text,
-                    &body_text,
-                ),
-                None => {
-                    let (h, _, m) = crate::script::run_request_hooks(
-                        &scripts_now,
-                        &req_url_for_scope,
-                        in_scope,
-                        &method,
-                        &path,
-                        &headers_text,
-                        "",
-                    );
-                    (h, body_text, m)
-                }
-            };
-            for msg in script_msgs {
-                log(&sh.events, msg);
+            pipeline::PipelineOutcome::DroppedResponse { method, path } => {
+                log(&sh.events, format!("Dropped HTTP/2 response to {method} {}", at.url(&path)));
+                let _ = h2.reset_stream(sid, crate::h2::ERR_CANCEL);
             }
-            (h, b)
-        };
-        let first_line = rewrite::apply_first_line(&rules_now, &format!("{method} {path} HTTP/2"));
-        let mut raw = format!("{first_line}\n{headers_text}\n\n{body_text}");
-        if let Some(f) = crate::http::request_facts(&raw) {
-            (method, path) = (f.method, f.path);
-        }
-
-        let mut intercept_this_response = false;
-        if should_hold(sh, &path, &at.url(&path)) {
-            let decision = hold_item(sh, HeldKind::Request, raw.clone(), at.url(&path), "HTTP/2".into(), stop);
-            let forwarded = match decision {
-                Some(Decision::Forward(edited)) => Some(edited),
-                Some(Decision::ForwardAndInterceptResponse(edited)) => {
-                    intercept_this_response = true;
-                    Some(edited)
+            pipeline::PipelineOutcome::Completed(resp) => {
+                let h2_resp_headers: Vec<(String, String)> = resp
+                    .kept_headers
+                    .iter()
+                    .filter_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        Some((k.trim().to_string(), v.trim().to_string()))
+                    })
+                    .collect();
+                let send_body = if resp.is_bodyless() { &[][..] } else { resp.body.as_slice() };
+                if let Err(e) = h2.send_response(sid, resp.status_code, &h2_resp_headers, send_body) {
+                    log_warning(&sh.events, format!("HTTP/2 response write failed on stream {sid}: {e}"));
                 }
-                _ => None,
-            };
-            match forwarded {
-                Some(edited) => {
-                    raw = edited;
-                    if let Some(f) = crate::http::request_facts(&raw) {
-                        (method, path) = (f.method, f.path);
-                    }
-                }
-                None => {
-                    log(&sh.events, format!("Dropped HTTP/2 {method} {}", at.url(&path)));
-                    let _ = h2.reset_stream(sid, 0x8); // CANCEL
-                    continue;
-                }
-            }
-        }
-
-        let (edited_head, edited_body_str) = match (raw.find("\r\n\r\n"), raw.find("\n\n")) {
-            (Some(a), Some(b)) if a <= b => (&raw[..a], &raw[a + 4..]),
-            (Some(_), Some(b)) => (&raw[..b], &raw[b + 2..]),
-            (Some(a), None) => (&raw[..a], &raw[a + 4..]),
-            (None, Some(b)) => (&raw[..b], &raw[b + 2..]),
-            (None, None) => (raw.as_str(), ""),
-        };
-        let out_body: Vec<u8> = if text_body.is_some() {
-            edited_body_str.as_bytes().to_vec()
-        } else {
-            req.body.clone()
-        };
-        let mut out_lines: Vec<String> = edited_head
-            .lines()
-            .skip(1)
-            .map(|l| l.trim_end_matches('\r'))
-            .filter(|l| !l.to_ascii_lowercase().starts_with("content-length:"))
-            .filter_map(sanitize_header_line)
-            .collect();
-        if !out_body.is_empty() {
-            out_lines.push(format!("Content-Length: {}", out_body.len()));
-        }
-        let mut wire = format!("{method} {path} HTTP/1.1\r\n{}\r\n\r\n", out_lines.join("\r\n")).into_bytes();
-        wire.extend_from_slice(&out_body);
-
-        let host = header(edited_head, "host").map(str::to_string).unwrap_or_else(|| at.host.clone());
-        let (send_host_str, edited_port) = crate::http::split_authority(&host);
-        let send_at = Target { https: at.https, host: send_host_str.to_string(), port: edited_port.unwrap_or(at.port) };
-
-        let describe_head = |head_s: &str| -> (String, String) {
-            let line = head_s.lines().next().unwrap_or("");
-            let status = line.split_once(' ').map(|(_, r)| r.trim().to_string()).unwrap_or_else(|| line.trim().to_string());
-            let mime = header(head_s, "content-type").unwrap_or("").split(';').next().unwrap_or("").to_string();
-            (status, mime)
-        };
-
-        let sent_at = std::time::Instant::now();
-        let (mut status, resp_head, resp_body, mut mime, mut remainder) = match send_upstream_authed(
-            sh,
-            &cfg,
-            &send_at,
-            &wire,
-            &method,
-            &path,
-            method.eq_ignore_ascii_case("HEAD"),
-        ) {
-            Ok(Upstream::Complete(buf)) => {
-                let mut res = crate::codec::normalize_response(crate::codec::HttpResponse::parse(&buf));
-                let head_s0 = res.head_text();
-                let (_, mime0) = describe_head(&head_s0);
-                let body_rules = rules_now.iter().any(|r| r.enabled && !r.kind.is_request() && !r.kind.is_header() && !r.kind.is_first_line());
-                let will_intercept_resp = intercept_this_response || should_hold_response(sh, &mime0, &at.url(&path));
-                if body_rules || will_intercept_resp {
-                    if let Some(plain) = res.header("content-encoding").and_then(|ce| crate::http::unpack_body(ce, &res.body)) {
-                        res.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding") && !k.eq_ignore_ascii_case("content-length"));
-                        res.headers.push(("Content-Length".into(), plain.len().to_string()));
-                        res.body = plain;
-                    }
-                }
-                let head_s = res.head_text();
-                let (st, m) = describe_head(&head_s);
-                (st, head_s, res.body, m, None)
-            }
-            Ok(Upstream::Large(buf, rest)) => {
-                let prefix = crate::codec::skip_interim(&buf).to_vec();
-                if let Some(i) = prefix.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let (head_s, _) = crate::codec::decode_header_bytes(&prefix[..i + 4]);
-                    let (st, m) = describe_head(&head_s);
-                    (st, head_s, prefix[i + 4..].to_vec(), m, Some(rest))
+                let final_head = if resp.kept_headers.is_empty() {
+                    format!("HTTP/2 {}\r\n\r\n", resp.status)
                 } else {
-                    let h = "HTTP/2 502 Bad Gateway\r\ncontent-type: text/plain\r\n".to_string();
-                    (crate::http::CONNECTION_FAILED.to_string(), h, b"Response head too large".to_vec(), "text/plain".to_string(), None)
-                }
-            }
-            Err(msg) => {
-                log_error(&sh.events, format!("Upstream error on HTTP/2 {method} {}: {msg}", at.url(&path)));
-                let h = "HTTP/2 502 Bad Gateway\r\ncontent-type: text/plain\r\n".to_string();
-                (crate::http::CONNECTION_FAILED.to_string(), h, msg.into_bytes(), "text/plain".to_string(), None)
-            }
-        };
-        // If upstream returned a streamed/large body, read up to body_limit into memory for H2 framing.
-        let mut resp_body = resp_body;
-        let truncated = if let Some(rem) = remainder.take() {
-            let cap = cfg.body_limit.max(MAX_BUFFERED as usize);
-            let mut extra = Vec::new();
-            let _ = rem.take(cap.saturating_sub(resp_body.len()) as u64).read_to_end(&mut extra);
-            resp_body.extend_from_slice(&extra);
-            resp_body.len() >= cap
-        } else {
-            false
-        };
-
-        let resp_head_lf = resp_head.replace("\r\n", "\n");
-        let (first_resp, rest_resp) = resp_head_lf.trim_end().split_once('\n').unwrap_or((resp_head_lf.trim_end(), ""));
-        let text_or_bytes = if !truncated {
-            String::from_utf8(resp_body).map_err(|e| e.into_bytes())
-        } else {
-            Err(resp_body)
-        };
-        let (rest2, mut resp_body) = match text_or_bytes {
-            Ok(text) => {
-                let (h, b, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, &text);
-                for w in &warns {
-                    log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
-                }
-                let (h, b) = if scripts_now.is_empty() {
-                    (h, b)
-                } else {
-                    let (sh_h, sh_b, script_msgs) = crate::script::run_response_hooks(
-                        &scripts_now,
-                        &req_url_for_scope,
-                        in_scope,
-                        first_resp,
-                        &h,
-                        &b,
-                    );
-                    for msg in script_msgs {
-                        log(&sh.events, msg);
-                    }
-                    (sh_h, sh_b)
+                    format!("HTTP/2 {}\r\n{}\r\n\r\n", resp.status, resp.kept_headers.join("\r\n"))
                 };
-                (h, b.into_bytes())
-            }
-            Err(resp_body) => {
-                let (h, _, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, "");
-                for w in &warns {
-                    log_warning(&sh.events, format!("Match & Replace: {w} on HTTP/2 response to {method} {}", at.url(&path)));
-                }
-                let h = if scripts_now.is_empty() {
-                    h
-                } else {
-                    let (sh_h, _, script_msgs) = crate::script::run_response_hooks(
-                        &scripts_now,
-                        &req_url_for_scope,
-                        in_scope,
-                        first_resp,
-                        &h,
-                        "",
-                    );
-                    for msg in script_msgs {
-                        log(&sh.events, msg);
-                    }
-                    sh_h
-                };
-                (h, resp_body)
-            }
-        };
-        let mut first = first_resp.to_string();
-        let mut kept_resp: Vec<String> = rest2
-            .lines()
-            .filter_map(|l| sanitize_header_line(l.trim_end_matches('\r')))
-            .collect();
-
-        if !truncated && (intercept_this_response || should_hold_response(sh, &mime, &at.url(&path))) {
-            let resp_text = std::str::from_utf8(&resp_body).ok().map(String::from);
-            let resp_placeholder = format!("[binary response body: {} bytes, forwarded unchanged; edits here are ignored]", resp_body.len());
-            let body_shown = resp_text.as_deref().unwrap_or(&resp_placeholder);
-            let resp_raw = if kept_resp.is_empty() {
-                format!("{}\n\n{body_shown}", strip_controls(&first))
-            } else {
-                format!("{}\n{}\n\n{body_shown}", strip_controls(&first), kept_resp.join("\n"))
-            };
-            match hold_item(sh, HeldKind::Response, resp_raw, at.url(&path), format!("HTTP/2 {method} {path}"), stop) {
-                Some(Decision::Forward(edited)) | Some(Decision::ForwardAndInterceptResponse(edited)) => {
-                    let (ehead, ebody) = match (edited.find("\r\n\r\n"), edited.find("\n\n")) {
-                        (Some(a), Some(b)) if a <= b => (&edited[..a], &edited[a + 4..]),
-                        (Some(_), Some(b)) => (&edited[..b], &edited[b + 2..]),
-                        (Some(a), None) => (&edited[..a], &edited[a + 4..]),
-                        (None, Some(b)) => (&edited[..b], &edited[b + 2..]),
-                        (None, None) => (edited.as_str(), ""),
-                    };
-                    let mut elines = ehead.lines().map(|l| l.trim_end_matches('\r'));
-                    if let Some(nf) = elines.next().filter(|s| !s.trim().is_empty()) {
-                        first = strip_controls(nf);
-                    }
-                    if resp_text.is_some() {
-                        resp_body = ebody.as_bytes().to_vec();
-                    }
-                    kept_resp = elines.filter_map(sanitize_header_line).collect();
-                    let rebuilt = format!("{first}\n{}", kept_resp.join("\n"));
-                    let (ns, nm) = describe_head(&rebuilt);
-                    status = ns;
-                    mime = nm;
-                }
-                _ => {
-                    log(&sh.events, format!("Dropped HTTP/2 response to {method} {}", at.url(&path)));
-                    let _ = h2.reset_stream(sid, 0x8);
-                    continue;
-                }
+                pipeline::record_completed(sh, at, resp, &final_head, true, 0);
             }
         }
-
-        let status_code: u16 = status
-            .split_whitespace()
-            .next()
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(502);
-        let h2_resp_headers: Vec<(String, String)> = kept_resp
-            .iter()
-            .filter_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                Some((k.trim().to_string(), v.trim().to_string()))
-            })
-            .collect();
-        let send_body = if method.eq_ignore_ascii_case("HEAD") || status_code == 204 || status_code == 304 {
-            &[][..]
-        } else {
-            resp_body.as_slice()
-        };
-        let _ = h2.send_response(sid, status_code, &h2_resp_headers, send_body);
-
-        let final_head = if kept_resp.is_empty() {
-            format!("HTTP/2 {}\r\n\r\n", status)
-        } else {
-            format!("HTTP/2 {}\r\n{}\r\n\r\n", status, kept_resp.join("\r\n"))
-        };
-        let limit = cfg.body_limit.max(1);
-        let length = resp_body.len();
-        let (shown_head, shown_body) = recorded_response(&final_head, &resp_body, truncated, length, limit);
-        let url = if host == at.host && edited_port.is_none() {
-            at.url(&path)
-        } else {
-            Target { https: at.https, host: host.clone(), port: edited_port.unwrap_or(at.port) }.url(&path)
-        };
-        let elapsed_ms = sent_at.elapsed().as_millis() as u64;
-        let graphql = crate::graphql::operation_label(&raw);
-        let recorded_request: crate::http::Message = match &text_body {
-            Some(_) => raw.into(),
-            None => match raw.strip_suffix(placeholder.as_str()) {
-                Some(h) => [h.as_bytes(), &req.body].concat().into(),
-                None => raw.into(),
-            },
-        };
-        sh.recorder().record(|id| HttpEntry {
-            row: EntryRow {
-                id,
-                tool: "Proxy".into(),
-                method,
-                host,
-                path,
-                status,
-                length,
-                mime,
-                url,
-                truncated,
-                time: crate::http::now_ms(),
-                elapsed_ms,
-                graphql,
-                protocol: "HTTP/2".into(),
-                ..Default::default()
-            },
-            request: recorded_request,
-            response: [format!("{shown_head}\n\n").into_bytes(), shown_body].concat().into(),
-        });
     }
 }
 

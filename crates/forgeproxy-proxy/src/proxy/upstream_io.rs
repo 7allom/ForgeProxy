@@ -479,6 +479,40 @@ fn copy_until_stop(from: &mut TcpStream, to: &mut TcpStream, stop: &AtomicBool) 
     }
 }
 
+/// Bidirectional opaque TCP relay with an optional `early` prefix (used by both CONNECT
+/// tunnels and invisible TLS passthrough), cleanly interruptible by `stop`.
+pub(super) fn relay_raw_tunnel(
+    mut client: TcpStream,
+    upstream: TcpStream,
+    early: &[u8],
+    write_to: Duration,
+    stop: Arc<AtomicBool>,
+) {
+    let Ok(mut client_r) = client.try_clone() else { return };
+    let _ = client_r.set_read_timeout(Some(TUNNEL_POLL));
+    let _ = client.set_write_timeout(Some(write_to));
+    let (Ok(mut up_r), Ok(mut up_w)) = (upstream.try_clone(), upstream.try_clone()) else { return };
+    let _ = up_r.set_read_timeout(Some(TUNNEL_POLL));
+    let _ = up_w.set_write_timeout(Some(write_to));
+    if !early.is_empty() && up_w.write_all(early).is_err() {
+        return;
+    }
+    let stop_bg = stop.clone();
+    let t = std::thread::Builder::new().name("proxy-tunnel".into()).spawn(move || {
+        copy_until_stop(&mut client_r, &mut up_w, &stop_bg);
+        let _ = up_w.shutdown(Shutdown::Write);
+    });
+    copy_until_stop(&mut up_r, &mut client, &stop);
+    let _ = client.shutdown(Shutdown::Write);
+    if stop.load(Ordering::SeqCst) {
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = up_r.shutdown(Shutdown::Both);
+    }
+    if let Ok(t) = t {
+        let _ = t.join();
+    }
+}
+
 /// HTTPS: relay bytes both ways without reading them.
 pub(super) fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String, stop: Arc<AtomicBool>) {
     let cfg = sh.config();
@@ -611,6 +645,7 @@ pub(super) fn split_target(target: &str) -> Option<(String, u16, String)> {
 /// Does Intercept hold this request? Intercept is on, request interception is on, the request
 /// rule allows it (unless rules are off) and, with "Only in scope", the URL is in scope.
 /// Anything else is forwarded straight away (and still recorded).
+#[cfg(test)]
 pub(super) fn should_hold(sh: &Shared, path: &str, url: &str) -> bool {
     let cfg = sh.config();
     should_hold_with(sh, &cfg, path, url)
@@ -634,11 +669,6 @@ fn is_media_mime(mime: &str) -> bool {
 }
 
 /// Does Intercept hold this HTTP response automatically?
-pub(super) fn should_hold_response(sh: &Shared, mime: &str, url: &str) -> bool {
-    let cfg = sh.config();
-    should_hold_response_with(sh, &cfg, mime, url)
-}
-
 pub(super) fn should_hold_response_with(sh: &Shared, cfg: &ProxyConfig, mime: &str, url: &str) -> bool {
     sh.intercept.load(Ordering::SeqCst)
         && cfg.intercept_responses
