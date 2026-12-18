@@ -31,7 +31,7 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
             .show_ui(ui, |ui| { for t in AttackType::ALL { ui.selectable_value(&mut app.int_attack, t, format!("{} attack", t.label())); } });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let running = app.int_running;
-            let problem = actions::attack_problem(app);
+            let problem = actions::attack_problem_cached(app);
             let start = theme::action_button(ui, p, "Start attack", !running && problem.is_none(), egui::vec2(110.0, theme::CONTROL_H));
             if start.clicked() {
                 actions::start_attack(app);
@@ -823,6 +823,30 @@ fn ensure_intruder_page(app: &mut App, offset: usize, limit: usize) {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct IntruderOrderCacheKey {
+    project_epoch: u64,
+    attack_id: u64,
+    results_len: usize,
+    done: usize,
+    sort_col: Option<crate::intruder::IntruderSortColumn>,
+    sort_desc: bool,
+    filter: crate::intruder::IntruderFilter,
+}
+
+#[derive(Clone)]
+struct IntruderOrderCache {
+    key: IntruderOrderCacheKey,
+    order: std::sync::Arc<Vec<usize>>,
+    rebuilds: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn intruder_order_cache_rebuilds(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp::<IntruderOrderCache>(egui::Id::new("int_order_cache")))
+        .map_or(0, |c| c.rebuilds)
+}
+
 fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool) {
     let done = app.intruder_done_count();
     let total = app.int_total.max(done);
@@ -830,11 +854,44 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
     let mut attack_pick: Option<(usize, actions::SendTo)> = None;
     let mut attack_ext_pick: Option<(usize, crate::ui_tools::ExternalToolPick)> = None;
     let menu_tools = menu_external_tools(&app.global.settings);
-    let order = if use_sqlite_pages {
+    let order: std::sync::Arc<Vec<usize>> = if use_sqlite_pages {
         ensure_intruder_page(app, 0, 64);
-        Vec::new()
+        std::sync::Arc::new(Vec::new())
     } else {
-        app.int_sort.filtered_order(&app.int_results, &app.int_filter)
+        let cache_id = egui::Id::new("int_order_cache");
+        let key = IntruderOrderCacheKey {
+            project_epoch: app.global.project_epoch,
+            attack_id: app.int_attack_id,
+            results_len: app.int_results.len(),
+            done,
+            sort_col: app.int_sort.sort_column,
+            sort_desc: app.int_sort.sort_desc,
+            filter: app.int_filter.clone(),
+        };
+        if let Some(hit) = ui
+            .ctx()
+            .data(|d| d.get_temp::<IntruderOrderCache>(cache_id))
+            .filter(|c| c.key == key)
+        {
+            hit.order
+        } else {
+            let built = std::sync::Arc::new(app.int_sort.filtered_order(&app.int_results, &app.int_filter));
+            let prev_rebuilds = ui
+                .ctx()
+                .data(|d| d.get_temp::<IntruderOrderCache>(cache_id))
+                .map_or(0, |c| c.rebuilds);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    cache_id,
+                    IntruderOrderCache {
+                        key,
+                        order: std::sync::Arc::clone(&built),
+                        rebuilds: prev_rebuilds.saturating_add(1),
+                    },
+                );
+            });
+            built
+        }
     };
     let filtered_total = if use_sqlite_pages { app.int_page_cache.total } else { order.len() };
     let extract_names = app.int_result_extract_names.clone();

@@ -296,30 +296,24 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     if app.global.hotkey_capturing.is_some() {
         return;
     }
-    // do not fire workspace shortcuts behind a blocking modal dialog
-    let modal_open = app.show_new_scan
-        || app.global.automation_import.is_some()
-        || app.global.project_dialog.is_some()
-        || app.global.show_exit_save_dialog
-        || app.global.show_new_project_dialog
-        || app.global.ca_confirm_regenerate
-        || app.decoder_pending_delete.is_some();
-    if modal_open {
+    // Do not fire workspace shortcuts behind any blocking modal or overlay rail.
+    // While the command palette is open (with no blocking modal on top), only its own toggle
+    // shortcut is honoured; while Settings is open, only OpenSettings (Ctrl/Cmd+,) is honoured.
+    if app.has_blocking_modal() {
         return;
     }
-    // which shortcuts were pressed, read before anything acts: running an action can change
-    // the tab, and the rest of this frame's keys belong to the tab they were pressed on.
-    // While the command palette is open, only its own toggle shortcut is honoured.
-    // While Settings is open (without the palette on top), only OpenSettings (Ctrl/Cmd+,) is honoured.
+    let modal_or_overlay = app.has_modal_or_overlay();
     let fired: Vec<Action> = bindings(&app.global.settings.hotkeys)
         .into_iter()
         .filter(|(a, _)| {
-            if app.global.show_palette {
+            if !modal_or_overlay {
+                true
+            } else if app.global.show_palette {
                 a.action == Action::CommandPalette
             } else if app.global.show_settings {
                 a.action == Action::OpenSettings
             } else {
-                true
+                false
             }
         })
         .filter(|(_, b)| ctx.input_mut(|i| i.consume_shortcut(&b.shortcut())))
@@ -372,8 +366,14 @@ pub fn perform(app: &mut App, action: Action) {
             app.global.palette_query.clear();
         }
         Action::SendRequest => {
-            if app.global.tab == Tab::Repeater && app.rep().can_send() {
-                actions::send_repeater(app);
+            if app.global.tab == Tab::Repeater {
+                if app.rep_ws_mode {
+                    if actions::ws_replay_can_send(app) {
+                        actions::ws_replay_send_draft(app);
+                    }
+                } else if app.rep().can_send() {
+                    actions::send_repeater(app);
+                }
             }
         }
         Action::NextTab | Action::PreviousTab => {
@@ -638,5 +638,68 @@ mod tests {
                 info.label
             );
         }
+    }
+
+    #[test]
+    fn hotkeys_blocked_behind_quick_launch_manual_finding_and_rail_overlay() {
+        let ctx = egui::Context::default();
+        let mut app = crate::test_utils::MockAppBuilder::new().with_tab(Tab::Dashboard).build();
+        let press_proxy = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::P,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+
+        // Quick-Launch open: shortcut must not switch tabs.
+        let dummy_tool = crate::tooling::ExternalTool {
+            name: "echo".into(),
+            command: "echo".into(),
+            ..Default::default()
+        };
+        app.quick_launch = Some(crate::ui_automation::QuickLaunchState::from_tool(
+            0,
+            &dummy_tool,
+            crate::tooling::ToolContext::default(),
+        ));
+        let _ = ctx.run(press_proxy(), |ctx| handle(&mut app, ctx));
+        assert_eq!(app.global.tab, Tab::Dashboard, "Quick-Launch must block global shortcuts");
+        app.quick_launch = None;
+
+        // Rail overlay open: shortcut must not switch tabs.
+        app.global.rail_overlay = true;
+        let _ = ctx.run(press_proxy(), |ctx| handle(&mut app, ctx));
+        assert_eq!(app.global.tab, Tab::Dashboard, "Rail overlay must block global shortcuts");
+        app.global.rail_overlay = false;
+
+        // Manual finding modal open: shortcut must not switch tabs.
+        app.manual_finding = Some(crate::state::ManualFindingDraft::blank());
+        let _ = ctx.run(press_proxy(), |ctx| handle(&mut app, ctx));
+        assert_eq!(app.global.tab, Tab::Dashboard, "Manual finding modal must block global shortcuts");
+        app.manual_finding = None;
+
+        // With no modal open, shortcut fires normally.
+        let _ = ctx.run(press_proxy(), |ctx| handle(&mut app, ctx));
+        assert_eq!(app.global.tab, Tab::Proxy);
+    }
+
+    #[test]
+    fn send_request_hotkey_does_not_fire_hidden_http_repeater_in_ws_mode() {
+        let mut app = crate::test_utils::MockAppBuilder::new().with_tab(Tab::Repeater).build();
+        app.rep_mut().url = "http://127.0.0.1:1/test".into();
+        app.rep_mut().request = "GET /test HTTP/1.1\nHost: 127.0.0.1:1\n\n".into();
+        app.rep_ws_mode = true;
+        app.ws_rep_connected = false;
+        app.ws_rep_draft = "ping".into();
+
+        perform(&mut app, Action::SendRequest);
+        assert!(
+            !app.rep().waiting,
+            "Ctrl+Space in WebSocket Replay mode must not fire the hidden HTTP Repeater tab"
+        );
     }
 }

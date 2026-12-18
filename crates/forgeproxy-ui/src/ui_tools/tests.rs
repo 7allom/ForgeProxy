@@ -569,6 +569,127 @@ mod logger_tests {
             rep_labels.iter().any(|l| l == "Showing 1 of 1 requests"),
             "only Repeater row visible when filtering to Repeater: {rep_labels:?}"
         );
+        // Reset button must appear when only history_tool_filter is non-default, and clicking it
+        // must restore the default Proxy tool filter.
+        assert!(
+            rep_labels.iter().any(|l| l == "Reset"),
+            "Reset button must be visible when only history_tool_filter is non-default: {rep_labels:?}"
+        );
+        click(&ctx, &mut app, "Reset");
+        assert_eq!(app.history_tool_filter.as_deref(), Some("Proxy"));
+    }
+
+    #[test]
+    fn repeater_honours_default_message_view_until_user_overrides() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Repeater).build_with_ctx();
+        app.global.settings.default_message_view = crate::view_mode::MessageViewMode::Pretty;
+        app.rep_mut().response = Some("HTTP/1.1 200 OK\nContent-Type: application/json\n\n{\"a\":1}".into());
+        app.rep_mut().status_text = "200 OK".into();
+
+        let _ = frame(&ctx, &mut app, vec![]);
+        let view_id = format!("rep_resp:{}", app.rep().id);
+        assert_eq!(
+            crate::editor::view_mode(&ctx, &view_id),
+            crate::view_mode::MessageViewMode::Pretty,
+            "fresh Repeater tab must follow Settings > Display > Default message view"
+        );
+        assert!(
+            !crate::editor::has_view_mode(&ctx, &view_id),
+            "untouched Repeater tab must not pin a per-pane override"
+        );
+
+        // Changing the global default updates the untouched Repeater tab immediately.
+        app.global.settings.default_message_view = crate::view_mode::MessageViewMode::Hex;
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(crate::editor::view_mode(&ctx, &view_id), crate::view_mode::MessageViewMode::Hex);
+    }
+
+    #[test]
+    fn decoder_uses_dec_raw_as_single_source_of_truth_after_send_to_decoder() {
+        let mut app = MockAppBuilder::new().with_tab(Tab::Decoder).build();
+        app.dec_error = Some((0, "stale error".into()));
+        crate::actions::send_text_to_decoder(&mut app, "hello world".into());
+        assert_eq!(super::decoder_tab::dec_stage_bytes(&app, 0), b"hello world");
+        assert!(app.dec_error.is_none());
+
+        // Sending a second payload immediately replaces dec_raw with no stale temp cache.
+        crate::actions::send_text_to_decoder(&mut app, "second payload".into());
+        assert_eq!(super::decoder_tab::dec_stage_bytes(&app, 0), b"second payload");
+    }
+
+    #[test]
+    fn revision_keyed_view_caches_reuse_rows_on_steady_frames() {
+        // 1. Proxy > WebSockets cache
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Proxy).build_with_ctx();
+        app.proxy_sub = 2;
+        app.global.proxy.ws_messages.lock().unwrap().push(std::sync::Arc::new(crate::websocket::WsMessage {
+            id: 1,
+            entry_id: 1,
+            time: 1000,
+            host: "ws.test".into(),
+            path: "/chat".into(),
+            direction: crate::websocket::Direction::ClientToServer,
+            opcode: crate::websocket::Opcode::Text,
+            payload: "hi".into(),
+            length: 2,
+            tls: Some(false),
+            frames: 1,
+            compressed: false,
+            truncated: false,
+        }));
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(crate::ui_proxy::ws_rows_cache_rebuilds(&ctx), 1);
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(crate::ui_proxy::ws_rows_cache_rebuilds(&ctx), 1, "steady WS frame must hit cache");
+
+        // 2. Target > Site Map cache
+        app.global.tab = Tab::Target;
+        app.target_sub = 0;
+        let e = crate::test_utils::HttpFixture::get("site.test", "/api")
+            .with_response("200 OK", "ok")
+            .into_history_entry(1, "Proxy");
+        app.global.history.push(e);
+        crate::actions::sync_site_map(&mut app);
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(crate::ui_target::site_map_rows_cache_rebuilds(&ctx), 1);
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(crate::ui_target::site_map_rows_cache_rebuilds(&ctx), 1, "steady Site Map frame must hit cache");
+
+        // 3. Intruder Results cache (in-memory)
+        app.global.tab = Tab::Intruder;
+        app.int_results.push(crate::intruder::IntResult {
+            request: 1,
+            payload: "p1".into(),
+            status: "200 OK".into(),
+            length: 2,
+            elapsed_ms: 1,
+            ..Default::default()
+        });
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("intruder_subtab"), 1u8));
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(super::intruder_tab::intruder_order_cache_rebuilds(&ctx), 1);
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(super::intruder_tab::intruder_order_cache_rebuilds(&ctx), 1, "steady Intruder frame must hit cache");
+
+        // 4. Interactor cache
+        app.global.tab = Tab::Interactor;
+        app.interactor_interactions.push(crate::interactor::InteractorInteraction {
+            id: 1,
+            interaction_type: "dns".into(),
+            payload: "abc.oast.test".into(),
+            client_ip: "127.0.0.1".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            unique_id: "abc".into(),
+            raw_request: String::new(),
+            raw_response: String::new(),
+            protocol_details: String::new(),
+            query_type: String::new(),
+            comment: String::new(),
+        });
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(super::interactor_tab::interactor_rows_cache_rebuilds(&ctx), 1);
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(super::interactor_tab::interactor_rows_cache_rebuilds(&ctx), 1, "steady Interactor frame must hit cache");
     }
 }
 

@@ -640,11 +640,38 @@ fn sort_ws_messages(messages: &mut [std::sync::Arc<crate::websocket::WsMessage>]
     });
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct WsRowsCacheKey {
+    project_epoch: u64,
+    total_len: usize,
+    last_id: Option<usize>,
+    direction: u8,
+    query: String,
+    sort_col: WsSortCol,
+    sort_asc: bool,
+}
+
+#[derive(Clone)]
+struct WsRowsCache {
+    key: WsRowsCacheKey,
+    rows: std::sync::Arc<Vec<std::sync::Arc<crate::websocket::WsMessage>>>,
+    rebuilds: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn ws_rows_cache_rebuilds(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp::<WsRowsCache>(egui::Id::new("ws_rows_cache")))
+        .map_or(0, |c| c.rebuilds)
+}
+
 fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let messages = app.global.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (total_len, last_id) = {
+        let guard = app.global.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.len(), guard.last().map(|m| m.id))
+    };
     let any_open = !app.global.proxy.ws_live.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
     // a connection that has opened but said nothing yet is still worth a composer
-    if messages.is_empty() && !any_open {
+    if total_len == 0 && !any_open {
         let (_, open) = theme::empty_state(
             ui,
             p,
@@ -663,29 +690,67 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut ws_filter: WsFilterState = ui.ctx().data(|d| d.get_temp(filter_id)).unwrap_or_default();
     let sort_id = egui::Id::new("ws_sort_state");
     let mut ws_sort: WsSortState = ui.ctx().data(|d| d.get_temp(sort_id)).unwrap_or_default();
-    let q_low = ws_filter.query.trim().to_ascii_lowercase();
-    let mut filtered_messages: Vec<std::sync::Arc<crate::websocket::WsMessage>> = messages
-        .iter()
-        .filter(|m| {
-            let dir_ok = match ws_filter.direction {
-                1 => m.direction == crate::websocket::Direction::ClientToServer,
-                2 => m.direction == crate::websocket::Direction::ServerToClient,
-                _ => true,
+    let cache_id = egui::Id::new("ws_rows_cache");
+    let cache_key = WsRowsCacheKey {
+        project_epoch: app.global.project_epoch,
+        total_len,
+        last_id,
+        direction: ws_filter.direction,
+        query: ws_filter.query.clone(),
+        sort_col: ws_sort.col,
+        sort_asc: ws_sort.asc,
+    };
+    let filtered_messages: std::sync::Arc<Vec<std::sync::Arc<crate::websocket::WsMessage>>> =
+        if let Some(hit) = ui
+            .ctx()
+            .data(|d| d.get_temp::<WsRowsCache>(cache_id))
+            .filter(|c| c.key == cache_key)
+        {
+            hit.rows
+        } else {
+            let q_low = ws_filter.query.trim().to_ascii_lowercase();
+            let mut built: Vec<std::sync::Arc<crate::websocket::WsMessage>> = {
+                let guard = app.global.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .iter()
+                    .filter(|m| {
+                        let dir_ok = match ws_filter.direction {
+                            1 => m.direction == crate::websocket::Direction::ClientToServer,
+                            2 => m.direction == crate::websocket::Direction::ServerToClient,
+                            _ => true,
+                        };
+                        if !dir_ok {
+                            return false;
+                        }
+                        if q_low.is_empty() {
+                            return true;
+                        }
+                        m.host.to_ascii_lowercase().contains(&q_low)
+                            || m.path.to_ascii_lowercase().contains(&q_low)
+                            || m.payload.to_ascii_lowercase().contains(&q_low)
+                            || m.opcode.label().to_ascii_lowercase().contains(&q_low)
+                    })
+                    .cloned()
+                    .collect()
             };
-            if !dir_ok {
-                return false;
-            }
-            if q_low.is_empty() {
-                return true;
-            }
-            m.host.to_ascii_lowercase().contains(&q_low)
-                || m.path.to_ascii_lowercase().contains(&q_low)
-                || m.payload.to_ascii_lowercase().contains(&q_low)
-                || m.opcode.label().to_ascii_lowercase().contains(&q_low)
-        })
-        .cloned()
-        .collect();
-    sort_ws_messages(&mut filtered_messages, ws_sort);
+            sort_ws_messages(&mut built, ws_sort);
+            let rows = std::sync::Arc::new(built);
+            let prev_rebuilds = ui
+                .ctx()
+                .data(|d| d.get_temp::<WsRowsCache>(cache_id))
+                .map_or(0, |c| c.rebuilds);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    cache_id,
+                    WsRowsCache {
+                        key: cache_key,
+                        rows: std::sync::Arc::clone(&rows),
+                        rebuilds: prev_rebuilds.saturating_add(1),
+                    },
+                );
+            });
+            rows
+        };
 
     egui::Frame::new()
         .fill(p.panel)
@@ -718,9 +783,9 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ws_filter.direction = 2;
                 }
                 let active_filter = !ws_filter.query.trim().is_empty() || ws_filter.direction != 0;
-                let col = if filtered_messages.len() < messages.len() { p.accent } else { p.disabled };
+                let col = if filtered_messages.len() < total_len { p.accent } else { p.disabled };
                 ui.label(
-                    RichText::new(format!("Showing {} of {}", filtered_messages.len(), messages.len()))
+                    RichText::new(format!("Showing {} of {}", filtered_messages.len(), total_len))
                         .size(theme::FONT_CAPTION)
                         .color(col),
                 );
@@ -812,13 +877,13 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.ctx().data_mut(|d| d.insert_temp(sort_id, ws_sort));
             }
             let sel = app.ws_sel;
-            if filtered_messages.is_empty() && !messages.is_empty() {
+            if filtered_messages.is_empty() && total_len > 0 {
                 let (_, reset) = theme::empty_state(
                     ui,
                     p,
                     EmptyIcon::History,
                     "No matching WebSocket messages",
-                    &format!("All {} message(s) are hidden by the active filter.", messages.len()),
+                    &format!("All {total_len} message(s) are hidden by the active filter."),
                     Some("Reset filters"),
                 );
                 if reset {
@@ -925,8 +990,10 @@ fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
         .and_then(|eid| links.iter().find(|l| l.entry_id == eid).cloned())
         .or_else(|| {
             app.ws_sel.and_then(|id| {
-                let messages = app.global.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let entry = messages.iter().find(|m| m.id == id)?.entry_id;
+                let entry = {
+                    let guard = app.global.proxy.ws_messages.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.iter().find(|m| m.id == id).map(|m| m.entry_id)
+                }?;
                 links.iter().find(|l| l.entry_id == entry).cloned()
             })
         })
@@ -1421,9 +1488,13 @@ pub fn filter_ribbon_with_trailing(
                     ui.add(egui::Spinner::new().size(theme::FONT_CAPTION));
                     ui.label(RichText::new("Searching messages…").size(theme::FONT_CAPTION).color(p.disabled));
                 }
-                if !f.is_default_filter() && theme::plain_button(ui, p, "Reset", true).on_hover_text("Reset filters").clicked() {
+                let tool_non_default = app.project.history_tool_filter.as_deref() != Some("Proxy");
+                if (!f.is_default_filter() || tool_non_default)
+                    && theme::plain_button(ui, p, "Reset", true).on_hover_text("Reset filters").clicked()
+                {
                     f.reset_filter();
                     app.project.history_expr_mode = false;
+                    app.project.history_tool_filter = Some("Proxy".to_string());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
             });

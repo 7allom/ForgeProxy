@@ -14,6 +14,17 @@ use std::sync::{Arc, Mutex};
 /// SQLite-paged queries (`Store::query_intruder_results_page`).
 pub const MAX_IN_MEMORY_INT_RESULTS: usize = 2_000;
 
+/// Cached result of `actions::attack_problem` so Intruder's Configure view and the command
+/// palette do not re-read wordlist files from disk or execute Rhai generator scripts at 60 Hz.
+#[derive(Clone, Debug, Default)]
+pub struct AttackProblemCache {
+    pub input_sig: u64,
+    pub file_sigs: Vec<(String, Option<(u64, Option<std::time::SystemTime>)>)>,
+    pub checked_at: Option<std::time::Instant>,
+    pub result: Option<String>,
+    pub evaluations: u64,
+}
+
 /// Small cached page of SQLite-backed Intruder rows for the visible scroll viewport.
 #[derive(Clone, Debug, Default)]
 pub struct IntruderPageCache {
@@ -663,6 +674,7 @@ pub struct ProjectWorkspaceState {
     pub int_errors: usize,
     pub int_store_backed: bool,
     pub int_page_cache: IntruderPageCache,
+    pub int_problem_cache: Mutex<AttackProblemCache>,
     pub int_attack_id: u64,
     pub int_stop: Arc<std::sync::atomic::AtomicBool>,
     pub int_pause: Arc<std::sync::atomic::AtomicBool>,
@@ -691,6 +703,7 @@ pub struct ProjectWorkspaceState {
     // decoder & JWT
     pub dec_blocks: Vec<DecBlock>,
     pub dec_raw: Vec<Vec<u8>>,
+    pub dec_error: Option<(usize, String)>,
     pub dec_hex_input: String,
     pub dec_hex_error: Option<String>,
     pub dec_view: u8,
@@ -924,6 +937,7 @@ impl ProjectWorkspaceState {
             int_errors: 0,
             int_store_backed: false,
             int_page_cache: IntruderPageCache::default(),
+            int_problem_cache: Mutex::new(AttackProblemCache::default()),
             int_attack_id: run_ids.int_attack_id,
             int_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             int_pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -948,6 +962,7 @@ impl ProjectWorkspaceState {
             seq_analysis: None,
             dec_blocks: vec![DecBlock { text: String::new(), hex: false, label: None }],
             dec_raw: vec![Vec::new()],
+            dec_error: None,
             dec_hex_input: String::new(),
             dec_hex_error: None,
             dec_view: 0,
@@ -1573,11 +1588,10 @@ impl App {
         self.global.pending_toasts.push((kind, text.into()));
     }
 
-    /// True when any modal dialog, floating settings window, command palette, or overlay rail is open.
-    pub fn has_modal_or_overlay(&self) -> bool {
-        self.global.show_palette
-            || self.global.show_settings
-            || self.global.rail_overlay
+    /// True when any blocking modal dialog or overlay rail is open (excluding command palette
+    /// and floating Settings, which still honour their own toggle shortcuts).
+    pub fn has_blocking_modal(&self) -> bool {
+        self.global.rail_overlay
             || self.project.show_new_scan
             || self.project.manual_finding.is_some()
             || self.global.automation_import.is_some()
@@ -1587,6 +1601,11 @@ impl App {
             || self.global.show_new_project_dialog
             || self.global.ca_confirm_regenerate
             || self.project.decoder_pending_delete.is_some()
+    }
+
+    /// True when any modal dialog, floating settings window, command palette, or overlay rail is open.
+    pub fn has_modal_or_overlay(&self) -> bool {
+        self.global.show_palette || self.global.show_settings || self.has_blocking_modal()
     }
 
     /// Whether any traffic has been captured yet, so a passive audit of it has something to read.
@@ -1825,11 +1844,15 @@ impl App {
                 label: None,
             }];
             self.dec_raw = vec![Vec::new()];
+            self.dec_error = None;
             self.dec_hex_input.clear();
             self.dec_hex_error = None;
         } else if idx < self.dec_blocks.len() {
             self.dec_blocks.truncate(idx);
             self.dec_raw.truncate(idx);
+            if self.dec_error.as_ref().is_some_and(|(at, _)| *at >= idx) {
+                self.dec_error = None;
+            }
         }
         self.decoder_pending_delete = None;
     }

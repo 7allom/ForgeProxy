@@ -1,24 +1,18 @@
 use super::*;
 
 // ---- Decoder (picture-20) -----------------------------------------------
-/// Raw bytes behind the Decoder blocks. A block's text is a `String`, so binary results
-/// (GZIP) don't survive being stored there; the exact bytes are kept here, in egui memory,
-/// next to `app.dec_blocks`. A cached entry is only used while its block's text is still
-/// the text it produced, so editing a block by hand falls back to the typed text.
-#[derive(Clone, Default)]
-struct DecRaw {
-    bytes: Vec<Option<Vec<u8>>>,
-    /// Block index and message of the last action that produced nothing.
-    error: Option<(usize, String)>,
-}
-
-impl DecRaw {
-    fn data(&self, i: usize, block: &DecBlock) -> Vec<u8> {
-        match self.bytes.get(i) {
-            Some(Some(raw)) if String::from_utf8_lossy(raw) == block.text => raw.clone(),
-            _ => block.text.as_bytes().to_vec(),
+/// Resolve the exact raw bytes for Decoder stage `i` from `app.dec_raw` (single source of truth),
+/// falling back to `app.dec_blocks[i].text` if raw bytes were not populated or the text was edited.
+pub(crate) fn dec_stage_bytes(app: &App, i: usize) -> Vec<u8> {
+    let Some(block) = app.dec_blocks.get(i) else {
+        return Vec::new();
+    };
+    if let Some(raw) = app.dec_raw.get(i) {
+        if !raw.is_empty() && (block.hex || String::from_utf8_lossy(raw) == block.text) {
+            return raw.clone();
         }
     }
+    block.text.as_bytes().to_vec()
 }
 
 /// A new output block; results that aren't valid UTF-8 open in the Hex view.
@@ -33,6 +27,36 @@ fn hex_dump(data: &[u8]) -> String {
         .map(|(n, c)| format!("{:08x}  {}", n * 16, c.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")))
         .collect::<Vec<_>>().join("\n")
 }
+
+#[derive(Default)]
+struct DecHexDumpComputer;
+
+impl egui::cache::ComputerMut<(&[u8], usize), std::sync::Arc<String>> for DecHexDumpComputer {
+    fn compute(&mut self, (data, total_len): (&[u8], usize)) -> std::sync::Arc<String> {
+        let mut hex = hex_dump(data);
+        if total_len > data.len() {
+            hex.push_str(&format!(
+                "\n… truncated ({} of {} bytes shown)",
+                data.len(),
+                total_len
+            ));
+        }
+        std::sync::Arc::new(hex)
+    }
+}
+
+type DecHexDumpCache = egui::cache::FrameCache<std::sync::Arc<String>, DecHexDumpComputer>;
+
+#[derive(Default)]
+struct JwtParseComputer;
+
+impl egui::cache::ComputerMut<(&str,), std::sync::Arc<Result<crate::codec::JwtParts, String>>> for JwtParseComputer {
+    fn compute(&mut self, (input,): (&str,)) -> std::sync::Arc<Result<crate::codec::JwtParts, String>> {
+        std::sync::Arc::new(crate::codec::parse_jwt_detailed(input))
+    }
+}
+
+type JwtParseCache = egui::cache::FrameCache<std::sync::Arc<Result<crate::codec::JwtParts, String>>, JwtParseComputer>;
 
 /// Format raw bytes as space-separated hex pairs (for Box 1's editable Hex view).
 pub fn format_hex_bytes(data: &[u8]) -> String {
@@ -199,8 +223,6 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.add_space(4.0);
     }
-    let raw_id = egui::Id::new(("decoder_raw", app.global.project_epoch));
-    let mut raw: DecRaw = ui.data(|d| d.get_temp(raw_id)).unwrap_or_default();
     if app.project.dec_raw.len() < app.project.dec_blocks.len() {
         app.project.dec_raw.resize(app.project.dec_blocks.len(), Vec::new());
     }
@@ -216,10 +238,6 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
             .changed()
         {
             recompute_decoder_pipeline(app);
-            raw.bytes.resize(app.dec_blocks.len(), None);
-            for (idx, b) in app.dec_raw.iter().enumerate().take(app.dec_blocks.len()) {
-                raw.bytes[idx] = Some(b.clone());
-            }
         }
     });
     ui.add_space(4.0);
@@ -229,11 +247,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
     egui::ScrollArea::vertical().id_salt("decoder_stages").auto_shrink([false, false]).show(ui, |ui| {
         for i in 0..n {
             let is_last = i + 1 == n;
-            let data = if i == 0 && !app.dec_raw[0].is_empty() && (app.dec_blocks[0].hex || String::from_utf8_lossy(&app.dec_raw[0]) == app.dec_blocks[0].text) {
-                app.dec_raw[0].clone()
-            } else {
-                raw.data(i, &app.dec_blocks[i])
-            };
+            let data = dec_stage_bytes(app, i);
             let has_input = !data.is_empty();
             ui.horizontal_top(|ui| {
                 let left_w = (ui.available_width() - 210.0).max(160.0);
@@ -305,24 +319,13 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                         .changed()
                                     {
                                         apply_box1_hex_edit(app);
-                                        if app.dec_hex_error.is_none() {
-                                            raw.bytes.resize(app.dec_blocks.len(), None);
-                                            for (idx, b) in app.dec_raw.iter().enumerate().take(app.dec_blocks.len()) {
-                                                raw.bytes[idx] = Some(b.clone());
-                                            }
-                                        }
                                     }
                                 } else {
                                     let shown_len = data.len().min(crate::viewer::HEX_LIMIT);
-                                    let mut hex = hex_dump(&data[..shown_len]);
-                                    if data.len() > shown_len {
-                                        hex.push_str(&format!(
-                                            "\n… truncated ({} of {} bytes shown)",
-                                            shown_len,
-                                            data.len()
-                                        ));
-                                    }
-                                    let mut hex_view: &str = &hex;
+                                    let hex = ui.ctx().memory_mut(|m| {
+                                        m.caches.cache::<DecHexDumpCache>().get((&data[..shown_len], data.len()))
+                                    });
+                                    let mut hex_view: &str = hex.as_str();
                                     ui.add(
                                         egui::TextEdit::multiline(&mut hex_view)
                                             .id_salt(("dec_hex_ro", i))
@@ -349,10 +352,6 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                         app.dec_hex_error = None;
                                     }
                                     recompute_decoder_pipeline_from(app, i + 1);
-                                    raw.bytes.resize(app.dec_blocks.len(), None);
-                                    for (idx, b) in app.dec_raw.iter().enumerate().take(app.dec_blocks.len()) {
-                                        raw.bytes[idx] = Some(b.clone());
-                                    }
                                 }
                             }
                         });
@@ -445,7 +444,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                             action = Some((i, result));
                         }
                     });
-                    if let Some((at, msg)) = &raw.error {
+                    if let Some((at, msg)) = &app.dec_error {
                         if *at == i {
                             ui.add(egui::Label::new(RichText::new(msg).size(theme::FONT_CAPTION).color(p.error)).wrap());
                         }
@@ -456,29 +455,21 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     });
     if let Some((i, result)) = action {
-        raw.bytes.resize(app.project.dec_blocks.len(), None);
         app.project.dec_raw.resize(app.project.dec_blocks.len(), Vec::new());
         match result {
             Ok(layers) => {
                 // keep block i's exact bytes so the next layer works on them, not on lossy text
-                let input = if i == 0 && !app.dec_raw[0].is_empty() && (app.dec_blocks[0].hex || String::from_utf8_lossy(&app.dec_raw[0]) == app.dec_blocks[0].text) {
-                    app.dec_raw[0].clone()
-                } else {
-                    raw.data(i, &app.dec_blocks[i])
-                };
-                raw.bytes[i] = Some(input.clone());
+                let input = dec_stage_bytes(app, i);
                 app.dec_raw[i] = input;
                 app.dec_blocks.truncate(i + 1);
-                raw.bytes.truncate(i + 1);
                 app.dec_raw.truncate(i + 1);
                 for (block, bytes) in layers {
                     app.dec_blocks.push(block);
-                    raw.bytes.push(Some(bytes.clone()));
                     app.dec_raw.push(bytes);
                 }
-                raw.error = None;
+                app.dec_error = None;
             }
-            Err(msg) => raw.error = Some((i, msg)),
+            Err(msg) => app.dec_error = Some((i, msg)),
         }
     }
     if let Some(idx) = app.decoder_pending_delete {
@@ -516,20 +507,10 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
             if do_cancel {
                 app.decoder_pending_delete = None;
             } else if do_delete {
-                if idx == 0 {
-                    raw.bytes.clear();
-                    raw.error = None;
-                } else {
-                    raw.bytes.truncate(idx);
-                    if raw.error.as_ref().is_some_and(|(at, _)| *at >= idx) {
-                        raw.error = None;
-                    }
-                }
                 app.confirm_decoder_delete(idx);
             }
         }
     }
-    ui.data_mut(|d| d.insert_temp(raw_id, raw));
     if let Some(token) = open_jwt {
         app.jwt_input = token;
         app.dec_view = 1;
@@ -574,10 +555,17 @@ fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, js
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut text: &str = json;
+                let pal_hash = crate::editor::palette_syntax_hash(p);
                 let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
-                    let mut job = crate::viewer::pretty_job(p, s, crate::viewer::BodyKind::Json, theme::FONT_CODE);
-                    job.wrap.max_width = wrap;
-                    ui.fonts(|f| f.layout_job(job))
+                    crate::editor::cached_highlighted_galley(
+                        ui,
+                        ("jwt_json", id),
+                        s,
+                        pal_hash,
+                        theme::FONT_CODE,
+                        wrap,
+                        || crate::viewer::pretty_job(p, s, crate::viewer::BodyKind::Json, theme::FONT_CODE),
+                    )
                 };
                 ui.add(
                     egui::TextEdit::multiline(&mut text)
@@ -604,10 +592,17 @@ fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
         theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let dot = p.text;
+            let pal_hash = crate::editor::palette_syntax_hash(p);
             let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
-                let mut job = jwt_layout(s, colors, dot, theme::FONT_CODE);
-                job.wrap.max_width = wrap;
-                ui.fonts(|f| f.layout_job(job))
+                crate::editor::cached_highlighted_galley(
+                    ui,
+                    "jwt_input_layout",
+                    s,
+                    pal_hash,
+                    theme::FONT_CODE,
+                    wrap,
+                    || jwt_layout(s, colors, dot, theme::FONT_CODE),
+                )
             };
             ui.add(egui::TextEdit::multiline(&mut app.jwt_input).id_salt("jwt_input").frame(false).desired_width(f32::INFINITY)
                 .desired_rows(3).hint_text("eyJhbGciOi...").layouter(&mut layouter));
@@ -635,7 +630,8 @@ fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.label(RichText::new("Paste a JWT above, or right-click a message and choose \"Send to Decoder\".").color(p.disabled));
             return;
         }
-        let j = match crate::codec::parse_jwt_detailed(&app.jwt_input) {
+        let parsed = ui.ctx().memory_mut(|m| m.caches.cache::<JwtParseCache>().get((app.jwt_input.as_str(),)));
+        let j = match parsed.as_ref() {
             Ok(j) => j,
             Err(e) => {
                 ui.label(RichText::new(format!("Not a JWT: {e}")).color(p.error));

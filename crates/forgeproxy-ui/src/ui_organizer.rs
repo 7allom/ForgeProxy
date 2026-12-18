@@ -279,23 +279,25 @@ fn header_and_filters(app: &mut App, ui: &mut Ui, p: &Palette, showing: usize, h
         ui.checkbox(&mut app.org_view.only_notes, "Only items with notes");
     });
     ui.add_space(3.0);
-    let col_items: Vec<&crate::organizer::OrgItem> = app
-        .project
-        .organizer
-        .iter()
-        .filter(|it| it.collection == app.project.org_collection)
-        .collect();
+    let mut total_in_col = 0usize;
+    let mut status_counts = [0usize; 5];
+    for it in app.project.organizer.iter().filter(|it| it.collection == app.project.org_collection) {
+        total_in_col += 1;
+        if let Some(pos) = OrgStatus::ALL.iter().position(|&s| s == it.status) {
+            status_counts[pos] += 1;
+        }
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(RichText::new("Status").size(theme::FONT_CAPTION).color(p.disabled));
-        let all_txt = format!("All ({})", col_items.len());
+        let all_txt = format!("All ({total_in_col})");
         let all_r = theme::pill(ui, p, &all_txt, app.project.org_view.status.is_none());
         all_r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "All"));
         if all_r.clicked() {
             app.project.org_view.status = None;
         }
-        for st in OrgStatus::ALL {
-            let cnt = col_items.iter().filter(|it| it.status == st).count();
+        for (idx, st) in OrgStatus::ALL.iter().copied().enumerate() {
+            let cnt = status_counts[idx];
             let txt = if cnt > 0 { format!("{} ({cnt})", st.label()) } else { st.label().to_string() };
             let r = theme::pill(ui, p, &txt, app.project.org_view.status == Some(st));
             r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, st.label()));

@@ -480,7 +480,21 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                     payload_controls(ui, p, &mut app.project.disc_list, &mut app.project.disc_msg, "disc");
                 }
                 ui.add_space(6.0);
-                let sm_count = crate::discovery::site_map_names(&app.site_map).len();
+                let sm_cache_id = egui::Id::new("disc_sitemap_name_count");
+                let sm_key = (app.global.project_epoch, app.site_map_cursor, app.site_map.roots.len());
+                let sm_count: usize = if let Some((k, n)) = ui.ctx().data(|d| d.get_temp::<((u64, usize, usize), usize)>(sm_cache_id)) {
+                    if k == sm_key {
+                        n
+                    } else {
+                        let n = crate::discovery::site_map_names(&app.site_map).len();
+                        ui.ctx().data_mut(|d| d.insert_temp(sm_cache_id, (sm_key, n)));
+                        n
+                    }
+                } else {
+                    let n = crate::discovery::site_map_names(&app.site_map).len();
+                    ui.ctx().data_mut(|d| d.insert_temp(sm_cache_id, (sm_key, n)));
+                    n
+                };
                 ui.checkbox(&mut app.disc_include_sitemap, format!("Include site-map segment names ({sm_count})"));
                 ui.checkbox(&mut app.disc_respect_scope, "Restrict to Target > Scope");
                 ui.add_space(6.0);

@@ -721,7 +721,29 @@ fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std:
     let mut open_browser = false;
     let mut picked: Option<&crate::http::EntryRow> = None;
     let mut menu_pick: Option<(std::sync::Arc<crate::http::EntryRow>, String, crate::ui_proxy::RowAction)> = None;
-    let added = items.iter().map(|e| (e.host.clone(), e.path.clone())).collect::<std::collections::HashSet<_>>().len();
+    let live_added_id = egui::Id::new("live_task_unique_endpoints");
+    let live_added_key = (app.global.project_epoch, app.global.history.revision(), items.len());
+    let added: usize = if let Some((k, count)) = ui.ctx().data(|d| d.get_temp::<((u64, u64, usize), usize)>(live_added_id)) {
+        if k == live_added_key {
+            count
+        } else {
+            let count = items
+                .iter()
+                .map(|e| (e.host.as_str(), e.path.as_str()))
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            ui.ctx().data_mut(|d| d.insert_temp(live_added_id, (live_added_key, count)));
+            count
+        }
+    } else {
+        let count = items
+            .iter()
+            .map(|e| (e.host.as_str(), e.path.as_str()))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        ui.ctx().data_mut(|d| d.insert_temp(live_added_id, (live_added_key, count)));
+        count
+    };
     if !items.is_empty() {
         details_card(ui, p, "live_task_details", &[
             ("Task configuration", vec![

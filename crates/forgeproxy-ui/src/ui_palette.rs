@@ -97,7 +97,7 @@ pub fn default_commands() -> Vec<PaletteCommand> {
         cmd("Save project", "Project", Some("Ctrl+S"), Some(Action::SaveProject), "→",
             crate::ui_core::save_project, always),
         cmd("Start Intruder attack", "Intruder", None, None, "▷", actions::start_attack,
-            |a| !a.int_running && actions::attack_problem(a).is_none()),
+            |a| !a.int_running && actions::attack_problem_cached(a).is_none()),
         cmd("Auto-add § payload positions", "Intruder", None, None, "§",
             |a| { a.int_template = crate::intruder::auto_positions(&a.int_template); a.global.tab = Tab::Intruder; },
             |a| !a.int_running && !a.int_template.trim().is_empty()),
