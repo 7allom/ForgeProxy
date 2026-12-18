@@ -76,15 +76,12 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
     project_dialog(app, ctx, &p);
     new_project_dialog(app, ctx, &p);
     exit_dialog(app, ctx, &p);
-    // the canvas, with the open tool on it as a card inset from every edge
-    let gutter = egui::Margin::same(theme::CARD_GUTTER);
+    // edge-to-edge workspace: fills the area flush between command bar, rail, and status bar
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(p.deep).inner_margin(gutter))
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 6 }))
         .show(ctx, |ui| {
-            theme::tool_card(&p).show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                tool_body(app, ui, &p);
-            });
+            ui.set_min_size(ui.available_size());
+            tool_body(app, ui, &p);
         });
     // if an Inspector Auto-Decoder card asked to open in the Decoder tab, route it now
     if let Some(text) = app.global.inspector.send_to_decoder.take() {
@@ -186,53 +183,28 @@ fn command_bar(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) 
         });
 }
 
-/// The band inside the search chip the placeholder may be drawn in: after the search icon, and
-/// stopping short of whatever sits at the right end -- the key badge when there is room for one,
-/// otherwise just the padding. Never wider than the chip, however narrow the chip gets.
-fn chip_text_band(rect: egui::Rect, right_reserved: f32) -> egui::Rect {
-    let left = (rect.left() + 26.0).min(rect.right());
-    let right = (rect.right() - 8.0 - right_reserved).max(left);
-    egui::Rect::from_min_max(egui::pos2(left, rect.top()), egui::pos2(right, rect.bottom()))
-}
-
-/// "Search or run a command   Ctrl+K" ("Cmd+K" on macOS): opens the command palette.
+/// Compact flat command-palette trigger: search icon + `Ctrl+K` (`Cmd+K` on macOS).
 fn search_chip(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let width = (ui.available_width() - 8.0).clamp(0.0, 300.0);
-    if width < 60.0 {
-        return;
-    }
+    let chord = crate::hotkeys::command_chord("K");
+    let keys = ui.painter().layout_no_wrap(chord.clone(), FontId::proportional(theme::FONT_CAPTION), p.disabled);
+    const PAD_L: f32 = 7.0;
+    const ICON_W: f32 = 14.0;
+    const GAP: f32 = 5.0;
+    const PAD_R: f32 = 7.0;
+    let width = PAD_L + ICON_W + GAP + keys.size().x + PAD_R;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, theme::TOOLBAR_H), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Search or run a command"));
-    ui.painter().rect_filled(rect, egui::CornerRadius::same(theme::CORNER), p.bg_input);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::same(theme::CORNER),
-        egui::Stroke::new(1.0_f32, if resp.hovered() { p.border_focus } else { p.border_subtle }),
-        egui::StrokeKind::Inside,
-    );
-    let mid = rect.center().y;
-    theme::paint_search(ui.painter(), egui::pos2(rect.left() + 13.0, mid), 5.5, p.disabled);
-    let galley = ui.painter().layout_no_wrap("Search or run a command".into(), FontId::proportional(theme::FONT_UI), p.disabled);
-    let label_w = galley.size().x;
-    // the shortcut as a key badge, 8px in from the right edge and on the pill's centreline
-    let chord = crate::hotkeys::command_chord("K");
-    let keys = ui.painter().layout_no_wrap(chord.clone(), FontId::proportional(theme::FONT_CAPTION), p.text);
-    let badge_w = keys.size().x + 10.0;
-    let badge_fits = rect.width() > 26.0 + label_w + badge_w + 16.0;
-    // Clipped to the chip: a window narrow enough that the words no longer fit shows fewer of
-    // them, rather than painting them out over the icons to the right of the chip.
-    let band = chip_text_band(rect, if badge_fits { badge_w + 8.0 } else { 0.0 });
-    ui.painter()
-        .with_clip_rect(band.intersect(ui.clip_rect()))
-        .galley(egui::Align2::LEFT_CENTER.anchor_size(egui::pos2(rect.left() + 26.0, mid), galley.size()).min, galley, p.disabled);
-    if badge_fits {
-        let badge = egui::Rect::from_min_max(
-            egui::pos2(rect.right() - 8.0 - badge_w, mid - 8.0),
-            egui::pos2(rect.right() - 8.0, mid + 8.0),
-        );
-        ui.painter().rect_filled(badge, egui::CornerRadius::same(2), p.header);
-        ui.painter().galley(egui::Align2::CENTER_CENTER.anchor_size(badge.center(), keys.size()).min, keys, p.text);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(theme::CORNER), p.hover);
     }
+    let mid = rect.center().y;
+    let ink = if resp.hovered() { p.strong } else { p.text };
+    theme::paint_search(ui.painter(), egui::pos2(rect.left() + PAD_L + ICON_W / 2.0 - 1.0, mid), 5.0, ink);
+    ui.painter().galley(
+        egui::Align2::LEFT_CENTER.anchor_size(egui::pos2(rect.left() + PAD_L + ICON_W + GAP, mid), keys.size()).min,
+        keys,
+        if resp.hovered() { p.text } else { p.disabled },
+    );
     if resp.on_hover_text(format!("Search or run a command ({chord})")).clicked() {
         app.global.show_palette = true;
         app.global.palette_query.clear();
@@ -299,7 +271,7 @@ fn rail(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) {
         .resizable(false)
         .exact_width(width)
         .frame(egui::Frame::new().fill(p.deep).inner_margin(egui::Margin { left: 0, right: 0, top: 6, bottom: 6 }))
-        .show_separator_line(false)
+        .show_separator_line(true)
         .show(ctx, |ui| rail_contents(app, ui, p, collapsed));
 }
 
@@ -463,11 +435,13 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
     let event_count = app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
     let (issue_count, issue_col) = findings_summary(app, p);
     egui::TopBottomPanel::bottom("status")
-        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 3)))
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(6, 2)))
+        .show_separator_line(true)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                // each pill opens its drawer tab, or closes the drawer if that tab is showing
-                let pills = [
+                ui.spacing_mut().item_spacing.x = 2.0;
+                // each flat segment opens its drawer tab, or closes the drawer if that tab is showing
+                let segments = [
                     (
                         DrawerTab::EventLog,
                         "Event log",
@@ -481,13 +455,14 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         if issue_count > 0 { issue_col } else { p.disabled },
                     ),
                 ];
-                for (tab, name, count, dot_col) in pills {
+                for (tab, name, count, dot_col) in segments {
                     let open = app.global.drawer == Some(tab);
                     let colour = if open { p.accent } else { dot_col };
                     let hint = if open { format!("Hide {name}") } else { format!("Show {name}") };
-                    if theme::status_pill_count(ui, p, name, count, colour).on_hover_text(hint).clicked() {
+                    if theme::status_segment_count(ui, p, name, count, colour).on_hover_text(hint).clicked() {
                         app.global.drawer = if open { None } else { Some(tab) };
                     }
+                    theme::chrome_divider(ui, p);
                 }
                 {
                     let running = app.runs.running();
@@ -505,7 +480,7 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             format!("{running} tools running")
                         };
                         let col = if open { p.accent } else { p.badge_info };
-                        theme::status_pill(ui, p, &label, col).on_hover_text(hint).clicked()
+                        theme::status_segment(ui, p, &label, col).on_hover_text(hint).clicked()
                     } else {
                         let col = if open {
                             p.accent
@@ -514,7 +489,7 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         } else {
                             p.disabled
                         };
-                        theme::status_pill_count(ui, p, "Runs", total_runs, col)
+                        theme::status_segment_count(ui, p, "Runs", total_runs, col)
                             .on_hover_text(hint)
                             .clicked()
                     };
@@ -532,7 +507,7 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     (true, true) => (format!("Intercepting :{}", app.global.proxy_port), p.warning, "Holding requests for review in Proxy > Intercept.".to_string()),
                     (true, false) => (format!("Listening :{}", app.global.proxy_port), p.success, "Passing and recording traffic.".to_string()),
                 };
-                if theme::status_pill(ui, p, &badge, colour).on_hover_text(hint).clicked() {
+                if theme::status_segment(ui, p, &badge, colour).on_hover_text(hint).clicked() {
                     app.global.tab = Tab::Proxy;
                 }
                 theme::chrome_divider(ui, p);
