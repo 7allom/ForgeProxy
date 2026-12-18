@@ -1262,9 +1262,29 @@ where
     S: Fn(&str) -> bool + Send + Sync + 'static,
     F: Fn(&str, &str, Vec<(String, String)>, &str) -> Result<ActiveResponse, String> + Send + Sync + 'static,
 {
+    let never_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    run_active_checks_with_stop(scripts, base_url, host, path, never_stop, in_scope_fn, send_fn)
+}
+
+/// Same as [`run_active_checks`], honoring `stop` between scripts, during Rhai bytecode execution,
+/// and before outbound `send_request` calls.
+pub fn run_active_checks_with_stop<F, S>(
+    scripts: &[UserScript],
+    base_url: &str,
+    host: &str,
+    path: &str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    in_scope_fn: S,
+    send_fn: F,
+) -> (Vec<Finding>, Vec<String>)
+where
+    S: Fn(&str) -> bool + Send + Sync + 'static,
+    F: Fn(&str, &str, Vec<(String, String)>, &str) -> Result<ActiveResponse, String> + Send + Sync + 'static,
+{
+    use std::sync::atomic::Ordering;
     let mut all_findings = Vec::new();
     let mut messages = Vec::new();
-    if scripts.is_empty() {
+    if scripts.is_empty() || stop.load(Ordering::Relaxed) {
         return (all_findings, messages);
     }
 
@@ -1273,6 +1293,9 @@ where
     let base_in_scope = in_scope_arc(base_url);
 
     for script in scripts {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if !script.enabled || script.kind != ScriptKind::ActiveCheck {
             continue;
         }
@@ -1286,6 +1309,14 @@ where
         let logs = Arc::new(Mutex::new(Vec::new()));
         let findings = Arc::new(Mutex::new(Vec::new()));
         let mut engine = build_base_engine(Arc::clone(&logs));
+        let stop_progress = Arc::clone(&stop);
+        engine.on_progress(move |_| {
+            if stop_progress.load(Ordering::Relaxed) {
+                Some(Dynamic::from("Cancelled: scan stopped"))
+            } else {
+                None
+            }
+        });
         register_report_fns(
             &mut engine,
             Arc::clone(&findings),
@@ -1299,6 +1330,7 @@ where
         let sent_count = Arc::new(Mutex::new(0usize));
         let in_scope_cb = Arc::clone(&in_scope_arc);
         let send_cb = Arc::clone(&send_arc);
+        let stop_cb = Arc::clone(&stop);
         engine.register_fn("send_request", move |method: &str, url: &str, headers_text: &str, body: &str| -> Map {
             let mut out = Map::new();
             out.insert("ok".into(), Dynamic::from(false));
@@ -1306,6 +1338,10 @@ where
             out.insert("headers".into(), Dynamic::from(String::new()));
             out.insert("body".into(), Dynamic::from(String::new()));
 
+            if stop_cb.load(Ordering::Relaxed) {
+                out.insert("error".into(), Dynamic::from("Cancelled: scan stopped".to_string()));
+                return out;
+            }
             if !allow_net {
                 out.insert("error".into(), Dynamic::from("Permission denied: network_send is disabled".to_string()));
                 return out;

@@ -105,6 +105,38 @@ impl ResourcePool {
         self.send_inner(stop, Some(pause), send)
     }
 
+    /// Like [`Self::send_pausable`], accepting an optional pause flag for callers whose pause
+    /// control is optional.
+    pub fn send_with_pause(
+        &self,
+        stop: &AtomicBool,
+        pause: Option<&AtomicBool>,
+        send: impl FnMut() -> crate::http::SendResult,
+    ) -> crate::http::SendResult {
+        self.send_inner(stop, pause, send)
+    }
+
+    /// Run a non-HTTP network operation (such as a raw TLS handshake or WebSocket upgrade probe)
+    /// under this pool's concurrency limit, inter-request delay, backoff holds, pause, and stop
+    /// semantics. Returns `None` without running `f` if `stop` is raised while waiting.
+    pub fn run_pausable<T>(
+        &self,
+        stop: &AtomicBool,
+        pause: Option<&AtomicBool>,
+        f: impl FnOnce() -> T,
+    ) -> Option<T> {
+        Self::wait_while_paused(stop, pause);
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        let _slot = self.slot(stop);
+        self.wait_turn(stop, pause);
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(f())
+    }
+
     fn wait_while_paused(stop: &AtomicBool, pause: Option<&AtomicBool>) {
         let Some(pause) = pause else { return };
         while pause.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
@@ -426,5 +458,38 @@ mod tests {
         assert!(r2.error.is_some());
         assert_eq!(sent.load(Ordering::SeqCst), 1, "stopped paused worker must not send");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn run_pausable_enforces_pause_and_stop() {
+        let p = pool(PoolSettings { concurrency: 1, delay_ms: 0, ..Default::default() });
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(true));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (p2, s2, pa2, ran2) = (p.clone(), stop.clone(), pause.clone(), ran.clone());
+        let w = std::thread::spawn(move || {
+            p2.run_pausable(&s2, Some(&pa2), || {
+                ran2.fetch_add(1, Ordering::SeqCst);
+                42usize
+            })
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "run_pausable must wait while paused");
+        pause.store(false, Ordering::SeqCst);
+        assert_eq!(w.join().unwrap(), Some(42));
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+
+        pause.store(true, Ordering::SeqCst);
+        let (p3, s3, pa3, ran3) = (p.clone(), stop.clone(), pause.clone(), ran.clone());
+        let w2 = std::thread::spawn(move || {
+            p3.run_pausable(&s3, Some(&pa3), || {
+                ran3.fetch_add(1, Ordering::SeqCst);
+                99usize
+            })
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(w2.join().unwrap(), None, "stopped worker returns None without running closure");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 }
