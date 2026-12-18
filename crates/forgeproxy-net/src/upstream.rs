@@ -223,10 +223,13 @@ pub fn connect_tcp_timeout(host: &str, port: u16, timeout: Duration) -> io::Resu
 }
 
 /// Open a TCP connection to `host:port`, directly or through `route`. `timeout` bounds the
-/// TCP connect and proxy handshake (and is left on the stream as its read timeout).
+/// TCP connect and proxy handshake, and is set as both the read and write timeout on the stream.
 pub fn connect(route: Option<&Route>, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let Some(r) = route else {
-        return connect_tcp_timeout(host, port, timeout);
+        let s = connect_tcp_timeout(host, port, timeout)?;
+        let _ = s.set_read_timeout(Some(timeout));
+        let _ = s.set_write_timeout(Some(timeout));
+        return Ok(s);
     };
     let mut s = connect_tcp_timeout(&r.host, r.port, timeout)
         .map_err(|e| io::Error::new(e.kind(), format!("upstream proxy {}: {e}", authority(&r.host, r.port))))?;
@@ -951,5 +954,18 @@ mod tests {
         assert_eq!(corp.username, "u");
         let ext = cfg.route_for("example.com").unwrap().expect("falls back to default proxy");
         assert_eq!(ext.host, "default.proxy");
+    }
+
+    #[test]
+    fn direct_connect_sets_read_and_write_timeouts() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accept = std::thread::spawn(move || {
+            let _ = l.accept();
+        });
+        let s = connect(None, "127.0.0.1", port, Duration::from_millis(250)).unwrap();
+        assert!(s.read_timeout().ok().flatten().is_some(), "direct connect must set read timeout");
+        assert!(s.write_timeout().ok().flatten().is_some(), "direct connect must set write timeout");
+        let _ = accept.join();
     }
 }

@@ -304,6 +304,8 @@ pub(super) fn send_upstream(sh: &Shared, at: &Target, wire: &[u8], head_request:
         let proxy = crate::upstream::authority(&r.host, r.port);
         let mut tcp = crate::upstream::connect_tcp_timeout(&r.host, r.port, idle)
             .map_err(|e| format!("Could not connect to the upstream proxy {proxy}: {e}"))?;
+        let _ = tcp.set_read_timeout(Some(idle));
+        let _ = tcp.set_write_timeout(Some(idle));
         tcp.write_all(&absolute_form(wire, at, r.proxy_authorization().as_deref()))
             .map_err(|e| format!("Could not send to the upstream proxy {proxy}: {e}"))?;
         poll_reads(&tcp)?;
@@ -458,8 +460,30 @@ pub(super) fn absolute_form(wire: &[u8], at: &Target, proxy_auth: Option<&str>) 
     out
 }
 
+/// Poll interval for opaque `CONNECT` tunnels so listener shutdown interrupts idle relays.
+const TUNNEL_POLL: Duration = Duration::from_millis(200);
+
+fn copy_until_stop(from: &mut TcpStream, to: &mut TcpStream, stop: &AtomicBool) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(e) if is_timeout(&e) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 /// HTTPS: relay bytes both ways without reading them.
-pub(super) fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String) {
+pub(super) fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String, stop: Arc<AtomicBool>) {
     let (h, port) = split_authority(&target);
     let host = h.clone();
     let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
@@ -521,22 +545,25 @@ pub(super) fn tunnel(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpSt
     });
     let early = reader.buffer().to_vec();
     let mut client_r = reader.into_inner();
-    // Long-lived opaque tunnels (TLS passthrough, SSE, H2) must not be killed by the HTTP read timeout.
-    let _ = client_r.set_read_timeout(None);
-    let _ = upstream.set_read_timeout(None);
-    let _ = upstream.set_write_timeout(None);
+    let write_to = sh.read_timeout();
+    let _ = client_r.set_read_timeout(Some(TUNNEL_POLL));
+    let _ = client.set_write_timeout(Some(write_to));
     let (Ok(mut up_r), Ok(mut up_w)) = (upstream.try_clone(), upstream.try_clone()) else { return };
+    let _ = up_r.set_read_timeout(Some(TUNNEL_POLL));
+    let _ = up_w.set_write_timeout(Some(write_to));
     if !early.is_empty() && up_w.write_all(&early).is_err() {
         return;
     }
-    let mut client_w2 = client.try_clone().ok();
+    let stop_bg = stop.clone();
     let t = std::thread::Builder::new().name("proxy-tunnel".into()).spawn(move || {
-        let _ = std::io::copy(&mut client_r, &mut up_w);
+        copy_until_stop(&mut client_r, &mut up_w, &stop_bg);
         let _ = up_w.shutdown(Shutdown::Write);
     });
-    if let Some(cw) = client_w2.as_mut() {
-        let _ = std::io::copy(&mut up_r, cw);
-        let _ = cw.shutdown(Shutdown::Write);
+    copy_until_stop(&mut up_r, &mut client, &stop);
+    let _ = client.shutdown(Shutdown::Write);
+    if stop.load(Ordering::SeqCst) {
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = up_r.shutdown(Shutdown::Both);
     }
     if let Ok(t) = t {
         let _ = t.join();
@@ -622,8 +649,8 @@ pub(super) fn should_hold_ws(sh: &Shared, dir: crate::websocket::Direction, url:
         && (!sh.intercept_only_in_scope.load(Ordering::SeqCst) || sh.scope.lock().unwrap_or_else(|e| e.into_inner()).is_in_scope(url))
 }
 
-/// Queue an item for Intercept and block until the user decides (or the proxy stops).
-pub(super) fn hold_item(sh: &Shared, kind: HeldKind, raw: String, url: String, note: String) -> Option<Decision> {
+/// Queue an item for Intercept and block until the user decides (or the listener stops).
+pub(super) fn hold_item(sh: &Shared, kind: HeldKind, raw: String, url: String, note: String, stop: &AtomicBool) -> Option<Decision> {
     let held_id = next_held_id();
     let (tx, rx) = channel();
     sh.held
@@ -634,7 +661,7 @@ pub(super) fn hold_item(sh: &Shared, kind: HeldKind, raw: String, url: String, n
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(d) => return Some(d),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if sh.stop.load(Ordering::SeqCst) {
+                if stop.load(Ordering::SeqCst) {
                     sh.held.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.id != held_id);
                     return None;
                 }
@@ -723,7 +750,7 @@ pub(super) fn try_serve_ca_portal(sh: &Shared, client: &mut impl Write, head: &s
     true
 }
 
-pub(super) fn plain_with(sh: Shared, mut io: BufReader<TcpStream>, head: String, latin1: bool, method: String, target: String, opts: &ListenerOptions) {
+pub(super) fn plain_with(sh: Shared, mut io: BufReader<TcpStream>, head: String, latin1: bool, method: String, target: String, opts: &ListenerOptions, stop: &AtomicBool) {
     if try_serve_ca_portal(&sh, io.get_mut(), &head, &method, &target, opts) {
         return;
     }
@@ -752,8 +779,8 @@ pub(super) fn plain_with(sh: Shared, mut io: BufReader<TcpStream>, head: String,
     };
     let at = Target { https, host, port };
     if wants_websocket(&head) {
-        websocket_exchange(&sh, &mut io, &head, &path, &at);
+        websocket_exchange(&sh, &mut io, &head, &path, &at, stop);
         return;
     }
-    exchange(&sh, &mut io, &head, latin1, method, path, &at, false);
+    exchange(&sh, &mut io, &head, latin1, method, path, &at, false, stop);
 }
