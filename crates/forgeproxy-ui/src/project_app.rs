@@ -81,6 +81,11 @@ pub fn snapshot(app: &App) -> ProjectFile {
     }
 }
 
+/// Remove orphaned temporary project databases left behind by crashed sessions.
+pub fn sweep_orphaned_temporary_stores() -> usize {
+    crate::store::sweep_orphaned_temporary_stores()
+}
+
 /// Save the open project to `path`.
 pub fn save(app: &App, path: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
@@ -833,6 +838,7 @@ mod tests {
         let path = dir.join("p.forge").display().to_string();
         save(&app, &path).expect("it saves");
         assert_eq!(app.history.path().as_deref(), Some(std::path::Path::new(&path)), "the app carries on in the file it saved to");
+        drop(app);
         // the temporary project's database went when the project moved into the file
         let mut loaded = fresh();
         open(&mut loaded, &path).expect("and opens again");
@@ -856,7 +862,7 @@ mod tests {
         assert_eq!((first.status.as_str(), first.length, first.mime.as_str()), ("200 OK", 2, "text/html"));
         assert_eq!((first.time, first.elapsed_ms), (1_700_000_000, 12));
         assert_eq!(*loaded.next_id.lock().unwrap(), 3, "and the next id carries on past the highest restored");
-        drop((app, loaded));
+        drop(loaded);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -896,7 +902,7 @@ mod tests {
 
         // traffic needs no autosave: it is in the file as soon as it is recorded
         app.history.push(crate::test_utils::HttpFixture::get("h.test", "/live").into_history_entry(1, "Proxy"));
-        assert_eq!(crate::store::Store::at(std::path::Path::new(&a)).unwrap().rows().len(), 1);
+        assert_eq!(crate::store::read_project(std::path::Path::new(&a)).unwrap().max_entry_id, 1);
 
         // a save taken for `a` arrives after the app has moved on to `b`
         app.int_payloads = "a's last".into();
@@ -929,18 +935,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("forge-sources-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("p.forge").display().to_string();
+        let expected_a = app.int_source_a.clone();
+        let expected_b = app.int_source_b.clone();
         save(&app, &path).expect("saved");
+        drop(app);
         let ctx2 = egui::Context::default();
         let cc2 = eframe::CreationContext::_new_kittest(ctx2);
         let mut back = App::new(&cc2, Some("/dev/null".into()), None, false);
         open(&mut back, &path).expect("opened");
-        assert_eq!(back.int_source_a, app.int_source_a);
-        assert_eq!(back.int_source_b, app.int_source_b);
+        assert_eq!(back.int_source_a, expected_a);
+        assert_eq!(back.int_source_b, expected_b);
         let old: ProjectFile = serde_json::from_str(r#"{"version":1,"name":"o","match_replace":[],"tasks":[],"organizer":[],
             "repeater_url":"","repeater_request":"","intruder_target":"","intruder_template":"",
             "intruder_payloads":"a","intruder_payloads_b":""}"#).expect("an older project reads");
         assert_eq!(old.intruder_source_a, crate::intruder::InputSource::List);
-        drop((app, back));
+        drop(back);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -962,13 +971,13 @@ mod tests {
         assert!(!temporary.exists(), "the temporary project's database is gone");
         let second = dir.join("second.forge").display().to_string();
         save(&app, &second).expect("saved as another file");
+        drop(app);
         for path in [&first, &second] {
             let store = crate::store::Store::at(std::path::Path::new(path)).unwrap();
             let kept = store.entries();
             assert_eq!(kept.len(), 1, "{path}");
             assert_eq!(kept[0].response.bytes(), &[0u8, 0xff, 0x10], "{path}: byte for byte");
         }
-        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1024,7 +1033,11 @@ mod tests {
         open(&mut app, &path_s).expect("an older project opens");
 
         assert!(crate::store::is_database(&path), "the file itself is now a database");
-        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm")).collect();
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm") && !n.ends_with(".lock"))
+            .collect();
         assert_eq!(left, vec!["old.forge".to_string()], "with no backup or half-written file beside it");
         let entries = app.history.entries();
         assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3, 9]);
@@ -1038,12 +1051,13 @@ mod tests {
         assert_eq!(app.project_path.as_deref(), Some(path_s.as_str()));
 
         // and it opens again as it is now, migrated once
+        drop(app);
         let ctx2 = egui::Context::default();
         let cc2 = eframe::CreationContext::_new_kittest(ctx2);
         let mut again = App::new(&cc2, Some("/dev/null".into()), None, false);
         open(&mut again, &path_s).expect("the migrated file opens");
         assert_eq!(again.history.len(), 2);
-        drop((app, again));
+        drop(again);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1371,6 +1385,7 @@ mod tests {
         // Draining findings persists finished runs to the active store.
         crate::actions::drain_tool_findings(&mut app);
         save(&app, &path).unwrap();
+        drop(app);
 
         // Reopening into a fresh app hydrates the saved run into RunLog.
         let mut reopened = crate::test_utils::MockAppBuilder::new().build();
@@ -1400,7 +1415,6 @@ mod tests {
         reopened.history.clear_tool_runs().unwrap();
         assert!(reopened.history.list_tool_runs().unwrap().is_empty());
 
-        drop(app);
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
