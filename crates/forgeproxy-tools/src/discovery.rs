@@ -376,11 +376,16 @@ where
                     });
                     if sess_active && !stop.load(Ordering::SeqCst) {
                         if let Some(s) = &session {
-                            let retry = s
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .on_response(SessionTool::Scanner, &url, &r, sent_gen, &send_opts)
-                                .unwrap_or(false);
+                            let retry = crate::session::on_response_shared(
+                                s,
+                                SessionTool::Scanner,
+                                &url,
+                                &r,
+                                sent_gen,
+                                &send_opts,
+                                Some(&stop),
+                            )
+                            .unwrap_or(false);
                             if retry {
                                 s.lock().unwrap_or_else(|e| e.into_inner()).prepare_request(SessionTool::Scanner, &url, &mut headers);
                                 r = pool.send(&stop, || match &agent {

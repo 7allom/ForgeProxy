@@ -488,6 +488,7 @@ pub(super) fn sub_scan_until(
         browser_login,
         browser_max_pages: 0,
         scripts: settings.scripts.clone(),
+        stream_history: project.is_none() && parsed.value("--report").is_none(),
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");

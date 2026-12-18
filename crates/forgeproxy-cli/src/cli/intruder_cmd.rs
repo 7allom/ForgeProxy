@@ -321,11 +321,16 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
                 });
                 if session_active {
                     if let Some(sess) = session.as_ref() {
-                        let should_retry = sess
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
-                            .unwrap_or(false);
+                        let should_retry = crate::session::on_response_shared(
+                            sess,
+                            crate::session::SessionTool::Intruder,
+                            &full,
+                            &r,
+                            sent_gen,
+                            &opts,
+                            Some(&never),
+                        )
+                        .unwrap_or(false);
                         if should_retry {
                             sess.lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -364,8 +369,7 @@ pub(super) fn sub_intruder(argv: &[String], out: &mut dyn Write, err: &mut dyn W
                     String::new()
                 };
                 if !keep_bodies {
-                    r.body.clear();
-                    r.headers.clear();
+                    clear_unpersisted_result(&mut r);
                 }
                 rows.lock().unwrap_or_else(|e| e.into_inner()).push(IntruderRow {
                     index: i + 1,
@@ -644,6 +648,12 @@ fn parse_status_filter(csv: Option<&str>) -> Result<Option<StatusFilter>, String
     Ok(Some(StatusFilter { codes, classes }))
 }
 
+fn clear_unpersisted_result(r: &mut crate::http::SendResult) {
+    r.body = String::new();
+    r.headers = String::new();
+    r.raw_body = None;
+}
+
 fn parse_len_filter(csv: Option<&str>) -> Result<std::collections::HashSet<usize>, String> {
     let mut set = std::collections::HashSet::new();
     if let Some(csv) = csv {
@@ -657,5 +667,36 @@ fn parse_len_filter(csv: Option<&str>) -> Result<std::collections::HashSet<usize
         }
     }
     Ok(set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clear_unpersisted_result;
+
+    #[test]
+    fn clear_unpersisted_result_releases_raw_body_alongside_text_fields() {
+        let mut r = crate::http::SendResult {
+            status: "200 OK".into(),
+            version: "HTTP/1.1".into(),
+            headers: "Content-Type: application/octet-stream\n".into(),
+            body: "lossy-preview".into(),
+            raw_body: Some(vec![0x89, 0x50, 0x4e, 0x47, 0xff, 0x00]),
+            length: 6,
+            mime: "application/octet-stream".into(),
+            elapsed: std::time::Duration::from_millis(12),
+            error: None,
+        };
+
+        clear_unpersisted_result(&mut r);
+
+        assert!(r.body.is_empty());
+        assert_eq!(r.body.capacity(), 0);
+        assert!(r.headers.is_empty());
+        assert_eq!(r.headers.capacity(), 0);
+        assert!(r.raw_body.is_none());
+        assert_eq!(r.status, "200 OK");
+        assert_eq!(r.length, 6);
+        assert_eq!(r.elapsed, std::time::Duration::from_millis(12));
+    }
 }
 

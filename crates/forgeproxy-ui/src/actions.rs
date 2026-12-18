@@ -129,11 +129,15 @@ fn execute_repeater_spec(spec: RepeaterSendSpec, barrier: Option<Arc<std::sync::
     let started = std::time::Instant::now();
     let mut r = dispatch(&hv);
     if session_active {
-        let should_retry = match session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_response(crate::session::SessionTool::Repeater, &url, &r, sent_gen, &opts)
-        {
+        let should_retry = match crate::session::on_response_shared(
+            &session,
+            crate::session::SessionTool::Repeater,
+            &url,
+            &r,
+            sent_gen,
+            &opts,
+            None,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 crate::proxy::log_error(&events, format!("Session rule: {e}"));
@@ -764,11 +768,15 @@ pub fn start_attack(app: &mut App) {
                         Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
                     });
                     if session_active && !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        let should_retry = match session
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .on_response(crate::session::SessionTool::Intruder, &full, &r, sent_gen, &opts)
-                        {
+                        let should_retry = match crate::session::on_response_shared(
+                            &session,
+                            crate::session::SessionTool::Intruder,
+                            &full,
+                            &r,
+                            sent_gen,
+                            &opts,
+                            Some(&stop),
+                        ) {
                             Ok(v) => v,
                             Err(e) => {
                                 crate::proxy::log_error(&events, format!("Session rule: {e}"));
@@ -1144,6 +1152,7 @@ fn start_scan_of(
             browser_crawl,
             browser_binary,
             scripts,
+            stream_history: true,
             ..Default::default()
         };
         let mut local_to_store: Vec<usize> = Vec::new();
