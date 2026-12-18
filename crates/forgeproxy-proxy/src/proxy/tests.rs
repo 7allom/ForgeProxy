@@ -2966,4 +2966,165 @@ mod tests {
         assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
         let _ = server.join();
     }
+
+    #[test]
+    fn direct_upstream_read_timeout_returns_502_promptly() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = l.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Some(Ok(_s)) = l.incoming().next() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+
+        let sh = shared();
+        sh.read_timeout_secs.store(1, Ordering::SeqCst);
+        let pp = free_port();
+        let listener = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{pp}"),
+            ListenerOptions::default(),
+            sh.running.clone(),
+            sh.stop.clone(),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        c.write_all(format!("GET http://127.0.0.1:{up}/hang HTTP/1.1\r\nHost: 127.0.0.1:{up}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut resp = String::new();
+        let _ = c.read_to_string(&mut resp);
+        let elapsed = started.elapsed();
+
+        assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway"), "expected 502 on silent upstream, got: {resp}");
+        assert!(elapsed < Duration::from_secs(3), "upstream read timed out too slowly: {elapsed:?}");
+
+        let _ = done_tx.send(());
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn connect_tunnel_shuts_down_cleanly_without_leaking_threads() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = l.local_addr().unwrap().port();
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = l.incoming().next() {
+                let mut buf = [0u8; 4];
+                if s.read_exact(&mut buf).is_ok() {
+                    let _ = s.write_all(b"pong");
+                }
+                let _ = close_rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+
+        let sh = shared();
+        sh.decrypt_https.store(false, Ordering::SeqCst);
+        let pp = free_port();
+        let listener = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{pp}"),
+            ListenerOptions::default(),
+            sh.running.clone(),
+            sh.stop.clone(),
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        c.write_all(format!("CONNECT 127.0.0.1:{up} HTTP/1.1\r\nHost: 127.0.0.1:{up}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            c.read_exact(&mut b).unwrap();
+            head.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"));
+        c.write_all(b"ping").unwrap();
+        let mut pong = [0u8; 4];
+        c.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+
+        // Shut down listener while client and upstream sockets are both open and idle.
+        let remaining = listener.shutdown(Duration::from_secs(2));
+        assert_eq!(remaining, 0, "CONNECT tunnel leaked {remaining} open connection(s)");
+
+        let _ = close_tx.send(());
+        let _ = server.join();
+    }
+
+    #[test]
+    fn secondary_listener_shuts_down_with_idle_conn_and_tunnel_without_affecting_primary() {
+        let up = upstream();
+        let t_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let t_port = t_listener.local_addr().unwrap().port();
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let t_server = std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = t_listener.incoming().next() {
+                let mut buf = [0u8; 2];
+                if s.read_exact(&mut buf).is_ok() {
+                    let _ = s.write_all(b"ok");
+                }
+                let _ = close_rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+
+        let sh = shared();
+        sh.decrypt_https.store(false, Ordering::SeqCst);
+        let p1 = free_port();
+        let p2 = free_port();
+        let r1 = Arc::new(AtomicBool::new(false));
+        let s1 = Arc::new(AtomicBool::new(false));
+        let r2 = Arc::new(AtomicBool::new(false));
+        let s2 = Arc::new(AtomicBool::new(false));
+
+        let l1 = listen_with(sh.clone(), format!("127.0.0.1:{p1}"), ListenerOptions::default(), r1.clone(), s1.clone()).unwrap();
+        let l2 = listen_with(sh.clone(), format!("127.0.0.1:{p2}"), ListenerOptions::default(), r2.clone(), s2.clone()).unwrap();
+
+        // Keep an idle HTTP client and an active CONNECT tunnel open on secondary listener l2.
+        let _idle_c = TcpStream::connect(("127.0.0.1", p2)).unwrap();
+        let mut tunnel_c = TcpStream::connect(("127.0.0.1", p2)).unwrap();
+        tunnel_c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tunnel_c
+            .write_all(format!("CONNECT 127.0.0.1:{t_port} HTTP/1.1\r\nHost: 127.0.0.1:{t_port}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            tunnel_c.read_exact(&mut b).unwrap();
+            head.push(b[0]);
+        }
+        tunnel_c.write_all(b"hi").unwrap();
+        let mut reply = [0u8; 2];
+        tunnel_c.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ok");
+
+        assert_eq!(l2.shutdown(Duration::from_secs(2)), 0, "secondary listener leaked open connections");
+        assert!(!r2.load(Ordering::SeqCst));
+        assert!(r1.load(Ordering::SeqCst), "primary listener must keep running");
+        assert!(through_proxy(p1, &format!("http://127.0.0.1:{up}/still-alive")).contains("got GET /still-alive"));
+        assert_eq!(l1.shutdown(Duration::from_secs(2)), 0);
+
+        let _ = close_tx.send(());
+        let _ = t_server.join();
+    }
+
+    #[test]
+    fn configure_client_timeouts_sets_read_and_write_timeouts() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accept = std::thread::spawn(move || {
+            let _ = l.accept();
+        });
+        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        configure_client_timeouts(&s, Duration::from_millis(350));
+        assert!(s.read_timeout().ok().flatten().is_some(), "client read timeout must be set");
+        assert!(s.write_timeout().ok().flatten().is_some(), "client write timeout must be set");
+        let _ = accept.join();
+    }
 }

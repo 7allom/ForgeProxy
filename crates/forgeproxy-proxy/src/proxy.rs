@@ -295,17 +295,19 @@ pub fn listen_with(
                 Ok((mut stream, _)) => {
                     if open.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
                         let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         continue;
                     }
                     let sh = shared.clone();
                     let conn_opts = opts.clone();
+                    let conn_stop = stop.clone();
                     open.fetch_add(1, Ordering::SeqCst);
                     let guard = InFlight(open.clone());
                     let spawned = std::thread::Builder::new().name("proxy-conn".into()).spawn(move || {
                         let _guard = guard;
                         let _ = stream.set_nonblocking(false);
-                        handle_with(sh, stream, &conn_opts);
+                        handle_with(sh, stream, &conn_opts, conn_stop);
                     });
                     if let Err(e) = spawned {
                         log_error(&shared.events, format!("Proxy could not spawn worker thread: {e}"));
@@ -456,6 +458,78 @@ fn read_head_bytes(r: &mut impl BufRead) -> Result<Vec<u8>, HeadError> {
         head.extend_from_slice(&line);
         first = false;
     }
+}
+
+/// Poll interval while waiting for a client request head so listener `stop` is noticed promptly.
+const STOP_POLL: Duration = Duration::from_millis(200);
+
+/// Like [`read_head_bytes`], but polls `stop` every [`STOP_POLL`] so idle keep-alive or
+/// unstarted client sockets exit cleanly when a listener shuts down.
+fn read_head_bytes_stoppable<S: Read + PollTimeout>(
+    r: &mut BufReader<S>,
+    idle: Duration,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>, HeadError> {
+    r.get_mut().set_read_timeout_only(STOP_POLL);
+    let mut last_data = std::time::Instant::now();
+    let res = (|| {
+        let mut head = Vec::new();
+        let mut first = true;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Err(HeadError::Closed);
+            }
+            let room = MAX_HEAD - head.len();
+            let cap = if first { room } else { room.min(MAX_HEADER_LINE) };
+            let mut line = Vec::new();
+            loop {
+                let prev_len = line.len();
+                let rem_cap = cap.saturating_sub(prev_len);
+                match r.by_ref().take(rem_cap as u64 + 1).read_until(b'\n', &mut line) {
+                    Ok(0) => {
+                        if !line.is_empty() {
+                            if line == b"\r\n" || line == b"\n" {
+                                return Ok(head);
+                            }
+                            head.extend_from_slice(&line);
+                            return Ok(head);
+                        }
+                        return if head.is_empty() { Err(HeadError::Closed) } else { Ok(head) };
+                    }
+                    Ok(_) => {
+                        last_data = std::time::Instant::now();
+                        if line.len() > cap {
+                            return Err(HeadError::TooLarge);
+                        }
+                        if line.ends_with(b"\n") {
+                            if line == b"\r\n" || line == b"\n" {
+                                return Ok(head);
+                            }
+                            head.extend_from_slice(&line);
+                            first = false;
+                            break;
+                        }
+                        head.extend_from_slice(&line);
+                        return Ok(head);
+                    }
+                    Err(e) if is_timeout(&e) => {
+                        if line.len() > prev_len {
+                            last_data = std::time::Instant::now();
+                        }
+                        if line.len() > cap {
+                            return Err(HeadError::TooLarge);
+                        }
+                        if stop.load(Ordering::SeqCst) || last_data.elapsed() >= idle {
+                            return Err(HeadError::Closed);
+                        }
+                    }
+                    Err(_) => return Err(HeadError::Closed),
+                }
+            }
+        }
+    })();
+    r.get_mut().set_read_timeout_only(idle);
+    res
 }
 
 /// `read_head_bytes` as text (UTF-8, or Latin-1 for other bytes); None if none arrived or
@@ -659,6 +733,8 @@ mod ws_exchange;
 
 pub use tls_h2::{extract_tls_sni, should_passthrough_tls};
 pub use upstream_io::MAX_BUFFERED;
+#[cfg(test)]
+use tls_h2::configure_client_timeouts;
 use tls_h2::{handle_with, parse_wire_request_bytes, split_authority};
 use upstream_io::{
     hold_item, plain_with, recorded_response, send_upstream_authed, should_hold,

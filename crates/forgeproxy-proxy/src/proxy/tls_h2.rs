@@ -59,8 +59,14 @@ pub fn extract_tls_sni(buf: &[u8]) -> Option<String> {
     None
 }
 
+/// Configure both read and write timeouts on an accepted client socket.
+pub(super) fn configure_client_timeouts(client: &TcpStream, timeout: Duration) {
+    let _ = client.set_read_timeout(Some(timeout));
+    let _ = client.set_write_timeout(Some(timeout));
+}
+
 /// Handle a direct TLS connection arriving on an invisible/transparent listener (no CONNECT).
-fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni: Option<String>) {
+fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni: Option<String>, stop: Arc<AtomicBool>) {
     let cert_host = sni
         .clone()
         .filter(|s| !s.trim().is_empty())
@@ -101,34 +107,54 @@ fn invisible_tls(sh: Shared, mut client: TcpStream, opts: &ListenerOptions, sni:
     let at = Target { https: true, host: dest_host, port: dest_port };
     if conn.alpn_protocol() == Some(b"h2") {
         let mut tls = rustls::StreamOwned::new(conn, client);
-        serve_h2_requests(&sh, &mut tls, &at);
+        serve_h2_requests(&sh, &mut tls, &at, &stop);
         let _ = tls.flush();
         tls.conn.send_close_notify();
         let _ = tls.flush();
         return;
     }
     let mut io = BufReader::new(rustls::StreamOwned::new(conn, client));
-    serve_requests(&sh, &mut io, &at);
+    serve_requests(&sh, &mut io, &at, &stop);
     let _ = io.get_mut().flush();
     io.get_mut().conn.send_close_notify();
     let _ = io.get_mut().flush();
 }
 
-pub(super) fn handle_with(sh: Shared, client: TcpStream, opts: &ListenerOptions) {
-    let _ = client.set_read_timeout(Some(sh.read_timeout()));
+pub(super) fn handle_with(sh: Shared, client: TcpStream, opts: &ListenerOptions, stop: Arc<AtomicBool>) {
+    let timeout = sh.read_timeout();
+    configure_client_timeouts(&client, timeout);
     if opts.invisible {
+        let _ = client.set_read_timeout(Some(STOP_POLL));
+        let started = std::time::Instant::now();
         let mut peek = [0u8; 4096];
-        if let Ok(n) = client.peek(&mut peek) {
-            if n > 0 && peek[0] == 0x16 {
-                let sni = extract_tls_sni(&peek[..n]);
-                invisible_tls(sh, client, opts, sni);
+        loop {
+            if stop.load(Ordering::SeqCst) {
                 return;
             }
+            match client.peek(&mut peek) {
+                Ok(n) => {
+                    if n > 0 && peek[0] == 0x16 {
+                        let _ = client.set_read_timeout(Some(timeout));
+                        let sni = extract_tls_sni(&peek[..n]);
+                        invisible_tls(sh, client, opts, sni, stop);
+                        return;
+                    }
+                    break;
+                }
+                Err(e) if is_timeout(&e) => {
+                    if started.elapsed() >= timeout {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
         }
+        let _ = client.set_read_timeout(Some(timeout));
     }
     let Ok(client_w) = client.try_clone() else { return };
+    let _ = client_w.set_write_timeout(Some(timeout));
     let mut reader = BufReader::new(client);
-    let head_bytes = match read_head_bytes(&mut reader) {
+    let head_bytes = match read_head_bytes_stoppable(&mut reader, timeout, &stop) {
         Ok(b) => b,
         Err(HeadError::TooLarge) => {
             let mut w = client_w;
@@ -150,16 +176,16 @@ pub(super) fn handle_with(sh: Shared, client: TcpStream, opts: &ListenerOptions)
                 if should_passthrough_tls(&host, &sh.tls_passthrough.lock().unwrap_or_else(|e| e.into_inner())) {
                     // no certificate, no handshake: the same opaque tunnel as with interception off
                     log(&sh.events, format!("TLS passthrough enabled for {host}; tunneling opaque TCP"));
-                    tunnel(sh, reader, client_w, target);
+                    tunnel(sh, reader, client_w, target, stop);
                 } else {
-                    mitm(sh, reader, client_w, target, cache);
+                    mitm(sh, reader, client_w, target, cache, stop);
                 }
             }
-            None => tunnel(sh, reader, client_w, target),
+            None => tunnel(sh, reader, client_w, target, stop),
         }
     } else {
         drop(client_w);
-        plain_with(sh, reader, head, latin1, method, target, opts);
+        plain_with(sh, reader, head, latin1, method, target, opts, &stop);
     }
 }
 
@@ -200,7 +226,7 @@ pub(super) fn split_authority(target: &str) -> (String, u16) {
 /// HTTPS, decrypted: TLS with the browser as `host` (certificate from the root CA), then
 /// each request in turn through `exchange`, upstream over verified TLS, until either side
 /// closes.
-fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String, cache: Arc<crate::ca::TlsConfigCache>) {
+fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target: String, cache: Arc<crate::ca::TlsConfigCache>, stop: Arc<AtomicBool>) {
     let (host, port) = split_authority(&target);
     let enable_h2 = sh.enable_http2.load(Ordering::SeqCst);
     let cfg = match cache.get_server_config_alpn(&host, enable_h2) {
@@ -221,7 +247,7 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
     if reader.fill_buf().is_ok_and(|b| !b.is_empty() && b[0] != 0x16) {
         drop(client);
         let at = Target { https: false, host, port };
-        serve_requests(&sh, &mut reader, &at);
+        serve_requests(&sh, &mut reader, &at, &stop);
         return;
     }
     // If the ClientHello carries a TLS SNI hostname that differs from the CONNECT authority
@@ -251,14 +277,14 @@ fn mitm(sh: Shared, reader: BufReader<TcpStream>, mut client: TcpStream, target:
     let at = Target { https: true, host, port };
     if conn.alpn_protocol() == Some(b"h2") {
         let mut tls = rustls::StreamOwned::new(conn, sock);
-        serve_h2_requests(&sh, &mut tls, &at);
+        serve_h2_requests(&sh, &mut tls, &at, &stop);
         let _ = tls.flush();
         tls.conn.send_close_notify();
         let _ = tls.flush();
         return;
     }
     let mut io = BufReader::new(rustls::StreamOwned::new(conn, sock));
-    serve_requests(&sh, &mut io, &at);
+    serve_requests(&sh, &mut io, &at, &stop);
     let _ = io.get_mut().flush();
     io.get_mut().conn.send_close_notify();
     let _ = io.get_mut().flush();
@@ -295,7 +321,7 @@ pub(super) fn parse_wire_request_bytes(wire: &[u8]) -> (String, String, Vec<(Str
 /// Serve decrypted HTTP/2 streams on a TLS connection whose ALPN negotiated `h2`.
 /// Applies Match & Replace, Request/Response Intercept, Platform Auth, upstream H2/H1.1
 /// routing, and history recording (tagged `HTTP/2`).
-pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at: &Target) {
+pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at: &Target, stop: &AtomicBool) {
     let mut h2 = match crate::h2::H2ServerConn::accept(stream, MAX_REQUEST_BODY as usize) {
         Ok(c) => c,
         Err(e) => {
@@ -303,7 +329,7 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
             return;
         }
     };
-    while !sh.stop.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) {
         let req = match h2.next_request() {
             Ok(Some(r)) => r,
             Ok(None) => break,
@@ -387,7 +413,7 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
 
         let mut intercept_this_response = false;
         if should_hold(sh, &path, &at.url(&path)) {
-            let decision = hold_item(sh, HeldKind::Request, raw.clone(), at.url(&path), "HTTP/2".into());
+            let decision = hold_item(sh, HeldKind::Request, raw.clone(), at.url(&path), "HTTP/2".into(), stop);
             let forwarded = match decision {
                 Some(Decision::Forward(edited)) => Some(edited),
                 Some(Decision::ForwardAndInterceptResponse(edited)) => {
@@ -566,7 +592,7 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
             } else {
                 format!("{}\n{}\n\n{body_shown}", strip_controls(&first), kept_resp.join("\n"))
             };
-            match hold_item(sh, HeldKind::Response, resp_raw, at.url(&path), format!("HTTP/2 {method} {path}")) {
+            match hold_item(sh, HeldKind::Response, resp_raw, at.url(&path), format!("HTTP/2 {method} {path}"), stop) {
                 Some(Decision::Forward(edited)) | Some(Decision::ForwardAndInterceptResponse(edited)) => {
                     let (ehead, ebody) = match (edited.find("\r\n\r\n"), edited.find("\n\n")) {
                         (Some(a), Some(b)) if a <= b => (&edited[..a], &edited[a + 4..]),
@@ -663,9 +689,10 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
 
 /// Each request arriving on a connection the proxy has taken over (a decrypted TLS session, or
 /// a tunnel that turned out to carry plain HTTP), in turn, until either side closes.
-pub(super) fn serve_requests<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufReader<S>, at: &Target) {
+pub(super) fn serve_requests<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufReader<S>, at: &Target, stop: &AtomicBool) {
+    let idle = sh.read_timeout();
     loop {
-        let head_bytes = match read_head_bytes(io) {
+        let head_bytes = match read_head_bytes_stoppable(io, idle, stop) {
             Ok(b) => b,
             Err(HeadError::TooLarge) => {
                 reject(sh, io.get_mut(), 431, "Request Header Fields Too Large", &format!("A header line is over {} KiB, or the head is over {} KiB.", MAX_HEADER_LINE >> 10, MAX_HEAD >> 10));
@@ -686,11 +713,11 @@ pub(super) fn serve_requests<S: Read + Write + PollTimeout>(sh: &Shared, io: &mu
         };
         // an upgrade takes the connection over for good: there is no request after it
         if wants_websocket(&head) {
-            websocket_exchange(sh, io, &head, &path, at);
+            websocket_exchange(sh, io, &head, &path, at, stop);
             break;
         }
         let wants_close = version == "HTTP/1.0" || header_has_token(&head, "connection", "close");
-        if !exchange(sh, io, &head, latin1, method, path, at, !wants_close) || wants_close {
+        if !exchange(sh, io, &head, latin1, method, path, at, !wants_close, stop) || wants_close {
             break;
         }
     }

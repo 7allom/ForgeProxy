@@ -23,12 +23,17 @@ const MAX_DRAIN: usize = 64;
 /// turns instead.
 pub(super) trait PollTimeout {
     fn set_poll_timeout(&mut self, d: Duration);
+    fn set_read_timeout_only(&mut self, d: Duration);
 }
 
 impl PollTimeout for TcpStream {
     fn set_poll_timeout(&mut self, d: Duration) {
         let _ = self.set_read_timeout(Some(d));
         let _ = self.set_write_timeout(Some(Duration::from_secs(10)));
+    }
+
+    fn set_read_timeout_only(&mut self, d: Duration) {
+        let _ = self.set_read_timeout(Some(d));
     }
 }
 
@@ -39,6 +44,10 @@ where
 {
     fn set_poll_timeout(&mut self, d: Duration) {
         self.sock.set_poll_timeout(d);
+    }
+
+    fn set_read_timeout_only(&mut self, d: Duration) {
+        self.sock.set_read_timeout_only(d);
     }
 }
 
@@ -70,7 +79,7 @@ pub(super) fn is_timeout(e: &std::io::Error) -> bool {
 /// the server's answer fail its own check. Intercept does not hold a handshake either: it
 /// holds requests, and a handshake is the start of a connection rather than one request to
 /// forward or drop. Somebody watching a queue that never fills is told so in the event log.
-pub(super) fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufReader<S>, head: &str, path: &str, at: &Target) {
+pub(super) fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io: &mut BufReader<S>, head: &str, path: &str, at: &Target, stop: &AtomicBool) {
     let url = at.url(path);
     let started = crate::http::now_ms();
     let ws_intercept_any = sh.intercept.load(Ordering::SeqCst)
@@ -112,13 +121,14 @@ pub(super) fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io:
         }
     };
     let _ = upstream.set_read_timeout(Some(sh.read_timeout()));
+    let _ = upstream.set_write_timeout(Some(sh.read_timeout()));
     if at.https {
         let Ok(tls_cfg) = sh.target_tls_for(&at.host) else { return };
         let Ok(name) = rustls_pki_types::ServerName::try_from(at.host.clone()) else { return };
         let Ok(conn) = rustls::ClientConnection::new(tls_cfg, name) else { return };
-        relay_handshake(sh, io, &mut BufReader::new(rustls::StreamOwned::new(conn, upstream)), &wire, head, path, at, &url, started);
+        relay_handshake(sh, io, &mut BufReader::new(rustls::StreamOwned::new(conn, upstream)), &wire, head, path, at, &url, started, stop);
     } else {
-        relay_handshake(sh, io, &mut BufReader::new(upstream), &wire, head, path, at, &url, started);
+        relay_handshake(sh, io, &mut BufReader::new(upstream), &wire, head, path, at, &url, started, stop);
     }
 }
 
@@ -134,6 +144,7 @@ fn relay_handshake<S, U>(
     at: &Target,
     url: &str,
     started: u64,
+    stop: &AtomicBool,
 ) where
     S: Read + Write + PollTimeout,
     U: Read + Write + PollTimeout,
@@ -143,7 +154,7 @@ fn relay_handshake<S, U>(
     }
     // only the head: a server that agrees never closes, so reading to end of file would wait
     // for the read timeout and then throw the whole connection away
-    let answer = match read_head_bytes(up) {
+    let answer = match read_head_bytes_stoppable(up, sh.read_timeout(), stop) {
         Ok(b) => b,
         Err(_) => return,
     };
@@ -196,7 +207,7 @@ fn relay_handshake<S, U>(
         send: tx,
     });
     let listed = Listed { links: sh.ws_live.clone(), link_id };
-    relay(sh, io, up, entry_id, at, path, &negotiated, &outbox);
+    relay(sh, io, up, entry_id, at, path, &negotiated, &outbox, stop);
     drop(listed);
     log(&sh.events, format!("WebSocket closed: {url}"));
 }
@@ -269,7 +280,7 @@ impl Drop for Listed {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn relay<S, U>(sh: &Shared, io: &mut BufReader<S>, up: &mut BufReader<U>, entry_id: usize, at: &Target, path: &str, negotiated: &crate::websocket::Negotiated, outbox: &std::sync::mpsc::Receiver<Vec<u8>>)
+fn relay<S, U>(sh: &Shared, io: &mut BufReader<S>, up: &mut BufReader<U>, entry_id: usize, at: &Target, path: &str, negotiated: &crate::websocket::Negotiated, outbox: &std::sync::mpsc::Receiver<Vec<u8>>, stop: &AtomicBool)
 where
     S: Read + Write + PollTimeout,
     U: Read + Write + PollTimeout,
@@ -301,14 +312,14 @@ where
     let from_client = io.buffer().to_vec();
     io.consume(from_client.len());
     if !from_client.is_empty()
-        && !relay_chunk(sh, &from_client, up.get_mut(), &mut client_side, crate::websocket::Direction::ClientToServer, entry_id, at, path, &url)
+        && !relay_chunk(sh, &from_client, up.get_mut(), &mut client_side, crate::websocket::Direction::ClientToServer, entry_id, at, path, &url, stop)
     {
         return;
     }
     let from_server = up.buffer().to_vec();
     up.consume(from_server.len());
     if !from_server.is_empty()
-        && !relay_chunk(sh, &from_server, io.get_mut(), &mut server_side, crate::websocket::Direction::ServerToClient, entry_id, at, path, &url)
+        && !relay_chunk(sh, &from_server, io.get_mut(), &mut server_side, crate::websocket::Direction::ServerToClient, entry_id, at, path, &url, stop)
     {
         return;
     }
@@ -316,7 +327,7 @@ where
     let mut busy = false;
 
     loop {
-        if sh.stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) {
             return;
         }
         let moved_before = busy;
@@ -342,7 +353,7 @@ where
                 // connection going down with this thread
                 Ok(0) => return,
                 Ok(n) => {
-                    if !relay_chunk(sh, &buf[..n], up.get_mut(), &mut client_side, crate::websocket::Direction::ClientToServer, entry_id, at, path, &url) {
+                    if !relay_chunk(sh, &buf[..n], up.get_mut(), &mut client_side, crate::websocket::Direction::ClientToServer, entry_id, at, path, &url, stop) {
                         return;
                     }
                     busy = true;
@@ -360,7 +371,7 @@ where
             match up.get_mut().read(&mut buf) {
                 Ok(0) => return,
                 Ok(n) => {
-                    if !relay_chunk(sh, &buf[..n], io.get_mut(), &mut server_side, crate::websocket::Direction::ServerToClient, entry_id, at, path, &url) {
+                    if !relay_chunk(sh, &buf[..n], io.get_mut(), &mut server_side, crate::websocket::Direction::ServerToClient, entry_id, at, path, &url, stop) {
                         return;
                     }
                     busy = true;
@@ -425,6 +436,7 @@ fn relay_chunk<W: Write>(
     at: &Target,
     path: &str,
     url: &str,
+    stop: &AtomicBool,
 ) -> bool {
     if d.lost || !should_hold_ws(sh, direction, url) {
         if !flush_ws_pending(d, peer) {
@@ -457,7 +469,7 @@ fn relay_chunk<W: Write>(
                     let frag_wire = std::mem::take(&mut d.frag_wire);
                     let orig_text = crate::websocket::payload_for(message.opcode, &message.payload);
                     let note = format!("{} ({})", message.opcode.label(), direction.label());
-                    match hold_item(sh, HeldKind::WebSocket(direction), orig_text.clone(), url.to_string(), note) {
+                    match hold_item(sh, HeldKind::WebSocket(direction), orig_text.clone(), url.to_string(), note, stop) {
                         Some(Decision::Forward(edited)) | Some(Decision::ForwardAndInterceptResponse(edited)) => {
                             if edited == orig_text {
                                 for f in frag_wire {
@@ -640,7 +652,7 @@ fn record_message(sh: &Shared, m: crate::websocket::Message, direction: crate::w
 /// framed (Content-Length) so the client connection can carry more requests. Returns false
 /// when the connection should end.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, latin1: bool, mut method: String, mut path: String, at: &Target, keep_alive: bool) -> bool {
+pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head: &str, latin1: bool, mut method: String, mut path: String, at: &Target, keep_alive: bool, stop: &AtomicBool) -> bool {
     // what history records: the request as it is finally sent, which Intercept may have had
     // the user rewrite. The connection itself stays with `at`, which it was opened to.
     let mut host = at.host.clone();
@@ -769,7 +781,7 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
 
     let mut intercept_this_response = false;
     if should_hold(sh, &path, &at.url(&path)) {
-        let decision = hold_item(sh, HeldKind::Request, raw.clone(), at.url(&path), String::new());
+        let decision = hold_item(sh, HeldKind::Request, raw.clone(), at.url(&path), String::new(), stop);
         let forwarded = match decision {
             Some(Decision::Forward(edited)) => Some(edited),
             Some(Decision::ForwardAndInterceptResponse(edited)) => {
@@ -985,7 +997,7 @@ pub(super) fn exchange<S: Read + Write>(sh: &Shared, io: &mut BufReader<S>, head
             format!("{}\n{}\n\n{body_shown}", strip_controls(&first), kept_resp.join("\n"))
         };
         let note = format!("{method} {path}");
-        match hold_item(sh, HeldKind::Response, resp_raw, at.url(&path), note) {
+        match hold_item(sh, HeldKind::Response, resp_raw, at.url(&path), note, stop) {
             Some(Decision::Forward(edited)) | Some(Decision::ForwardAndInterceptResponse(edited)) => {
                 let (ehead, ebody) = match (edited.find("\r\n\r\n"), edited.find("\n\n")) {
                     (Some(a), Some(b)) if a <= b => (&edited[..a], &edited[a + 4..]),
