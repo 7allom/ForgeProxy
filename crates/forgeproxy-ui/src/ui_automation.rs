@@ -145,7 +145,7 @@ const IMPORT_WARNING: &str = "This file came from somewhere else and names progr
 pub fn automation(app: &mut App, ui: &mut Ui, p: &Palette) {
     header(app, ui, p);
 
-    if app.automation_subtab == 1 {
+    if app.global.automation_subtab == 1 {
         scripts_view(app, ui, p);
         return;
     }
@@ -195,7 +195,7 @@ fn row_label(cells: &[(String, f32, Option<egui::Color32>)]) -> String {
 /// Compact review modal for tools chosen with "Import...": lists (Name, Program, Arguments)
 /// and registers them with unique names only when confirmed.
 fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let Some(preview) = app.automation_import.clone() else { return };
+    let Some(preview) = app.global.automation_import.clone() else { return };
     enum Choice {
         Import,
         Cancel,
@@ -251,9 +251,10 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
     let closed = modal.should_close();
     match modal.inner.or_else(|| closed.then_some(Choice::Cancel)) {
         Some(Choice::Import) => {
-            let registered = crate::tooling::import_tools(&mut app.settings.external_tools, &preview.tools);
-            app.automation_import = None;
-            app.automation_sel = app
+            let registered = crate::tooling::import_tools(&mut app.global.settings.external_tools, &preview.tools);
+            app.global.automation_import = None;
+            app.global.automation_sel = app
+                .global
                 .settings
                 .external_tools
                 .len()
@@ -269,7 +270,7 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
             );
         }
         Some(Choice::Cancel) => {
-            app.automation_import = None;
+            app.global.automation_import = None;
             app.automation_msg = "Nothing was imported.".into();
         }
         None => {}
@@ -280,8 +281,8 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.horizontal(|ui| {
         ui.label(bold("Automation", theme::FONT_TITLE).color(p.strong));
         ui.add_space(6.0);
-        theme::segmented(ui, p, &["External tools", "Scripts"], &mut app.automation_subtab);
-        if app.automation_subtab == 0 {
+        theme::segmented(ui, p, &["External tools", "Scripts"], &mut app.global.automation_subtab);
+        if app.global.automation_subtab == 0 {
             theme::icon_help(ui, p).on_hover_text(
                 "Register an external program and run it on a recorded exchange. Programs run \
                  directly with their arguments (no shell), and JSON findings written to stdout \
@@ -295,7 +296,7 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if app.automation_subtab == 0 {
+            if app.global.automation_subtab == 0 {
                 let going = app.runs.running();
                 if going > 0 {
                     let badge = match going {
@@ -305,7 +306,7 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
                     theme::status_badge(ui, p, &badge, p.badge_info);
                 }
             } else {
-                let active = app.settings.scripts.iter().filter(|s| s.enabled).count();
+                let active = app.global.settings.scripts.iter().filter(|s| s.enabled).count();
                 let (badge, colour) = match active {
                     0 => ("0 scripts active".to_string(), p.disabled),
                     1 => ("1 script active".to_string(), p.success),
@@ -336,23 +337,25 @@ fn script_kind_color(kind: crate::script::ScriptKind, p: &Palette) -> egui::Colo
 }
 
 fn add_blank_script(app: &mut App, kind: crate::script::ScriptKind) {
-    let id = next_script_id(&app.settings.scripts);
+    let id = next_script_id(&app.global.settings.scripts);
     let script = crate::script::UserScript::blank(id, kind);
-    app.settings.scripts.push(script);
-    app.script_sel = Some(app.settings.scripts.len() - 1);
+    app.global.settings.scripts.push(script);
+    app.global.script_sel = Some(app.global.settings.scripts.len() - 1);
     app.script_test_outcome = None;
-    app.script_msg = format!("Created blank {} script.", kind.label());
-    app.script_revision = app.script_revision.wrapping_add(1);
+    app.global.script_msg = format!("Created blank {} script.", kind.label());
+    app.global.script_revision = app.global.script_revision.wrapping_add(1);
+    app.mark_config_dirty();
 }
 
 fn add_script_from_example(app: &mut App, example: &crate::script::ScriptExample) {
-    let id = next_script_id(&app.settings.scripts);
+    let id = next_script_id(&app.global.settings.scripts);
     let script = crate::script::UserScript::from_example(id, example);
-    app.settings.scripts.push(script);
-    app.script_sel = Some(app.settings.scripts.len() - 1);
+    app.global.settings.scripts.push(script);
+    app.global.script_sel = Some(app.global.settings.scripts.len() - 1);
     app.script_test_outcome = None;
-    app.script_msg = format!("Added example '{}'.", example.name);
-    app.script_revision = app.script_revision.wrapping_add(1);
+    app.global.script_msg = format!("Added example '{}'.", example.name);
+    app.global.script_revision = app.global.script_revision.wrapping_add(1);
+    app.mark_config_dirty();
 }
 
 #[cfg(test)]
@@ -361,16 +364,16 @@ fn add_script_from_template(app: &mut App, kind: crate::script::ScriptKind) {
 }
 
 fn import_script_source(app: &mut App, name: String, description: String, raw_source: &str) {
-    let id = next_script_id(&app.settings.scripts);
+    let id = next_script_id(&app.global.settings.scripts);
     let imported = crate::script::import_rhai_source(id, name.clone(), description, raw_source);
     let kind_label = imported.script.kind.label();
     let elevated = imported.requested_permissions.is_some_and(|p| {
         p.modify_traffic || p.report_findings || p.network_send
     });
-    app.settings.scripts.push(imported.script);
-    app.script_sel = Some(app.settings.scripts.len() - 1);
+    app.global.settings.scripts.push(imported.script);
+    app.global.script_sel = Some(app.global.settings.scripts.len() - 1);
     app.script_test_outcome = None;
-    app.script_msg = if elevated {
+    app.global.script_msg = if elevated {
         format!(
             "Imported '{name}' as {kind_label} (disabled, read-only). Elevated @permissions were kept off—review before enabling."
         )
@@ -379,7 +382,8 @@ fn import_script_source(app: &mut App, name: String, description: String, raw_so
             "Imported '{name}' as {kind_label} (disabled, read-only). Review the code and permissions before enabling."
         )
     };
-    app.script_revision = app.script_revision.wrapping_add(1);
+    app.global.script_revision = app.global.script_revision.wrapping_add(1);
+    app.mark_config_dirty();
 }
 
 fn scripts_view(app: &mut App, ui: &mut Ui, p: &Palette) {
@@ -434,7 +438,7 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
             }
         });
-        let has_sel = app.script_sel.is_some_and(|i| i < app.settings.scripts.len());
+        let has_sel = app.global.script_sel.is_some_and(|i| i < app.global.settings.scripts.len());
         if theme::plain_button(ui, p, "Delete", has_sel).clicked() {
             delete_sel = true;
         }
@@ -446,7 +450,7 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         {
             import_file = true;
         }
-        let has_sel = app.script_sel.is_some_and(|i| i < app.settings.scripts.len());
+        let has_sel = app.global.script_sel.is_some_and(|i| i < app.global.settings.scripts.len());
         if theme::plain_button(ui, p, "Export .rhai…", has_sel)
             .on_hover_text("Save the selected script source to a .rhai file with @kind and @permissions metadata.")
             .clicked()
@@ -457,12 +461,12 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(6.0);
 
     let mut changed = false;
-    let mut pick = app.script_sel;
+    let mut pick = app.global.script_sel;
     egui::ScrollArea::vertical()
         .id_salt("scripts_list_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if app.settings.scripts.is_empty() {
+            if app.global.settings.scripts.is_empty() {
                 ui.label(
                     RichText::new("No scripts yet. Use '+ New script' or 'Examples' to get started.")
                         .size(theme::FONT_CAPTION)
@@ -470,7 +474,7 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                 );
                 return;
             }
-            for (idx, script) in app.settings.scripts.iter_mut().enumerate() {
+            for (idx, script) in app.global.settings.scripts.iter_mut().enumerate() {
                 let selected = pick == Some(idx);
                 ui.push_id(("script_row", script.id), |ui| {
                     ui.horizontal(|ui| {
@@ -501,12 +505,13 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
 
-    if pick != app.script_sel {
-        app.script_sel = pick;
+    if pick != app.global.script_sel {
+        app.global.script_sel = pick;
         app.script_test_outcome = None;
     }
     if changed {
-        app.script_revision = app.script_revision.wrapping_add(1);
+        app.global.script_revision = app.global.script_revision.wrapping_add(1);
+        app.mark_config_dirty();
     }
 
     if let Some(kind) = create_blank_kind {
@@ -516,16 +521,17 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         add_script_from_example(app, ex);
     }
     if delete_sel {
-        if let Some(idx) = app.script_sel.filter(|&i| i < app.settings.scripts.len()) {
-            let removed = app.settings.scripts.remove(idx);
-            app.script_sel = if app.settings.scripts.is_empty() {
+        if let Some(idx) = app.global.script_sel.filter(|&i| i < app.global.settings.scripts.len()) {
+            let removed = app.global.settings.scripts.remove(idx);
+            app.global.script_sel = if app.global.settings.scripts.is_empty() {
                 None
             } else {
-                Some(idx.min(app.settings.scripts.len() - 1))
+                Some(idx.min(app.global.settings.scripts.len() - 1))
             };
             app.script_test_outcome = None;
-            app.script_msg = format!("Deleted script '{}'.", removed.name);
-            app.script_revision = app.script_revision.wrapping_add(1);
+            app.global.script_msg = format!("Deleted script '{}'.", removed.name);
+            app.global.script_revision = app.global.script_revision.wrapping_add(1);
+            app.mark_config_dirty();
         }
     }
     if import_file {
@@ -544,13 +550,13 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                     import_script_source(app, name, format!("Imported from {}", path.display()), &source);
                 }
                 Err(e) => {
-                    app.script_msg = format!("Failed to read {}: {e}", path.display());
+                    app.global.script_msg = format!("Failed to read {}: {e}", path.display());
                 }
             }
         }
     }
     if export_file {
-        if let Some(script) = app.script_sel.and_then(|i| app.settings.scripts.get(i)) {
+        if let Some(script) = app.global.script_sel.and_then(|i| app.global.settings.scripts.get(i)) {
             let default_name = format!(
                 "{}.rhai",
                 script
@@ -566,8 +572,8 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
             {
                 let content = crate::script::export_rhai_source(script);
                 match std::fs::write(&path, content) {
-                    Ok(()) => app.script_msg = format!("Exported script to {}.", path.display()),
-                    Err(e) => app.script_msg = format!("Failed to write {}: {e}", path.display()),
+                    Ok(()) => app.global.script_msg = format!("Exported script to {}.", path.display()),
+                    Err(e) => app.global.script_msg = format!("Failed to write {}: {e}", path.display()),
                 }
             }
         }
@@ -575,7 +581,7 @@ fn scripts_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let Some(sel) = app.script_sel.filter(|&i| i < app.settings.scripts.len()) else {
+    let Some(sel) = app.global.script_sel.filter(|&i| i < app.global.settings.scripts.len()) else {
         egui::ScrollArea::vertical().id_salt("script_empty_scroll").auto_shrink([false, false]).show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.label(bold("Embedded Scripting (Rhai)", theme::FONT_TITLE).color(p.strong));
@@ -638,10 +644,10 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 if let Some(ex) = pick_example {
                     add_script_from_example(app, ex);
                 }
-                if !app.script_msg.is_empty() {
-                    let col = if app.script_msg.starts_with("Failed") { p.error } else { p.disabled };
+                if !app.global.script_msg.is_empty() {
+                    let col = if app.global.script_msg.starts_with("Failed") { p.error } else { p.disabled };
                     ui.add_space(8.0);
-                    ui.add(egui::Label::new(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(col)).wrap());
+                    ui.add(egui::Label::new(RichText::new(&app.global.script_msg).size(theme::FONT_CAPTION).color(col)).wrap());
                 }
             });
         });
@@ -659,7 +665,7 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
         .id_salt("script_editor_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let script = &mut app.settings.scripts[sel];
+            let script = &mut app.global.settings.scripts[sel];
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Name").size(theme::FONT_CAPTION).color(p.disabled));
                 if ui
@@ -766,6 +772,7 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
                 if script.kind != crate::script::ScriptKind::InputGenerator {
                     let picked_label = app
+                        .project
                         .script_test_exchange
                         .and_then(|id| recent_exchanges.iter().find(|(eid, _)| *eid == id).map(|(_, l)| l.clone()))
                         .unwrap_or_else(|| "Test against recent exchange…".to_string());
@@ -774,10 +781,10 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                         .width(240.0)
                         .show_ui(ui, |ui| {
                             if ui
-                                .selectable_label(app.script_test_exchange.is_none(), "Synthetic sample (example.test)")
+                                .selectable_label(app.project.script_test_exchange.is_none(), "Synthetic sample (example.test)")
                                 .clicked()
                             {
-                                app.script_test_exchange = None;
+                                app.project.script_test_exchange = None;
                             }
                             if recent_exchanges.is_empty() {
                                 ui.label(
@@ -788,8 +795,8 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                             } else {
                                 ui.separator();
                                 for (id, label) in &recent_exchanges {
-                                    if ui.selectable_label(app.script_test_exchange == Some(*id), label).clicked() {
-                                        app.script_test_exchange = Some(*id);
+                                    if ui.selectable_label(app.project.script_test_exchange == Some(*id), label).clicked() {
+                                        app.project.script_test_exchange = Some(*id);
                                     }
                                 }
                             }
@@ -832,13 +839,13 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
                     });
             });
 
-            if !app.script_msg.is_empty() {
-                let col = if app.script_msg.starts_with("Failed") { p.error } else { p.disabled };
+            if !app.global.script_msg.is_empty() {
+                let col = if app.global.script_msg.starts_with("Failed") { p.error } else { p.disabled };
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(RichText::new(&app.script_msg).size(theme::FONT_CAPTION).color(col)).wrap());
+                ui.add(egui::Label::new(RichText::new(&app.global.script_msg).size(theme::FONT_CAPTION).color(col)).wrap());
             }
 
-            if let Some(outcome) = &app.script_test_outcome {
+            if let Some(outcome) = &app.project.script_test_outcome {
                 ui.add_space(6.0);
                 let border = if outcome.ok { p.success } else { p.error };
                 egui::Frame::new()
@@ -918,21 +925,21 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
 
     if let Some(ex) = load_example {
-        app.settings.scripts[sel].source = ex.source.into();
-        if app.settings.scripts[sel].description.trim().is_empty() {
-            app.settings.scripts[sel].description = ex.description.into();
+        app.global.settings.scripts[sel].source = ex.source.into();
+        if app.global.settings.scripts[sel].description.trim().is_empty() {
+            app.global.settings.scripts[sel].description = ex.description.into();
         }
         app.script_test_outcome = None;
-        app.script_msg = format!("Loaded example '{}'.", ex.name);
+        app.global.script_msg = format!("Loaded example '{}'.", ex.name);
         edited = true;
     }
     if run_test {
-        let exchange = app.script_test_exchange.and_then(|id| app.history.load(id));
+        let exchange = app.script_test_exchange.and_then(|id| app.global.history.load(id));
         if app.script_test_exchange.is_some() && exchange.is_none() {
             app.script_test_exchange = None;
         }
         let outcome = crate::script::test_script_dry_run_with_exchange(
-            &app.settings.scripts[sel],
+            &app.global.settings.scripts[sel],
             exchange.as_deref(),
         );
         app.script_test_outcome = Some(outcome);
@@ -941,7 +948,8 @@ fn scripts_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
         crate::actions::open_docs_page(app, "scripting");
     }
     if edited {
-        app.script_revision = app.script_revision.wrapping_add(1);
+        app.global.script_revision = app.global.script_revision.wrapping_add(1);
+        app.mark_config_dirty();
     }
 }
 
@@ -972,7 +980,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
     });
     ui.horizontal_wrapped(|ui| {
-        let chosen = app.automation_sel != AutomationSel::None;
+        let chosen = app.global.automation_sel != AutomationSel::None;
         if theme::plain_button(ui, p, "Duplicate", chosen).clicked() {
             edit = Some(SidebarEdit::Duplicate);
         }
@@ -987,7 +995,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
         {
             edit = Some(SidebarEdit::Import);
         }
-        let what = match app.automation_sel {
+        let what = match app.global.automation_sel {
             AutomationSel::Program(_) => "Write the selected program out as a JSON file.",
             AutomationSel::None => "Write every registered program out as a JSON file.",
         };
@@ -998,9 +1006,10 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     search_box(app, ui);
     ui.add_space(6.0);
 
-    let query = app.automation_filter.trim().to_lowercase();
+    let query = app.global.automation_filter.trim().to_lowercase();
     egui::ScrollArea::vertical().id_salt("automation_sidebar_scroll").auto_shrink([false, false]).show(ui, |ui| {
         let programs: Vec<(usize, &ExternalTool)> = app
+            .global
             .settings
             .external_tools
             .iter()
@@ -1009,13 +1018,13 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
             .collect();
 
         ui.label(bold("Registered programs", 12.5).color(p.strong));
-        if app.settings.external_tools.is_empty() {
+        if app.global.settings.external_tools.is_empty() {
             ui.label(RichText::new("None yet. \"+ New tool\" adds one.").size(11.5).color(p.disabled));
         } else if programs.is_empty() {
             ui.label(RichText::new("No program matches the search.").size(11.5).color(p.disabled));
         }
         for (i, tool) in programs {
-            let sel = app.automation_sel == AutomationSel::Program(i);
+            let sel = app.global.automation_sel == AutomationSel::Program(i);
             let colour = if tool.is_runnable() { p.text } else { p.disabled };
             if list_row(ui, p, &tool.display_name(), &tool.command, sel, colour, p.accent).clicked() {
                 pick = Some(AutomationSel::Program(i));
@@ -1024,7 +1033,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
 
     if let Some(sel) = pick {
-        app.automation_sel = sel;
+        app.global.automation_sel = sel;
     }
     if let Some(edit) = edit {
         apply_sidebar_edit(app, edit);
@@ -1037,18 +1046,18 @@ fn search_box(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 4.0;
         let room = (ui.available_width() - 26.0).max(60.0);
         ui.add(
-            egui::TextEdit::singleline(&mut app.automation_filter)
+            egui::TextEdit::singleline(&mut app.global.automation_filter)
                 .id_salt("automation_sidebar_search")
                 .hint_text("Search…")
                 .desired_width(room),
         )
         .on_hover_text("Matches a name or executable, ignoring case");
         if ui
-            .add_enabled(!app.automation_filter.is_empty(), egui::Button::new("×").frame(false))
+            .add_enabled(!app.global.automation_filter.is_empty(), egui::Button::new("×").frame(false))
             .on_hover_text("Clear the search")
             .clicked()
         {
-            app.automation_filter.clear();
+            app.global.automation_filter.clear();
         }
     });
 }
@@ -1109,31 +1118,31 @@ fn list_row(
 fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
     match edit {
         SidebarEdit::NewProgram => {
-            app.settings.external_tools.push(ExternalTool { name: "New tool".into(), ..Default::default() });
-            app.automation_sel = AutomationSel::Program(app.settings.external_tools.len() - 1);
+            app.global.settings.external_tools.push(ExternalTool { name: "New tool".into(), ..Default::default() });
+            app.global.automation_sel = AutomationSel::Program(app.global.settings.external_tools.len() - 1);
         }
         SidebarEdit::AddPreset(preset) => {
-            let idx = add_preset_tool(&mut app.settings.external_tools, preset);
-            let added_name = app.settings.external_tools[idx].name.clone();
-            app.automation_sel = AutomationSel::Program(idx);
+            let idx = add_preset_tool(&mut app.global.settings.external_tools, preset);
+            let added_name = app.global.settings.external_tools[idx].name.clone();
+            app.global.automation_sel = AutomationSel::Program(idx);
             app.automation_msg = format!("Added preset \"{added_name}\".");
         }
-        SidebarEdit::Duplicate => match app.automation_sel {
+        SidebarEdit::Duplicate => match app.global.automation_sel {
             AutomationSel::Program(i) => {
-                if let Some(tool) = app.settings.external_tools.get(i).cloned() {
+                if let Some(tool) = app.global.settings.external_tools.get(i).cloned() {
                     let copy = ExternalTool { name: format!("{} copy", tool.display_name()), ..tool };
-                    app.settings.external_tools.insert(i + 1, copy);
-                    app.automation_sel = AutomationSel::Program(i + 1);
+                    app.global.settings.external_tools.insert(i + 1, copy);
+                    app.global.automation_sel = AutomationSel::Program(i + 1);
                 }
             }
             AutomationSel::None => {}
         },
-        SidebarEdit::Delete => match app.automation_sel {
-            AutomationSel::Program(i) if i < app.settings.external_tools.len() => {
-                app.settings.external_tools.remove(i);
-                app.automation_sel = AutomationSel::None;
+        SidebarEdit::Delete => match app.global.automation_sel {
+            AutomationSel::Program(i) if i < app.global.settings.external_tools.len() => {
+                app.global.settings.external_tools.remove(i);
+                app.global.automation_sel = AutomationSel::None;
             }
-            _ => app.automation_sel = AutomationSel::None,
+            _ => app.global.automation_sel = AutomationSel::None,
         },
         SidebarEdit::Import => choose_tools_to_import(app),
         SidebarEdit::Export => export_selection(app),
@@ -1142,8 +1151,8 @@ fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
 
 /// What the selected program -- or the whole registry -- exports as, and its suggested filename.
 fn selection_for_export(app: &App) -> (Vec<ExternalTool>, String) {
-    let tools = &app.settings.external_tools;
-    match app.automation_sel {
+    let tools = &app.global.settings.external_tools;
+    match app.global.automation_sel {
         AutomationSel::Program(i) if i < tools.len() => {
             (vec![tools[i].clone()], export_file_name(&tools[i].display_name()))
         }
@@ -1198,7 +1207,7 @@ fn choose_tools_to_import(app: &mut App) {
     match crate::tooling::read_tools_json(&path) {
         Ok(tools) => {
             app.automation_msg.clear();
-            app.automation_import = Some(ImportPreview {
+            app.global.automation_import = Some(ImportPreview {
                 path: path.display().to_string(),
                 tools,
             });
@@ -1211,11 +1220,11 @@ fn choose_tools_to_import(app: &mut App) {
 
 fn editor(app: &mut App, ui: &mut Ui, p: &Palette) {
     egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 4 }).show(ui, |ui| {
-        match app.automation_sel {
-            AutomationSel::Program(i) if i < app.settings.external_tools.len() => program_editor(app, ui, p, i),
+        match app.global.automation_sel {
+            AutomationSel::Program(i) if i < app.global.settings.external_tools.len() => program_editor(app, ui, p, i),
             _ => {
                 // an index left behind by a deletion counts as nothing selected
-                app.automation_sel = AutomationSel::None;
+                app.global.automation_sel = AutomationSel::None;
                 // a notice of its own height rather than one of the cards that claim the rest of
                 // the pane, so the target bar below it stays where it always is
                 let mut add_preset: Option<&'static ToolPreset> = None;
@@ -1338,7 +1347,7 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
     let mut copy_schema = false;
     let field_w = (ui.available_width() - 150.0).clamp(180.0, 420.0);
     {
-        let tool = &mut app.settings.external_tools[index];
+        let tool = &mut app.global.settings.external_tools[index];
         egui::Grid::new("automation_tool_edit").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             theme::grid_label(ui, p, "Menu label:");
             ui.add(egui::TextEdit::singleline(&mut tool.name).desired_width(field_w).hint_text("Inspect in script"));
@@ -1445,7 +1454,7 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
     }
     if browse {
         if let Some(path) = rfd::FileDialog::new().set_title("Choose a program").pick_file() {
-            app.settings.external_tools[index].command = path.display().to_string();
+            app.global.settings.external_tools[index].command = path.display().to_string();
         }
     }
 
@@ -1484,11 +1493,11 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
 /// Build a lightweight preview context from in-memory history metadata (no SQLite body loads).
 fn preview_context(app: &App) -> (crate::tooling::ToolContext, Option<usize>) {
     let url = app.automation_target.trim().to_string();
-    let picked = app.automation_source.filter(|id| app.history.row(*id).is_some());
+    let picked = app.automation_source.filter(|id| app.global.history.row(*id).is_some());
     let id = picked.or_else(|| {
         (!url.is_empty())
             .then(|| {
-                app.history
+                app.global.history
                     .rows()
                     .iter()
                     .rev()
@@ -1498,7 +1507,7 @@ fn preview_context(app: &App) -> (crate::tooling::ToolContext, Option<usize>) {
             .flatten()
     });
     if let Some(entry_id) = id {
-        if let Some(row) = app.history.row(entry_id) {
+        if let Some(row) = app.global.history.row(entry_id) {
             let target = if url.is_empty() {
                 crate::actions::entry_url(&row)
             } else {
@@ -1530,9 +1539,9 @@ fn format_preview_line(preview: &CommandPreview) -> String {
 
 fn render_command_preview(app: &App, ui: &mut Ui, p: &Palette) {
     let (ctx, source_id) = preview_context(app);
-    match app.automation_sel {
-        AutomationSel::Program(i) if i < app.settings.external_tools.len() => {
-            let prev = preview_tool_command(&app.settings.external_tools[i], &ctx, source_id);
+    match app.global.automation_sel {
+        AutomationSel::Program(i) if i < app.global.settings.external_tools.len() => {
+            let prev = preview_tool_command(&app.global.settings.external_tools[i], &ctx, source_id);
             egui::Frame::new()
                 .fill(p.deep)
                 .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
@@ -1627,15 +1636,15 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
     });
 
-    if !matches!(app.automation_sel, AutomationSel::None) {
+    if !matches!(app.global.automation_sel, AutomationSel::None) {
         ui.add_space(6.0);
         render_command_preview(app, ui, p);
     }
 
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        let selected_tool = match app.automation_sel {
-            AutomationSel::Program(i) => app.settings.external_tools.get(i),
+        let selected_tool = match app.global.automation_sel {
+            AutomationSel::Program(i) => app.global.settings.external_tools.get(i),
             AutomationSel::None => None,
         };
         let can_run = selected_tool.is_some();
@@ -1671,7 +1680,7 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// The last few recorded exchanges, newest first, as (history id, label).
 fn recent_targets(app: &App) -> Vec<(usize, String)> {
-    app.history
+    app.global.history
         .rows()
         .iter()
         .rev()
@@ -1681,7 +1690,7 @@ fn recent_targets(app: &App) -> Vec<(usize, String)> {
 }
 
 fn target_url_of(app: &App, id: usize) -> Option<String> {
-    app.history.row(id).map(|e| crate::actions::entry_url(&e))
+    app.global.history.row(id).map(|e| crate::actions::entry_url(&e))
 }
 
 // ---------------------------------------------------------------- console
@@ -1748,7 +1757,7 @@ fn console_inner(app: &mut App, ui: &mut Ui, p: &Palette, id_salt_prefix: &str) 
     }
     if clear {
         app.runs.clear_finished();
-        let _ = app.history.clear_tool_runs();
+        let _ = app.global.history.clear_tool_runs();
         app.automation_run_sel = None;
     }
 }
@@ -2085,8 +2094,8 @@ fn rhai_highlight_job(p: &Palette, src: &str, font_size: f32) -> egui::text::Lay
 
 /// Open the Automation tab, from wherever asked (Settings, the command palette).
 pub fn open(app: &mut App) {
-    app.tab = Tab::Automation;
-    app.show_settings = false;
+    app.global.tab = Tab::Automation;
+    app.global.show_settings = false;
 }
 
 

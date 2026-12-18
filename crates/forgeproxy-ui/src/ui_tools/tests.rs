@@ -93,7 +93,7 @@ mod external_tools_menu_tests {
         }];
         app.int_total = 1;
         app.show_attack = true;
-        app.settings.external_tools = tools;
+        app.global.settings.external_tools = tools;
         (ctx, app)
     }
 
@@ -489,14 +489,14 @@ mod logger_tests {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Proxy).build_with_ctx();
         app.proxy_sub = 1; // HTTP history
         ctx.enable_accesskit();
-        assert!(!app.capture_paused.load(Ordering::Relaxed), "recording out of the box");
+        assert!(!app.global.capture_paused.load(Ordering::Relaxed), "recording out of the box");
 
         click(&ctx, &mut app, "Pause capture");
-        assert!(app.capture_paused.load(Ordering::Relaxed), "the switch is on");
+        assert!(app.global.capture_paused.load(Ordering::Relaxed), "the switch is on");
         assert!(app.recorder().paused(), "and the store the tools record through is paused");
 
         click(&ctx, &mut app, "Resume capture");
-        assert!(!app.capture_paused.load(Ordering::Relaxed), "and off again");
+        assert!(!app.global.capture_paused.load(Ordering::Relaxed), "and off again");
         assert!(!app.recorder().paused());
     }
 
@@ -531,12 +531,12 @@ mod logger_tests {
         let scan_entry = crate::test_utils::HttpFixture::get("api.test", "/scanner")
             .with_response("200 OK", "ok")
             .into_history_entry(2, "Scanner");
-        app.history.push(rep_entry);
-        app.history.push(scan_entry);
+        app.global.history.push(rep_entry);
+        app.global.history.push(scan_entry);
 
         // Tool options pin Proxy first, followed by sorted distinct tools
         assert_eq!(
-            crate::ui_tools::history_tool_options(&app.history),
+            crate::ui_tools::history_tool_options(&app.global.history),
             vec!["Proxy".to_string(), "Repeater".to_string(), "Scanner".to_string()]
         );
 
@@ -623,7 +623,7 @@ mod interactor_tests {
         app.interactor_session = Some(session);
         app.interactor_server = "relay.test".into();
         app.interactor_sel = None;
-        app.tab = Tab::Interactor;
+        app.global.tab = Tab::Interactor;
         (ctx, app)
     }
 
@@ -911,7 +911,7 @@ mod interactor_tests {
             assert!(!find_all(&update, case.item).is_empty(), "case #{idx} ({}): the row menu is open", case.name);
             let item = find(&update, case.item).center();
             click_at(&ctx, &mut app, item, false);
-            assert_eq!(app.tab, case.tab, "case #{idx} ({}): it opened the tool", case.name);
+            assert_eq!(app.global.tab, case.tab, "case #{idx} ({}): it opened the tool", case.name);
             assert!((case.check)(&app), "case #{idx} ({}): carrying the row's own message", case.name);
         });
     }
@@ -1207,7 +1207,7 @@ mod interactor_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
-        assert!(app.history.entries().is_empty(), "relay traffic must not enter the shared traffic store");
-        assert_eq!(*app.next_id.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert!(app.global.history.entries().is_empty(), "relay traffic must not enter the shared traffic store");
+        assert_eq!(*app.global.next_id.lock().unwrap_or_else(|e| e.into_inner()), 0);
     }
 }

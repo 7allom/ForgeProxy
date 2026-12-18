@@ -43,11 +43,11 @@ pub fn overflow(app: &mut App, ui: &mut Ui) {
 pub fn project_items(app: &mut App, ui: &mut Ui) {
     let look = if ui.visuals().dark_mode { ThemeMode::DarkWorkstation } else { ThemeMode::LightWorkstation };
     let p = &theme::palette(look);
-    let save_sc = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::SaveProject);
+    let save_sc = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::SaveProject);
     use crate::ui_core::{load_config_native, open_project_native, save_project, save_project_as_native};
     if theme::menu_item(ui, p, "New project...", None).clicked() {
         close(ui);
-        app.show_new_project_dialog = true;
+        app.global.show_new_project_dialog = true;
     }
     if theme::menu_item(ui, p, "Open project...", None).clicked() {
         close(ui);
@@ -72,10 +72,10 @@ pub fn project_items(app: &mut App, ui: &mut Ui) {
 pub fn view_items(app: &mut App, ui: &mut Ui) {
     let look = if ui.visuals().dark_mode { ThemeMode::DarkWorkstation } else { ThemeMode::LightWorkstation };
     let p = &theme::palette(look);
-    let chord = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::ToggleInspector)
+    let chord = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::ToggleInspector)
         .unwrap_or_else(|| crate::hotkeys::command_chord("Shift+N"));
     let label = format!("Inspector panel   {chord}");
-    ui.checkbox(&mut app.inspector.show_inspector, label)
+    ui.checkbox(&mut app.global.inspector.show_inspector, label)
         .on_hover_text("The request/response Inspector in Repeater, Intercept and HTTP history");
     let current = app.eff().theme;
     let other = if current == ThemeMode::DarkWorkstation { "Light theme" } else { "Dark theme" };
@@ -87,15 +87,15 @@ pub fn view_items(app: &mut App, ui: &mut Ui) {
 }
 
 pub fn help_items(app: &mut App, ui: &mut Ui, p: &theme::Palette) {
-    let docs_sc = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::OpenDocs);
+    let docs_sc = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::OpenDocs);
     if theme::menu_item(ui, p, "Documentation", docs_sc.as_deref()).clicked() {
         crate::actions::open_docs(app);
         close(ui);
     }
-    let settings_sc = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::OpenSettings);
+    let settings_sc = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::OpenSettings);
     if theme::menu_item(ui, p, "Keyboard shortcuts", settings_sc.as_deref()).clicked() {
-        app.show_settings = true;
-        app.settings_page = crate::state::SettingsPage::Hotkeys;
+        app.global.show_settings = true;
+        app.global.settings_page = crate::state::SettingsPage::Hotkeys;
         close(ui);
     }
     ui.add_space(2.0);

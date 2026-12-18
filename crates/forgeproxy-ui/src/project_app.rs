@@ -4,7 +4,6 @@
 //! bridges `ProjectFile` with the live GUI [`crate::state::App`].
 
 use crate::project::{self, ProjectFile, AUTOSAVE_EVERY, FORMAT};
-use crate::scope::TargetScope;
 use crate::state::App;
 
 pub fn snapshot(app: &App) -> ProjectFile {
@@ -18,8 +17,9 @@ pub fn snapshot(app: &App) -> ProjectFile {
         match_replace: app.mr_rules.clone(),
         // the traffic is in the store's database already
         history: Vec::new(),
-        next_entry_id: *app.next_id.lock().unwrap_or_else(|e| e.into_inner()),
+        next_entry_id: *app.global.next_id.lock().unwrap_or_else(|e| e.into_inner()),
         websocket_messages: app
+            .global
             .proxy
             .ws_messages
             .lock()
@@ -90,10 +90,10 @@ pub fn sweep_orphaned_temporary_stores() -> usize {
 pub fn save(app: &App, path: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
     project::make_parent(p)?;
-    if app.history.path().as_deref() != Some(p) {
-        app.history.save_as(p)?;
+    if app.global.history.path().as_deref() != Some(p) {
+        app.global.history.save_as(p)?;
     }
-    project::save_into(&snapshot(app), &app.history, path)
+    project::save_into(&snapshot(app), &app.global.history, path)
 }
 
 /// Save the open project's state, off the window's thread, when [`AUTOSAVE_EVERY`] has passed
@@ -108,9 +108,9 @@ pub fn autosave(app: &mut App) {
     app.autosave.last = std::time::Instant::now();
     let file = snapshot(app);
     let (store, written, events) = (
-        app.history.clone(),
+        app.global.history.clone(),
         app.autosave.written.clone(),
-        app.proxy.events.clone(),
+        app.global.proxy.events.clone(),
     );
     std::thread::spawn(move || {
         if let Err(e) = project::autosave_now(&file, &store, &path, &written) {
@@ -127,9 +127,9 @@ pub fn open(app: &mut App, path: &str) -> Result<(), String> {
     }
     let f = project::read(path)?;
     stop_running_work(app);
-    app.history.open(p)?;
+    app.global.history.open(p)?;
     apply_all(app, f);
-    if let Ok(runs) = app.history.list_tool_runs() {
+    if let Ok(runs) = app.global.history.list_tool_runs() {
         app.runs.replace_with_persisted(runs);
     }
     app.automation_run_sel = None;
@@ -156,16 +156,15 @@ pub fn apply_settings(app: &mut App, f: &ProjectFile) {
     app.scan_login_url = f.scan_login_url.clone();
     app.scan_login_in_indicator = f.scan_login_in_indicator.clone();
     app.scan_login_out_indicator = f.scan_login_out_indicator.clone();
-    if let Ok(mut ses) = app.session.lock() {
-        *ses = f.session.clone();
-    }
+    *app.session.lock().unwrap_or_else(|e| e.into_inner()) = f.session.clone();
     if !f.match_replace.is_empty() {
         app.mr_rules = f.match_replace.clone();
     }
+    app.mark_config_dirty();
 }
 
 fn default_relay(app: &App) -> String {
-    let configured = app.settings.interactor_default_server.trim();
+    let configured = app.global.settings.interactor_default_server.trim();
     if configured.is_empty() {
         crate::interactor::DEFAULT_SERVER.to_string()
     } else {
@@ -185,142 +184,78 @@ pub fn stop_running_work(app: &mut App) {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     app.int_pause
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    app.int_attack_id += 1;
+    app.int_attack_id = app.int_attack_id.wrapping_add(1);
     app.int_running = false;
     app.seq_stop
         .store(true, std::sync::atomic::Ordering::SeqCst);
     app.seq_run_id = app.seq_run_id.wrapping_add(1);
     app.seq_running = false;
+    app.ws_iter_stop
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    app.ws_iter_running = false;
+    app.runs.cancel_all();
+    crate::ui_proxy::drop_all(app);
     crate::actions::ws_replay_disconnect(app);
     crate::actions::stop_discovery(app);
 }
 
-pub fn reset(app: &mut App) {
-    use crate::state::*;
-    stop_running_work(app);
-    app.history.reset_temporary();
-    *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    app.proxy
+fn clear_shared_runtime(app: &mut App) {
+    *app.global.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    app.global
+        .proxy
         .ws_messages
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    *app.proxy
+    *app.global
+        .proxy
         .ws_next_id
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = 0;
-    app.ws_sel = None;
-    app.ws_compose.clear();
-    app.ws_compose_msg.clear();
-    app.history_sel = None;
-    app.history_scroll_to = None;
-    app.site_map = crate::target::SiteMap::default();
-    app.site_map_cursor = 0;
-    app.target_selected_node = None;
-    app.target_selected_history_id = None;
-    app.sitemap_path = None;
-    app.site_map_global_search.clear();
-    app.site_map_panel_tab = 0;
-    app.site_map_insights_cache = None;
-    app.target_scope = TargetScope::default();
-    app.overrides = Overrides::default();
-    app.mr_rules = crate::rewrite::defaults();
-    app.intercept_default = crate::rules::INTERCEPT_AT_STARTUP;
-    app.intercept_only_in_scope = false;
-    app.tls_passthrough.clear();
-    app.skip_extensions = crate::rules::default_skip_extensions();
-    app.skip_extensions_sel = None;
-    app.tasks = default_tasks();
-    app.task_sel = 0;
-    app.findings.clear();
-    app.finding_sel = None;
-    app.finding_multi_sel.clear();
-    app.manual_finding = None;
-    app.finding_source_filter = crate::state::FindingSourceFilter::All;
-    app.finding_search.clear();
-    app.bump_findings_rev();
-    app.scan_profiles = crate::scan::ScanProfile::builtins();
-    app.active_scan_profile = 0;
-    *app.session.lock().unwrap_or_else(|e| e.into_inner()) =
-        crate::session::SessionManager::default();
-    app.sess_macro_sel = 0;
-    app.sess_msg.clear();
-    app.sess_macro_running = false;
-    app.show_new_scan = false;
-    app.new_scan_urls.clear();
-    app.new_scan_crawl = true;
-    app.organizer.clear();
-    app.org_sel = None;
-    app.org_collections = crate::organizer::default_collections();
-    app.org_collection = crate::organizer::INBOX;
-    app.org_view = crate::organizer::OrgView::default();
-    app.org_renaming = None;
-    app.org_new_collection = None;
-    app.org_message.clear();
-    app.reset_repeater();
-    app.rep_renaming = None;
-    app.rep_grouping = None;
-    app.ws_rep_messages.clear();
-    app.ws_rep_sel = None;
-    app.ws_rep_draft.clear();
-    app.ws_iter_list.clear();
-    app.ws_iter_msg.clear();
-    app.disc_hits.clear();
-    app.disc_sel = None;
-    app.disc_sent = 0;
-    app.disc_max_shown = 0;
-    app.disc_last_url.clear();
-    app.disc_msg.clear();
-    app.int_target = DEFAULT_INT_TARGET.into();
-    app.int_template = DEFAULT_INT_TEMPLATE.into();
-    app.int_payloads.clear();
-    app.int_payloads_b.clear();
-    app.int_source_a = Default::default();
-    app.int_source_b = Default::default();
-    app.int_rules_a.clear();
-    app.int_rules_b.clear();
-    app.int_extra_sets.clear();
-    app.int_active_set = 0;
-    app.int_grep_match.clear();
-    app.int_grep_extract.clear();
-    app.int_compare_baseline = false;
-    app.int_result_extract_names.clear();
-    app.int_filter = Default::default();
-    app.int_results.clear();
-    app.int_done = 0;
-    app.int_errors = 0;
-    app.int_store_backed = false;
-    app.int_page_cache.clear();
-    app.int_result_sel = None;
-    app.interactor_server = default_relay(app);
-    app.interactor_token.clear();
-    app.interactor_session = None;
-    app.scan_login_user.clear();
-    app.scan_login_password.clear();
-    app.scan_login_url.clear();
-    app.scan_login_in_indicator.clear();
-    app.scan_login_out_indicator.clear();
-    app.scan_login_test_msg.clear();
-    app.scan_login_test_running = false;
-    app.interactor_registering = false;
-    app.interactor_sel = None;
-    app.interactor_payloads.clear();
-    app.interactor_interactions.clear();
-    app.interactor_polling = false;
-    app.interactor_auto_poll = false;
-    app.interactor_last_poll = None;
-    app.interactor_view = crate::interactor::InteractorView::default();
-    app.interactor_msg.clear();
-    app.decoder_pending_delete = None;
-    app.runs.replace_with_persisted(Vec::new());
-    app.automation_run_sel = None;
-    app.project_name.clear();
-    app.project_path = None;
+    app.global
+        .proxy
+        .events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    app.global.project_epoch = app.global.project_epoch.wrapping_add(1);
+}
+
+fn replace_workspace(app: &mut App) {
+    let relay = default_relay(app);
+    let encoding = app.global.settings.int_payload_encoding;
+    let repaint = app.global.repaint.clone();
+    let run_ids = app.project.next_run_ids();
+    app.project = crate::state::ProjectWorkspaceState::fresh(relay, encoding, repaint, run_ids);
+}
+
+fn sync_intercept_default(app: &mut App) {
+    if app
+        .global
+        .proxy
+        .intercept
+        .load(std::sync::atomic::Ordering::SeqCst)
+        != app.project.intercept_default
+    {
+        crate::ui_proxy::toggle_intercept(app);
+    }
+}
+
+pub fn reset(app: &mut App) {
+    stop_running_work(app);
+    app.global.history.reset_temporary();
+    clear_shared_runtime(app);
+    replace_workspace(app);
+    sync_intercept_default(app);
+    app.mark_config_dirty();
+    app.sync_proxy_config();
 }
 
 /// Apply the whole project (data and settings).
 pub fn apply_all(app: &mut App, f: ProjectFile) {
     stop_running_work(app);
+    clear_shared_runtime(app);
+    replace_workspace(app);
     apply_settings(app, &f);
     if f.match_replace.is_empty() {
         app.mr_rules = crate::rewrite::defaults();
@@ -328,83 +263,44 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.project_name = f.name;
     let mut max_id = f
         .next_entry_id
-        .max(app.history.rows().iter().map(|r| r.id).max().unwrap_or(0));
+        .max(app.global.history.rows().iter().map(|r| r.id).max().unwrap_or(0));
     for e in f.history {
         let mut e = std::sync::Arc::unwrap_or_clone(e);
         if e.graphql.is_empty() {
             e.graphql = crate::graphql::operation_label(&e.request.text());
         }
         max_id = max_id.max(e.id);
-        app.history.push(e);
+        app.global.history.push(e);
     }
-    *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = max_id;
-    app.history_sel = None;
-    app.history_scroll_to = None;
-    app.site_map = crate::target::SiteMap::default();
-    app.site_map_cursor = 0;
-    app.target_selected_node = None;
-    app.target_selected_history_id = None;
-    app.sitemap_path = None;
-    app.site_map_global_search.clear();
-    app.site_map_panel_tab = 0;
-    app.site_map_insights_cache = None;
+    *app.global.next_id.lock().unwrap_or_else(|e| e.into_inner()) = max_id;
     let ws_max = f.websocket_messages.iter().map(|m| m.id).max().unwrap_or(0);
-    *app.proxy
+    *app.global
+        .proxy
         .ws_messages
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = f.websocket_messages;
-    *app.proxy
+    *app.global
+        .proxy
         .ws_next_id
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = ws_max;
-    app.ws_sel = None;
-    app.ws_compose.clear();
-    app.ws_compose_msg.clear();
     app.tasks = if f.tasks.is_empty() {
         crate::settings::default_tasks()
     } else {
         f.tasks
     };
-    app.task_sel = 0;
     app.findings = f.imported_findings;
-    app.finding_sel = None;
-    app.finding_multi_sel.clear();
-    app.manual_finding = None;
-    app.finding_source_filter = crate::state::FindingSourceFilter::All;
-    app.finding_search.clear();
     app.bump_findings_rev();
     app.scan_profiles = if f.scan_profiles.is_empty() {
         crate::scan::ScanProfile::builtins()
     } else {
         f.scan_profiles
     };
-    app.active_scan_profile = 0;
     *app.session.lock().unwrap_or_else(|e| e.into_inner()) = f.session;
-    app.sess_macro_sel = 0;
-    app.sess_msg.clear();
-    app.sess_macro_running = false;
     app.org_collections = f.org_collections;
     app.organizer = f.organizer;
-    crate::organizer::renumber(&mut app.organizer);
-    crate::organizer::adopt_orphans(&mut app.organizer, &mut app.org_collections);
-    app.org_collection = crate::organizer::INBOX;
-    app.org_sel = None;
-    app.org_renaming = None;
-    app.org_new_collection = None;
-    app.org_message.clear();
-    app.rep_renaming = None;
-    app.rep_grouping = None;
-    app.ws_rep_messages.clear();
-    app.ws_rep_sel = None;
-    app.ws_rep_draft.clear();
-    app.ws_iter_list.clear();
-    app.ws_iter_msg.clear();
-    app.disc_hits.clear();
-    app.disc_sel = None;
-    app.disc_sent = 0;
-    app.disc_max_shown = 0;
-    app.disc_last_url.clear();
-    app.disc_msg.clear();
+    crate::organizer::renumber(&mut app.project.organizer);
+    crate::organizer::adopt_orphans(&mut app.project.organizer, &mut app.project.org_collections);
     if !f.repeater_tabs.is_empty() {
         app.load_repeater_tabs(f.repeater_tabs, f.repeater_active);
     } else if !f.repeater_request.is_empty() {
@@ -424,9 +320,6 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     if !f.intruder_template.is_empty() {
         app.int_target = f.intruder_target;
         app.int_template = f.intruder_template;
-    } else {
-        app.int_target = crate::settings::DEFAULT_INT_TARGET.into();
-        app.int_template = crate::settings::DEFAULT_INT_TEMPLATE.into();
     }
     app.int_payloads = f.intruder_payloads;
     app.int_payloads_b = f.intruder_payloads_b;
@@ -435,20 +328,11 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.int_rules_a = f.intruder_rules_a;
     app.int_rules_b = f.intruder_rules_b;
     app.int_extra_sets = f.intruder_extra_sets;
-    app.int_active_set = 0;
     app.int_grep_match = f.intruder_grep_match;
     app.int_grep_extract = f.intruder_grep_extract;
     app.int_compare_baseline = f.intruder_compare_baseline;
     app.int_attack = f.intruder_attack;
     app.int_payload_encoding = f.intruder_payload_encoding;
-    app.int_result_extract_names.clear();
-    app.int_filter = Default::default();
-    app.int_results.clear();
-    app.int_done = 0;
-    app.int_errors = 0;
-    app.int_store_backed = false;
-    app.int_page_cache.clear();
-    app.int_result_sel = None;
     app.interactor_server = match f.interactor_server {
         Some(named) => named,
         None => default_relay(app),
@@ -460,23 +344,13 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.scan_login_url = f.scan_login_url;
     app.scan_login_in_indicator = f.scan_login_in_indicator;
     app.scan_login_out_indicator = f.scan_login_out_indicator;
-    app.interactor_registering = false;
-    app.interactor_sel = None;
     app.interactor_payloads = f.interactor_payloads;
     app.interactor_interactions = f.interactor_interactions;
     crate::interactor::renumber(&mut app.interactor_interactions);
-    app.interactor_auto_poll = false;
-    app.interactor_last_poll = None;
-    app.interactor_view = crate::interactor::InteractorView::default();
     app.intercept_default = f.intercept_at_startup;
-    if app
-        .proxy
-        .intercept
-        .load(std::sync::atomic::Ordering::SeqCst)
-        != app.intercept_default
-    {
-        crate::ui_proxy::toggle_intercept(app);
-    }
+    sync_intercept_default(app);
+    app.mark_config_dirty();
+    app.sync_proxy_config();
 }
 
 #[cfg(test)]
@@ -775,14 +649,14 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         // a screenshot path keeps the proxy listener off
         let mut app = crate::state::App::new(&cc, Some("/dev/null".into()), None, false);
-        app.history.push(crate::http::HttpEntry {
+        app.global.history.push(crate::http::HttpEntry {
             row: crate::http::EntryRow {
                 id: 1, tool: "Proxy".into(), method: "GET".into(), host: "h".into(), path: "/".into(), status: "200 OK".into(),
                 length: 0, mime: String::new(), url: String::new(), truncated: false, time: 0, elapsed_ms: 0, graphql: String::new(),
                 ..Default::default()
             }, request: Default::default(), response: Default::default(),
         });
-        *app.next_id.lock().unwrap() = 1;
+        *app.global.next_id.lock().unwrap() = 1;
         app.target_scope.add("https://shop.test");
         app.add_repeater_tab("GET", "https://x.test/", "GET / HTTP/1.1\n\n");
         app.int_payloads = "a\nb".into();
@@ -793,8 +667,8 @@ mod tests {
         reset(&mut app);
         assert!(!app.has_project_data());
         assert!(!app.has_unsaved_data());
-        assert!(app.history.entries().is_empty());
-        assert_eq!(*app.next_id.lock().unwrap(), 0);
+        assert!(app.global.history.entries().is_empty());
+        assert_eq!(*app.global.next_id.lock().unwrap(), 0);
         assert_eq!(app.repeater_tabs, crate::repeater::default_tabs());
         assert_eq!(app.active_repeater_tab, 0);
         assert!(app.tls_passthrough.is_empty());
@@ -842,21 +716,22 @@ mod tests {
             entry(2, "Repeater", "api.test", "/v1/users"),
             entry(3, "Intruder", "shop.test", "/pay"),
         ] {
-            app.history.push(e);
+            app.global.history.push(e);
         }
-        *app.next_id.lock().unwrap() = 3;
+        *app.global.next_id.lock().unwrap() = 3;
 
         let dir = std::env::temp_dir().join(format!("forge-logger-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("p.forge").display().to_string();
         save(&app, &path).expect("it saves");
-        assert_eq!(app.history.path().as_deref(), Some(std::path::Path::new(&path)), "the app carries on in the file it saved to");
+        assert_eq!(app.global.history.path().as_deref(), Some(std::path::Path::new(&path)), "the app carries on in the file it saved to");
         drop(app);
         // the temporary project's database went when the project moved into the file
         let mut loaded = fresh();
         open(&mut loaded, &path).expect("and opens again");
 
         let kept: Vec<(usize, String, String, String)> = loaded
+            .global
             .history
             .entries()
             .iter()
@@ -868,13 +743,13 @@ mod tests {
         assert_eq!(kept[2], (3, "Intruder".into(), "shop.test".into(), "/pay".into()));
 
         // the messages come back whole, which is what the detail pane under the table reads
-        let first = loaded.history.entries()[0].clone();
+        let first = loaded.global.history.entries()[0].clone();
         assert_eq!(first.request, "GET /cart HTTP/1.1\nHost: shop.test\n\n".into());
         assert_eq!(first.response, "HTTP/1.1 200 OK\n\nok".into());
         assert_eq!(first.url, "http://shop.test/cart");
         assert_eq!((first.status.as_str(), first.length, first.mime.as_str()), ("200 OK", 2, "text/html"));
         assert_eq!((first.time, first.elapsed_ms), (1_700_000_000, 12));
-        assert_eq!(*loaded.next_id.lock().unwrap(), 3, "and the next id carries on past the highest restored");
+        assert_eq!(*loaded.global.next_id.lock().unwrap(), 3, "and the next id carries on past the highest restored");
         drop(loaded);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -909,13 +784,13 @@ mod tests {
         let written = std::sync::atomic::AtomicU64::new(0);
 
         app.int_payloads = "one\ntwo".into();
-        assert_eq!(autosave_now(&snapshot(&app), &app.history, &a, &written), Ok(true), "a change is written");
+        assert_eq!(autosave_now(&snapshot(&app), &app.global.history, &a, &written), Ok(true), "a change is written");
         assert_eq!(read(&a).unwrap().intruder_payloads, "one\ntwo");
-        assert_eq!(autosave_now(&snapshot(&app), &app.history, &a, &written), Ok(false), "and not again while nothing changes");
+        assert_eq!(autosave_now(&snapshot(&app), &app.global.history, &a, &written), Ok(false), "and not again while nothing changes");
 
         // traffic needs no autosave: it is in the file as soon as it is recorded (after batch flush)
-        app.history.push(crate::test_utils::HttpFixture::get("h.test", "/live").into_history_entry(1, "Proxy"));
-        app.history.flush();
+        app.global.history.push(crate::test_utils::HttpFixture::get("h.test", "/live").into_history_entry(1, "Proxy"));
+        app.global.history.flush();
         assert_eq!(crate::store::read_project(std::path::Path::new(&a)).unwrap().max_entry_id, 1);
 
         // a save taken for `a` arrives after the app has moved on to `b`
@@ -923,7 +798,7 @@ mod tests {
         let stale = snapshot(&app);
         app.int_payloads = "b's own".into();
         save(&app, &b).expect("saved as b");
-        autosave_now(&stale, &app.history, &a, &written).expect("dropped quietly");
+        autosave_now(&stale, &app.global.history, &a, &written).expect("dropped quietly");
         assert_eq!(read(&b).unwrap().intruder_payloads, "b's own", "b is not overwritten with a's state");
 
         // the timer: nothing is attempted before the interval has passed
@@ -974,10 +849,10 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let app = App::new(&cc, Some("/dev/null".into()), None, false);
-        let temporary = app.history.path().expect("a temporary database");
+        let temporary = app.global.history.path().expect("a temporary database");
         let mut e = crate::test_utils::HttpFixture::get("h.test", "/kept").into_history_entry(1, "Proxy");
         e.response = vec![0u8, 0xff, 0x10].into();
-        app.history.push(e);
+        app.global.history.push(e);
         let dir = std::env::temp_dir().join(format!("forge-saveas-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = dir.join("first.forge").display().to_string();
@@ -1053,15 +928,15 @@ mod tests {
             .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm") && !n.ends_with(".lock"))
             .collect();
         assert_eq!(left, vec!["old.forge".to_string()], "with no backup or half-written file beside it");
-        let entries = app.history.entries();
+        let entries = app.global.history.entries();
         assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3, 9]);
         assert_eq!(entries[0].response.bytes(), response.as_slice(), "the binary body byte for byte");
         assert_eq!(entries[1].request.text(), format!("POST /graphql HTTP/1.1\nContent-Type: application/json\n\n{gql_body}"));
         assert_eq!(entries[1].graphql, "mutation SignIn", "the operation an older build never worked out");
         assert_eq!(app.project_name, "older");
         assert_eq!(app.skip_extensions, vec!["png".to_string()], "and the settings");
-        assert_eq!(app.proxy.ws_messages.lock().unwrap().iter().map(|m| m.payload.clone()).collect::<Vec<_>>(), vec!["hi".to_string()]);
-        assert_eq!(*app.next_id.lock().unwrap(), 9, "numbering carries on past the highest id");
+        assert_eq!(app.global.proxy.ws_messages.lock().unwrap().iter().map(|m| m.payload.clone()).collect::<Vec<_>>(), vec!["hi".to_string()]);
+        assert_eq!(*app.global.next_id.lock().unwrap(), 9, "numbering carries on past the highest id");
         assert_eq!(app.project_path.as_deref(), Some(path_s.as_str()));
 
         // and it opens again as it is now, migrated once
@@ -1070,7 +945,7 @@ mod tests {
         let cc2 = eframe::CreationContext::_new_kittest(ctx2);
         let mut again = App::new(&cc2, Some("/dev/null".into()), None, false);
         open(&mut again, &path_s).expect("the migrated file opens");
-        assert_eq!(again.history.len(), 2);
+        assert_eq!(again.global.history.len(), 2);
         drop(again);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1089,13 +964,13 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
-        app.history.push(crate::test_utils::HttpFixture::get("keep.test", "/").into_history_entry(1, "Proxy"));
+        app.global.history.push(crate::test_utils::HttpFixture::get("keep.test", "/").into_history_entry(1, "Proxy"));
         let err = open(&mut app, &path.display().to_string()).expect_err("it does not open");
         assert!(err.contains("Not a project file"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), cut, "the file is untouched");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(left.len(), 1, "nothing half-written is left beside it");
-        assert_eq!(app.history.rows()[0].host, "keep.test", "and the open project is still open");
+        assert_eq!(app.global.history.rows()[0].host, "keep.test", "and the open project is still open");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1107,7 +982,7 @@ mod tests {
         let ctx = eframe::egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let app = App::new(&cc, Some("/dev/null".into()), None, false);
-        app.proxy.ws_messages.lock().unwrap().push(std::sync::Arc::new(crate::websocket::WsMessage {
+        app.global.proxy.ws_messages.lock().unwrap().push(std::sync::Arc::new(crate::websocket::WsMessage {
             id: 1,
             entry_id: 7,
             host: "shop.test".into(),
@@ -1136,11 +1011,11 @@ mod tests {
         let mut fresh = App::new(&cc2, Some("/dev/null".into()), None, false);
         fresh.ws_sel = Some(1);
         apply_all(&mut fresh, read_back);
-        let kept = fresh.proxy.ws_messages.lock().unwrap().clone();
+        let kept = fresh.global.proxy.ws_messages.lock().unwrap().clone();
         assert_eq!(kept.len(), 1, "and the messages come back with the project");
         assert_eq!((kept[0].entry_id, kept[0].payload.as_str()), (7, "hello"));
         assert_eq!(kept[0].direction, crate::websocket::Direction::ServerToClient);
-        assert_eq!(*fresh.proxy.ws_next_id.lock().unwrap(), 1, "and numbering carries on from what was kept");
+        assert_eq!(*fresh.global.proxy.ws_next_id.lock().unwrap(), 1, "and numbering carries on from what was kept");
 
         // a project saved before any of this opens with none, and nothing else is disturbed
         let old = r#"{"version":1,"name":"o","match_replace":[],"history":[],"tasks":[],"organizer":[],
@@ -1149,7 +1024,7 @@ mod tests {
         let f: ProjectFile = serde_json::from_str(old).expect("an older project file still reads");
         assert!(f.websocket_messages.is_empty());
         apply_all(&mut fresh, f);
-        assert!(fresh.proxy.ws_messages.lock().unwrap().is_empty(), "and opening it clears what the last project had");
+        assert!(fresh.global.proxy.ws_messages.lock().unwrap().is_empty(), "and opening it clears what the last project had");
         assert_eq!(fresh.ws_sel, None, "and the selection does not point into the project that was closed");
     }
 
@@ -1176,7 +1051,7 @@ mod tests {
         let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
         apply_all(&mut app, f);
 
-        let kept = app.history.entries();
+        let kept = app.global.history.entries();
         assert_eq!(kept[0].graphql, "mutation SignIn", "and the load works it out from the request");
     }
 
@@ -1205,7 +1080,7 @@ mod tests {
         let mut app = crate::state::App::new(&cc, Some("/dev/null".into()), None, false);
         apply_all(&mut app, f);
         assert_eq!(app.project_name, "older");
-        let kept = app.history.entries();
+        let kept = app.global.history.entries();
         assert_eq!(kept.len(), 1, "the entry survived the load");
         assert_eq!((kept[0].id, kept[0].path.as_str()), (4, "/pay"));
     }
@@ -1245,7 +1120,7 @@ mod tests {
             let ctx = egui::Context::default();
             let cc = eframe::CreationContext::_new_kittest(ctx);
             let mut app = crate::state::App::new(&cc, Some("/dev/null".into()), None, false);
-            app.settings.interactor_default_server = case.configured.to_string();
+            app.global.settings.interactor_default_server = case.configured.to_string();
 
             let relay = match case.in_file {
                 Some(named) => format!(r#","interactor_server":"{named}""#),
@@ -1268,12 +1143,12 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = crate::state::App::new(&cc, Some("/dev/null".into()), None, false);
-        app.settings.interactor_default_server = "default.example.com".into();
+        app.global.settings.interactor_default_server = "default.example.com".into();
         app.interactor_server = "something.else".into();
         reset(&mut app);
         assert_eq!(app.interactor_server, "default.example.com", "a new project opens on the default");
 
-        app.settings.interactor_default_server.clear();
+        app.global.settings.interactor_default_server.clear();
         app.interactor_server = "something.else".into();
         reset(&mut app);
         assert_eq!(app.interactor_server, "", "and on nothing when none is set");
@@ -1284,7 +1159,7 @@ mod tests {
     #[test]
     fn legacy_match_replace_rule_drops_removed_command_fields() {
         let mut app = crate::test_utils::MockAppBuilder::new().build();
-        app.settings.external_tools.clear();
+        app.global.settings.external_tools.clear();
         let json = r#"{"enabled":true,"kind":"RequestHeader","regex":false,"match_text":"","replace_text":"",
             "comment":"Emulate desktop UA","case_sensitive":false,"action":"TransformCommand",
             "command":"touch /tmp/forgeproxy-should-never-exist","program":"helper","timeout_ms":60000}"#;
@@ -1426,10 +1301,142 @@ mod tests {
 
         // Clearing removes persisted runs from SQLite too.
         reopened.runs.clear_finished();
-        reopened.history.clear_tool_runs().unwrap();
-        assert!(reopened.history.list_tool_runs().unwrap().is_empty());
+        reopened.global.history.clear_tool_runs().unwrap();
+        assert!(reopened.global.history.list_tool_runs().unwrap().is_empty());
 
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Switching projects via `reset()` or `apply_all()` replaces `ProjectWorkspaceState`
+    /// wholesale and cleans up shared runtime buffers (held intercept items, active external
+    /// tool runs, proxy events, and `project_epoch`) while preserving `GlobalAppState`.
+    #[test]
+    fn reset_and_apply_all_isolate_project_workspace_and_preserve_global_state() {
+        use std::sync::atomic::Ordering;
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+
+        // Configure global state that must survive project switches.
+        app.global.settings.theme = crate::theme::ThemeMode::LightWorkstation;
+        app.global.proxy_host = "127.0.0.2".into();
+        app.global.rail_collapsed = true;
+        app.mark_config_dirty();
+
+        let dirty_workspace = |app: &mut App| -> std::sync::mpsc::Receiver<crate::proxy::Decision> {
+            // Comparer
+            crate::ui_comparer::add_text(app, "Item A", "alpha");
+            app.comparer_paste = "stale paste".into();
+            // Sequencer
+            app.seq_template = "GET /token HTTP/1.1\n\n".into();
+            app.seq_samples = vec!["tok1".into(), "tok2".into()];
+            app.seq_paste = "manual".into();
+            // Decoder / JWT
+            app.dec_blocks[0].text = "secret".into();
+            app.dec_raw = vec![b"secret".to_vec()];
+            app.dec_hmac_key = "hmac-secret".into();
+            app.jwt_input = "a.b.c".into();
+            // Discovery / WS Replay / Automation forms
+            app.disc_base_url = "https://old.test/".into();
+            app.disc_list = "admin\nlogin".into();
+            app.ws_rep_url = "wss://old.test/ws".into();
+            app.ws_rep_headers = "Cookie: old=1".into();
+            app.ws_iter_list = "one\ntwo".into();
+            app.automation_target = "https://old.test/".into();
+            app.script_test_exchange = Some(42);
+            // Divergent fields between old reset() and apply_all()
+            app.interactor_polling = true;
+            app.show_new_scan = true;
+            app.org_view.search = "old filter".into();
+            app.overrides.theme = Some(crate::theme::ThemeMode::DarkWorkstation);
+            app.mark_config_dirty();
+            // Proxy intercept flipped away from default + a held item waiting on a channel
+            app.global.proxy.intercept.store(!crate::rules::INTERCEPT_AT_STARTUP, Ordering::SeqCst);
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.global.proxy.held.lock().unwrap().push(crate::proxy::Held {
+                id: 99,
+                kind: crate::proxy::HeldKind::Request,
+                raw: "GET /old HTTP/1.1\r\n\r\n".into(),
+                url: "http://old.test/old".into(),
+                note: String::new(),
+                reply: tx,
+            });
+            // Active external tool run & proxy event log
+            let tctx = crate::tooling::ToolContext::default();
+            let _ = app.runs.begin("old-tool", crate::tooling::RunOrigin::Program("old".into()), &tctx);
+            crate::proxy::log(&app.global.proxy.events, "old project event");
+            rx
+        };
+
+        // 1. Verify reset() clears everything project-scoped and preserves global state.
+        let held_rx = dirty_workspace(&mut app);
+        let epoch_before = app.global.project_epoch;
+        let run_ids_before = (app.int_attack_id, app.seq_run_id, app.ws_rep_conn_id, app.disc_run_id);
+        reset(&mut app);
+
+        assert!(matches!(held_rx.try_recv(), Ok(crate::proxy::Decision::Drop)), "reset must drop held proxy items");
+        assert!(app.global.proxy.held.lock().unwrap().is_empty());
+        assert!(app.global.proxy.events.lock().unwrap().is_empty(), "reset must clear proxy events");
+        assert_eq!(app.global.proxy.intercept.load(Ordering::SeqCst), crate::rules::INTERCEPT_AT_STARTUP);
+        assert_eq!(app.global.project_epoch, epoch_before + 1, "reset must bump project_epoch for egui temp caches");
+        assert!(app.int_attack_id > run_ids_before.0);
+        assert!(app.seq_run_id > run_ids_before.1);
+        assert!(app.ws_rep_conn_id > run_ids_before.2);
+        assert!(app.disc_run_id > run_ids_before.3);
+        assert!(app.comparer_items.is_empty() && app.comparer_paste.is_empty());
+        assert!(app.seq_samples.is_empty() && app.seq_template.is_empty() && app.seq_paste.is_empty());
+        assert!(app.dec_blocks[0].text.is_empty() && app.dec_hmac_key.is_empty() && app.jwt_input.is_empty());
+        assert!(app.disc_list.is_empty() && app.ws_rep_headers.is_empty() && app.ws_iter_list.is_empty());
+        assert!(app.automation_target.is_empty() && app.script_test_exchange.is_none());
+        assert!(app.runs.snapshot().is_empty());
+        assert!(!app.interactor_polling && !app.show_new_scan && app.org_view.search.is_empty());
+        // Global state preserved & effective theme reverted to global setting.
+        assert_eq!(app.global.settings.theme, crate::theme::ThemeMode::LightWorkstation);
+        assert_eq!(app.eff().theme, crate::theme::ThemeMode::LightWorkstation);
+        assert_eq!(app.global.proxy_host, "127.0.0.2");
+        assert!(app.global.rail_collapsed);
+
+        // 2. Verify apply_all() clears the same stale state when opening another project.
+        let held_rx2 = dirty_workspace(&mut app);
+        let epoch_before_apply = app.global.project_epoch;
+        let mut incoming = ProjectFile { name: "next".into(), ..Default::default() };
+        incoming.intercept_at_startup = !crate::rules::INTERCEPT_AT_STARTUP;
+        apply_all(&mut app, incoming);
+
+        assert!(matches!(held_rx2.try_recv(), Ok(crate::proxy::Decision::Drop)), "apply_all must drop held proxy items");
+        assert!(app.global.proxy.events.lock().unwrap().is_empty());
+        assert_eq!(app.global.project_epoch, epoch_before_apply + 1);
+        assert_eq!(app.global.proxy.intercept.load(Ordering::SeqCst), !crate::rules::INTERCEPT_AT_STARTUP);
+        assert!(app.comparer_items.is_empty() && app.seq_samples.is_empty() && app.dec_hmac_key.is_empty() && app.jwt_input.is_empty());
+        assert!(!app.interactor_polling && !app.show_new_scan && app.org_view.search.is_empty());
+        assert_eq!(app.project_name, "next");
+        assert_eq!(app.global.proxy_host, "127.0.0.2");
+        assert!(app.global.rail_collapsed);
+    }
+
+    /// `apply_settings()` restores session state even if the session mutex was previously poisoned.
+    #[test]
+    fn apply_settings_recovers_from_poisoned_session_mutex() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+        let ses = app.session.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = ses.lock().unwrap();
+            panic!("poison session mutex");
+        })
+        .join();
+        assert!(app.session.lock().is_err());
+
+        let mut f = ProjectFile::default();
+        f.session.macros.push(crate::session::LoginMacro {
+            name: "restored".into(),
+            steps: Vec::new(),
+        });
+        apply_settings(&mut app, &f);
+        let restored = app.session.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(restored.macros.len(), 1);
+        assert_eq!(restored.macros[0].name, "restored");
     }
 }

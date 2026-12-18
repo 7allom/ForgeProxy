@@ -142,12 +142,12 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
             } else {
                 "Temporary project"
             };
-            let proxy_running = app.proxy.running.load(Ordering::SeqCst);
-            let proxy_intercept = app.proxy.intercept.load(Ordering::SeqCst);
+            let proxy_running = app.global.proxy.running.load(Ordering::SeqCst);
+            let proxy_intercept = app.global.proxy.intercept.load(Ordering::SeqCst);
             let (proxy_val, proxy_sub, proxy_col) = match (proxy_running, proxy_intercept) {
                 (false, _) => ("Listener off".to_string(), "Configure in Proxy > Settings".to_string(), p.error),
-                (true, true) => (format!("Intercepting :{}", app.proxy_port), "Holding requests in Proxy > Intercept".to_string(), p.warning),
-                (true, false) => (format!("Listening :{}", app.proxy_port), "Passing and recording traffic".to_string(), p.success),
+                (true, true) => (format!("Intercepting :{}", app.global.proxy_port), "Holding requests in Proxy > Intercept".to_string(), p.warning),
+                (true, false) => (format!("Listening :{}", app.global.proxy_port), "Passing and recording traffic".to_string(), p.success),
             };
             let (scope_val, scope_sub) = {
                 let inc = app.target_scope.include.iter().filter(|r| r.enabled).count();
@@ -181,7 +181,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 let _ = status_card(ui, p, "project", "Project", &app.project_name, project_kind, p.strong, false);
                 let _ = status_card(ui, p, "proxy", "Proxy", &proxy_val, &proxy_sub, proxy_col, false);
                 if status_card(ui, p, "scope", "Scope", &scope_val, &scope_sub, p.strong, true) {
-                    app.tab = Tab::Target;
+                    app.global.tab = Tab::Target;
                     app.target_sub = 1;
                 }
                 let _ = status_card(ui, p, "tasks", "Tasks", &tasks_val, &tasks_sub, tasks_col, false);
@@ -370,7 +370,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
 
             // Recent events preview (clicks through to bottom Event log drawer)
             let recent: Vec<(String, String, crate::proxy::Level)> = {
-                let ev = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
+                let ev = app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
                 let start = ev.len().saturating_sub(5);
                 ev.range(start..ev.len())
                     .rev()
@@ -389,7 +389,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Open Event log drawer");
                     if hdr.clicked() {
-                        app.drawer = Some(DrawerTab::EventLog);
+                        app.global.drawer = Some(DrawerTab::EventLog);
                     }
                     ui.add_space(4.0);
                     if recent.is_empty() {
@@ -497,7 +497,7 @@ fn tasks_view(app: &mut App, ui: &mut Ui, p: &Palette) {
         match task.kind {
             TaskKind::LiveCrawl => {
                 let items: Vec<std::sync::Arc<crate::http::EntryRow>> = if task.capturing {
-                    app.history.rows().iter().filter(|e| e.tool == "Proxy").cloned().collect()
+                    app.global.history.rows().iter().filter(|e| e.tool == "Proxy").cloned().collect()
                 } else { Vec::new() };
                 live_task(app, ui, p, &task, &items)
             }
@@ -524,7 +524,7 @@ fn tasks_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                             .scan_profiles
                             .get(app.active_scan_profile)
                             .map(|pr| (pr.depth, pr.max_pages))
-                            .unwrap_or((app.settings.scan_depth, app.settings.scan_max_pages));
+                            .unwrap_or((app.global.settings.scan_depth, app.global.settings.scan_max_pages));
                         if let Some(sev) = scan_summary(ui, p, &task, depth, max_pages) {
                             app.finding_source_filter = FindingSourceFilter::Task(task.id);
                             app.finding_search.clear();
@@ -794,7 +794,7 @@ fn live_task(app: &mut App, ui: &mut Ui, p: &Palette, task: &Task, items: &[std:
     }
     if let Some(e) = picked {
         // show the item in Target > Site map: its host/path selected in the tree, its request below
-        app.tab = Tab::Target;
+        app.global.tab = Tab::Target;
         app.target_sub = 0;
         let url = actions::entry_url(e);
         app.target_selected_node = Some(crate::target::node_url_for(&url));
@@ -1130,7 +1130,7 @@ pub(crate) fn jump_to_finding(app: &mut App, target: &Finding) {
         app.report_filter = crate::export::ReportFilter::all();
     }
     app.finding_sel = Some(target.dedup_key());
-    app.tab = Tab::Dashboard;
+    app.global.tab = Tab::Dashboard;
     app.dash_sub = 1;
 }
 
@@ -1487,7 +1487,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
             {
                 let findings: Vec<Finding> = filtered.iter().map(|row| row.finding.clone()).collect();
                 let meta = report_meta_for(app, source_task_idx);
-                if let Some(msg) = export_report(&findings, &app.history, fmt, &app.report_filter, &meta) {
+                if let Some(msg) = export_report(&findings, &app.global.history, fmt, &app.report_filter, &meta) {
                     app.report_msg = msg;
                 }
             }
@@ -1701,7 +1701,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
         }
     }
     let selected_row = filtered[sel].clone();
-    let menu_tools = crate::ui_tools::menu_external_tools(&app.settings);
+    let menu_tools = crate::ui_tools::menu_external_tools(&app.global.settings);
     let mut row_action: Option<(FindingRow, FindingAction)> = None;
 
     match layout {
@@ -1772,7 +1772,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                     app.finding_sel = Some(row_key);
                                 }
                                 let mut picked = None;
-                                let entry_exists = row.finding.entry_id.is_some_and(|id| app.history.row(id).is_some());
+                                let entry_exists = row.finding.entry_id.is_some_and(|id| app.global.history.row(id).is_some());
                                 r.context_menu(|ui| {
                                     finding_row_context_menu(ui, &menu_tools, row.finding.entry_id, entry_exists, &mut picked);
                                 });
@@ -1828,7 +1828,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                                     app.finding_sel = Some(row_key);
                                 }
                                 let mut picked = None;
-                                let entry_exists = f.entry_id.is_some_and(|id| app.history.row(id).is_some());
+                                let entry_exists = f.entry_id.is_some_and(|id| app.global.history.row(id).is_some());
                                 r.context_menu(|ui| {
                                     finding_row_context_menu(ui, &menu_tools, f.entry_id, entry_exists, &mut picked);
                                 });
@@ -1900,7 +1900,7 @@ fn finding_inspector(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some(eid) = f.entry_id {
-                        let exists = app.history.row(eid).is_some();
+                        let exists = app.global.history.row(eid).is_some();
                         let tip = if exists {
                             format!("Jump to entry #{eid} in Proxy > HTTP history")
                         } else {
@@ -2038,7 +2038,7 @@ fn finding_inspector(
                 let resolved_evidence: Option<Finding> = if f.entry_id.is_some()
                     && (f.request.trim().is_empty() || f.response.trim().is_empty())
                 {
-                    Some(crate::export::resolve_finding_with_store(f, &app.history))
+                    Some(crate::export::resolve_finding_with_store(f, &app.global.history))
                 } else {
                     None
                 };
@@ -2277,8 +2277,8 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             .selected_text(&cur_name)
                             .width(220.0)
                             .show_ui(ui, |ui| {
-                                for (idx, prof) in app.scan_profiles.iter().enumerate() {
-                                    ui.selectable_value(&mut app.active_scan_profile, idx, &prof.name);
+                                for (idx, prof) in app.project.scan_profiles.iter().enumerate() {
+                                    ui.selectable_value(&mut app.project.active_scan_profile, idx, &prof.name);
                                 }
                             });
                     });
@@ -2314,7 +2314,7 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     .scan_profiles
                     .get(app.active_scan_profile)
                     .map(|pr| (pr.intensity, pr.depth, pr.max_pages))
-                    .unwrap_or((app.settings.scan_intensity, app.settings.scan_depth, app.settings.scan_max_pages));
+                    .unwrap_or((app.global.settings.scan_intensity, app.global.settings.scan_depth, app.global.settings.scan_max_pages));
                 ui.add(egui::Label::new(RichText::new(format!(
                     "{} intensity · depth {} · max {} locations · {} min cap (Settings > Scanner). Only scan authorized targets.",
                     eff_intensity.label(), eff_depth, eff_pages, rules::CRAWL_MAX_TIME_MIN
@@ -2515,7 +2515,7 @@ fn report_meta_for(app: &App, task: Option<usize>) -> crate::export::ReportMeta 
         .map(|t| t.title())
         .unwrap_or_else(|| app.project_name.clone());
     let scope_summary = {
-        let cfg = app.proxy.config();
+        let cfg = app.global.proxy.config();
         let sc = &cfg.scope;
         if sc.include.is_empty() {
             "Default (same-origin)".into()
@@ -2638,7 +2638,7 @@ mod tests {
         ctx.enable_accesskit();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, Some("/dev/null".into()), Some(Tab::Dashboard), false);
-        app.force_exit = false;
+        app.global.force_exit = false;
         (ctx, app)
     }
 
@@ -3006,7 +3006,7 @@ mod tests {
     fn issues_import_button_is_enabled_when_empty_and_merges_findings() {
         let (ctx, mut app) = dash_app();
         // Open Findings drawer when there are 0 findings
-        app.drawer = Some(crate::state::DrawerTab::Findings);
+        app.global.drawer = Some(crate::state::DrawerTab::Findings);
         frame(&ctx, &mut app, vec![]);
         let update = frame(&ctx, &mut app, vec![]);
         let import_node = update
@@ -3086,8 +3086,8 @@ mod tests {
         let update = frame(&ctx, &mut app, vec![]);
         let ev_hdr = center(find_rect(&update, "Recent events", None));
         click_at(&ctx, &mut app, ev_hdr);
-        assert_eq!(app.drawer, Some(DrawerTab::EventLog));
-        app.drawer = None;
+        assert_eq!(app.global.drawer, Some(DrawerTab::EventLog));
+        app.global.drawer = None;
 
         // Add 1 scan finding + 1 imported finding -> sub-tab becomes "Findings (2)"
         app.tasks.push(Task {
@@ -3215,13 +3215,13 @@ mod tests {
         assert_eq!(cwe_rows[0].finding.name, "SQL Injection");
 
         // jump_to_imported_finding resets filters and selects the exact imported row in Dashboard > Findings
-        app.tab = Tab::Automation;
+        app.global.tab = Tab::Automation;
         let jumped = crate::ui_automation::console::jump_to_imported_finding(
             &mut app,
             "[new] [Medium] Open Redirect — api.test/go",
         );
         assert!(jumped);
-        assert_eq!(app.tab, Tab::Dashboard);
+        assert_eq!(app.global.tab, Tab::Dashboard);
         assert_eq!(app.dash_sub, 1);
         assert_eq!(app.finding_source_filter, FindingSourceFilter::All);
         assert!(app.finding_search.is_empty());
@@ -3305,25 +3305,25 @@ mod tests {
         let _ = find_rect(&update, "Send to External Tool", Some(egui::accesskit::Role::Button));
 
         click_at(&ctx, &mut app, rep_btn);
-        assert_eq!(app.tab, Tab::Repeater);
+        assert_eq!(app.global.tab, Tab::Repeater);
         assert_eq!(app.rep().url, "http://local.test:8080/api/login");
         assert_eq!(app.rep().request, raw_post);
 
         // Send imported URL-only finding to Intruder via inspector button
-        app.tab = Tab::Dashboard;
+        app.global.tab = Tab::Dashboard;
         app.dash_sub = 1;
         app.finding_sel = Some(app.findings[0].dedup_key());
         frame(&ctx, &mut app, vec![]);
         let update2 = frame(&ctx, &mut app, vec![]);
         let int_btn = center(find_rect(&update2, "Send to Intruder", Some(egui::accesskit::Role::Button)));
         click_at(&ctx, &mut app, int_btn);
-        assert_eq!(app.tab, Tab::Intruder);
+        assert_eq!(app.global.tab, Tab::Intruder);
         assert_eq!(app.int_target, "https://ext.test");
         assert!(app.int_template.starts_with("GET /redir?to=evil HTTP/1.1\r\n"));
 
         // External tool launch: edit_before_run / with_options opens Quick-Launch modal
-        app.settings.external_tools.clear();
-        app.settings.external_tools.push(crate::tokenize::ExternalTool {
+        app.global.settings.external_tools.clear();
+        app.global.settings.external_tools.push(crate::tokenize::ExternalTool {
             name: "probe".into(),
             command: "echo".into(),
             args: "{url}".into(),
@@ -3345,7 +3345,7 @@ mod tests {
 
         // Immediate launch with edit_before_run: false and with_options: false
         app.quick_launch = None;
-        app.settings.external_tools[0].edit_before_run = false;
+        app.global.settings.external_tools[0].edit_before_run = false;
         apply_finding_action(
             &mut app,
             &rows[0],
@@ -3436,19 +3436,19 @@ mod tests {
         // 3. Send to Repeater loads authentic POST request and http:// URL
         let rep_btn = center(find_rect(&update, "Send to Repeater", Some(egui::accesskit::Role::Button)));
         click_at(&ctx, &mut app, rep_btn);
-        assert_eq!(app.tab, Tab::Repeater);
+        assert_eq!(app.global.tab, Tab::Repeater);
         assert_eq!(app.rep().url, "http://local.test/api/login");
         assert_eq!(app.rep().request, raw_post);
 
         // 4. Open in HTTP History jumps to Proxy > HTTP history, selects entry_id, and clears mismatched tool filter
-        app.tab = Tab::Dashboard;
+        app.global.tab = Tab::Dashboard;
         app.dash_sub = 1;
         app.history_tool_filter = Some("Proxy".into());
         frame(&ctx, &mut app, vec![]);
         let update_hist = frame(&ctx, &mut app, vec![]);
         let hist_btn = center(find_rect(&update_hist, "Open in HTTP History", Some(egui::accesskit::Role::Button)));
         click_at(&ctx, &mut app, hist_btn);
-        assert_eq!(app.tab, Tab::Proxy);
+        assert_eq!(app.global.tab, Tab::Proxy);
         assert_eq!(app.proxy_sub, 1);
         assert_eq!(app.history_sel, Some(entry_id));
         assert!(app.history_tool_filter.is_none());
@@ -3459,7 +3459,7 @@ mod tests {
         let html_path = dir.join("passive.html");
         let msg = export_report_to_with_options(
             &app.tasks[1].findings,
-            &app.history,
+            &app.global.history,
             &html_path,
             &crate::export::ReportFilter::all(),
             &crate::export::ReportMeta::default(),
@@ -3472,7 +3472,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // 6. Finding without entry_id does NOT show "Open in HTTP History"
-        app.tab = Tab::Dashboard;
+        app.global.tab = Tab::Dashboard;
         app.dash_sub = 1;
         app.tasks[1].findings.clear();
         app.findings.push(Finding::new(
@@ -3648,7 +3648,7 @@ mod tests {
     #[test]
     fn manual_finding_creation_from_repeater_and_validation() {
         let (ctx, mut app) = dash_app();
-        app.tab = Tab::Repeater;
+        app.global.tab = Tab::Repeater;
         let raw_req = "POST /api/orders HTTP/1.1\r\nHost: shop.test\r\n\r\n{\"id\":42}";
         let raw_resp = "HTTP/1.1 200 OK\r\n\r\n{\"owner\":\"bob\"}";
         app.repeater_tabs[0].url = "https://shop.test/api/orders".into();
@@ -3703,7 +3703,7 @@ mod tests {
         let rev_before = app.findings_rev;
         assert!(submit_manual_finding(&mut app));
         assert!(app.manual_finding.is_none());
-        assert_eq!(app.tab, Tab::Dashboard);
+        assert_eq!(app.global.tab, Tab::Dashboard);
         assert_eq!(app.dash_sub, 1);
         assert!(app.findings_rev > rev_before);
         assert_eq!(app.findings.len(), 1);

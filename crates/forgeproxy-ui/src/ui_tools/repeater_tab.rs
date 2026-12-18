@@ -29,7 +29,7 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let request_before = app.repeater_tabs[i].request.clone();
     let active_group = app.repeater_tabs[i].group.clone();
     ui.horizontal(|ui| {
-        let tab = &mut app.repeater_tabs[i];
+        let tab = &mut app.project.repeater_tabs[i];
         // Per-tab history navigation (Back / Forward / History jump) (A13)
         if theme::plain_button(ui, p, "<", tab.can_go_back()).on_hover_text("Previous exchange in tab history").clicked() {
             tab.go_back();
@@ -92,7 +92,7 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 vertical_split = !vertical_split;
                 ui.ctx().data_mut(|d| d.insert_temp(split_id, vertical_split));
             }
-            crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+            crate::ui_inspector::toggle_button(ui, &mut app.global.inspector);
             let can_add_finding = !tab.url.trim().is_empty() || !tab.request.trim().is_empty();
             if theme::plain_button(ui, p, "Add finding", can_add_finding)
                 .on_hover_text("Create a manual finding pre-filled from this Repeater request and response")
@@ -147,9 +147,9 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     ui.add_space(6.0);
     {
-        let tab = &mut app.repeater_tabs[i];
+        let tab = &mut app.project.repeater_tabs[i];
         let resp = tab.response.clone();
-        crate::ui_inspector::inspector_panel_editable(ui, p, &mut app.inspector, "repeater", &tab_id.to_string(), &mut tab.request, resp.as_deref());
+        crate::ui_inspector::inspector_panel_editable(ui, p, &mut app.global.inspector, "repeater", &tab_id.to_string(), &mut tab.request, resp.as_deref());
     }
     let width = ui.available_width().max(0.0);
     const GAP: i8 = 6;
@@ -194,7 +194,7 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let tab_resp = app.repeater_tabs[i].response.clone();
     let tab_waiting = app.repeater_tabs[i].waiting;
     let tab_title = app.repeater_tabs[i].title.clone();
-    let send_hint = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::SendRequest)
+    let send_hint = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::SendRequest)
         .unwrap_or_else(|| crate::hotkeys::command_chord("Space"));
     let vertical_split: bool = ui.ctx().data(|d| d.get_temp(egui::Id::new("rep_vertical_split"))).unwrap_or(false);
     let draw_response_pane = |app: &mut App, ui: &mut Ui| {
@@ -336,31 +336,31 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
         egui::ScrollArea::horizontal().id_salt("rep_tab_strip").max_width(room).auto_shrink([true, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for (i, t) in app.repeater_tabs.iter().enumerate() {
+                for (i, t) in app.project.repeater_tabs.iter().enumerate() {
                     // renaming: an inline field in the tab's place
-                    if let Some((id, name)) = app.rep_renaming.as_mut().filter(|(id, _)| *id == t.id) {
+                    if let Some((id, name)) = app.project.rep_renaming.as_mut().filter(|(id, _)| *id == t.id) {
                         let r = ui.add(egui::TextEdit::singleline(name).id_salt(("rep_rename", *id)).desired_width(90.0));
                         if !r.has_focus() && !r.lost_focus() {
                             r.request_focus();
                         }
                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            app.rep_renaming = None;
+                            app.project.rep_renaming = None;
                         } else if r.lost_focus() {
                             action = Some(TabAction::Rename(i));
                         }
                         continue;
                     }
                     // assigning a new group inline
-                    if let Some((id, grp)) = app.rep_grouping.as_mut().filter(|(id, _)| *id == t.id) {
+                    if let Some((id, grp)) = app.project.rep_grouping.as_mut().filter(|(id, _)| *id == t.id) {
                         let r = ui.add(egui::TextEdit::singleline(grp).id_salt(("rep_group", *id)).hint_text("Group name").desired_width(100.0));
                         if !r.has_focus() && !r.lost_focus() {
                             r.request_focus();
                         }
                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            app.rep_grouping = None;
+                            app.project.rep_grouping = None;
                         } else if r.lost_focus() {
                             let chosen = grp.clone();
-                            app.rep_grouping = None;
+                            app.project.rep_grouping = None;
                             action = Some(TabAction::SetGroup(i, Some(chosen)));
                         }
                         continue;
@@ -404,7 +404,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                     } else {
                         None
                     };
-                    let can_close = app.repeater_tabs.len() > 1;
+                    let can_close = app.project.repeater_tabs.len() > 1;
                     let pill_fill = if is_act { p.selection } else { p.header };
                     let pill_frame = egui::Frame::new()
                         .fill(pill_fill)
@@ -460,7 +460,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                     }
                     r.context_menu(|ui| {
                         if ui.button("Rename").clicked() {
-                            app.rep_renaming = Some((t.id, t.title.clone()));
+                            app.project.rep_renaming = Some((t.id, t.title.clone()));
                             ui.close_menu();
                         }
                         if ui.button("Duplicate").clicked() {
@@ -479,7 +479,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                                 ui.separator();
                             }
                             if ui.button("New group…").clicked() {
-                                app.rep_grouping = Some((t.id, t.group.clone().unwrap_or_default()));
+                                app.project.rep_grouping = Some((t.id, t.group.clone().unwrap_or_default()));
                                 ui.close_menu();
                             }
                             if t.group.is_some() && ui.button("Remove from group").clicked() {
@@ -497,7 +497,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                                 ui.close_menu();
                             }
                         }
-                        let others: Vec<(usize, &str)> = app.repeater_tabs.iter().enumerate()
+                        let others: Vec<(usize, &str)> = app.project.repeater_tabs.iter().enumerate()
                             .filter(|(j, o)| *j != i && o.response.is_some()).map(|(j, o)| (j, o.title.as_str())).collect();
                         let can = t.response.is_some() && !others.is_empty();
                         ui.add_enabled_ui(can, |ui| {
@@ -515,7 +515,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                             action = Some(TabAction::Close(i));
                             ui.close_menu();
                         }
-                        if ui.add_enabled(app.repeater_tabs.len() > 1, egui::Button::new("Close others")).clicked() {
+                        if ui.add_enabled(app.project.repeater_tabs.len() > 1, egui::Button::new("Close others")).clicked() {
                             action = Some(TabAction::CloseOthers(i));
                             ui.close_menu();
                         }
@@ -650,11 +650,11 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 let pos = intruder::count_positions(&app.ws_rep_draft);
                 ui.label(RichText::new(intruder::positions_label(pos)).size(theme::FONT_CAPTION).monospace().color(p.text));
                 ui.add_space(4.0);
-                if input_source_picker(ui, p, &mut app.ws_iter_source, &app.settings.scripts, "ws_iter") {
+                if input_source_picker(ui, p, &mut app.project.ws_iter_source, &app.global.settings.scripts, "ws_iter") {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                         egui::ScrollArea::vertical().id_salt("ws_iter_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
                             ui.add(
-                                egui::TextEdit::multiline(&mut app.ws_iter_list)
+                                egui::TextEdit::multiline(&mut app.project.ws_iter_list)
                                     .id_salt("ws_iter_list")
                                     .desired_rows(5)
                                     .desired_width(f32::INFINITY)
@@ -665,7 +665,7 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                     ui.add_space(4.0);
-                    payload_controls(ui, p, &mut app.ws_iter_list, &mut app.ws_iter_msg, "ws_iter");
+                    payload_controls(ui, p, &mut app.project.ws_iter_list, &mut app.project.ws_iter_msg, "ws_iter");
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {

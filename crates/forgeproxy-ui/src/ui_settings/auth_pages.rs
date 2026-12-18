@@ -219,29 +219,29 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut run_macro: Option<crate::session::LoginMacro> = None;
     let mut record_from_history = false;
     {
-        let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mgr = app.project.session.lock().unwrap_or_else(|e| e.into_inner());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if !mgr.macros.is_empty() {
-                app.sess_macro_sel = app.sess_macro_sel.min(mgr.macros.len() - 1);
-                let cur = mgr.macros[app.sess_macro_sel].name.clone();
+                app.project.sess_macro_sel = app.project.sess_macro_sel.min(mgr.macros.len() - 1);
+                let cur = mgr.macros[app.project.sess_macro_sel].name.clone();
                 egui::ComboBox::from_id_salt("settings_login_macro_sel")
                     .selected_text(&cur)
                     .width(160.0)
                     .show_ui(ui, |ui| {
                         for (idx, m) in mgr.macros.iter().enumerate() {
-                            ui.selectable_value(&mut app.sess_macro_sel, idx, &m.name);
+                            ui.selectable_value(&mut app.project.sess_macro_sel, idx, &m.name);
                         }
                     });
             }
-            ui.add(egui::TextEdit::singleline(&mut app.sess_new_macro_name).desired_width(130.0).hint_text("New macro name"));
-            if theme::plain_button(ui, p, "Add", !app.sess_new_macro_name.trim().is_empty()).clicked() {
-                mgr.macros.push(crate::session::LoginMacro { name: app.sess_new_macro_name.trim().to_string(), steps: Vec::new() });
-                app.sess_macro_sel = mgr.macros.len() - 1;
-                app.sess_new_macro_name.clear();
+            ui.add(egui::TextEdit::singleline(&mut app.project.sess_new_macro_name).desired_width(130.0).hint_text("New macro name"));
+            if theme::plain_button(ui, p, "Add", !app.project.sess_new_macro_name.trim().is_empty()).clicked() {
+                mgr.macros.push(crate::session::LoginMacro { name: app.project.sess_new_macro_name.trim().to_string(), steps: Vec::new() });
+                app.project.sess_macro_sel = mgr.macros.len() - 1;
+                app.project.sess_new_macro_name.clear();
             }
             if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Delete", true).clicked() {
-                let removed_idx = app.sess_macro_sel;
+                let removed_idx = app.project.sess_macro_sel;
                 let max_steps = mgr.macros.iter().map(|m| m.steps.len()).max().unwrap_or(0);
                 let old_macros = mgr.macros.len();
                 mgr.macros.remove(removed_idx);
@@ -252,7 +252,7 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                         }
                     }
                 });
-                app.sess_macro_sel = app.sess_macro_sel.min(mgr.macros.len().saturating_sub(1));
+                app.project.sess_macro_sel = app.project.sess_macro_sel.min(mgr.macros.len().saturating_sub(1));
             }
             if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Add last Proxy req", true).clicked() {
                 record_from_history = true;
@@ -261,19 +261,19 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                 && theme::plain_button(
                     ui,
                     p,
-                    if app.sess_macro_running { "Running..." } else { "Test macro" },
-                    !app.sess_macro_running && !mgr.macros[app.sess_macro_sel].steps.is_empty(),
+                    if app.project.sess_macro_running { "Running..." } else { "Test macro" },
+                    !app.project.sess_macro_running && !mgr.macros[app.project.sess_macro_sel].steps.is_empty(),
                 )
                 .clicked()
             {
-                run_macro = Some(mgr.macros[app.sess_macro_sel].clone());
+                run_macro = Some(mgr.macros[app.project.sess_macro_sel].clone());
             }
         });
-        if !app.sess_msg.is_empty() {
+        if !app.project.sess_msg.is_empty() {
             ui.add_space(4.0);
-            ui.label(RichText::new(&app.sess_msg).size(theme::FONT_CAPTION).color(p.disabled));
+            ui.label(RichText::new(&app.project.sess_msg).size(theme::FONT_CAPTION).color(p.disabled));
         }
-        if let Some(m) = mgr.macros.get_mut(app.sess_macro_sel) {
+        if let Some(m) = mgr.macros.get_mut(app.project.sess_macro_sel) {
             ui.add_space(6.0);
             if theme::plain_button(ui, p, "Add step", true).clicked() {
                 m.steps.push(crate::session::MacroStep { method: "POST".into(), ..Default::default() });
@@ -374,12 +374,12 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     }
     if record_from_history {
-        if let Some(row) = app.history.rows().iter().rev().find(|r| r.tool == "Proxy").cloned() {
-            if let Some(entry) = app.history.load(row.id) {
+        if let Some(row) = app.global.history.rows().iter().rev().find(|r| r.tool == "Proxy").cloned() {
+            if let Some(entry) = app.global.history.load(row.id) {
                 let raw = entry.request.text();
                 let base = crate::insertion::BaseRequest::from_raw(&entry.url, &raw);
-                let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(m) = mgr.macros.get_mut(app.sess_macro_sel) {
+                let mut mgr = app.project.session.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = mgr.macros.get_mut(app.project.sess_macro_sel) {
                     m.steps.push(crate::session::MacroStep {
                         method: base.method,
                         url: base.url,
@@ -387,11 +387,11 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                         body: base.body,
                         extractors: Vec::new(),
                     });
-                    app.sess_msg = format!("Added step {} {} from Proxy history.", entry.method, entry.path);
+                    app.project.sess_msg = format!("Added step {} {} from Proxy history.", entry.method, entry.path);
                 }
             }
         } else {
-            app.sess_msg = "No Proxy history request found to record.".into();
+            app.project.sess_msg = "No Proxy history request found to record.".into();
         }
     }
     if let Some(m) = run_macro {
@@ -473,7 +473,7 @@ pub(super) fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
     {
         let rules = match &mut app.overrides.platform_auth {
             Some(v) => v,
-            None => &mut app.settings.platform_auth,
+            None => &mut app.global.settings.platform_auth,
         };
         sel = sel.filter(|&i| i < rules.len());
         ui.horizontal_top(|ui| {
@@ -616,16 +616,16 @@ pub(super) fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Test URL:").size(theme::FONT_CAPTION).color(p.disabled));
-            ui.add(egui::TextEdit::singleline(&mut app.pa_test_url).desired_width(240.0).hint_text("https://api.internal/v1/me"));
-            let can_test = !app.pa_test_running && !app.pa_test_url.trim().is_empty();
-            if theme::plain_button(ui, p, if app.pa_test_running { "Testing..." } else { "Test rule" }, can_test).clicked() {
-                let url = app.pa_test_url.clone();
+            ui.add(egui::TextEdit::singleline(&mut app.global.pa_test_url).desired_width(240.0).hint_text("https://api.internal/v1/me"));
+            let can_test = !app.global.pa_test_running && !app.global.pa_test_url.trim().is_empty();
+            if theme::plain_button(ui, p, if app.global.pa_test_running { "Testing..." } else { "Test rule" }, can_test).clicked() {
+                let url = app.global.pa_test_url.clone();
                 crate::actions::test_platform_auth(app, rule, url);
             }
         });
-        if !app.pa_test_msg.is_empty() {
+        if !app.global.pa_test_msg.is_empty() {
             ui.add_space(2.0);
-            ui.label(RichText::new(&app.pa_test_msg).size(theme::FONT_CAPTION).color(p.disabled));
+            ui.label(RichText::new(&app.global.pa_test_msg).size(theme::FONT_CAPTION).color(p.disabled));
         }
     }
     ui.data_mut(|d| match sel {

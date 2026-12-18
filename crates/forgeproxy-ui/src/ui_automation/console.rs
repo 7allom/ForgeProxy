@@ -805,10 +805,10 @@ pub(super) fn output_pane(
                             let filtering = app.automation_console_state.search_open
                                 && !app.automation_console_state.search_query.trim().is_empty();
                             let (job, _) = cached_layout_job(
-                                &mut app.automation_console_state,
+                                &mut app.project.automation_console_state,
                                 p,
                                 run,
-                                app.automation_console,
+                                app.project.automation_console,
                                 dark_mode,
                                 theme::FONT_CODE - 0.5,
                             );

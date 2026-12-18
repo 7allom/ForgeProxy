@@ -164,8 +164,8 @@ mod tests {
         app.int_template = "GET /p?x=§v§ HTTP/1.1\nHost: 127.0.0.1\n\n".into();
         app.int_attack = intruder::AttackType::Sniper;
         app.int_payloads = "a\nb\nc\nd\ne".into();
-        app.int_concurrency = 3;
-        app.int_delay_ms = 0;
+        app.global.int_concurrency = 3;
+        app.global.int_delay_ms = 0;
         start_attack(&mut app);
         assert_eq!(app.int_total, 5);
         assert!(app.int_running);
@@ -183,15 +183,15 @@ mod tests {
         app.int_template = "POST /p HTTP/1.1\nHost: 127.0.0.1\nX-Marker: keepme\n\nbody=§v§".into();
         app.int_attack = intruder::AttackType::Sniper;
         app.int_payloads = "alpha\nbeta".into();
-        app.int_concurrency = 1;
-        app.int_delay_ms = 0;
+        app.global.int_concurrency = 1;
+        app.global.int_delay_ms = 0;
         start_attack(&mut app);
         drain_attack(&ctx, &mut app, 2);
         assert_eq!(app.int_results.len(), 2);
 
         // the recorded history entry holds the full raw request: request line, the custom
         // header, and the substituted body (not just "METHOD url")
-        let hist = app.history.entries();
+        let hist = app.global.history.entries();
         let mut requests: Vec<String> = app
             .int_results
             .iter()
@@ -211,8 +211,8 @@ mod tests {
         app.int_template = "GET /p?x=§v§ HTTP/1.1\nHost: 127.0.0.1\n\n".into();
         app.int_attack = intruder::AttackType::Sniper;
         app.int_payloads = "1\n2\n3".into();
-        app.int_concurrency = 1; // single worker so the delay actually paces it
-        app.int_delay_ms = 10;
+        app.global.int_concurrency = 1; // single worker so the delay actually paces it
+        app.global.int_delay_ms = 10;
         let start = std::time::Instant::now();
         start_attack(&mut app);
         drain_attack(&ctx, &mut app, 3);
@@ -230,8 +230,8 @@ mod tests {
         app.int_template = "GET /p?x=§v§ HTTP/1.1\nHost: 127.0.0.1\n\n".into();
         app.int_attack = intruder::AttackType::Sniper;
         app.int_payloads = "1\n2\n3\n4".into();
-        app.int_concurrency = 4; // four workers, but one pace between them
-        app.int_delay_ms = 60;
+        app.global.int_concurrency = 4; // four workers, but one pace between them
+        app.global.int_delay_ms = 60;
         let start = std::time::Instant::now();
         start_attack(&mut app);
         drain_attack(&ctx, &mut app, 4);
@@ -248,7 +248,7 @@ mod tests {
         app.int_template = "GET /p?x=§v§ HTTP/1.1\nHost: 127.0.0.1\n\n".into();
         app.int_attack = intruder::AttackType::Sniper;
         app.int_payloads = (0..500).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
-        app.int_concurrency = 2;
+        app.global.int_concurrency = 2;
         start_attack(&mut app);
         assert_eq!(app.int_total, 500);
         app.int_stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -420,14 +420,14 @@ mod tests {
             // 1. Send to Intruder (direct & via send_to)
             let mut app = MockAppBuilder::new().build();
             send_to_intruder(&mut app, &expected_url, &raw_req);
-            assert_eq!(app.tab, Tab::Intruder, "case #{idx} ({desc}): Intruder tab");
+            assert_eq!(app.global.tab, Tab::Intruder, "case #{idx} ({desc}): Intruder tab");
             assert_eq!(app.int_target, expected_origin, "case #{idx} ({desc}): Intruder target");
             assert_eq!(app.int_template, raw_req, "case #{idx} ({desc}): Intruder payload bit-for-bit");
 
             // 2. Send to Repeater
             let mut app = MockAppBuilder::new().build();
             send_to(&mut app, &entry, SendTo::Repeater);
-            assert_eq!(app.tab, Tab::Repeater, "case #{idx} ({desc}): Repeater tab");
+            assert_eq!(app.global.tab, Tab::Repeater, "case #{idx} ({desc}): Repeater tab");
             let rep = app.repeater_tabs.last().expect("Repeater tab created");
             assert_eq!(rep.method, fx.method, "case #{idx} ({desc}): Repeater method");
             assert_eq!(rep.url, expected_url, "case #{idx} ({desc}): Repeater url");
@@ -437,7 +437,7 @@ mod tests {
             let mut app = MockAppBuilder::new().build();
             app.seq_samples = vec!["stale_tok".into()];
             send_to(&mut app, &entry, SendTo::Sequencer);
-            assert_eq!(app.tab, Tab::Sequencer, "case #{idx} ({desc}): Sequencer tab");
+            assert_eq!(app.global.tab, Tab::Sequencer, "case #{idx} ({desc}): Sequencer tab");
             assert_eq!(app.seq_origin, expected_origin, "case #{idx} ({desc}): Sequencer origin");
             assert_eq!(app.seq_template, raw_req, "case #{idx} ({desc}): Sequencer payload bit-for-bit");
             assert!(app.seq_samples.is_empty(), "case #{idx} ({desc}): Sequencer samples cleared");
@@ -454,14 +454,14 @@ mod tests {
             // 5. Send to Decoder
             let mut app = MockAppBuilder::new().build();
             send_to(&mut app, &entry, SendTo::Decoder);
-            assert_eq!(app.tab, Tab::Decoder, "case #{idx} ({desc}): Decoder tab");
+            assert_eq!(app.global.tab, Tab::Decoder, "case #{idx} ({desc}): Decoder tab");
             assert_eq!(app.dec_blocks[0].text, raw_req, "case #{idx} ({desc}): Decoder text bit-for-bit");
             assert_eq!(app.dec_raw[0], raw_req.as_bytes(), "case #{idx} ({desc}): Decoder raw bytes bit-for-bit");
 
             // 6. Send to Comparer (Request)
             let mut app = MockAppBuilder::new().build();
             send_to(&mut app, &entry, SendTo::ComparerRequest);
-            assert_eq!(app.tab, Tab::Comparer, "case #{idx} ({desc}): Comparer tab");
+            assert_eq!(app.global.tab, Tab::Comparer, "case #{idx} ({desc}): Comparer tab");
             let comp = app.comparer_items.last().expect("Comparer item created");
             assert_eq!(comp.data, raw_req.as_bytes(), "case #{idx} ({desc}): Comparer bytes bit-for-bit");
         });
@@ -542,7 +542,7 @@ mod tests {
         app.seq_template = format!("GET /login HTTP/1.1\nHost: 127.0.0.1:{port}\nAccept: */*\n\n");
         app.seq_location = crate::sequencer::TokenLocation::Cookie("sid".into());
         app.seq_target_samples = samples;
-        app.sequencer_threads = 1;
+        app.global.sequencer_threads = 1;
         (ctx, app)
     }
 
@@ -559,7 +559,7 @@ mod tests {
 
     /// The recorded entries, in the order they were recorded.
     fn recorded(app: &App) -> Vec<HttpEntry> {
-        app.history.entries()
+        app.global.history.entries()
     }
 
     /// Recorded entries as one line each, for an assertion that fails to say what it found.
@@ -642,7 +642,7 @@ mod tests {
     fn multithreaded_sequencer_capture_does_not_overshoot_target_samples() {
         let (port, served) = canned_server("HTTP/1.1 200 OK\r\nSet-Cookie: sid=token1", Duration::from_millis(15));
         let (ctx, mut app) = capture_app(port, 6);
-        app.sequencer_threads = 8;
+        app.global.sequencer_threads = 8;
         start_sequencer(&mut app);
         drain_capture(&ctx, &mut app);
         assert_eq!(app.seq_samples.len(), 6, "multi-threaded capture must not overshoot target sample size");
@@ -680,16 +680,16 @@ mod tests {
     fn pausing_capture_stops_the_record_and_not_the_sequencer() {
         let (port, served) = canned_server("HTTP/1.1 200 OK\r\nSet-Cookie: sid=token{n}; Path=/", Duration::ZERO);
         let (ctx, mut app) = capture_app(port, 3);
-        app.capture_paused.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.global.capture_paused.store(true, std::sync::atomic::Ordering::Relaxed);
         start_sequencer(&mut app);
         drain_capture(&ctx, &mut app);
         assert_eq!(app.seq_samples.len(), 3, "the capture ran to the end while paused");
         assert_eq!(*served.lock().unwrap(), 3, "and the requests really were sent");
         assert!(recorded(&app).is_empty(), "nothing was recorded while capture was paused");
-        assert_eq!(*app.next_id.lock().unwrap(), 0, "and no entry id was spent");
+        assert_eq!(*app.global.next_id.lock().unwrap(), 0, "and no entry id was spent");
 
         // resumed: the next capture is recorded as usual
-        app.capture_paused.store(false, std::sync::atomic::Ordering::Relaxed);
+        app.global.capture_paused.store(false, std::sync::atomic::Ordering::Relaxed);
         app.seq_samples.clear();
         app.seq_target_samples = 2;
         start_sequencer(&mut app);
@@ -727,7 +727,7 @@ mod tests {
     fn send_to_routes_a_message_to_a_registered_program() {
         let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
         // a program that exists and succeeds, so the dispatch path runs end to end
-        app.settings.external_tools = vec![crate::tooling::ExternalTool {
+        app.global.settings.external_tools = vec![crate::tooling::ExternalTool {
             name: "probe".into(),
             command: "true".into(),
             args: "--target {url}".into(),
@@ -746,15 +746,15 @@ mod tests {
         };
         // routed by index; the work happens on a thread, so what is checked here is that the
         // dispatch accepts it and leaves the app alone (no tab change, nothing recorded)
-        let before = app.tab;
+        let before = app.global.tab;
         send_to(&mut app, &e, SendTo::External(0));
-        assert_eq!(app.tab, before, "running a program does not move the user somewhere else");
+        assert_eq!(app.global.tab, before, "running a program does not move the user somewhere else");
 
         // an index with no tool behind it, and an unfinished tool, are both no-ops
         send_to(&mut app, &e, SendTo::External(9));
-        app.settings.external_tools[0].command.clear();
+        app.global.settings.external_tools[0].command.clear();
         send_to(&mut app, &e, SendTo::External(0));
-        assert_eq!(app.tab, before);
+        assert_eq!(app.global.tab, before);
     }
 
     /// Findings a program reported reach the issue store through the same consolidation the
@@ -900,7 +900,7 @@ mod tests {
                 name: "nothing selected",
                 open: |app| {
                     app.automation_target = "http://h.test/".into();
-                    app.automation_sel = AutomationSel::None;
+                    app.global.automation_sel = AutomationSel::None;
                 },
                 says: "Choose a program",
             },
@@ -908,8 +908,8 @@ mod tests {
                 name: "an unfinished program",
                 open: |app| {
                     app.automation_target = "http://h.test/".into();
-                    app.settings.external_tools = vec![crate::tooling::ExternalTool::default()];
-                    app.automation_sel = AutomationSel::Program(0);
+                    app.global.settings.external_tools = vec![crate::tooling::ExternalTool::default()];
+                    app.global.automation_sel = AutomationSel::Program(0);
                 },
                 says: "menu label",
             },
@@ -943,7 +943,7 @@ mod tests {
         let cases: [(&str, fn(&mut App)); 2] = [
             ("the Automation tab's Run button", |app| {
                 app.automation_target = "http://shop.test/cart".into();
-                app.automation_sel = AutomationSel::Program(0);
+                app.global.automation_sel = AutomationSel::Program(0);
                 run_automation_selection(app);
             }),
             ("a \"Send to\" menu", |app| {
@@ -958,10 +958,10 @@ mod tests {
         ];
         assert_table!(cases, |idx, (what, start)| {
             let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
-            app.settings.external_tools = vec![tool.clone()];
-            let before = app.tab;
+            app.global.settings.external_tools = vec![tool.clone()];
+            let before = app.global.tab;
             start(&mut app);
-            assert_eq!(app.tab, before, "case #{idx} ({what}): running does not move the user");
+            assert_eq!(app.global.tab, before, "case #{idx} ({what}): running does not move the user");
             let runs = app.runs.snapshot();
             assert_eq!(runs.len(), 1, "case #{idx} ({what}): the run was recorded");
             assert_eq!(runs[0].label, "probe", "case #{idx} ({what})");
@@ -979,7 +979,7 @@ mod tests {
     #[test]
     fn a_recorded_run_can_be_started_again() {
         let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
-        app.settings.external_tools = vec![crate::tooling::ExternalTool {
+        app.global.settings.external_tools = vec![crate::tooling::ExternalTool {
             name: "probe".into(),
             command: "true".into(),
             ..Default::default()
@@ -1000,7 +1000,7 @@ mod tests {
         assert_eq!(app.automation_run_sel, Some(runs[1].id), "and it is the one being watched");
 
         // the program it ran is gone: nothing is started, and the reason is on screen
-        app.settings.external_tools.clear();
+        app.global.settings.external_tools.clear();
         rerun_automation(&mut app, first);
         assert_eq!(app.runs.snapshot().len(), 2, "nothing further was started");
         assert!(app.automation_msg.contains("probe"), "{:?}", app.automation_msg);
@@ -1013,7 +1013,7 @@ mod tests {
     #[test]
     fn run_external_tool_selects_new_run_and_queues_toast() {
         let mut app = crate::test_utils::MockAppBuilder::new().build();
-        app.settings.external_tools = vec![crate::tooling::ExternalTool {
+        app.global.settings.external_tools = vec![crate::tooling::ExternalTool {
             name: "QuickProbe".into(),
             command: "forgeproxy-no-such-bin-toast-test".into(),
             args: "{url}".into(),
@@ -1028,7 +1028,7 @@ mod tests {
             app.runs.get(selected).is_some(),
             "selected run id must exist in RunLog"
         );
-        let (kind, msg) = app.pending_toasts.last().expect("status toast queued");
+        let (kind, msg) = app.global.pending_toasts.last().expect("status toast queued");
         assert_eq!(*kind, crate::theme::NoticeKind::Info);
         assert!(
             msg.contains("QuickProbe"),
@@ -1040,7 +1040,7 @@ mod tests {
     fn open_docs_success_toasts_info() {
         let mut app = crate::test_utils::MockAppBuilder::new().build();
         open_docs_with(&mut app, |_url| Ok(()));
-        let (kind, msg) = app.pending_toasts.last().expect("expected info toast");
+        let (kind, msg) = app.global.pending_toasts.last().expect("expected info toast");
         assert_eq!(*kind, crate::theme::NoticeKind::Info);
         assert_eq!(msg, "Documentation opened in your browser");
     }
@@ -1051,7 +1051,7 @@ mod tests {
         open_docs_with(&mut app, |_url| {
             Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no browser"))
         });
-        let (kind, msg) = app.pending_toasts.last().expect("expected warning toast");
+        let (kind, msg) = app.global.pending_toasts.last().expect("expected warning toast");
         assert_eq!(*kind, crate::theme::NoticeKind::Warning);
         assert!(msg.contains("no browser"), "missing error reason: {msg}");
         assert!(msg.contains("index.html"), "missing manual path: {msg}");
@@ -1089,16 +1089,16 @@ mod tests {
 
         let mut app = crate::test_utils::MockAppBuilder::new().build();
         // Phase 1: baseline root + real API route
-        app.history.push(make_entry(1, "Proxy", "/", "text/html", &spa_shell));
-        app.history.push(make_entry(2, "Proxy", "/rest/user/login", "application/json", login_json));
+        app.global.history.push(make_entry(1, "Proxy", "/", "text/html", &spa_shell));
+        app.global.history.push(make_entry(2, "Proxy", "/rest/user/login", "application/json", login_json));
         sync_site_map(&mut app);
 
         // Phase 2: incremental sync with duplicate SPA fallback probes + one real discovered route + repeat hit on known route
-        app.history.push(make_entry(3, "Scanner", "/%22%3cprobe%3e/user/login", "text/html", &spa_shell));
-        app.history.push(make_entry(4, "Scanner", "/.env", "text/html", &spa_shell));
-        app.history.push(make_entry(5, "Scanner", "/fpznxtvd22ay.txt", "text/html", &spa_shell));
-        app.history.push(make_entry(6, "Scanner", "/ftp/backup.txt", "text/plain", &real_file));
-        app.history.push(make_entry(7, "Scanner", "/rest/user/login", "application/json", login_json));
+        app.global.history.push(make_entry(3, "Scanner", "/%22%3cprobe%3e/user/login", "text/html", &spa_shell));
+        app.global.history.push(make_entry(4, "Scanner", "/.env", "text/html", &spa_shell));
+        app.global.history.push(make_entry(5, "Scanner", "/fpznxtvd22ay.txt", "text/html", &spa_shell));
+        app.global.history.push(make_entry(6, "Scanner", "/ftp/backup.txt", "text/plain", &real_file));
+        app.global.history.push(make_entry(7, "Scanner", "/rest/user/login", "application/json", login_json));
         sync_site_map(&mut app);
 
         let origin = app.site_map.roots.keys().next().expect("origin root present").clone();
@@ -1192,15 +1192,15 @@ mod tests {
     fn automation_context_populates_proxy_url_when_listener_is_running() {
         let mut app = crate::test_utils::MockAppBuilder::new().build();
         app.automation_target = "https://shop.test:8443/api".into();
-        app.proxy_host = "0.0.0.0".into();
-        app.proxy_port = "8085".into();
+        app.global.proxy_host = "0.0.0.0".into();
+        app.global.proxy_port = "8085".into();
 
-        app.proxy.running.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.global.proxy.running.store(false, std::sync::atomic::Ordering::SeqCst);
         let stopped = automation_context(&app);
         assert_eq!(stopped.proxy_url, "", "stopped listener leaves proxy_url empty");
         assert_eq!(stopped.origin, "https://shop.test:8443");
 
-        app.proxy.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.global.proxy.running.store(true, std::sync::atomic::Ordering::SeqCst);
         let running = automation_context(&app);
         assert_eq!(
             running.proxy_url, "http://127.0.0.1:8085",
@@ -1212,7 +1212,7 @@ mod tests {
     fn run_automation_and_right_click_dispatch_respect_tool_launch_mode() {
         let mut app = crate::test_utils::MockAppBuilder::new().build();
         app.automation_target = "https://shop.test/api".into();
-        app.settings.external_tools = vec![
+        app.global.settings.external_tools = vec![
             crate::tooling::ExternalTool {
                 name: "ConsoleProbe".into(),
                 command: "forgeproxy-missing-console-bin".into(),
@@ -1230,14 +1230,14 @@ mod tests {
         ];
 
         // 1. Single Run button in Console mode starts a tracked console run.
-        app.automation_sel = crate::ui_automation::AutomationSel::Program(0);
+        app.global.automation_sel = crate::ui_automation::AutomationSel::Program(0);
         run_automation_selection(&mut app);
         assert_eq!(app.automation_msg, "Running ConsoleProbe.");
         let console_id = app.automation_run_sel.expect("console run selected");
         assert!(app.runs.get(console_id).is_some());
 
         // 2. Single Run button in Terminal mode dispatches to launch_in_system_terminal.
-        app.automation_sel = crate::ui_automation::AutomationSel::Program(1);
+        app.global.automation_sel = crate::ui_automation::AutomationSel::Program(1);
         app.automation_run_sel = None;
         run_automation_selection(&mut app);
         assert!(
@@ -1248,28 +1248,28 @@ mod tests {
         assert!(app.automation_run_sel.is_none());
 
         // 3. Right-click Send to -> <Tool> respects Console launch_mode.
-        app.pending_toasts.clear();
+        app.global.pending_toasts.clear();
         run_external_tool(&mut app, 0, "https://shop.test/api", "", "");
         assert!(app.automation_run_sel.is_some());
         assert!(
-            app.pending_toasts
+            app.global.pending_toasts
                 .iter()
                 .any(|(k, m)| *k == crate::theme::NoticeKind::Info && m.contains("Running ConsoleProbe")),
             "expected Console toast, got {:?}",
-            app.pending_toasts
+            app.global.pending_toasts
         );
 
         // 4. Right-click Send to -> <Tool> respects Terminal launch_mode.
-        app.pending_toasts.clear();
+        app.global.pending_toasts.clear();
         app.automation_run_sel = None;
         run_external_tool(&mut app, 1, "https://shop.test/api", "", "");
         assert!(app.automation_run_sel.is_none());
         assert!(
-            app.pending_toasts.iter().any(|(k, m)| {
+            app.global.pending_toasts.iter().any(|(k, m)| {
                 *k == crate::theme::NoticeKind::Warning && m.starts_with("TermProbe: Unclosed")
             }),
             "expected Terminal dispatch warning toast, got {:?}",
-            app.pending_toasts
+            app.global.pending_toasts
         );
     }
 
@@ -1281,8 +1281,8 @@ mod tests {
         app.int_template = "GET /p?x=§v§ HTTP/1.1\nHost: 127.0.0.1\n\n".into();
         app.int_attack = intruder::AttackType::Sniper;
         app.int_payloads = (1..=6).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
-        app.int_concurrency = 1;
-        app.int_delay_ms = 20;
+        app.global.int_concurrency = 1;
+        app.global.int_delay_ms = 20;
         start_attack(&mut app);
         let attack_id = app.int_attack_id;
         toggle_pause_attack(&mut app);
@@ -1299,7 +1299,7 @@ mod tests {
         assert!(!app.intruder_paused());
         drain_attack(&ctx, &mut app, 6);
         assert_eq!(app.intruder_done_count(), 6);
-        assert_eq!(app.history.intruder_result_counts(attack_id), (6, 0));
+        assert_eq!(app.global.history.intruder_result_counts(attack_id), (6, 0));
     }
 
     #[test]
@@ -1329,7 +1329,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(220));
         release.store(true, std::sync::atomic::Ordering::SeqCst);
         srv.join().unwrap();
-        assert_eq!(app.history.len(), 0, "cancelled Repeater request must not write to SQLite history");
+        assert_eq!(app.global.history.len(), 0, "cancelled Repeater request must not write to SQLite history");
     }
 
     #[test]
@@ -1349,10 +1349,10 @@ mod tests {
                 history_id: 0,
                 ..Default::default()
             };
-            app.history.insert_intruder_result(r.to_stored(9));
-            let _ = app.tx.send(Job::Intruder { attack: 9, result: r });
+            app.global.history.insert_intruder_result(r.to_stored(9));
+            let _ = app.global.tx.send(Job::Intruder { attack: 9, result: r });
         }
-        let _ = app.tx.send(Job::IntruderDone { attack: 9 });
+        let _ = app.global.tx.send(Job::IntruderDone { attack: 9 });
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest());
         });
@@ -1360,7 +1360,7 @@ mod tests {
         assert!(app.intruder_using_sqlite_pages());
         assert!(app.int_results.is_empty(), "in-memory Vec must clear once past RAM cap");
         assert_eq!(
-            app.history.intruder_result_counts(9),
+            app.global.history.intruder_result_counts(9),
             (crate::state::MAX_IN_MEMORY_INT_RESULTS + 5, 0)
         );
     }

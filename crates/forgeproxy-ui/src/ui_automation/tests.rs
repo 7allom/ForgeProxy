@@ -77,13 +77,13 @@ mod tests {
             Case {
                 name: "a program selected",
                 open: |app| {
-                    app.settings.external_tools = vec![ExternalTool {
+                    app.global.settings.external_tools = vec![ExternalTool {
                         name: "Inspect in script".into(),
                         command: "python3".into(),
                         args: "-u check.py {url}".into(),
                         ..Default::default()
                     }];
-                    app.automation_sel = AutomationSel::Program(0);
+                    app.global.automation_sel = AutomationSel::Program(0);
                 },
                 wants: &[
                     "Menu label:",
@@ -136,7 +136,7 @@ mod tests {
     fn the_sidebar_search_narrows_tools_and_preserves_index() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.settings.external_tools = vec![
+        app.global.settings.external_tools = vec![
             ExternalTool { name: "Header survey".into(), command: "/opt/survey".into(), ..Default::default() },
             ExternalTool { name: "Token report".into(), command: "python3".into(), ..Default::default() },
         ];
@@ -150,27 +150,27 @@ mod tests {
             assert!(all.iter().any(|l| l == want), "{want:?} is listed when nothing is searched for: {all:?}");
         }
 
-        app.automation_filter = "token".into();
+        app.global.automation_filter = "token".into();
         let seen = listed(&ctx, &mut app);
         assert!(seen.iter().any(|l| l == "Token report"), "the program searched for: {seen:?}");
         assert!(!seen.iter().any(|l| l == "Header survey"), "and not the one beside it: {seen:?}");
 
-        app.automation_filter = "/opt/survey".into();
+        app.global.automation_filter = "/opt/survey".into();
         let seen = listed(&ctx, &mut app);
         assert!(seen.iter().any(|l| l == "Header survey"), "matched by its program: {seen:?}");
         assert!(!seen.iter().any(|l| l == "Token report"), "{seen:?}");
 
-        app.automation_filter = "no such thing".into();
+        app.global.automation_filter = "no such thing".into();
         let seen = listed(&ctx, &mut app);
         assert!(seen.iter().any(|l| l == "No program matches the search."), "{seen:?}");
         for gone in ["Header survey", "Token report"] {
             assert!(!seen.iter().any(|l| l == gone), "{gone:?} is hidden: {seen:?}");
         }
-        assert_eq!(app.settings.external_tools.len(), 2, "and nothing was unregistered by searching");
+        assert_eq!(app.global.settings.external_tools.len(), 2, "and nothing was unregistered by searching");
 
-        app.automation_filter = "token".into();
+        app.global.automation_filter = "token".into();
         click(&ctx, &mut app, "Token report");
-        assert_eq!(app.automation_sel, AutomationSel::Program(1), "the place in the registry travels with the row");
+        assert_eq!(app.global.automation_sel, AutomationSel::Program(1), "the place in the registry travels with the row");
     }
 
     /// The compact import review modal lists (Name, Program, Arguments) and registers tools
@@ -189,7 +189,7 @@ mod tests {
             ]
         };
         let opened = |app: &mut App| {
-            app.automation_import = Some(ImportPreview {
+            app.global.automation_import = Some(ImportPreview {
                 path: "/tmp/tools.json".into(),
                 tools: incoming(),
             });
@@ -197,7 +197,7 @@ mod tests {
 
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.settings.external_tools =
+        app.global.settings.external_tools =
             vec![ExternalTool { name: "Report".into(), command: "/usr/bin/mine".into(), ..Default::default() }];
         opened(&mut app);
         frame(&ctx, &mut app);
@@ -216,17 +216,17 @@ mod tests {
             assert!(collect.contains(part), "the row says {part:?}: {collect:?}");
         }
         assert!(row("/opt/report").is_some(), "a row for the second program");
-        assert_eq!(app.settings.external_tools.len(), 1, "nothing registered before confirm");
+        assert_eq!(app.global.settings.external_tools.len(), 1, "nothing registered before confirm");
 
         click(&ctx, &mut app, "Cancel");
-        assert!(app.automation_import.is_none(), "the dialog closed");
-        assert_eq!(app.settings.external_tools.len(), 1, "and registered nothing");
+        assert!(app.global.automation_import.is_none(), "the dialog closed");
+        assert_eq!(app.global.settings.external_tools.len(), 1, "and registered nothing");
         assert_eq!(app.automation_msg, "Nothing was imported.");
 
         opened(&mut app);
         click(&ctx, &mut app, IMPORT_CONFIRM);
-        assert!(app.automation_import.is_none(), "the dialog closed");
-        let names: Vec<&str> = app.settings.external_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(app.global.automation_import.is_none(), "the dialog closed");
+        let names: Vec<&str> = app.global.settings.external_tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["Report", "Collect", "Report (2)"], "colliding name is numbered");
         assert!(app.automation_msg.contains("Imported 2 programs"), "{}", app.automation_msg);
         assert!(app.automation_msg.contains("Report (2)"), "{}", app.automation_msg);
@@ -375,34 +375,34 @@ mod tests {
 
         apply_sidebar_edit(&mut app, SidebarEdit::NewProgram);
         apply_sidebar_edit(&mut app, SidebarEdit::NewProgram);
-        assert_eq!(app.settings.external_tools.len(), 2);
-        assert_eq!(app.automation_sel, AutomationSel::Program(1), "the new one is the one being edited");
+        assert_eq!(app.global.settings.external_tools.len(), 2);
+        assert_eq!(app.global.automation_sel, AutomationSel::Program(1), "the new one is the one being edited");
 
-        app.settings.external_tools[0].name = "first".into();
-        app.settings.external_tools[1].name = "second".into();
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.settings.external_tools[0].name = "first".into();
+        app.global.settings.external_tools[1].name = "second".into();
+        app.global.automation_sel = AutomationSel::Program(0);
         apply_sidebar_edit(&mut app, SidebarEdit::Duplicate);
-        assert_eq!(app.settings.external_tools.len(), 3);
-        assert_eq!(app.settings.external_tools[1].name, "first copy", "the copy sits next to its original");
-        assert_eq!(app.automation_sel, AutomationSel::Program(1));
+        assert_eq!(app.global.settings.external_tools.len(), 3);
+        assert_eq!(app.global.settings.external_tools[1].name, "first copy", "the copy sits next to its original");
+        assert_eq!(app.global.automation_sel, AutomationSel::Program(1));
 
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.automation_sel = AutomationSel::Program(0);
         apply_sidebar_edit(&mut app, SidebarEdit::Delete);
-        assert_eq!(app.settings.external_tools.len(), 2);
-        assert_eq!(app.automation_sel, AutomationSel::None, "and nothing is selected afterwards");
+        assert_eq!(app.global.settings.external_tools.len(), 2);
+        assert_eq!(app.global.automation_sel, AutomationSel::None, "and nothing is selected afterwards");
     }
 
     #[test]
     fn script_manager_creates_renders_and_tests_script() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
-        app.automation_subtab = 1;
+        app.global.automation_subtab = 1;
         add_script_from_template(&mut app, crate::script::ScriptKind::PassiveCheck);
-        assert_eq!(app.settings.scripts.len(), 1);
-        assert_eq!(app.script_sel, Some(0));
+        assert_eq!(app.global.settings.scripts.len(), 1);
+        assert_eq!(app.global.script_sel, Some(0));
 
         // Render the Scripts sub-tab cleanly without panics.
         frame(&ctx, &mut app);
-        let outcome = crate::script::test_script_dry_run(&app.settings.scripts[0]);
+        let outcome = crate::script::test_script_dry_run(&app.global.settings.scripts[0]);
         assert!(outcome.ok, "starter passive check should pass dry run: {}", outcome.summary);
         assert_eq!(outcome.findings.len(), 1, "starter passive check flags synthetic API response");
         app.script_test_outcome = Some(outcome);
@@ -422,19 +422,19 @@ mod tests {
         );
 
         click(&ctx, &mut app, "+ jq: Pretty-print exchange");
-        assert_eq!(app.settings.external_tools.len(), 1);
-        assert_eq!(app.automation_sel, AutomationSel::Program(0));
-        assert_eq!(app.settings.external_tools[0].command, "jq");
-        assert_eq!(app.settings.external_tools[0].stdin_mode, ToolStdinMode::JsonEnvelope);
+        assert_eq!(app.global.settings.external_tools.len(), 1);
+        assert_eq!(app.global.automation_sel, AutomationSel::Program(0));
+        assert_eq!(app.global.settings.external_tools[0].command, "jq");
+        assert_eq!(app.global.settings.external_tools[0].stdin_mode, ToolStdinMode::JsonEnvelope);
 
         // Customize the user's tool, return to empty selection, and add the same preset again.
-        app.settings.external_tools[0].command = "/custom/jq".into();
-        app.automation_sel = AutomationSel::None;
+        app.global.settings.external_tools[0].command = "/custom/jq".into();
+        app.global.automation_sel = AutomationSel::None;
         click(&ctx, &mut app, "+ jq: Pretty-print exchange");
-        assert_eq!(app.settings.external_tools.len(), 2);
-        assert_eq!(app.settings.external_tools[0].command, "/custom/jq", "existing tool preserved");
-        assert_eq!(app.settings.external_tools[1].name, "jq: Pretty-print exchange (2)");
-        assert_eq!(app.automation_sel, AutomationSel::Program(1));
+        assert_eq!(app.global.settings.external_tools.len(), 2);
+        assert_eq!(app.global.settings.external_tools[0].command, "/custom/jq", "existing tool preserved");
+        assert_eq!(app.global.settings.external_tools[1].name, "jq: Pretty-print exchange (2)");
+        assert_eq!(app.global.automation_sel, AutomationSel::Program(1));
     }
 
     #[test]
@@ -453,8 +453,8 @@ mod tests {
             .find(|p| p.id == "jq")
             .expect("jq preset")
             .to_tool();
-        app.settings.external_tools = vec![jq];
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.settings.external_tools = vec![jq];
+        app.global.automation_sel = AutomationSel::Program(0);
         app.automation_source = Some(1);
         app.automation_target = "https://shop.test/cart".into();
 
@@ -485,16 +485,16 @@ mod tests {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
 
-        app.settings.external_tools = vec![ExternalTool {
+        app.global.settings.external_tools = vec![ExternalTool {
             name: "Probe".into(),
             command: "curl".into(),
             args: "-u".into(),
             ..Default::default()
         }];
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.automation_sel = AutomationSel::Program(0);
 
         click(&ctx, &mut app, "{url}");
-        assert_eq!(app.settings.external_tools[0].args, "-u {url}");
+        assert_eq!(app.global.settings.external_tools[0].args, "-u {url}");
 
         frame(&ctx, &mut app);
         let seen = labels(&frame(&ctx, &mut app));
@@ -528,13 +528,13 @@ mod tests {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
 
-        app.settings.external_tools = vec![ExternalTool {
+        app.global.settings.external_tools = vec![ExternalTool {
             name: "HeaderProbe".into(),
             command: "curl".into(),
             args: r#"-H "Host: ""#.into(),
             ..Default::default()
         }];
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.automation_sel = AutomationSel::Program(0);
 
         // Prime layout, then place the cursor right before the closing quote (index 10).
         frame(&ctx, &mut app);
@@ -547,7 +547,7 @@ mod tests {
 
         // Clicking `{host}` inserts verbatim inside the quotes, moves cursor to 16, and keeps focus.
         click(&ctx, &mut app, "{host}");
-        assert_eq!(app.settings.external_tools[0].args, r#"-H "Host: {host}""#);
+        assert_eq!(app.global.settings.external_tools[0].args, r#"-H "Host: {host}""#);
         let after = egui::TextEdit::load_state(&ctx, args_id).expect("TextEditState after insert");
         let range = after.cursor.char_range().expect("cursor range after insert");
         assert_eq!(range.primary.index, 16);
@@ -564,11 +564,11 @@ mod tests {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
 
-        app.settings.external_tools = vec![
+        app.global.settings.external_tools = vec![
             ExternalTool { name: "Fetch".into(), command: "curl".into(), args: "-s {url}".into(), ..Default::default() },
         ];
 
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.automation_sel = AutomationSel::Program(0);
         frame(&ctx, &mut app);
         let prog_labels = labels(&frame(&ctx, &mut app));
         assert!(!prog_labels.iter().any(|l| l == "PROGRAM"), "redundant program badge removed: {prog_labels:?}");
@@ -597,7 +597,7 @@ mod tests {
     fn scripts_empty_state_separates_blank_scripts_from_examples() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.automation_subtab = 1;
+        app.global.automation_subtab = 1;
 
         frame(&ctx, &mut app);
         let seen = labels(&frame(&ctx, &mut app));
@@ -606,28 +606,28 @@ mod tests {
 
         // Clicking a blank kind creates a minimal skeleton, not the full example.
         click(&ctx, &mut app, "+ Traffic hook");
-        assert_eq!(app.settings.scripts.len(), 1);
-        assert_eq!(app.settings.scripts[0].kind, crate::script::ScriptKind::TrafficHook);
-        assert_eq!(app.settings.scripts[0].source, crate::script::UserScript::blank(1, crate::script::ScriptKind::TrafficHook).source);
+        assert_eq!(app.global.settings.scripts.len(), 1);
+        assert_eq!(app.global.settings.scripts[0].kind, crate::script::ScriptKind::TrafficHook);
+        assert_eq!(app.global.settings.scripts[0].source, crate::script::UserScript::blank(1, crate::script::ScriptKind::TrafficHook).source);
 
         // Return to empty state and click a built-in example.
-        app.script_sel = None;
+        app.global.script_sel = None;
         frame(&ctx, &mut app);
         click(&ctx, &mut app, "Detect API keys & secrets");
-        assert_eq!(app.settings.scripts.len(), 2);
-        assert_eq!(app.settings.scripts[1].kind, crate::script::ScriptKind::PassiveCheck);
-        assert_eq!(app.settings.scripts[1].name, "Detect API keys & secrets");
-        assert!(app.settings.scripts[1].source.contains("AKIA"));
+        assert_eq!(app.global.settings.scripts.len(), 2);
+        assert_eq!(app.global.settings.scripts[1].kind, crate::script::ScriptKind::PassiveCheck);
+        assert_eq!(app.global.settings.scripts[1].name, "Detect API keys & secrets");
+        assert!(app.global.settings.scripts[1].source.contains("AKIA"));
     }
 
     #[test]
     fn scripts_examples_dropdown_and_load_example_menu_load_real_world_examples() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.automation_subtab = 1;
+        app.global.automation_subtab = 1;
 
         // Fresh session sidebar stays empty until the user adds a script.
-        assert!(app.settings.scripts.is_empty());
+        assert!(app.global.settings.scripts.is_empty());
         frame(&ctx, &mut app);
 
         // Open the sidebar Examples menu and pick a real-world ActiveCheck example.
@@ -638,9 +638,9 @@ mod tests {
             "grouped Examples menu should list real-world active check: {menu_labels:?}"
         );
         click(&ctx, &mut app, "Probe CORS origin reflection");
-        assert_eq!(app.settings.scripts.len(), 1);
-        assert_eq!(app.settings.scripts[0].kind, crate::script::ScriptKind::ActiveCheck);
-        assert!(app.settings.scripts[0].source.contains("Access-Control-Allow-Origin"));
+        assert_eq!(app.global.settings.scripts.len(), 1);
+        assert_eq!(app.global.settings.scripts[0].kind, crate::script::ScriptKind::ActiveCheck);
+        assert!(app.global.settings.scripts[0].source.contains("Access-Control-Allow-Origin"));
 
         // Open Load example in the editor toolbar and swap to another ActiveCheck example.
         frame(&ctx, &mut app);
@@ -651,14 +651,14 @@ mod tests {
             "Load example menu should list examples for the current kind: {load_labels:?}"
         );
         click(&ctx, &mut app, "Probe X-Forwarded-Host reflection");
-        assert!(app.settings.scripts[0].source.contains("X-Forwarded-Host"));
+        assert!(app.global.settings.scripts[0].source.contains("X-Forwarded-Host"));
     }
 
     #[test]
     fn scripts_editor_shows_runs_in_indicator_compact_contract_and_docs_link() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.automation_subtab = 1;
+        app.global.automation_subtab = 1;
         add_blank_script(&mut app, crate::script::ScriptKind::PassiveCheck);
 
         frame(&ctx, &mut app);
@@ -691,7 +691,7 @@ mod tests {
             .with_history_entry(entry)
             .build_with_ctx();
         ctx.enable_accesskit();
-        app.automation_subtab = 1;
+        app.global.automation_subtab = 1;
         add_script_from_template(&mut app, crate::script::ScriptKind::PassiveCheck);
         app.script_test_exchange = Some(1);
 
@@ -715,26 +715,26 @@ mod tests {
 
         import_script_source(&mut app, "my_filter".into(), "from unit test".into(), &raw);
 
-        assert_eq!(app.settings.scripts.len(), 1);
-        let imported = &app.settings.scripts[0];
+        assert_eq!(app.global.settings.scripts.len(), 1);
+        let imported = &app.global.settings.scripts[0];
         assert_eq!(imported.kind, crate::script::ScriptKind::TrafficFilter);
         assert!(!imported.enabled);
         assert_eq!(imported.permissions, crate::script::ScriptPermissions::default());
         assert!(imported.in_scope_only);
-        assert!(app.script_msg.contains("Traffic filter"));
+        assert!(app.global.script_msg.contains("Traffic filter"));
     }
 
     #[test]
     fn console_shows_resolved_command_combined_tab_and_terminal_controls() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.settings.external_tools = vec![ExternalTool {
+        app.global.settings.external_tools = vec![ExternalTool {
             name: "Probe".into(),
             command: "curl".into(),
             args: "-i {url}".into(),
             ..Default::default()
         }];
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.automation_sel = AutomationSel::Program(0);
         let run_ctx = crate::tooling::tool_context("https://demo.test/v1", "", "");
         let id = app.runs.begin("Probe", crate::tooling::RunOrigin::Program("Probe".into()), &run_ctx);
         app.runs.set_command_line(id, "curl -i https://demo.test/v1");
@@ -779,13 +779,13 @@ mod tests {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
         app.automation_target = "https://demo.test/v1".into();
-        app.settings.external_tools = vec![ExternalTool {
+        app.global.settings.external_tools = vec![ExternalTool {
             name: "BadTool".into(),
             command: "curl".into(),
             args: r#"-H "Authorization: Bearer"#.into(),
             ..Default::default()
         }];
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.automation_sel = AutomationSel::Program(0);
 
         // Render on a compact 1024x680 viewport to verify Copy never wraps below tabs.
         let raw = egui::RawInput {
@@ -846,7 +846,7 @@ mod tests {
     fn terminal_editor_guard_disables_findings_format_and_shows_caption() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.settings.external_tools = vec![ExternalTool {
+        app.global.settings.external_tools = vec![ExternalTool {
             name: "ffuf".into(),
             command: "ffuf".into(),
             args: "-u {origin}/FUZZ -w ".into(),
@@ -854,7 +854,7 @@ mod tests {
             findings_format: FindingsFormat::Sarif,
             ..Default::default()
         }];
-        app.automation_sel = AutomationSel::Program(0);
+        app.global.automation_sel = AutomationSel::Program(0);
 
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0))),
@@ -884,7 +884,7 @@ mod tests {
         );
 
         // Switch to Terminal mode -> caption appears and Findings format combo is disabled
-        app.settings.external_tools[0].launch_mode = ToolLaunchMode::Terminal;
+        app.global.settings.external_tools[0].launch_mode = ToolLaunchMode::Terminal;
         let _ = ctx.run(raw.clone(), |c| {
             egui::CentralPanel::default().show(c, |ui| automation(&mut app, ui, &theme::DARK_WORKSTATION));
         });
@@ -912,7 +912,7 @@ mod tests {
     fn quick_launch_modal_routing_cursor_insert_and_immutability() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.settings.external_tools = vec![
+        app.global.settings.external_tools = vec![
             ExternalTool {
                 name: "quick".into(),
                 command: "/bin/echo".into(),
@@ -956,8 +956,8 @@ mod tests {
         let _ = ctx.run(raw, |c| quick_launch_modal(&mut app, c, &theme::DARK_WORKSTATION));
 
         // 3. Saved ExternalTool must remain untouched by one-off modal edits
-        assert_eq!(app.settings.external_tools[1].args, "-u {origin}/FUZZ -w ");
-        assert!(!app.settings.external_tools[1].route_via_proxy);
+        assert_eq!(app.global.settings.external_tools[1].args, "-u {origin}/FUZZ -w ");
+        assert!(!app.global.settings.external_tools[1].route_via_proxy);
 
         // 4. force_modal = true (Shift+Click / "Run with options…") opens modal even for edit_before_run = false
         app.quick_launch = None;
@@ -973,7 +973,7 @@ mod tests {
     fn runs_status_bar_pill_toggles_global_runs_drawer() {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Automation).build_with_ctx();
         ctx.enable_accesskit();
-        app.drawer = None;
+        app.global.drawer = None;
         let run_frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
@@ -1017,9 +1017,9 @@ mod tests {
         };
 
         run_frame(&ctx, &mut app, click(runs_rect));
-        assert_eq!(app.drawer, Some(crate::state::DrawerTab::Runs));
+        assert_eq!(app.global.drawer, Some(crate::state::DrawerTab::Runs));
 
         run_frame(&ctx, &mut app, click(runs_rect));
-        assert_eq!(app.drawer, None);
+        assert_eq!(app.global.drawer, None);
     }
 }

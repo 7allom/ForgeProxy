@@ -199,10 +199,10 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.add_space(4.0);
     }
-    let raw_id = egui::Id::new("decoder_raw");
+    let raw_id = egui::Id::new(("decoder_raw", app.global.project_epoch));
     let mut raw: DecRaw = ui.data(|d| d.get_temp(raw_id)).unwrap_or_default();
-    if app.dec_raw.len() < app.dec_blocks.len() {
-        app.dec_raw.resize(app.dec_blocks.len(), Vec::new());
+    if app.project.dec_raw.len() < app.project.dec_blocks.len() {
+        app.project.dec_raw.resize(app.project.dec_blocks.len(), Vec::new());
     }
     ui.horizontal(|ui| {
         ui.label(RichText::new("HMAC key").size(theme::FONT_CAPTION).color(p.disabled));
@@ -456,8 +456,8 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     });
     if let Some((i, result)) = action {
-        raw.bytes.resize(app.dec_blocks.len(), None);
-        app.dec_raw.resize(app.dec_blocks.len(), Vec::new());
+        raw.bytes.resize(app.project.dec_blocks.len(), None);
+        app.project.dec_raw.resize(app.project.dec_blocks.len(), Vec::new());
         match result {
             Ok(layers) => {
                 // keep block i's exact bytes so the next layer works on them, not on lossy text

@@ -26,7 +26,7 @@ const ROW_H: f32 = 26.0;
 const MAX_ROWS: usize = 14;
 
 fn always(_: &App) -> bool { true }
-fn has_held(a: &App) -> bool { !a.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty() }
+fn has_held(a: &App) -> bool { !a.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).is_empty() }
 
 /// Settings deep links: the page to open and the card to scroll to.
 pub const SETTINGS_LINKS: &[(SettingsPage, &str)] = &[
@@ -38,9 +38,9 @@ pub const SETTINGS_LINKS: &[(SettingsPage, &str)] = &[
 
 fn settings(a: &mut App, link: usize) {
     let (page, card) = SETTINGS_LINKS[link];
-    a.show_settings = true;
-    a.settings_page = page;
-    a.settings_focus = Some(card);
+    a.global.show_settings = true;
+    a.global.settings_page = page;
+    a.global.settings_focus = Some(card);
 }
 
 /// Every command, in no particular order (the palette sorts them).
@@ -57,30 +57,30 @@ pub fn default_commands() -> Vec<PaletteCommand> {
     };
     let go = |title, shortcut, hotkey, action: fn(&mut App)| cmd(title, SWITCH_TAB, shortcut, hotkey, "⇄", action, always);
     vec![
-        go("Go to Dashboard", Some("Ctrl+Shift+D"), Some(Action::GoTo(Tab::Dashboard)), |a| a.tab = Tab::Dashboard),
-        go("Go to Dashboard > Findings", None, None, |a| { a.tab = Tab::Dashboard; a.dash_sub = 1; }),
-        go("Go to Target", Some("Ctrl+Shift+T"), Some(Action::GoTo(Tab::Target)), |a| a.tab = Tab::Target),
-        go("Go to Target > Site map", None, None, |a| { a.tab = Tab::Target; a.target_sub = 0; }),
-        go("Go to Target > Scope", None, None, |a| { a.tab = Tab::Target; a.target_sub = 1; }),
-        go("Go to Proxy", Some("Ctrl+Shift+P"), Some(Action::GoTo(Tab::Proxy)), |a| a.tab = Tab::Proxy),
-        go("Go to Proxy > Intercept", None, None, |a| { a.tab = Tab::Proxy; a.proxy_sub = 0; }),
-        go("Go to Proxy > HTTP history", None, None, |a| { a.tab = Tab::Proxy; a.proxy_sub = 1; }),
-        go("Go to Proxy > WebSockets", None, None, |a| { a.tab = Tab::Proxy; a.proxy_sub = 2; }),
-        go("Go to Proxy > Match and replace", None, None, |a| { a.tab = Tab::Proxy; a.proxy_sub = 3; }),
-        go("Go to Intruder", Some("Ctrl+Shift+I"), Some(Action::GoTo(Tab::Intruder)), |a| a.tab = Tab::Intruder),
-        go("Go to Repeater", Some("Ctrl+Shift+R"), Some(Action::GoTo(Tab::Repeater)), |a| a.tab = Tab::Repeater),
-        go("Go to Interactor", Some("Ctrl+Shift+C"), Some(Action::GoTo(Tab::Interactor)), |a| a.tab = Tab::Interactor),
-        go("Go to Sequencer", Some("Ctrl+Shift+S"), Some(Action::GoTo(Tab::Sequencer)), |a| a.tab = Tab::Sequencer),
-        go("Go to Decoder", Some("Ctrl+Shift+E"), Some(Action::GoTo(Tab::Decoder)), |a| { a.tab = Tab::Decoder; a.dec_view = 0; }),
-        go("Go to Decoder > JWT Inspector", None, None, |a| { a.tab = Tab::Decoder; a.dec_view = 1; }),
-        go("Go to Comparer", Some("Ctrl+Shift+M"), Some(Action::GoTo(Tab::Comparer)), |a| a.tab = Tab::Comparer),
-        go("Go to Organizer", Some("Ctrl+Shift+O"), Some(Action::GoTo(Tab::Organizer)), |a| a.tab = Tab::Organizer),
-        go("Go to Automation", Some("Ctrl+Shift+A"), Some(Action::GoTo(Tab::Automation)), |a| a.tab = Tab::Automation),
+        go("Go to Dashboard", Some("Ctrl+Shift+D"), Some(Action::GoTo(Tab::Dashboard)), |a| a.global.tab = Tab::Dashboard),
+        go("Go to Dashboard > Findings", None, None, |a| { a.global.tab = Tab::Dashboard; a.dash_sub = 1; }),
+        go("Go to Target", Some("Ctrl+Shift+T"), Some(Action::GoTo(Tab::Target)), |a| a.global.tab = Tab::Target),
+        go("Go to Target > Site map", None, None, |a| { a.global.tab = Tab::Target; a.target_sub = 0; }),
+        go("Go to Target > Scope", None, None, |a| { a.global.tab = Tab::Target; a.target_sub = 1; }),
+        go("Go to Proxy", Some("Ctrl+Shift+P"), Some(Action::GoTo(Tab::Proxy)), |a| a.global.tab = Tab::Proxy),
+        go("Go to Proxy > Intercept", None, None, |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 0; }),
+        go("Go to Proxy > HTTP history", None, None, |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 1; }),
+        go("Go to Proxy > WebSockets", None, None, |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 2; }),
+        go("Go to Proxy > Match and replace", None, None, |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 3; }),
+        go("Go to Intruder", Some("Ctrl+Shift+I"), Some(Action::GoTo(Tab::Intruder)), |a| a.global.tab = Tab::Intruder),
+        go("Go to Repeater", Some("Ctrl+Shift+R"), Some(Action::GoTo(Tab::Repeater)), |a| a.global.tab = Tab::Repeater),
+        go("Go to Interactor", Some("Ctrl+Shift+C"), Some(Action::GoTo(Tab::Interactor)), |a| a.global.tab = Tab::Interactor),
+        go("Go to Sequencer", Some("Ctrl+Shift+S"), Some(Action::GoTo(Tab::Sequencer)), |a| a.global.tab = Tab::Sequencer),
+        go("Go to Decoder", Some("Ctrl+Shift+E"), Some(Action::GoTo(Tab::Decoder)), |a| { a.global.tab = Tab::Decoder; a.dec_view = 0; }),
+        go("Go to Decoder > JWT Inspector", None, None, |a| { a.global.tab = Tab::Decoder; a.dec_view = 1; }),
+        go("Go to Comparer", Some("Ctrl+Shift+M"), Some(Action::GoTo(Tab::Comparer)), |a| a.global.tab = Tab::Comparer),
+        go("Go to Organizer", Some("Ctrl+Shift+O"), Some(Action::GoTo(Tab::Organizer)), |a| a.global.tab = Tab::Organizer),
+        go("Go to Automation", Some("Ctrl+Shift+A"), Some(Action::GoTo(Tab::Automation)), |a| a.global.tab = Tab::Automation),
         cmd("Forward intercepted message", "Intercept", Some("Ctrl+F"), Some(Action::ForwardHeld), "→", ui_proxy::forward, has_held),
         cmd("Drop intercepted message", "Intercept", Some("Ctrl+D"), Some(Action::DropHeld), "↓", ui_proxy::drop_held, has_held),
         cmd("Toggle interception on/off", "Intercept", Some("Ctrl+T"), Some(Action::ToggleIntercept), "eye", ui_proxy::toggle_intercept, always),
         cmd("Send Repeater request", "Repeater", Some("Ctrl+Space"), Some(Action::SendRequest), "→",
-            |a| { a.tab = Tab::Repeater; actions::send_repeater(a); },
+            |a| { a.global.tab = Tab::Repeater; actions::send_repeater(a); },
             |a| a.rep().can_send()),
         cmd("Send to Repeater", "Send", Some("Ctrl+R"), Some(Action::SendToRepeater), "→",
             |a| crate::hotkeys::perform(a, Action::SendToRepeater), crate::hotkeys::has_sendable_message),
@@ -89,9 +89,9 @@ pub fn default_commands() -> Vec<PaletteCommand> {
         cmd("Send to Organizer", "Send", Some("Ctrl+O"), Some(Action::SendToOrganizer), "→",
             |a| crate::hotkeys::perform(a, Action::SendToOrganizer), crate::hotkeys::has_sendable_message),
         cmd("Find in message", "Message", Some("Ctrl+Shift+F"), Some(Action::FindInMessage), "eye",
-            |a| a.find_in_message = true, always),
+            |a| a.global.find_in_message = true, always),
         cmd("New project", "Project", None, None, "+",
-            |a| a.show_new_project_dialog = true, always),
+            |a| a.global.show_new_project_dialog = true, always),
         cmd("Open project", "Project", None, None, "⇄",
             crate::ui_core::open_project_native, always),
         cmd("Save project", "Project", Some("Ctrl+S"), Some(Action::SaveProject), "→",
@@ -99,10 +99,10 @@ pub fn default_commands() -> Vec<PaletteCommand> {
         cmd("Start Intruder attack", "Intruder", None, None, "▷", actions::start_attack,
             |a| !a.int_running && actions::attack_problem(a).is_none()),
         cmd("Auto-add § payload positions", "Intruder", None, None, "§",
-            |a| { a.int_template = crate::intruder::auto_positions(&a.int_template); a.tab = Tab::Intruder; },
+            |a| { a.int_template = crate::intruder::auto_positions(&a.int_template); a.global.tab = Tab::Intruder; },
             |a| !a.int_running && !a.int_template.trim().is_empty()),
         cmd("Clear § payload positions", "Intruder", None, None, "§",
-            |a| { a.int_template = a.int_template.replace('§', ""); a.tab = Tab::Intruder; },
+            |a| { a.int_template = a.int_template.replace('§', ""); a.global.tab = Tab::Intruder; },
             |a| !a.int_running && a.int_template.contains('§')),
         cmd("Proxy listener", "Settings > Proxy", None, None, "gear", |a| settings(a, 0), always),
         cmd("Match and replace rules", "Settings > Proxy", None, None, "gear", |a| settings(a, 1), always),
@@ -114,18 +114,18 @@ pub fn default_commands() -> Vec<PaletteCommand> {
                 a.comparer_sel_a = Some(n - 2);
                 a.comparer_sel_b = Some(n - 1);
                 crate::ui_comparer::compare_selected(a, crate::comparer::DiffMode::Words);
-                a.tab = Tab::Comparer;
+                a.global.tab = Tab::Comparer;
             },
             |a| a.comparer_items.len() >= 2),
-        cmd("Open settings window", "Open", Some("Ctrl+Comma"), Some(Action::OpenSettings), "gear", |a| a.show_settings = true, always),
+        cmd("Open settings window", "Open", Some("Ctrl+Comma"), Some(Action::OpenSettings), "gear", |a| a.global.show_settings = true, always),
         cmd("Open documentation", "Open", Some("F1"), Some(Action::OpenDocs), "globe", crate::actions::open_docs, always),
-        cmd("Open Event log panel", "Open", None, None, "log", |a| a.drawer = Some(crate::state::DrawerTab::EventLog), always),
-        cmd("Open Findings panel", "Open", None, None, "warn", |a| a.drawer = Some(crate::state::DrawerTab::Findings), always),
-        cmd("Open Runs panel", "Open", None, None, "run", |a| a.drawer = Some(crate::state::DrawerTab::Runs), always),
+        cmd("Open Event log panel", "Open", None, None, "log", |a| a.global.drawer = Some(crate::state::DrawerTab::EventLog), always),
+        cmd("Open Findings panel", "Open", None, None, "warn", |a| a.global.drawer = Some(crate::state::DrawerTab::Findings), always),
+        cmd("Open Runs panel", "Open", None, None, "run", |a| a.global.drawer = Some(crate::state::DrawerTab::Runs), always),
         cmd("Toggle Inspector panel", "View", Some("Ctrl+Shift+N"), Some(Action::ToggleInspector), "bars",
-            |a| a.inspector.show_inspector = !a.inspector.show_inspector, always),
+            |a| a.global.inspector.show_inspector = !a.global.inspector.show_inspector, always),
         cmd("Toggle navigation rail", "View", Some("Ctrl+B"), Some(Action::ToggleRail), "bars",
-            |a| a.rail_collapsed = !a.rail_collapsed, always),
+            |a| a.global.rail_collapsed = !a.global.rail_collapsed, always),
         cmd("Toggle bottom drawer", "View", Some("Ctrl+J"), Some(Action::ToggleDrawer), "log",
             |a| crate::hotkeys::perform(a, Action::ToggleDrawer), always),
         cmd("Toggle Dark/Light theme", "View", None, None, "eye",
@@ -138,7 +138,7 @@ pub fn default_commands() -> Vec<PaletteCommand> {
                 a.set_theme(next);
             }, always),
         cmd("Open browser", "Open in browser", None, None, "globe", ui_proxy::open_browser, always),
-        cmd("New scan", "Scan", None, None, "+", |a| { a.tab = Tab::Dashboard; a.show_new_scan = true; }, always),
+        cmd("New scan", "Scan", None, None, "+", |a| { a.global.tab = Tab::Dashboard; a.show_new_scan = true; }, always),
         cmd("Audit captured traffic (passive)", "Scan", None, None, "warn", crate::actions::audit_traffic_passively, |a| a.has_traffic()),
     ]
 }
@@ -263,7 +263,7 @@ fn step_selection(avail: &[bool], from: usize, step: isize) -> usize {
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
-    if !app.show_palette {
+    if !app.global.show_palette {
         return;
     }
     let opened_id = egui::Id::new("palette_opened_pass");
@@ -272,7 +272,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
     let first_frame = opened.is_none();
     if first_frame {
         ctx.data_mut(|d| d.insert_temp(opened_id, pass));
-        app.palette_query.clear();
+        app.global.palette_query.clear();
     }
 
     // keys the search field must not see
@@ -285,24 +285,24 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
 
     let mru_id = egui::Id::new("palette_mru");
     let mut mru: Vec<&'static str> = ctx.data(|d| d.get_temp(mru_id)).unwrap_or_default();
-    let mut commands = matching_with_mru(default_commands(), &app.palette_query, Some(app), &mru);
+    let mut commands = matching_with_mru(default_commands(), &app.global.palette_query, Some(app), &mru);
     let mut avail: Vec<bool> = commands.iter().map(|c| (c.is_available)(app)).collect();
     let first_available = |avail: &[bool]| avail.iter().position(|a| *a).unwrap_or(0);
     if first_frame {
-        app.palette_sel = first_available(&avail);
+        app.global.palette_sel = first_available(&avail);
     }
     let mut keyed = false;
     if !commands.is_empty() {
-        app.palette_sel = app.palette_sel.min(commands.len() - 1);
-        if down { app.palette_sel = step_selection(&avail, app.palette_sel, 1); keyed = true; }
-        if up { app.palette_sel = step_selection(&avail, app.palette_sel, -1); keyed = true; }
+        app.global.palette_sel = app.global.palette_sel.min(commands.len() - 1);
+        if down { app.global.palette_sel = step_selection(&avail, app.global.palette_sel, 1); keyed = true; }
+        if up { app.global.palette_sel = step_selection(&avail, app.global.palette_sel, -1); keyed = true; }
     }
 
     let screen = ctx.screen_rect();
     let width = WIDTH.min((screen.width() - 24.0).max(260.0));
     let top = ctx.available_rect().top() + 4.0; // cleanly below the command bar
     let left = (screen.center().x - width / 2.0).max(screen.left() + 12.0);
-    let mut run: Option<usize> = if enter { Some(app.palette_sel) } else { None };
+    let mut run: Option<usize> = if enter { Some(app.global.palette_sel) } else { None };
     let mut close = escape;
 
     let area = egui::Area::new(egui::Id::new("command_palette"))
@@ -325,15 +325,15 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             |ui| {
                                 let (mr, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
                                 crate::theme::paint_search(ui.painter(), mr.center(), 5.5, p.disabled);
-                                let edit = ui.add(egui::TextEdit::singleline(&mut app.palette_query)
+                                let edit = ui.add(egui::TextEdit::singleline(&mut app.global.palette_query)
                                     .desired_width((width - 68.0).max(120.0))
                                     .frame(false)
                                     .hint_text("Type a command..."));
                                 edit.request_focus();
                                 if edit.changed() {
-                                    commands = matching_with_mru(default_commands(), &app.palette_query, Some(app), &mru);
+                                    commands = matching_with_mru(default_commands(), &app.global.palette_query, Some(app), &mru);
                                     avail = commands.iter().map(|c| (c.is_available)(app)).collect();
-                                    app.palette_sel = first_available(&avail);
+                                    app.global.palette_sel = first_available(&avail);
                                     run = None;
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -356,21 +356,21 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         return;
                     }
                     let max_list_h = (screen.bottom() - top - 64.0).clamp(ROW_H * 3.0, ROW_H * MAX_ROWS as f32);
-                    let query_words: Vec<String> = app.palette_query.split_whitespace().map(|w| w.to_lowercase()).collect();
+                    let query_words: Vec<String> = app.global.palette_query.split_whitespace().map(|w| w.to_lowercase()).collect();
                     egui::ScrollArea::vertical().max_height(max_list_h).auto_shrink([false, true]).show(ui, |ui| {
                         for (i, c) in commands.iter().enumerate() {
                             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
                             let moved = ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO);
-                            if resp.hovered() && moved && avail[i] { app.palette_sel = i; }
+                            if resp.hovered() && moved && avail[i] { app.global.palette_sel = i; }
                             if resp.clicked() && avail[i] { run = Some(i); }
-                            let sel = i == app.palette_sel && avail[i];
+                            let sel = i == app.global.palette_sel && avail[i];
                             if sel {
                                 ui.painter().rect_filled(rect, 0.0, p.selection);
                                 let bar = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.left() + 3.0, rect.bottom()));
                                 ui.painter().rect_filled(bar, 0.0, p.accent);
                                 if keyed { resp.scroll_to_me(None); }
                             }
-                            draw_row(ui, p, rect, c, &query_words, &app.settings.hotkeys, (avail[i], sel));
+                            draw_row(ui, p, rect, c, &query_words, &app.global.settings.hotkeys, (avail[i], sel));
                         }
                     });
                 });
@@ -393,8 +393,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
             close = true;
         }
     }
-    if close || !app.show_palette {
-        app.show_palette = false;
+    if close || !app.global.show_palette {
+        app.global.show_palette = false;
         ctx.data_mut(|d| d.remove::<u64>(opened_id));
     }
 }
@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn command_palette_stays_compact_and_does_not_fill_the_viewport() {
         let (ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
-        app.show_palette = true;
+        app.global.show_palette = true;
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
         let p = app.p();
         for _ in 0..2 {

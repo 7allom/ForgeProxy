@@ -37,7 +37,7 @@ pub fn rail_mode(app: &App, ctx: &egui::Context) -> RailMode {
     let w = ctx.screen_rect().width();
     if w < theme::RAIL_OVERLAY_MAX {
         RailMode::Overlay
-    } else if app.rail_collapsed || w < theme::RAIL_LABELS_MIN {
+    } else if app.global.rail_collapsed || w < theme::RAIL_LABELS_MIN {
         RailMode::Icons
     } else {
         RailMode::Labels
@@ -45,21 +45,22 @@ pub fn rail_mode(app: &App, ctx: &egui::Context) -> RailMode {
 }
 
 pub fn frame(app: &mut App, ctx: &egui::Context) {
+    app.sync_eff_cache();
     let eff_theme = app.eff().theme;
     if ctx.style().visuals.dark_mode != eff_theme.is_dark() {
         theme::apply_theme(ctx, eff_theme);
     }
     let p = app.p();
-    crate::editor::set_font_size(ctx, app.settings.editor_font_size);
-    crate::editor::set_default_view_mode(ctx, app.settings.default_message_view);
-    crate::editor::set_display_limit(ctx, app.settings.display_limit_kib.saturating_mul(1024));
+    crate::editor::set_font_size(ctx, app.global.settings.editor_font_size);
+    crate::editor::set_default_view_mode(ctx, app.global.settings.default_message_view);
+    crate::editor::set_display_limit(ctx, app.global.settings.display_limit_kib.saturating_mul(1024));
     // another tab or sub-tab: the Auto-Decoder starts empty there
-    crate::editor::decoder_context(ctx, "view", format!("{}/{}/{}", app.tab.label(), app.proxy_sub, app.target_sub));
+    crate::editor::decoder_context(ctx, "view", format!("{}/{}/{}", app.global.tab.label(), app.proxy_sub, app.target_sub));
     let mode = rail_mode(app, ctx);
     // a window that has grown back out of overlay territory has no handle to close the overlay
     // with, so it is dropped rather than left hanging over a rail that is on screen anyway
     if mode != RailMode::Overlay {
-        app.rail_overlay = false;
+        app.global.rail_overlay = false;
     }
     command_bar(app, ctx, &p, mode);
     crate::hotkeys::handle(app, ctx);
@@ -86,11 +87,11 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
             });
         });
     // if an Inspector Auto-Decoder card asked to open in the Decoder tab, route it now
-    if let Some(text) = app.inspector.send_to_decoder.take() {
+    if let Some(text) = app.global.inspector.send_to_decoder.take() {
         crate::actions::send_text_to_decoder(app, text);
     }
     // transient notifications above the status bar, under any overlay rail
-    theme::render_toasts(ctx, &p, &mut app.pending_toasts);
+    theme::render_toasts(ctx, &p, &mut app.global.pending_toasts);
     // last, so it covers the card and its own scrim catches the clicks meant for neither
     rail_overlay(app, ctx, &p);
 }
@@ -98,7 +99,7 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
 /// Draw whichever tool is open. Every arm is the tool exactly as it was: the shell decides
 /// where the body goes and what frames it, never what is in it.
 fn tool_body(app: &mut App, ui: &mut Ui, p: &Palette) {
-    match app.tab {
+    match app.global.tab {
         Tab::Dashboard => crate::ui_dash::dashboard(app, ui, p),
         Tab::Target => crate::ui_tools::target(app, ui, p),
         Tab::Proxy => crate::ui_proxy::proxy(app, ui, p),
@@ -135,7 +136,7 @@ fn command_bar(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) 
                     }
                     theme::paint_rail_handle(ui.painter(), r.center(), p.text);
                     if resp.on_hover_text("Tools").clicked() {
-                        app.rail_overlay = !app.rail_overlay;
+                        app.global.rail_overlay = !app.global.rail_overlay;
                     }
                 }
                 let (mark, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
@@ -168,7 +169,7 @@ fn command_bar(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) 
                     let (g, gs) = icon(ui, "Settings");
                     theme::paint_gear(ui.painter(), g.center(), 7.0, p.text);
                     if gs.on_hover_text("Settings").clicked() {
-                        app.show_settings = true;
+                        app.global.show_settings = true;
                     }
                     let (b, bs) = icon(ui, "Open browser");
                     theme::paint_globe(ui.painter(), b.center(), 7.5, p.text);
@@ -233,8 +234,8 @@ fn search_chip(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.painter().galley(egui::Align2::CENTER_CENTER.anchor_size(badge.center(), keys.size()).min, keys, p.text);
     }
     if resp.on_hover_text(format!("Search or run a command ({chord})")).clicked() {
-        app.show_palette = true;
-        app.palette_query.clear();
+        app.global.show_palette = true;
+        app.global.palette_query.clear();
     }
 }
 
@@ -306,15 +307,15 @@ fn rail(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) {
 fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
     use std::sync::atomic::Ordering;
     ui.spacing_mut().item_spacing.y = 1.0;
-    let keys = crate::hotkeys::bindings(&app.settings.hotkeys);
+    let keys = crate::hotkeys::bindings(&app.global.settings.hotkeys);
     let shortcut_for = |tab: Tab| -> String {
         keys.iter()
             .find(|(a, _)| a.action == crate::hotkeys::Action::GoTo(tab))
             .map(|(_, b)| b.display_label())
             .unwrap_or_default()
     };
-    let held_count = app.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let proxy_armed = app.proxy.running.load(Ordering::SeqCst) && app.proxy.intercept.load(Ordering::SeqCst);
+    let held_count = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let proxy_armed = app.global.proxy.running.load(Ordering::SeqCst) && app.global.proxy.intercept.load(Ordering::SeqCst);
     let scan_running = app.tasks.iter().any(|t| matches!(t.kind, crate::state::TaskKind::Scan { .. }) && t.running);
     let (issue_count, issue_col) = findings_summary(app, p);
     let badge_for = |tab: Tab| -> Option<theme::RailBadge> {
@@ -330,7 +331,7 @@ fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
     let mut go: Option<Tab> = None;
     // the Dashboard is pinned above the groups: it is where a session starts, and it belongs
     // to none of them
-    let open = app.tab == Tab::Dashboard;
+    let open = app.global.tab == Tab::Dashboard;
     if theme::rail_item_badged(
         ui,
         p,
@@ -356,7 +357,7 @@ fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
             theme::rail_caption(ui, p, caption);
         }
         for tab in tabs {
-            let open = app.tab == *tab;
+            let open = app.global.tab == *tab;
             if theme::rail_item_badged(
                 ui,
                 p,
@@ -378,24 +379,24 @@ fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
     // the collapse control sits at the foot of the rail, out of the way of the tools
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
         if theme::rail_footer_button(ui, p, collapsed).clicked() {
-            app.rail_collapsed = !app.rail_collapsed;
+            app.global.rail_collapsed = !app.global.rail_collapsed;
         }
     });
     if let Some(tab) = go {
         crate::hotkeys::perform(app, crate::hotkeys::Action::GoTo(tab));
         // an overlay has done its job the moment a tool is chosen
-        app.rail_overlay = false;
+        app.global.rail_overlay = false;
     }
 }
 
 /// The rail as an overlay, for a window with no room for a column of its own: a scrim over the
 /// work and the rail's own rows on top of it. Clicking the scrim, or pressing Escape, closes it.
 fn rail_overlay(app: &mut App, ctx: &egui::Context, p: &Palette) {
-    if !app.rail_overlay {
+    if !app.global.rail_overlay {
         return;
     }
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.rail_overlay = false;
+        app.global.rail_overlay = false;
         return;
     }
     let screen = ctx.screen_rect();
@@ -407,7 +408,7 @@ fn rail_overlay(app: &mut App, ctx: &egui::Context, p: &Palette) {
             let resp = ui.allocate_rect(body, egui::Sense::click());
             ui.painter().rect_filled(body, 0.0, p.scrim);
             if resp.clicked() {
-                app.rail_overlay = false;
+                app.global.rail_overlay = false;
             }
         });
     egui::Area::new(egui::Id::new("rail_overlay"))
@@ -459,7 +460,7 @@ fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
 
 fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
     use std::sync::atomic::Ordering;
-    let event_count = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let event_count = app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
     let (issue_count, issue_col) = findings_summary(app, p);
     egui::TopBottomPanel::bottom("status")
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 3)))
@@ -481,17 +482,17 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     ),
                 ];
                 for (tab, name, count, dot_col) in pills {
-                    let open = app.drawer == Some(tab);
+                    let open = app.global.drawer == Some(tab);
                     let colour = if open { p.accent } else { dot_col };
                     let hint = if open { format!("Hide {name}") } else { format!("Show {name}") };
                     if theme::status_pill_count(ui, p, name, count, colour).on_hover_text(hint).clicked() {
-                        app.drawer = if open { None } else { Some(tab) };
+                        app.global.drawer = if open { None } else { Some(tab) };
                     }
                 }
                 {
                     let running = app.runs.running();
                     let total_runs = app.runs.snapshot().len();
-                    let open = app.drawer == Some(DrawerTab::Runs);
+                    let open = app.global.drawer == Some(DrawerTab::Runs);
                     let hint = if open {
                         "Hide Runs"
                     } else {
@@ -518,21 +519,21 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             .clicked()
                     };
                     if clicked {
-                        app.drawer = if open { None } else { Some(DrawerTab::Runs) };
+                        app.global.drawer = if open { None } else { Some(DrawerTab::Runs) };
                     }
                 }
                 theme::chrome_divider(ui, p);
 
                 // the listener, which is the one thing worth seeing at a glance from anywhere
                 let (running, intercept) =
-                    (app.proxy.running.load(Ordering::SeqCst), app.proxy.intercept.load(Ordering::SeqCst));
+                    (app.global.proxy.running.load(Ordering::SeqCst), app.global.proxy.intercept.load(Ordering::SeqCst));
                 let (badge, colour, hint) = match (running, intercept) {
                     (false, _) => ("Listener off".to_string(), p.error, "Proxy listener stopped. Start it in Proxy > Intercept.".to_string()),
-                    (true, true) => (format!("Intercepting :{}", app.proxy_port), p.warning, "Holding requests for review in Proxy > Intercept.".to_string()),
-                    (true, false) => (format!("Listening :{}", app.proxy_port), p.success, "Passing and recording traffic.".to_string()),
+                    (true, true) => (format!("Intercepting :{}", app.global.proxy_port), p.warning, "Holding requests for review in Proxy > Intercept.".to_string()),
+                    (true, false) => (format!("Listening :{}", app.global.proxy_port), p.success, "Passing and recording traffic.".to_string()),
                 };
                 if theme::status_pill(ui, p, &badge, colour).on_hover_text(hint).clicked() {
-                    app.tab = Tab::Proxy;
+                    app.global.tab = Tab::Proxy;
                 }
                 theme::chrome_divider(ui, p);
 
@@ -551,18 +552,18 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     }
                 }
 
-                if !app.project_msg.is_empty() {
+                if !app.global.project_msg.is_empty() {
                     let room = (ui.available_width() - mem_w - 18.0).max(0.0);
                     if room > 40.0 {
                         theme::chrome_divider(ui, p);
-                        let msg_col = if theme::infer_notice_kind(&app.project_msg) == theme::NoticeKind::Error {
+                        let msg_col = if theme::infer_notice_kind(&app.global.project_msg) == theme::NoticeKind::Error {
                             p.error
                         } else {
                             p.text
                         };
                         ui.allocate_ui_with_layout(egui::vec2(room, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&app.project_msg).size(theme::FONT_CAPTION).color(msg_col)).truncate())
-                                .on_hover_text(&app.project_msg);
+                            ui.add(egui::Label::new(RichText::new(&app.global.project_msg).size(theme::FONT_CAPTION).color(msg_col)).truncate())
+                                .on_hover_text(&app.global.project_msg);
                         });
                     }
                 }
@@ -590,13 +591,13 @@ fn ellipsize_left(text: &str, max: usize) -> String {
 /// The bottom drawer: Event log and All issues, docked above the status bar, resizable by
 /// dragging its top edge.
 fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
-    let Some(mut tab) = app.drawer else { return };
+    let Some(mut tab) = app.global.drawer else { return };
     if !ctx.wants_keyboard_input()
         && !ctx.memory(|m| m.any_popup_open())
         && !app.has_modal_or_overlay()
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        app.drawer = None;
+        app.global.drawer = None;
         return;
     }
     let mut close = false;
@@ -632,9 +633,9 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     }
                     if tab == DrawerTab::EventLog {
                         ui.add_space(6.0);
-                        let n = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
+                        let n = app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
                         if theme::plain_button(ui, p, "Clear", n > 0).clicked() {
-                            app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                            app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).clear();
                         }
                     }
                 });
@@ -646,11 +647,11 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 DrawerTab::Runs => crate::ui_automation::console_drawer(app, ui, p),
             }
         });
-    app.drawer = if close { None } else { Some(tab) };
+    app.global.drawer = if close { None } else { Some(tab) };
 }
 
 fn event_log(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let count = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let count = app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
     if count == 0 {
         let _ = theme::empty_state_card(ui, None, "No events yet", "Listener starts, browser launches and connection errors appear here.", None);
         return;
@@ -666,7 +667,7 @@ fn event_log(app: &mut App, ui: &mut Ui, p: &Palette) {
         egui::ScrollArea::vertical().id_salt("event_rows").auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, theme::ROW_HEIGHT, count, |ui, range| {
             let first = range.start;
             let events: Vec<crate::proxy::Event> = {
-                let log = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
+                let log = app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
                 let end = range.end.min(log.len());
                 log.range(first.min(end)..end).cloned().collect()
             };
@@ -718,7 +719,7 @@ fn memory_text() -> Option<String> {
 /// "Save Project Before Exiting?": shown when the window is closed on a temporary project
 /// that has data in it.
 fn exit_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
-    if !app.show_exit_save_dialog {
+    if !app.global.show_exit_save_dialog {
         return;
     }
     let modal = egui::Modal::new(egui::Id::new("exit_save_dialog")).show(ctx, |ui| {
@@ -739,16 +740,16 @@ fn exit_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
     match choice {
         Some(ExitChoice::Save) => {
             // the usual "Save project as" dialog; App::handle_close exits once it has saved
-            app.show_exit_save_dialog = false;
-            app.exit_after_save = true;
+            app.global.show_exit_save_dialog = false;
+            app.global.exit_after_save = true;
             open_project_dialog(app, ProjectDialog::SaveAs);
         }
         Some(ExitChoice::Discard) => {
-            app.show_exit_save_dialog = false;
-            app.force_exit = true;
+            app.global.show_exit_save_dialog = false;
+            app.global.force_exit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        Some(ExitChoice::Cancel) => app.show_exit_save_dialog = false,
+        Some(ExitChoice::Cancel) => app.global.show_exit_save_dialog = false,
         None => {}
     }
 }
@@ -758,15 +759,15 @@ enum ExitChoice { Save, Discard, Cancel }
 
 /// Opens a Project menu dialog with its path field pre-filled.
 pub fn open_project_dialog(app: &mut App, d: ProjectDialog) {
-    app.project_file = match d {
+    app.global.project_file = match d {
         ProjectDialog::New => String::new(),
         _ => app.project_path.clone().unwrap_or_else(|| crate::project::default_path(&app.project_name)),
     };
     if d == ProjectDialog::New {
         app.project_name.clear();
     }
-    app.project_msg.clear();
-    app.project_dialog = Some(d);
+    app.global.project_msg.clear();
+    app.global.project_dialog = Some(d);
 }
 
 // ---- native file dialogs -------------------------------------------------------------------
@@ -811,8 +812,8 @@ pub fn open_project_native(app: &mut App) {
     let started = std::time::Instant::now();
     match native_pick(app) {
         Some(path) => {
-            app.project_file = path;
-            app.project_dialog = Some(ProjectDialog::Open);
+            app.global.project_file = path;
+            app.global.project_dialog = Some(ProjectDialog::Open);
             submit_project_dialog(app, ProjectDialog::Open);
         }
         None if dialog_failed(started) => open_project_dialog(app, ProjectDialog::Open),
@@ -832,8 +833,8 @@ pub fn load_config_native(app: &mut App) {
         .map(|p| p.display().to_string());
     match picked {
         Some(path) => {
-            app.project_file = path;
-            app.project_dialog = Some(ProjectDialog::LoadConfig);
+            app.global.project_file = path;
+            app.global.project_dialog = Some(ProjectDialog::LoadConfig);
             submit_project_dialog(app, ProjectDialog::LoadConfig);
         }
         None if dialog_failed(started) => open_project_dialog(app, ProjectDialog::LoadConfig),
@@ -854,9 +855,9 @@ fn new_project_native(app: &mut App) {
         Some(path) => {
             let path = crate::project::with_extension(path);
             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            app.project_file = path.display().to_string();
+            app.global.project_file = path.display().to_string();
             app.project_name = name;
-            app.project_dialog = Some(ProjectDialog::New);
+            app.global.project_dialog = Some(ProjectDialog::New);
             submit_project_dialog(app, ProjectDialog::New);
         }
         None if dialog_failed(started) => open_project_dialog(app, ProjectDialog::New),
@@ -867,7 +868,7 @@ fn new_project_native(app: &mut App) {
 /// Project > New project...: asks how to start (warning first when the current project has
 /// data in it): a new project file, or a clean temporary project.
 fn new_project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
-    if !app.show_new_project_dialog {
+    if !app.global.show_new_project_dialog {
         return;
     }
     let has_data = app.has_project_data();
@@ -893,15 +894,15 @@ fn new_project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
     let choice = modal.inner.or_else(|| modal.should_close().then_some(NewChoice::Cancel));
     match choice {
         Some(NewChoice::File) => {
-            app.show_new_project_dialog = false;
+            app.global.show_new_project_dialog = false;
             new_project_native(app);
         }
         Some(NewChoice::Temporary) => {
-            app.show_new_project_dialog = false;
+            app.global.show_new_project_dialog = false;
             crate::project_app::reset(app);
-            crate::proxy::log(&app.proxy.events, "Started a new temporary project");
+            crate::proxy::log(&app.global.proxy.events, "Started a new temporary project");
         }
-        Some(NewChoice::Cancel) => app.show_new_project_dialog = false,
+        Some(NewChoice::Cancel) => app.global.show_new_project_dialog = false,
         None => {}
     }
 }
@@ -915,8 +916,8 @@ pub fn save_project_as_native(app: &mut App) {
     let started = std::time::Instant::now();
     match native_save(app) {
         Some(path) => {
-            app.project_file = path;
-            app.project_dialog = Some(ProjectDialog::SaveAs);
+            app.global.project_file = path;
+            app.global.project_dialog = Some(ProjectDialog::SaveAs);
             submit_project_dialog(app, ProjectDialog::SaveAs);
         }
         None if dialog_failed(started) => open_project_dialog(app, ProjectDialog::SaveAs),
@@ -930,12 +931,12 @@ pub fn save_project(app: &mut App) {
         Some(path) => match crate::project_app::save(app, &path) {
             Ok(()) => {
                 let msg = format!("Saved to {path}");
-                app.project_msg = msg.clone();
+                app.global.project_msg = msg.clone();
                 app.toast(theme::NoticeKind::Success, msg);
             }
             Err(e) => {
                 let msg = format!("Couldn't save: {e}");
-                app.project_msg = msg.clone();
+                app.global.project_msg = msg.clone();
                 app.toast(theme::NoticeKind::Error, msg);
             }
         },
@@ -945,7 +946,7 @@ pub fn save_project(app: &mut App) {
 }
 
 fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
-    let Some(d) = app.project_dialog else { return };
+    let Some(d) = app.global.project_dialog else { return };
     let (title, action) = match d {
         ProjectDialog::New => ("New project on disk", "Create"),
         ProjectDialog::Open => ("Open project", "Open"),
@@ -965,13 +966,13 @@ fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 theme::grid_label(ui, p, "Name:");
                 let r = ui.add(egui::TextEdit::singleline(&mut app.project_name).desired_width(field_w));
                 if r.changed() && d == ProjectDialog::New {
-                    app.project_file = crate::project::default_path(&app.project_name);
+                    app.global.project_file = crate::project::default_path(&app.project_name);
                 }
                 ui.end_row();
             }
             theme::grid_label(ui, p, "File:");
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut app.project_file).desired_width((field_w - 86.0).max(100.0)));
+                let r = ui.add(egui::TextEdit::singleline(&mut app.global.project_file).desired_width((field_w - 86.0).max(100.0)));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     submit = true;
                 }
@@ -981,8 +982,8 @@ fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         ProjectDialog::Open | ProjectDialog::LoadConfig => native_pick(app),
                     };
                     if let Some(path) = chosen {
-                        app.project_file = path;
-                        app.project_msg.clear();
+                        app.global.project_file = path;
+                        app.global.project_msg.clear();
                     }
                 }
             });
@@ -992,9 +993,9 @@ fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
             ui.add_space(4.0);
             ui.label(RichText::new("Applies only scope and match-and-replace rules from the file.").size(theme::FONT_CAPTION).color(p.disabled));
         }
-        if !app.project_msg.is_empty() {
+        if !app.global.project_msg.is_empty() {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(&app.project_msg).color(p.error)).wrap());
+            ui.add(egui::Label::new(RichText::new(&app.global.project_msg).color(p.error)).wrap());
         }
         ui.add_space(12.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1006,16 +1007,16 @@ fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
         submit_project_dialog(app, d);
     }
     if modal.should_close() || cancel {
-        app.project_dialog = None;
-        app.project_msg.clear();
+        app.global.project_dialog = None;
+        app.global.project_msg.clear();
     }
 }
 
 fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
-    app.project_msg.clear();
-    let path = app.project_file.trim().to_string();
+    app.global.project_msg.clear();
+    let path = app.global.project_file.trim().to_string();
     if path.is_empty() {
-        app.project_msg = "Enter a file path.".into();
+        app.global.project_msg = "Enter a file path.".into();
         return;
     }
     let result = match d {
@@ -1046,16 +1047,16 @@ fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
     };
     match result {
         Ok(msg) => {
-            crate::proxy::log(&app.proxy.events, msg.clone());
+            crate::proxy::log(&app.global.proxy.events, msg.clone());
             if d != ProjectDialog::LoadConfig {
                 app.project_path = Some(path);
             }
-            app.project_dialog = None;
-            app.project_msg = msg.clone();
+            app.global.project_dialog = None;
+            app.global.project_msg = msg.clone();
             app.toast(theme::NoticeKind::Success, msg);
         }
         Err(e) => {
-            app.project_msg = e.clone();
+            app.global.project_msg = e.clone();
             app.toast(theme::NoticeKind::Error, e);
         }
     }

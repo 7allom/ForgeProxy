@@ -9,7 +9,7 @@ mod close_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         // a screenshot path keeps the proxy listener off; then behave like a normal run
         let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
-        app.force_exit = false;
+        app.global.force_exit = false;
         (ctx, app)
     }
 
@@ -35,14 +35,14 @@ mod close_tests {
     #[test]
     fn https_interception_is_on_by_default() {
         let (_, app) = new_app();
-        assert!(app.proxy.config().decrypt_https);
+        assert!(app.global.proxy.config().decrypt_https);
     }
 
     #[test]
     fn what_counts_as_unsaved() {
         let (_, mut app) = new_app();
         assert!(!app.has_unsaved_data(), "a fresh temporary project has nothing to lose");
-        app.history.push(entry());
+        app.global.history.push(entry());
         assert!(app.has_unsaved_data());
         app.project_path = Some("/tmp/x.forge".into());
         assert!(!app.has_unsaved_data(), "saved projects are written on exit anyway");
@@ -59,36 +59,36 @@ mod close_tests {
         let (ctx, mut app) = new_app();
         // nothing to lose: the close goes ahead
         assert!(!frame(&ctx, &mut app, true).contains(&egui::ViewportCommand::CancelClose));
-        assert!(!app.show_exit_save_dialog);
+        assert!(!app.global.show_exit_save_dialog);
         // history in a temporary project: cancelled, and the dialog shows
-        app.history.push(entry());
+        app.global.history.push(entry());
         assert!(frame(&ctx, &mut app, true).contains(&egui::ViewportCommand::CancelClose));
-        assert!(app.show_exit_save_dialog);
+        assert!(app.global.show_exit_save_dialog);
         // "Discard & Exit" sets force_exit: the next close goes through
-        app.show_exit_save_dialog = false;
-        app.force_exit = true;
+        app.global.show_exit_save_dialog = false;
+        app.global.force_exit = true;
         assert!(!frame(&ctx, &mut app, true).contains(&egui::ViewportCommand::CancelClose));
     }
 
     #[test]
     fn save_then_exit() {
         let (ctx, mut app) = new_app();
-        app.history.push(entry());
+        app.global.history.push(entry());
         // "Save Project": the Save As dialog is open, nothing happens yet
-        app.exit_after_save = true;
-        app.project_dialog = Some(ProjectDialog::SaveAs);
+        app.global.exit_after_save = true;
+        app.global.project_dialog = Some(ProjectDialog::SaveAs);
         assert!(frame(&ctx, &mut app, false).is_empty());
         // the save worked (dialog closed, project has a path): close
-        app.project_dialog = None;
+        app.global.project_dialog = None;
         app.project_path = Some("/tmp/x.forge".into());
         assert!(frame(&ctx, &mut app, false).contains(&egui::ViewportCommand::Close));
-        assert!(app.force_exit && !app.exit_after_save);
+        assert!(app.global.force_exit && !app.global.exit_after_save);
         // the Save As dialog was cancelled instead: stay in the app
         let (ctx, mut app) = new_app();
-        app.history.push(entry());
-        app.exit_after_save = true;
+        app.global.history.push(entry());
+        app.global.exit_after_save = true;
         assert!(frame(&ctx, &mut app, false).is_empty());
-        assert!(!app.force_exit && !app.exit_after_save);
+        assert!(!app.global.force_exit && !app.global.exit_after_save);
     }
 
     #[test]
@@ -110,7 +110,7 @@ mod close_tests {
         // Unreachable server logs an error to event_log and sets a failure notice
         app.apply_interactor_poll(Err("Interactor server 127.0.0.1:1 is unreachable: connection refused".into()));
         assert!(app.interactor_msg.starts_with("Poll failed:"));
-        let log = app.event_log.lock().unwrap();
+        let log = app.global.event_log.lock().unwrap();
         assert!(log.iter().any(|e| e.level == crate::proxy::Level::Error && e.message.contains("Interactor poll failed")));
     }
 
@@ -240,7 +240,7 @@ mod startup_tests {
     #[test]
     fn the_command_line_has_the_last_word_over_the_saved_settings() {
         let plain = launched(&Startup::default());
-        let (saved_host, saved_port) = (plain.proxy_host.clone(), plain.proxy_port.clone());
+        let (saved_host, saved_port) = (plain.global.proxy_host.clone(), plain.global.proxy_port.clone());
         assert!(plain.automation_target.is_empty(), "and nothing is filled in that was not asked for");
 
         let app = launched(&Startup {
@@ -249,14 +249,14 @@ mod startup_tests {
             target: Some("  http://shop.test/account  ".into()),
             project: None,
         });
-        assert_eq!(app.proxy_host, "0.0.0.0");
-        assert_eq!(app.proxy_port, "8081");
+        assert_eq!(app.global.proxy_host, "0.0.0.0");
+        assert_eq!(app.global.proxy_port, "8081");
         assert_eq!(app.automation_target, "http://shop.test/account", "trimmed, as a typed one would be");
         assert_ne!((saved_host.as_str(), saved_port.as_str()), ("0.0.0.0", "8081"), "which is not what was saved");
 
         // an address given as nothing but spaces is not an address, and the saved one stands
         let blank = launched(&Startup { bind: Some("   ".into()), ..Default::default() });
-        assert_eq!(blank.proxy_host, saved_host);
+        assert_eq!(blank.global.proxy_host, saved_host);
     }
 
     /// A project named on the command line is open before the window is, and one that cannot
@@ -296,7 +296,7 @@ mod startup_tests {
         std::fs::write(&not_a_project, b"nothing like a project").expect("a file");
         let app = launched(&Startup { project: Some(not_a_project), ..Default::default() });
         assert_eq!(app.project_path, None, "nothing was opened");
-        let log = app.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
+        let log = app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner());
         assert!(log.iter().any(|e| e.message.contains("Not a project file")), "the Event log says why: {log:?}");
         drop(log);
         let _ = std::fs::remove_dir_all(&dir);
@@ -607,11 +607,11 @@ mod repeater_tests {
     fn send_to_repeater_appends_and_focuses() {
         let mut app = app();
         app.rep_mut().request = "GET /mine HTTP/1.1\nHost: keep.test\n\n".into();
-        app.tab = crate::state::Tab::Proxy;
+        app.global.tab = crate::state::Tab::Proxy;
         crate::actions::send_to_repeater(&mut app, "POST", "https://shop.test/cart", "POST /cart HTTP/1.1\nHost: shop.test\n\nqty=1");
         assert_eq!(titles(&app), ["1", "2"]);
         assert_eq!(app.active_repeater_tab, 1);
-        assert!(app.tab == crate::state::Tab::Repeater);
+        assert!(app.global.tab == crate::state::Tab::Repeater);
         assert_eq!(app.rep().method, "POST");
         assert_eq!(app.rep().url, "https://shop.test/cart");
         assert!(app.rep().response.is_none());
@@ -637,14 +637,14 @@ mod repeater_tests {
         let first = app.repeater_tabs[0].id;
         app.active_repeater_tab = 1;
         let r = crate::http::SendResult { status: "404 Not Found".into(), version: "HTTP/1.1".into(), body: "nope".into(), raw_body: None, elapsed: Default::default(), headers: "Server: x\n".into(), length: 4, mime: String::new(), error: None };
-        app.tx.send(crate::state::Job::Repeater { tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://example.com/".into(), sent_request: "GET / HTTP/1.1\n\n".into(), result: r, elapsed_ms: 12 }).unwrap();
+        app.global.tx.send(crate::state::Job::Repeater { tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://example.com/".into(), sent_request: "GET / HTTP/1.1\n\n".into(), result: r, elapsed_ms: 12 }).unwrap();
         let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
         let t = &app.repeater_tabs[0];
         assert_eq!(t.response.as_deref(), Some("HTTP/1.1 404 Not Found\nServer: x\n\nnope"));
         assert_eq!((t.response_status, t.response_time_ms, t.response_bytes), (Some(404), Some(12), Some(4)));
         assert!(app.repeater_tabs[1].response.is_none(), "the shown tab is untouched");
         // a response for a tab closed meanwhile is dropped
-        app.tx.send(crate::state::Job::Repeater { tab: 999, gen: 0, sent_method: "GET".into(), sent_url: String::new(), sent_request: String::new(), result: crate::http::SendResult { status: String::new(), version: String::new(), body: String::new(), raw_body: None, elapsed: Default::default(), headers: String::new(), length: 0, mime: String::new(), error: Some("x".into()) }, elapsed_ms: 1 }).unwrap();
+        app.global.tx.send(crate::state::Job::Repeater { tab: 999, gen: 0, sent_method: "GET".into(), sent_url: String::new(), sent_request: String::new(), result: crate::http::SendResult { status: String::new(), version: String::new(), body: String::new(), raw_body: None, elapsed: Default::default(), headers: String::new(), length: 0, mime: String::new(), error: Some("x".into()) }, elapsed_ms: 1 }).unwrap();
         let _ = ctx.run(egui::RawInput::default(), |ctx| eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
         assert_eq!(app.repeater_tabs.len(), 2);
     }
@@ -712,11 +712,11 @@ mod repeater_tests {
             status: "200 OK".into(), version: "HTTP/1.1".into(), body: body.into(), raw_body: None,
             elapsed: Default::default(), headers: String::new(), length: body.len(), mime: String::new(), error: None,
         };
-        app.tx.send(crate::state::Job::Repeater {
+        app.global.tx.send(crate::state::Job::Repeater {
             tab: first, gen: 0, sent_method: "GET".into(), sent_url: "https://a.test/1".into(),
             sent_request: "GET /1 HTTP/1.1\nHost: a.test\n\n".into(), result: mk("first"), elapsed_ms: 5,
         }).unwrap();
-        app.tx.send(crate::state::Job::Repeater {
+        app.global.tx.send(crate::state::Job::Repeater {
             tab: first, gen: 0, sent_method: "POST".into(), sent_url: "https://a.test/2".into(),
             sent_request: "POST /2 HTTP/1.1\nHost: a.test\n\nx=1".into(), result: mk("second"), elapsed_ms: 9,
         }).unwrap();
@@ -742,7 +742,7 @@ mod repeater_tests {
         t.cancel_send();
         assert!(!t.waiting);
         assert_eq!(t.status_text, "Cancelled");
-        app.tx.send(crate::state::Job::Repeater {
+        app.global.tx.send(crate::state::Job::Repeater {
             tab: first, gen: 7, sent_method: "GET".into(), sent_url: "https://a.test/stale".into(),
             sent_request: "GET /stale HTTP/1.1\n\n".into(), result: mk("stale"), elapsed_ms: 1,
         }).unwrap();
@@ -806,7 +806,7 @@ mod repeater_tests {
         assert!(!app.repeater_tabs[0].request.contains("Content-Length: 43"));
 
         // Wait for the send job to complete
-        let job = app.rx.recv_timeout(std::time::Duration::from_secs(5)).expect("repeater job");
+        let job = app.global.rx.recv_timeout(std::time::Duration::from_secs(5)).expect("repeater job");
         let sent_request = match job {
             crate::state::Job::Repeater { sent_request, .. } => sent_request,
             _ => panic!("expected Job::Repeater"),
@@ -816,7 +816,7 @@ mod repeater_tests {
             "sent_request should carry synced Content-Length, got:\n{sent_request}"
         );
         let logged_req = {
-            let logged = app.history.entries().into_iter().last().expect("logged entry");
+            let logged = app.global.history.entries().into_iter().last().expect("logged entry");
             String::from_utf8_lossy(logged.request.bytes()).into_owned()
         };
         assert!(
@@ -834,7 +834,7 @@ mod repeater_tests {
             ..crate::rewrite::Rule::new(crate::rewrite::RuleType::RequestBody)
         });
         crate::actions::send_repeater_tab(&mut app, 0);
-        let job2 = app.rx.recv_timeout(std::time::Duration::from_secs(5)).expect("second repeater job");
+        let job2 = app.global.rx.recv_timeout(std::time::Duration::from_secs(5)).expect("second repeater job");
         let sent_request2 = match job2 {
             crate::state::Job::Repeater { sent_request, .. } => sent_request,
             _ => panic!("expected Job::Repeater"),
@@ -849,5 +849,80 @@ mod repeater_tests {
         let captured = server.join().unwrap();
         assert!(captured[0].contains(&format!("Content-Length: {}\r\n", body.len())));
         assert!(captured[1].contains(&format!("Content-Length: {}\r\n", rewritten_body.len())));
+    }
+
+    /// `eff()` is cached via `config_rev` and `sync_proxy_config()` only swaps the immutable
+    /// `Arc<ProxyConfig>` snapshot when configuration inputs actually mutate.
+    #[test]
+    fn eff_cache_and_proxy_config_sync_only_on_mutation() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+        app.sync_proxy_config();
+
+        let snap_initial = app.global.proxy.config();
+        let rev_initial = app.global.config_rev;
+
+        // Repeated steady-frame syncs must not re-allocate or swap the Arc<ProxyConfig>.
+        app.sync_eff_cache();
+        app.sync_proxy_config();
+        assert_eq!(app.global.config_rev, rev_initial);
+        assert!(std::sync::Arc::ptr_eq(&snap_initial, &app.global.proxy.config()));
+
+        // Mutating a project override and marking config dirty updates both eff() and ProxyConfig.
+        app.overrides.proxy_read_timeout_secs = Some(42);
+        app.mark_config_dirty();
+        assert_eq!(app.eff().proxy_read_timeout_secs, 42);
+        app.sync_proxy_config();
+        let snap_after = app.global.proxy.config();
+        assert!(!std::sync::Arc::ptr_eq(&snap_initial, &snap_after));
+        assert_eq!(snap_after.read_timeout_secs, 42);
+
+        // Subsequent steady syncs keep the same snapshot pointer.
+        app.sync_proxy_config();
+        assert!(std::sync::Arc::ptr_eq(&snap_after, &app.global.proxy.config()));
+    }
+
+    /// Background producers (`JobSender` including async Settings tests, `Store`, and
+    /// `proxy::Shared`) wake the UI via producer-driven callbacks instead of an idle timer.
+    #[test]
+    fn producers_trigger_event_driven_repaints_without_idle_proxy_timer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+
+        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let wake_cb: std::sync::Arc<dyn Fn() + Send + Sync> = {
+            let w = wakes.clone();
+            std::sync::Arc::new(move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let (raw_tx, raw_rx) = std::sync::mpsc::channel();
+        app.global.tx = crate::state::JobSender::new(raw_tx, wake_cb.clone());
+        app.global.rx = raw_rx;
+        app.global.history.set_on_change(Some(wake_cb.clone()));
+        app.global.proxy.on_activity = Some(wake_cb);
+
+        // 1. Settings async test jobs wake the UI immediately even when proxy is off.
+        app.global.proxy.running.store(false, Ordering::SeqCst);
+        let before = wakes.load(Ordering::SeqCst);
+        app.global.tx.send(crate::state::Job::SessionMacroDone("ok".into())).unwrap();
+        app.global.tx.send(crate::state::Job::PlatformAuthTestDone("ok".into())).unwrap();
+        app.global.tx.send(crate::state::Job::ScanLoginTestDone("ok".into())).unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), before + 3);
+
+        // 2. Store traffic writes wake the UI immediately.
+        let before = wakes.load(Ordering::SeqCst);
+        app.global.history.push(
+            crate::test_utils::HttpFixture::get("example.test", "/ping").into_history_entry(1, "Proxy"),
+        );
+        assert!(wakes.load(Ordering::SeqCst) > before);
+
+        // 3. Proxy activity notifications wake the UI immediately.
+        let before = wakes.load(Ordering::SeqCst);
+        app.global.proxy.notify_ui();
+        assert_eq!(wakes.load(Ordering::SeqCst), before + 1);
     }
 }

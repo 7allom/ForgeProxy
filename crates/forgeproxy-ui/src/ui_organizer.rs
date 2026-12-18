@@ -61,7 +61,7 @@ pub fn organizer(app: &mut App, ui: &mut Ui, p: &Palette) {
             header_and_filters(app, ui, p, rows.len(), held);
             if held == 0 {
                 let title = if app.org_collection == organizer::INBOX { "Organizer inbox is empty" } else { "This collection is empty" };
-                let chord = crate::hotkeys::label_for(&app.settings.hotkeys, crate::hotkeys::Action::SendToOrganizer)
+                let chord = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::SendToOrganizer)
                     .unwrap_or_else(|| crate::hotkeys::command_chord("O"));
                 let hint = format!("Send a message to Organizer from anywhere in the suite, or press {chord}.");
                 let _ = theme::empty_state(ui, p, EmptyIcon::Organizer, title, &hint, None);
@@ -220,7 +220,7 @@ fn collections_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                                     ui.close_menu();
                                 }
                                 if ui.button("Delete collection").on_hover_text("Items return to the inbox").clicked() {
-                                    if let Some(moved) = organizer::delete_collection(&mut app.organizer, &mut app.org_collections, c.id) {
+                                    if let Some(moved) = organizer::delete_collection(&mut app.project.organizer, &mut app.project.org_collections, c.id) {
                                         app.org_message = match moved {
                                             0 => format!("Deleted \u{201c}{}\u{201d}.", c.name),
                                             1 => format!("Deleted \u{201c}{}\u{201d}; its item is back in the inbox.", c.name),
@@ -280,36 +280,37 @@ fn header_and_filters(app: &mut App, ui: &mut Ui, p: &Palette, showing: usize, h
     });
     ui.add_space(3.0);
     let col_items: Vec<&crate::organizer::OrgItem> = app
+        .project
         .organizer
         .iter()
-        .filter(|it| it.collection == app.org_collection)
+        .filter(|it| it.collection == app.project.org_collection)
         .collect();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         ui.label(RichText::new("Status").size(theme::FONT_CAPTION).color(p.disabled));
         let all_txt = format!("All ({})", col_items.len());
-        let all_r = theme::pill(ui, p, &all_txt, app.org_view.status.is_none());
+        let all_r = theme::pill(ui, p, &all_txt, app.project.org_view.status.is_none());
         all_r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "All"));
         if all_r.clicked() {
-            app.org_view.status = None;
+            app.project.org_view.status = None;
         }
         for st in OrgStatus::ALL {
             let cnt = col_items.iter().filter(|it| it.status == st).count();
             let txt = if cnt > 0 { format!("{} ({cnt})", st.label()) } else { st.label().to_string() };
-            let r = theme::pill(ui, p, &txt, app.org_view.status == Some(st));
+            let r = theme::pill(ui, p, &txt, app.project.org_view.status == Some(st));
             r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, st.label()));
             if r.clicked() {
-                app.org_view.status = (app.org_view.status != Some(st)).then_some(st);
+                app.project.org_view.status = (app.project.org_view.status != Some(st)).then_some(st);
             }
         }
-        if app.org_view.is_filtering() && showing == 0 && held > 0 {
+        if app.project.org_view.is_filtering() && showing == 0 && held > 0 {
             ui.add_space(6.0);
             ui.label(RichText::new(format!("No match ({held} hidden).")).size(theme::FONT_CAPTION).color(p.disabled));
             if theme::plain_button(ui, p, "Clear filters", true).clicked() {
-                app.org_view.search.clear();
-                app.org_view.only_highlighted = false;
-                app.org_view.only_notes = false;
-                app.org_view.status = None;
+                app.project.org_view.search.clear();
+                app.project.org_view.only_highlighted = false;
+                app.project.org_view.only_notes = false;
+                app.project.org_view.status = None;
             }
         }
     });
@@ -637,7 +638,7 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                     if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane (Esc)").clicked() {
                         app.org_sel = None;
                     }
-                    crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                    crate::ui_inspector::toggle_button(ui, &mut app.global.inspector);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         theme::status_badge(ui, p, it.status.label(), org_status_color(it.status, p));
                         let headline = format!("{} {}{}", it.method, it.host, it.path);
@@ -664,7 +665,7 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                 {
                     let data = if response.is_empty() { request.as_bytes() } else { response.as_bytes() };
                     crate::ui_comparer::add(app, name.clone(), data);
-                    app.tab = Tab::Comparer;
+                    app.global.tab = Tab::Comparer;
                 }
                 if theme::compact_button(ui, p, "Send to Decoder", true).clicked() {
                     actions::send_text_to_decoder(app, request.clone());
@@ -687,7 +688,7 @@ fn detail_pane(app: &mut App, ui: &mut Ui, p: &Palette, action: &mut Option<RowA
                 }
             });
             ui.add_space(4.0);
-            crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "organizer", &it.id.to_string(), &request, Some(&response));
+            crate::ui_inspector::inspector_panel(ui, p, &mut app.global.inspector, "organizer", &it.id.to_string(), &request, Some(&response));
             egui::ScrollArea::vertical()
                 .id_salt("org_detail_scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -803,7 +804,7 @@ mod tests {
             let response = format!("HTTP/1.1 {status}\ncontent-length: {}\n\n{body_text}", body_text.len());
             actions::send_to_organizer(&mut app, &format!("http://{host}{path}"), &request, &response);
         }
-        app.tab = Tab::Organizer;
+        app.global.tab = Tab::Organizer;
         app.org_sel = None;
         (ctx, app)
     }
@@ -1222,7 +1223,7 @@ mod tests {
             let (ctx, mut app) = org_app();
             app.org_sel = Some(2);
             click(&ctx, &mut app, case.button);
-            assert_eq!(app.tab, case.tab, "case #{idx} ({}): the tool it was sent to is showing", case.name);
+            assert_eq!(app.global.tab, case.tab, "case #{idx} ({}): the tool it was sent to is showing", case.name);
             (case.check)(&app);
             assert_eq!(app.organizer.len(), 3, "case #{idx} ({}): and the item stays in the Organizer", case.name);
         });
@@ -1285,7 +1286,7 @@ mod tests {
         app.org_collection = other;
         frame(&ctx, &mut app, vec![]);
         actions::send_to_organizer(&mut app, "http://new.test/x", "GET /x HTTP/1.1\nHost: new.test\n\n", "HTTP/1.1 200 OK\n\nhi");
-        assert_eq!(app.tab, Tab::Organizer);
+        assert_eq!(app.global.tab, Tab::Organizer);
         assert_eq!(app.org_collection, INBOX, "the inbox is brought forward, so the item is not filed out of sight");
         let it = app.organizer.last().unwrap();
         assert_eq!((it.collection, it.id), (INBOX, 4));
@@ -1314,8 +1315,8 @@ mod tests {
         ctx.enable_accesskit();
         let request = "GET /cart HTTP/1.1\nHost: shop.test\n\n";
         crate::actions::send_to_organizer(&mut app, "http://shop.test/cart", request, "HTTP/1.1 200 OK\n\nok");
-        app.tab = Tab::Organizer;
-        app.settings.external_tools = vec![
+        app.global.tab = Tab::Organizer;
+        app.global.settings.external_tools = vec![
             crate::tooling::ExternalTool {
                 name: "Inspect in script".into(),
                 command: "python3".into(),

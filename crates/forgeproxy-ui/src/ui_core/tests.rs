@@ -110,7 +110,7 @@ mod window_tests {
         let (ctx, mut app) = MockAppBuilder::new().with_light_theme(true).build_with_ctx();
         match window {
             "intruder_attack" => {
-                app.tab = Tab::Intruder;
+                app.global.tab = Tab::Intruder;
                 app.show_attack = true;
                 app.int_total = 3;
                 // an attack window is only ever open with results in it
@@ -127,7 +127,7 @@ mod window_tests {
                     .collect();
             }
             "comparer_diff" => {
-                app.tab = Tab::Comparer;
+                app.global.tab = Tab::Comparer;
                 let item = |id: usize, text: &str| crate::comparer::ComparerItem::from_text(id, format!("Item {id}"), text);
                 app.comparer_active_diff = Some(crate::comparer::DiffView::new(
                     item(1, "GET /api/v1/users HTTP/1.1\nHost: shop.internal\n\n"),
@@ -135,7 +135,7 @@ mod window_tests {
                     crate::comparer::DiffMode::Words,
                 ));
             }
-            "settings_window" => app.show_settings = true,
+            "settings_window" => app.global.show_settings = true,
             other => panic!("no such window: {other}"),
         }
         (ctx, app)
@@ -482,9 +482,9 @@ mod chrome_tests {
         assert_table!(cases, |idx, (what, running, intercept, want)| {
             let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Dashboard).build_with_ctx();
             ctx.enable_accesskit();
-            app.proxy_port = "8080".into();
-            app.proxy.running.store(running, Ordering::SeqCst);
-            app.proxy.intercept.store(intercept, Ordering::SeqCst);
+            app.global.proxy_port = "8080".into();
+            app.global.proxy.running.store(running, Ordering::SeqCst);
+            app.global.proxy.intercept.store(intercept, Ordering::SeqCst);
             frame(&ctx, &mut app);
             let seen = labels(&frame(&ctx, &mut app));
             assert!(seen.iter().any(|l| l == want), "case #{idx} ({what}): expected {want:?} in {seen:?}");
@@ -698,7 +698,7 @@ mod chrome_tests {
     }
 
     /// Choosing a tool on the rail goes through the same dispatch a shortcut does, and lands on
-    /// that tool. If the rail ever assigned `app.tab` for itself this would still pass -- so the
+    /// that tool. If the rail ever assigned `app.global.tab` for itself this would still pass -- so the
     /// test that matters is the one below it, on the shortcut labels the rail reads back.
     #[test]
     fn clicking_a_rail_row_opens_that_tool_matrix() {
@@ -724,7 +724,7 @@ mod chrome_tests {
             events(&ctx, &mut app, vec![egui::Event::PointerMoved(centre)]);
             events(&ctx, &mut app, vec![button(true)]);
             events(&ctx, &mut app, vec![button(false)]);
-            assert_eq!(app.tab, tab, "case #{idx}: the rail opened {}", tab.label());
+            assert_eq!(app.global.tab, tab, "case #{idx}: the rail opened {}", tab.label());
         });
     }
 
@@ -755,7 +755,7 @@ mod chrome_tests {
         assert_table!(cases, |idx, case| {
             let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Proxy).build_with_ctx();
             ctx.enable_accesskit();
-            app.rail_collapsed = case.collapsed;
+            app.global.rail_collapsed = case.collapsed;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(case.width, 900.0))),
                 ..Default::default()
@@ -866,7 +866,7 @@ mod chrome_tests {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Proxy).build_with_ctx();
         ctx.enable_accesskit();
         for tab in Tab::ALL {
-            app.tab = tab;
+            app.global.tab = tab;
             for look in [crate::theme::ThemeMode::LightWorkstation, crate::theme::ThemeMode::DarkWorkstation, crate::theme::ThemeMode::LightWorkstation] {
                 app.set_theme(look);
                 crate::theme::apply_theme(&ctx, look);
@@ -884,7 +884,7 @@ mod chrome_tests {
     fn with_traffic(app: &mut App) {
         for (i, path) in ["/", "/cart", "/pay"].iter().enumerate() {
             let id = i + 1;
-            app.history.push(crate::http::HttpEntry {
+            app.global.history.push(crate::http::HttpEntry {
                 row: crate::http::EntryRow {
                     id,
                     tool: "Proxy".into(),
@@ -905,7 +905,7 @@ mod chrome_tests {
                 response: "HTTP/1.1 200 OK\ncontent-length: 2\n\nok".into(),
             });
         }
-        *app.next_id.lock().unwrap() = 3;
+        *app.global.next_id.lock().unwrap() = 3;
     }
 
     /// Drag a bottom pane's splitter by `dy` and give back the height it was left at, having
@@ -956,7 +956,7 @@ mod chrome_tests {
                 name: "the site map's request and response",
                 panel: "site_map_detail",
                 open: |app| {
-                    app.tab = Tab::Target;
+                    app.global.tab = Tab::Target;
                     app.target_sub = 0;
                     with_traffic(app);
                     crate::actions::sync_site_map(app);
@@ -968,10 +968,10 @@ mod chrome_tests {
                 name: "the Organizer's message",
                 panel: "org_detail",
                 open: |app| {
-                    app.tab = Tab::Organizer;
+                    app.global.tab = Tab::Organizer;
                     let request = "GET /cart HTTP/1.1\nHost: shop.test\n\n";
                     crate::actions::send_to_organizer(app, "http://shop.test/cart", request, "HTTP/1.1 200 OK\n\nok");
-                    app.tab = Tab::Organizer;
+                    app.global.tab = Tab::Organizer;
                     app.org_sel = Some(1);
                 },
             },
@@ -1028,7 +1028,7 @@ mod chrome_tests {
                 name: "Proxy HTTP history",
                 panel_id: || egui::Id::new("traffic_detail"),
                 open: |app| {
-                    app.tab = Tab::Proxy;
+                    app.global.tab = Tab::Proxy;
                     app.proxy_sub = 1;
                     with_traffic(app);
                     app.history_sel = Some(1);
@@ -1038,7 +1038,7 @@ mod chrome_tests {
                 name: "Target Site map",
                 panel_id: || egui::Id::new("site_map_detail"),
                 open: |app| {
-                    app.tab = Tab::Target;
+                    app.global.tab = Tab::Target;
                     app.target_sub = 0;
                     with_traffic(app);
                     crate::actions::sync_site_map(app);
@@ -1050,10 +1050,10 @@ mod chrome_tests {
                 name: "Organizer",
                 panel_id: || egui::Id::new("org_detail"),
                 open: |app| {
-                    app.tab = Tab::Organizer;
+                    app.global.tab = Tab::Organizer;
                     let request = "GET /cart HTTP/1.1\nHost: shop.test\n\n";
                     crate::actions::send_to_organizer(app, "http://shop.test/cart", request, "HTTP/1.1 200 OK\n\nok");
-                    app.tab = Tab::Organizer;
+                    app.global.tab = Tab::Organizer;
                     app.org_sel = Some(1);
                 },
             },
@@ -1061,9 +1061,9 @@ mod chrome_tests {
                 name: "Proxy WebSockets history",
                 panel_id: || egui::Id::new("ws_detail"),
                 open: |app| {
-                    app.tab = Tab::Proxy;
+                    app.global.tab = Tab::Proxy;
                     app.proxy_sub = 2;
-                    app.proxy.ws_messages.lock().unwrap().push(crate::websocket::WsMessage {
+                    app.global.proxy.ws_messages.lock().unwrap().push(crate::websocket::WsMessage {
                         id: 1,
                         entry_id: 1,
                         time: 0,
@@ -1085,7 +1085,7 @@ mod chrome_tests {
                 name: "Target Discovery",
                 panel_id: || egui::Id::new("disc_detail"),
                 open: |app| {
-                    app.tab = Tab::Target;
+                    app.global.tab = Tab::Target;
                     app.target_sub = 3;
                     with_traffic(app);
                     app.disc_hits.push(crate::discovery::DiscoveryHit {
@@ -1105,7 +1105,7 @@ mod chrome_tests {
                 name: "Bottom drawer (Event log)",
                 panel_id: || egui::Id::new("drawer"),
                 open: |app| {
-                    app.drawer = Some(crate::state::DrawerTab::EventLog);
+                    app.global.drawer = Some(crate::state::DrawerTab::EventLog);
                 },
             },
         ];
@@ -1114,14 +1114,14 @@ mod chrome_tests {
             let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Dashboard).build_with_ctx();
             ctx.enable_accesskit();
             (case.open)(&mut app);
-            app.inspector.show_inspector = true;
+            app.global.inspector.show_inspector = true;
             frame(&ctx, &mut app);
             frame(&ctx, &mut app);
             let id = (case.panel_id)();
             let open_h = panel_rect_id(&ctx, id).height();
 
             // Close Inspector and let 12 idle frames run.
-            app.inspector.show_inspector = false;
+            app.global.inspector.show_inspector = false;
             frame(&ctx, &mut app);
             let after_close = panel_rect_id(&ctx, id).height();
             for _ in 0..12 {
@@ -1144,7 +1144,7 @@ mod chrome_tests {
             app.proxy_sub = 1;
             with_traffic(&mut app);
             app.history_sel = Some(1);
-            app.inspector.show_inspector = false;
+            app.global.inspector.show_inspector = false;
             frame(&ctx, &mut app);
             frame(&ctx, &mut app);
             let id = egui::Id::new("traffic_detail");
@@ -1372,7 +1372,7 @@ mod chrome_tests {
         assert!((footer.width() - rail.width()).abs() < 0.5, "footer {footer:?} against rail {rail:?}");
         assert!(rail.bottom() - footer.bottom() < 8.0, "and it sits at the foot: {footer:?} in {rail:?}");
         click_at(&ctx, &mut app, footer.center());
-        assert!(app.rail_collapsed, "clicking it collapses the rail");
+        assert!(app.global.rail_collapsed, "clicking it collapses the rail");
     }
 
     /// Every interaction-gated window, modal, and state-revealed pane renders cleanly in both
@@ -1396,30 +1396,30 @@ mod chrome_tests {
             app.set_theme(look);
             crate::theme::apply_theme(&ctx, look);
 
-            app.show_palette = true;
+            app.global.show_palette = true;
             frame(&ctx, &mut app);
-            app.show_palette = false;
+            app.global.show_palette = false;
 
             app.show_new_scan = true;
             frame(&ctx, &mut app);
             app.show_new_scan = false;
 
-            app.show_new_project_dialog = true;
+            app.global.show_new_project_dialog = true;
             frame(&ctx, &mut app);
-            app.show_new_project_dialog = false;
+            app.global.show_new_project_dialog = false;
 
             for kind in [ProjectDialog::New, ProjectDialog::Open, ProjectDialog::SaveAs, ProjectDialog::LoadConfig] {
-                app.project_dialog = Some(kind);
+                app.global.project_dialog = Some(kind);
                 frame(&ctx, &mut app);
             }
-            app.project_dialog = None;
+            app.global.project_dialog = None;
 
-            app.show_exit_save_dialog = true;
+            app.global.show_exit_save_dialog = true;
             frame(&ctx, &mut app);
-            app.show_exit_save_dialog = false;
+            app.global.show_exit_save_dialog = false;
 
             // Settings window across every page + CA regenerate confirmation modal
-            app.show_settings = true;
+            app.global.show_settings = true;
             for page in [
                 SettingsPage::Proxy,
                 SettingsPage::Scanner,
@@ -1433,17 +1433,17 @@ mod chrome_tests {
                 SettingsPage::Authentication,
                 SettingsPage::Hotkeys,
             ] {
-                app.settings_page = page;
+                app.global.settings_page = page;
                 frame(&ctx, &mut app);
             }
-            app.settings_page = SettingsPage::Proxy;
-            app.ca_confirm_regenerate = true;
+            app.global.settings_page = SettingsPage::Proxy;
+            app.global.ca_confirm_regenerate = true;
             frame(&ctx, &mut app);
-            app.ca_confirm_regenerate = false;
-            app.show_settings = false;
+            app.global.ca_confirm_regenerate = false;
+            app.global.show_settings = false;
 
             // Decoder + JWT inspector subviews
-            app.tab = Tab::Decoder;
+            app.global.tab = Tab::Decoder;
             app.dec_view = 0;
             frame(&ctx, &mut app);
             app.dec_view = 1;
@@ -1451,13 +1451,13 @@ mod chrome_tests {
             app.dec_view = 0;
 
             // Intruder attack window
-            app.tab = Tab::Intruder;
+            app.global.tab = Tab::Intruder;
             app.show_attack = true;
             frame(&ctx, &mut app);
             app.show_attack = false;
 
             // Comparer diff window (Words & Bytes)
-            app.tab = Tab::Comparer;
+            app.global.tab = Tab::Comparer;
             crate::ui_comparer::add_text(&mut app, "A", "GET /a HTTP/1.1\r\nHost: x\r\n\r\n");
             crate::ui_comparer::add_text(&mut app, "B", "POST /b HTTP/1.1\r\nHost: x\r\n\r\n");
             app.comparer_sel_a = Some(0);
@@ -1469,13 +1469,13 @@ mod chrome_tests {
             app.comparer_active_diff = None;
 
             // Automation import preview modal + console empty state non-overlap with tabs
-            app.tab = Tab::Automation;
-            app.automation_import = Some(crate::ui_automation::ImportPreview {
+            app.global.tab = Tab::Automation;
+            app.global.automation_import = Some(crate::ui_automation::ImportPreview {
                 path: "/tmp/tools.json".into(),
                 tools: vec![ExternalTool { name: "T1".into(), command: "echo".into(), ..Default::default() }],
             });
             frame(&ctx, &mut app);
-            app.automation_import = None;
+            app.global.automation_import = None;
 
             frame(&ctx, &mut app);
             let auto_update = frame(&ctx, &mut app);
@@ -1487,7 +1487,7 @@ mod chrome_tests {
             );
 
             // Sequencer Analysis tab with sufficient tokens for Detailed FIPS report
-            app.tab = Tab::Sequencer;
+            app.global.tab = Tab::Sequencer;
             app.seq_sub = 2;
             app.seq_samples = (0..crate::sequencer::MIN_TOKENS)
                 .map(|i| format!("tok!{i:04}#xyz"))
@@ -1506,7 +1506,7 @@ mod chrome_tests {
             );
 
             // Organizer inline collection input focuses once and does not steal focus when user blurs it
-            app.tab = Tab::Organizer;
+            app.global.tab = Tab::Organizer;
             app.org_new_collection = Some("Auth".into());
             frame(&ctx, &mut app); // opens & focuses
             ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("org_new_collection_input")));
@@ -1547,7 +1547,7 @@ mod kittest_ui_tests {
                 // `Some("/dev/null")` suppresses starting the live proxy listener in `App::new`.
                 let mut app = App::new(cc, Some("/dev/null".into()), Some(tab), light);
                 // Clear `shot_path` afterwards so `App::update` does not request infinite repaints.
-                app.shot_path = None;
+                app.global.shot_path = None;
                 app.set_theme(mode);
                 theme::apply_theme(&cc.egui_ctx, mode);
                 app
@@ -1559,7 +1559,7 @@ mod kittest_ui_tests {
     /// Seed an `App` with representative traffic, collections, comparer items, sequencer samples,
     /// event logs, and external tools so real tables, split panes, and scroll areas are active.
     fn populate_realistic_app(app: &mut App) {
-        let prev_tab = app.tab;
+        let prev_tab = app.global.tab;
         {
             for (i, (method, path, status)) in [
                 ("GET", "/", "200 OK"),
@@ -1571,7 +1571,7 @@ mod kittest_ui_tests {
             .enumerate()
             {
                 let id = i + 1;
-                app.history.push(crate::http::HttpEntry {
+                app.global.history.push(crate::http::HttpEntry {
                     row: crate::http::EntryRow {
                         id,
                         tool: "Proxy".into(),
@@ -1593,7 +1593,7 @@ mod kittest_ui_tests {
                 });
             }
         }
-        *app.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 4;
+        *app.global.next_id.lock().unwrap_or_else(|e| e.into_inner()) = 4;
         crate::actions::sync_site_map(app);
         app.target_selected_node = app.site_map.roots.keys().next().cloned();
         app.target_selected_history_id = Some(2);
@@ -1617,14 +1617,14 @@ mod kittest_ui_tests {
             .collect();
         app.seq_analysis = crate::sequencer::analyze_tokens_with_format(&app.seq_samples, app.seq_format);
 
-        crate::proxy::log(&app.proxy.events, "Listener started on 127.0.0.1:8080");
-        app.settings.external_tools.push(crate::tooling::ExternalTool {
+        crate::proxy::log(&app.global.proxy.events, "Listener started on 127.0.0.1:8080");
+        app.global.settings.external_tools.push(crate::tooling::ExternalTool {
             name: "Echo".into(),
             command: "echo".into(),
             args: "hello".into(),
             ..Default::default()
         });
-        app.tab = prev_tab;
+        app.global.tab = prev_tab;
     }
 
     fn rect_from_node(node: &Node<'_>) -> Option<egui::Rect> {
@@ -1885,7 +1885,7 @@ mod kittest_ui_tests {
                     for sub in 0..sub_count {
                         {
                             let app = harness.state_mut();
-                            app.tab = tab;
+                            app.global.tab = tab;
                             match tab {
                                 Tab::Dashboard => app.dash_sub = sub as u8,
                                 Tab::Target => app.target_sub = sub as u8,
@@ -2045,9 +2045,9 @@ mod kittest_ui_tests {
         harness.run_steps(2);
         harness.get_by_label("Keyboard shortcuts").simulate_click();
         harness.run_steps(2);
-        assert!(harness.state().show_settings, "Settings opened");
-        assert_eq!(harness.state().settings_page, SettingsPage::Hotkeys, "Hotkeys page selected");
-        harness.state_mut().show_settings = false;
+        assert!(harness.state().global.show_settings, "Settings opened");
+        assert_eq!(harness.state().global.settings_page, SettingsPage::Hotkeys, "Hotkeys page selected");
+        harness.state_mut().global.show_settings = false;
         harness.run_steps(2);
 
         // 4. Project chip menu shows project actions (without redundant Scope entry) and New project... opens modal
@@ -2068,7 +2068,7 @@ mod kittest_ui_tests {
 
         harness.get_by_label("New project...").simulate_click();
         harness.run_steps(2);
-        assert!(harness.state().show_new_project_dialog, "New project dialog opened");
+        assert!(harness.state().global.show_new_project_dialog, "New project dialog opened");
         assert!(harness.query_by_label("Open project...").is_none(), "project menu closed");
     }
 
@@ -2086,7 +2086,7 @@ mod kittest_ui_tests {
 
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Decoder").simulate_click();
         harness.run_steps(2);
-        assert_eq!(harness.state().tab, Tab::Decoder, "Rail switched to Decoder");
+        assert_eq!(harness.state().global.tab, Tab::Decoder, "Rail switched to Decoder");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "JWT Inspector").simulate_click();
         harness.run_steps(2);
         assert_eq!(harness.state().dec_view, 1, "Decoder switched to JWT Inspector");
@@ -2096,11 +2096,11 @@ mod kittest_ui_tests {
         harness.set_size(narrow);
         harness.run_steps(2);
         assert_eq!(crate::ui_core::rail_mode(harness.state(), &harness.ctx), crate::ui_core::RailMode::Overlay);
-        assert!(!harness.state().rail_overlay);
+        assert!(!harness.state().global.rail_overlay);
 
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Tools").simulate_click();
         harness.run_steps(2);
-        assert!(harness.state().rail_overlay, "Tools handle opened rail overlay");
+        assert!(harness.state().global.rail_overlay, "Tools handle opened rail overlay");
         let overlay = area_rect(&harness.ctx, "rail_overlay");
         assert!(
             overlay.width() >= theme::RAIL_W - 1.0 && overlay.right() <= narrow.x + 0.5 && overlay.bottom() <= narrow.y + 0.5,
@@ -2110,29 +2110,29 @@ mod kittest_ui_tests {
         // Clicking a tool inside the overlay navigates and dismisses the overlay
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Repeater").simulate_click();
         harness.run_steps(2);
-        assert_eq!(harness.state().tab, Tab::Repeater, "overlay navigated to Repeater");
-        assert!(!harness.state().rail_overlay, "overlay closed after choosing a tool");
+        assert_eq!(harness.state().global.tab, Tab::Repeater, "overlay navigated to Repeater");
+        assert!(!harness.state().global.rail_overlay, "overlay closed after choosing a tool");
 
         // Reopen overlay and press Escape to dismiss
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Tools").simulate_click();
         harness.run_steps(2);
-        assert!(harness.state().rail_overlay);
+        assert!(harness.state().global.rail_overlay);
         harness.press_key(egui::Key::Escape);
         harness.run_steps(2);
-        assert!(!harness.state().rail_overlay, "Escape dismissed rail overlay");
+        assert!(!harness.state().global.rail_overlay, "Escape dismissed rail overlay");
 
         // Reopen overlay and widen viewport -> overlay auto-closes when fixed rail returns
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Tools").simulate_click();
         harness.run_steps(2);
-        assert!(harness.state().rail_overlay);
+        assert!(harness.state().global.rail_overlay);
         harness.set_size(WIDE);
         harness.run_steps(2);
-        assert!(!harness.state().rail_overlay, "widening out of Overlay mode clears rail_overlay");
+        assert!(!harness.state().global.rail_overlay, "widening out of Overlay mode clears rail_overlay");
 
         // Narrower-than-natural viewport: Proxy's 5-tab segmented bar scales cleanly inside the
         // viewport without clipping past the right edge or overlapping adjacent segments.
         let compact = egui::vec2(460.0, 520.0);
-        harness.state_mut().tab = Tab::Proxy;
+        harness.state_mut().global.tab = Tab::Proxy;
         harness.set_size(compact);
         harness.run_steps(2);
         let mut segs = Vec::new();
@@ -2161,7 +2161,7 @@ mod kittest_ui_tests {
             // 1. Bottom drawer: Event log -> switch to All issues -> Close
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Event log").simulate_click();
             harness.run_steps(2);
-            assert_eq!(harness.state().drawer, Some(DrawerTab::EventLog), "{vp_name}: Event log drawer opened");
+            assert_eq!(harness.state().global.drawer, Some(DrawerTab::EventLog), "{vp_name}: Event log drawer opened");
             let drawer = panel_rect(&harness.ctx, "drawer");
             let status = panel_rect(&harness.ctx, "status");
             assert!(drawer.height() >= 100.0 && drawer.width() > 0.0, "{vp_name}: drawer has positive size {drawer:?}");
@@ -2174,14 +2174,14 @@ mod kittest_ui_tests {
                 .unwrap_or_else(|| panic!("{vp_name}: Findings tab missing in drawer"));
             drawer_findings.simulate_click();
             harness.run_steps(2);
-            assert_eq!(harness.state().drawer, Some(DrawerTab::Findings), "{vp_name}: switched drawer tab");
+            assert_eq!(harness.state().global.drawer, Some(DrawerTab::Findings), "{vp_name}: switched drawer tab");
 
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Close").simulate_click();
             harness.run_steps(2);
-            assert_eq!(harness.state().drawer, None, "{vp_name}: drawer closed");
+            assert_eq!(harness.state().global.drawer, None, "{vp_name}: drawer closed");
 
             // 2. Command palette: open via state/button, verify bounds, close via Escape
-            harness.state_mut().show_palette = true;
+            harness.state_mut().global.show_palette = true;
             harness.run_steps(2);
             let pal = area_rect(&harness.ctx, "command_palette");
             assert!(
@@ -2190,7 +2190,7 @@ mod kittest_ui_tests {
             );
             harness.press_key(egui::Key::Escape);
             harness.run_steps(2);
-            assert!(!harness.state().show_palette, "{vp_name}: Escape closed command palette");
+            assert!(!harness.state().global.show_palette, "{vp_name}: Escape closed command palette");
 
             // 3. New scan modal: open via Dashboard button -> check OK/Cancel -> Cancel closes
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "New scan").simulate_click();
@@ -2209,7 +2209,7 @@ mod kittest_ui_tests {
             assert!(!harness.state().show_new_scan, "{vp_name}: Cancel closed New scan");
 
             // 4. New project modal: check footer buttons & Cancel closes
-            harness.state_mut().show_new_project_dialog = true;
+            harness.state_mut().global.show_new_project_dialog = true;
             harness.run();
             let new_btns: Vec<(&str, egui::Rect)> = ["Save new project as...", "New temporary project", "Cancel"]
                 .into_iter()
@@ -2221,10 +2221,10 @@ mod kittest_ui_tests {
             assert_no_overlap(&new_btns, &format!("{vp_name} new_project_dialog"));
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
             harness.run();
-            assert!(!harness.state().show_new_project_dialog, "{vp_name}: Cancel closed New project");
+            assert!(!harness.state().global.show_new_project_dialog, "{vp_name}: Cancel closed New project");
 
             // 5. Exit save modal -> Save Project transitions to ProjectDialog::SaveAs -> Cancel closes
-            harness.state_mut().show_exit_save_dialog = true;
+            harness.state_mut().global.show_exit_save_dialog = true;
             harness.run();
             let exit_btns: Vec<(&str, egui::Rect)> = ["Save Project", "Discard & Exit", "Cancel"]
                 .into_iter()
@@ -2236,31 +2236,31 @@ mod kittest_ui_tests {
             assert_no_overlap(&exit_btns, &format!("{vp_name} exit_save_dialog"));
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Save Project").simulate_click();
             harness.run();
-            assert!(!harness.state().show_exit_save_dialog, "{vp_name}: Exit modal closed");
-            assert!(harness.state().exit_after_save, "{vp_name}: exit_after_save set");
+            assert!(!harness.state().global.show_exit_save_dialog, "{vp_name}: Exit modal closed");
+            assert!(harness.state().global.exit_after_save, "{vp_name}: exit_after_save set");
             assert!(
-                matches!(harness.state().project_dialog, Some(ProjectDialog::SaveAs)),
+                matches!(harness.state().global.project_dialog, Some(ProjectDialog::SaveAs)),
                 "{vp_name}: transitioned to SaveAs"
             );
             let proj_rect = area_rect(&harness.ctx, "project_dialog_window");
             assert!(viewport.contains_rect(proj_rect.shrink(1.0)), "{vp_name}: ProjectDialog fits viewport ({proj_rect:?})");
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
             harness.run();
-            assert!(harness.state().project_dialog.is_none(), "{vp_name}: Cancel closed ProjectDialog");
-            harness.state_mut().exit_after_save = false;
+            assert!(harness.state().global.project_dialog.is_none(), "{vp_name}: Cancel closed ProjectDialog");
+            harness.state_mut().global.exit_after_save = false;
 
             // 6. Settings window: open via gear -> switch to Display -> scroll to Theme -> toggle Dark Workstation -> CA modal
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Settings").simulate_click();
             harness.run();
-            assert!(harness.state().show_settings, "{vp_name}: Settings opened");
+            assert!(harness.state().global.show_settings, "{vp_name}: Settings opened");
             let sw = area_rect(&harness.ctx, "settings_window");
             assert!(
                 sw.width() >= 260.0 && sw.height() >= 200.0 && viewport.contains_rect(sw.shrink(1.0)),
                 "{vp_name}: Settings window fits viewport ({sw:?})"
             );
-            harness.state_mut().settings_page = SettingsPage::Display;
+            harness.state_mut().global.settings_page = SettingsPage::Display;
             // Scroll the Theme card into view on short/narrow viewports before clicking it
-            harness.state_mut().settings_focus = Some("Theme");
+            harness.state_mut().global.settings_focus = Some("Theme");
             harness.run();
             let dark_radio = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Dark Workstation");
             let dark_r = rect_from_node(&dark_radio).unwrap();
@@ -2274,8 +2274,8 @@ mod kittest_ui_tests {
             assert!(harness.ctx.style().visuals.dark_mode);
 
             // CA regenerate confirmation modal inside Settings > Proxy
-            harness.state_mut().settings_page = SettingsPage::Proxy;
-            harness.state_mut().ca_confirm_regenerate = true;
+            harness.state_mut().global.settings_page = SettingsPage::Proxy;
+            harness.state_mut().global.ca_confirm_regenerate = true;
             harness.run();
             let ca_btns: Vec<(&str, egui::Rect)> = ["Regenerate", "Cancel"]
                 .into_iter()
@@ -2284,17 +2284,17 @@ mod kittest_ui_tests {
             assert_no_overlap(&ca_btns, &format!("{vp_name} ca_regenerate_confirm"));
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
             harness.run();
-            assert!(!harness.state().ca_confirm_regenerate, "{vp_name}: Cancel closed CA modal");
-            harness.state_mut().show_settings = false;
+            assert!(!harness.state().global.ca_confirm_regenerate, "{vp_name}: Cancel closed CA modal");
+            harness.state_mut().global.show_settings = false;
             harness.run();
 
             // 7. Automation console tabs & ImportPreview modal
-            harness.state_mut().tab = Tab::Automation;
+            harness.state_mut().global.tab = Tab::Automation;
             harness.run();
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Standard error").simulate_click();
             harness.run();
             assert_eq!(harness.state().automation_console, crate::ui_automation::ConsoleTab::Stderr);
-            harness.state_mut().automation_import = Some(crate::ui_automation::ImportPreview {
+            harness.state_mut().global.automation_import = Some(crate::ui_automation::ImportPreview {
                 path: "/tmp/example-tools.json".into(),
                 tools: vec![crate::tooling::ExternalTool {
                     name: "Probe".into(),
@@ -2311,10 +2311,10 @@ mod kittest_ui_tests {
                 .unwrap_or_else(|| panic!("{vp_name}: enabled ImportPreview Cancel button missing"))
                 .simulate_click();
             harness.run();
-            assert!(harness.state().automation_import.is_none(), "{vp_name}: Cancel closed ImportPreview");
+            assert!(harness.state().global.automation_import.is_none(), "{vp_name}: Cancel closed ImportPreview");
 
             // 8. Organizer inline collection creation
-            harness.state_mut().tab = Tab::Organizer;
+            harness.state_mut().global.tab = Tab::Organizer;
             harness.run();
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "+ New collection").simulate_click();
             harness.run();
@@ -2367,7 +2367,7 @@ mod kittest_ui_tests {
         // 1. Proxy > HTTP history exposes a single search/expression input with an Expr toggle
         let mut harness = build_harness(Tab::Proxy, ThemeMode::DarkWorkstation, WIDE);
         harness.state_mut().proxy_sub = 1;
-        harness.state_mut().history.push(entry.clone());
+        harness.state_mut().global.history.push(entry.clone());
         harness.run_steps(2);
         let history_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
         assert_eq!(history_inputs, 1, "HTTP history should expose a single search input, found {history_inputs}");
@@ -2380,7 +2380,7 @@ mod kittest_ui_tests {
         // 2. Site Map exposes a single unified search/expression input
         let mut harness = build_harness(Tab::Target, ThemeMode::DarkWorkstation, WIDE);
         harness.state_mut().target_sub = 0;
-        harness.state_mut().history.push(entry);
+        harness.state_mut().global.history.push(entry);
         crate::actions::sync_site_map(harness.state_mut());
         harness.run_steps(2);
         let sm_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
@@ -2401,7 +2401,7 @@ mod kittest_ui_tests {
             let size = egui::vec2(w, 800.0);
             let mut harness = build_harness(Tab::Proxy, ThemeMode::DarkWorkstation, size);
             harness.state_mut().proxy_sub = 1; // HTTP history (has Export dropdown)
-            harness.state_mut().history.push(entry.clone());
+            harness.state_mut().global.history.push(entry.clone());
             harness.run_steps(2);
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let count_rect = rect_from_node(&harness.get_by_label("Showing 1 of 1 requests"))

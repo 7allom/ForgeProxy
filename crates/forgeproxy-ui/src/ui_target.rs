@@ -55,7 +55,7 @@ fn build_branch_context(app: &App, ids: &[usize], branch_url: &str) -> crate::to
     let mut urls = Vec::new();
     let mut hosts = Vec::new();
     for &id in ids {
-        if let Some(row) = app.history.row(id) {
+        if let Some(row) = app.global.history.row(id) {
             let u = actions::entry_url(&row);
             if !u.is_empty() {
                 let origin = actions::origin_of(&u);
@@ -66,7 +66,7 @@ fn build_branch_context(app: &App, ids: &[usize], branch_url: &str) -> crate::to
             }
         }
     }
-    let mut ctx = if let Some(first) = ids.first().and_then(|id| app.history.load(*id)) {
+    let mut ctx = if let Some(first) = ids.first().and_then(|id| app.global.history.load(*id)) {
         crate::tooling::tool_context(
             &actions::entry_url(&first),
             &actions::raw_request(&first),
@@ -147,8 +147,9 @@ fn node_menu(ui: &mut Ui, p: &Palette, node: &SiteMapNode, tools: &[(usize, Stri
 fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
     match action {
         NodeAction::AddHostToScope(id) => {
-            if let Some(e) = app.history.row(id) {
+            if let Some(e) = app.global.history.row(id) {
                 app.target_scope.add(&actions::scope_prefix(&e));
+                app.mark_config_dirty();
             }
         }
         NodeAction::ScanBranch(url) => {
@@ -158,12 +159,12 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
             actions::discover_branch(app, &url);
         }
         NodeAction::Send(id, to) => {
-            if let Some(e) = app.history.load(id) {
+            if let Some(e) = app.global.history.load(id) {
                 actions::send_to(app, &e, to);
             }
         }
         NodeAction::Highlight(id, h) => {
-            app.history.set_highlight(id, h);
+            app.global.history.set_highlight(id, h);
         }
         NodeAction::CopyUrl(url) => ctx.copy_text(url),
         NodeAction::OpenBranchInTerminal(ids, branch_url) => {
@@ -405,7 +406,7 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                         {
                             let base_hint = app.target_selected_node.clone();
                             if let Err(e) = actions::import_api_into_history(app, &path, base_hint.as_deref()) {
-                                crate::proxy::log_error(&app.proxy.events, format!("API import failed: {e}"));
+                                crate::proxy::log_error(&app.global.proxy.events, format!("API import failed: {e}"));
                             }
                         }
                     }
@@ -422,7 +423,7 @@ fn site_map_keeps(app: &App, ctx: &egui::Context) -> impl Fn(&crate::http::Entry
     let parsed = (!src.is_empty()).then(|| crate::filter::compiled(&src).ok()).flatten();
     let hits = parsed.as_ref().filter(|e| e.needs_messages()).map(|e| {
         let repaint = ctx.clone();
-        app.site_map_expression_search.expression_hits(&src, e.clone(), &app.history, move || repaint.request_repaint()).hits
+        app.site_map_expression_search.expression_hits(&src, e.clone(), &app.global.history, move || repaint.request_repaint()).hits
     });
     move |row: &crate::http::EntryRow| match (&parsed, &hits) {
         (None, _) => true,
@@ -443,7 +444,7 @@ pub(crate) const SITE_MAP_COLS: [(f32, f32); 9] = [
 
 pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the rows only: a request or response is read from the store when it is opened
-    let all = app.history.rows().clone();
+    let all = app.global.history.rows().clone();
     let mut pick_node: Option<String> = None;
     let mut menu: Option<NodeAction> = None;
 
@@ -452,7 +453,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     // rules are a handful of short strings, beside the history snapshot already cloned above
     let scope = app.target_scope.clone();
     // likewise the registered programs the node menus offer: the tree is drawn from `app`
-    let menu_tools = crate::ui_tools::menu_external_tools(&app.settings);
+    let menu_tools = crate::ui_tools::menu_external_tools(&app.global.settings);
     let all_findings_owned: Vec<crate::scan::Finding> =
         crate::ui_dash::deduped_project_findings(app);
     let all_findings_refs: Vec<&crate::scan::Finding> = all_findings_owned.iter().collect();
@@ -494,7 +495,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             hf.search_term = global_q.clone();
             hf.search_messages = true;
             let repaint = ui.ctx().clone();
-            match app.site_map_global_hits.hits(&hf, &app.history, move || repaint.request_repaint()) {
+            match app.site_map_global_hits.hits(&hf, &app.global.history, move || repaint.request_repaint()) {
                 Some(m) => (Some(m.hits), m.searching),
                 None => (None, false),
             }
@@ -534,14 +535,14 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
 
         // Branch insights header & cached computation when a node is selected (C8)
         let branch_insights = if let Some(branch_url) = app.target_selected_node.clone() {
-            let rev = app.history.revision();
+            let rev = app.global.history.revision();
             let f_rev = app.findings_rev;
             let cache_hit = app
                 .site_map_insights_cache
                 .as_ref()
                 .is_some_and(|(u, r, fr, _)| u == &branch_url && *r == rev && *fr == f_rev);
             if !cache_hit {
-                let ins = crate::target::collect_branch_insights(&branch_url, &ids, &app.history, &all_findings_refs);
+                let ins = crate::target::collect_branch_insights(&branch_url, &ids, &app.global.history, &all_findings_refs);
                 app.site_map_insights_cache = Some((branch_url, rev, f_rev, ins));
             }
             app.site_map_insights_cache.as_ref().map(|(_, _, _, ins)| ins.clone())
@@ -553,7 +554,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         let detail = app
             .target_selected_history_id
             .filter(|id| by_id.contains_key(id))
-            .and_then(|id| app.history.load(id));
+            .and_then(|id| app.global.history.load(id));
         if let Some(e) = detail {
             let container_h = ui.max_rect().height().max(0.0);
             let detail_tallest = (container_h * 0.7).max(0.0);
@@ -572,7 +573,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                             if theme::compact_button(ui, p, "×", true).on_hover_text("Close detail pane (Esc)").clicked() {
                                 app.target_selected_history_id = None;
                             }
-                            crate::ui_inspector::toggle_button(ui, &mut app.inspector);
+                            crate::ui_inspector::toggle_button(ui, &mut app.global.inspector);
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.label(bold(format!("#{}", e.id), theme::FONT_UI).color(p.strong));
                                 if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() {
@@ -600,10 +601,10 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         });
                     });
                     ui.add_space(4.0);
-                    crate::ui_proxy::annotation_bar(ui, p, &app.history, &e.row, "sitemap_ann");
+                    crate::ui_proxy::annotation_bar(ui, p, &app.global.history, &e.row, "sitemap_ann");
                     ui.add_space(4.0);
                     let (req_t, resp_t) = (e.request.text(), e.response.text());
-                    crate::ui_inspector::inspector_panel(ui, p, &mut app.inspector, "sitemap", &e.id.to_string(), &req_t, Some(&resp_t));
+                    crate::ui_inspector::inspector_panel(ui, p, &mut app.global.inspector, "sitemap", &e.id.to_string(), &req_t, Some(&resp_t));
                     let name = format!("{} #{}", actions::history_name(&e), e.id);
                     // Bound the message columns inside a vertical ScrollArea so the TopBottomPanel
                     // holds whatever height it was dragged to without content-driven drift.
@@ -761,7 +762,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                     if let Some(next_idx) = theme::table_arrow_nav(ui, rows.len(), cur_idx) {
                         right_clicked = Some(rows[next_idx].id);
                         scroll_to_idx = Some(next_idx);
-                    } else if sel.is_some() && app.drawer.is_none() && theme::detail_escape_pressed(ui) {
+                    } else if sel.is_some() && app.global.drawer.is_none() && theme::detail_escape_pressed(ui) {
                         app.target_selected_history_id = None;
                     }
                 }
@@ -816,7 +817,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                             }
                             ui.separator();
                             // the row's messages are read from the store only while its menu is open
-                            let full = app.history.load(e.id);
+                            let full = app.global.history.load(e.id);
                             if ui.add_enabled(full.is_some(), egui::Button::new("Copy as cURL")).clicked() {
                                 if let Some(full) = &full {
                                     ui.ctx().copy_text(actions::entry_as_curl(full));
@@ -1048,7 +1049,7 @@ mod node_menu_tests {
         ctx.enable_accesskit();
         crate::actions::sync_site_map(&mut app);
         app.target_sub = 0;
-        app.settings.external_tools = tools;
+        app.global.settings.external_tools = tools;
         (ctx, app)
     }
 
@@ -1168,7 +1169,7 @@ mod layout_tests {
                 };
                 let _ = ctx.run(input.clone(), |ctx| crate::ui_core::frame(&mut app, ctx));
             }
-            assert_eq!(app.tab, Tab::Target, "case #{idx} ({w}x{h}): still on the Target tab");
+            assert_eq!(app.global.tab, Tab::Target, "case #{idx} ({w}x{h}): still on the Target tab");
         });
     }
 
@@ -1178,7 +1179,7 @@ mod layout_tests {
     fn every_tab_survives_a_window_squeezed_to_nothing() {
         assert_table!(Tab::ALL, |idx, tab| {
             let (ctx, mut app) = target_app();
-            app.tab = tab;
+            app.global.tab = tab;
             for size in [egui::vec2(1400.0, 800.0), egui::vec2(50.0, 50.0), egui::vec2(1.0, 1.0)] {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -1186,7 +1187,7 @@ mod layout_tests {
                 };
                 let _ = ctx.run(input, |ctx| crate::ui_core::frame(&mut app, ctx));
             }
-            assert_eq!(app.tab, tab, "case #{idx} ({}): drawn at every size", tab.label());
+            assert_eq!(app.global.tab, tab, "case #{idx} ({}): drawn at every size", tab.label());
         });
     }
 
@@ -1196,14 +1197,14 @@ mod layout_tests {
     fn the_sub_tabs_and_windows_survive_it_too() {
         struct Scene(&'static str, fn(&mut crate::state::App));
         let scenes = [
-            Scene("Proxy > Intercept", |a| { a.tab = Tab::Proxy; a.proxy_sub = 0; }),
-            Scene("Proxy > HTTP history", |a| { a.tab = Tab::Proxy; a.proxy_sub = 1; }),
-            Scene("Proxy > WebSockets", |a| { a.tab = Tab::Proxy; a.proxy_sub = 2; }),
-            Scene("Proxy > Match and replace", |a| { a.tab = Tab::Proxy; a.proxy_sub = 3; }),
-            Scene("Proxy > Proxy settings", |a| { a.tab = Tab::Proxy; a.proxy_sub = 4; }),
-            Scene("Target > Scope", |a| { a.tab = Tab::Target; a.target_sub = 1; }),
+            Scene("Proxy > Intercept", |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 0; }),
+            Scene("Proxy > HTTP history", |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 1; }),
+            Scene("Proxy > WebSockets", |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 2; }),
+            Scene("Proxy > Match and replace", |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 3; }),
+            Scene("Proxy > Proxy settings", |a| { a.global.tab = Tab::Proxy; a.proxy_sub = 4; }),
+            Scene("Target > Scope", |a| { a.global.tab = Tab::Target; a.target_sub = 1; }),
             Scene("Target > Scope, advanced", |a| {
-                a.tab = Tab::Target;
+                a.global.tab = Tab::Target;
                 a.target_sub = 1;
                 a.target_scope.advanced = true;
                 a.target_scope.include.push(crate::scope::ScopeRule {
@@ -1220,14 +1221,14 @@ mod layout_tests {
                 });
             }),
             Scene("Sequencer > Manual load", |a| {
-                a.tab = Tab::Sequencer;
+                a.global.tab = Tab::Sequencer;
                 a.seq_sub = 1;
                 a.seq_paste = "a1b2\n\nc3d4\n".into();
             }),
-            Scene("Sequencer > Analysis", |a| { a.tab = Tab::Sequencer; a.seq_sub = 2; }),
-            Scene("the Intruder attack window", |a| { a.tab = Tab::Intruder; a.show_attack = true; }),
+            Scene("Sequencer > Analysis", |a| { a.global.tab = Tab::Sequencer; a.seq_sub = 2; }),
+            Scene("the Intruder attack window", |a| { a.global.tab = Tab::Intruder; a.show_attack = true; }),
             Scene("the comparison window", |a| {
-                a.tab = Tab::Comparer;
+                a.global.tab = Tab::Comparer;
                 let item = |id: usize, text: &str| crate::comparer::ComparerItem::from_text(id, format!("Item {id}"), text);
                 a.comparer_active_diff = Some(crate::comparer::DiffView::new(
                     item(1, "{\"id\": 101}"),
@@ -1236,7 +1237,7 @@ mod layout_tests {
                 ));
             }),
             Scene("Organizer, with a row selected and its message under it", |a| {
-                a.tab = Tab::Organizer;
+                a.global.tab = Tab::Organizer;
                 crate::actions::send_to_organizer(
                     a,
                     "http://shop.test/cart?id=2",
@@ -1247,7 +1248,7 @@ mod layout_tests {
                 a.organizer[0].highlight = Some(0);
             }),
             Scene("Organizer, a collection of its own", |a| {
-                a.tab = Tab::Organizer;
+                a.global.tab = Tab::Organizer;
                 crate::actions::send_to_organizer(a, "http://shop.test/pay", "POST /pay HTTP/1.1\nHost: shop.test\n\nx=1", "");
                 let id = crate::organizer::add_collection(&mut a.org_collections, "Auth flows");
                 a.organizer[0].collection = id;
@@ -1255,8 +1256,8 @@ mod layout_tests {
                 a.org_renaming = Some((id, "Auth".into()));
                 a.org_new_collection = Some("Later".into());
             }),
-            Scene("the settings window", |a| a.show_settings = true),
-            Scene("the command palette", |a| a.show_palette = true),
+            Scene("the settings window", |a| a.global.show_settings = true),
+            Scene("the command palette", |a| a.global.show_palette = true),
         ];
         assert_table!(scenes, |idx, Scene(what, open)| {
             let (ctx, mut app) = target_app();
@@ -1349,7 +1350,7 @@ mod layout_tests {
         run_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), btn(true)]);
         run_frame(&ctx, &mut app, vec![btn(false)]);
 
-        assert_eq!(app.tab, Tab::Dashboard);
+        assert_eq!(app.global.tab, Tab::Dashboard);
         assert_eq!(app.dash_sub, 1);
         assert_eq!(app.finding_sel, Some(f_key));
     }
