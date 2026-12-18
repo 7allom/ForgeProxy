@@ -900,8 +900,9 @@ mod tests {
         assert_eq!(read(&a).unwrap().intruder_payloads, "one\ntwo");
         assert_eq!(autosave_now(&snapshot(&app), &app.history, &a, &written), Ok(false), "and not again while nothing changes");
 
-        // traffic needs no autosave: it is in the file as soon as it is recorded
+        // traffic needs no autosave: it is in the file as soon as it is recorded (after batch flush)
         app.history.push(crate::test_utils::HttpFixture::get("h.test", "/live").into_history_entry(1, "Proxy"));
+        app.history.flush();
         assert_eq!(crate::store::read_project(std::path::Path::new(&a)).unwrap().max_entry_id, 1);
 
         // a save taken for `a` arrives after the app has moved on to `b`

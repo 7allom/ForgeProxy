@@ -1473,9 +1473,10 @@ pub fn sync_site_map(app: &mut App) {
         length: usize,
         mime: String,
     }
-    let (rebuild, snapshot) = {
+    let (rebuild, min_id, snapshot) = {
         let hist = app.history.rows();
-        let last_id = hist.last().map(|e| e.id).unwrap_or(0);
+        let first_id = hist.front().map(|e| e.id).unwrap_or(0);
+        let last_id = hist.back().map(|e| e.id).unwrap_or(0);
         // `site_map_cursor` tracks the last indexed HttpEntry::id so ring-buffer eviction
         // (where `hist.len()` stays constant) still indexes newly arriving entries, while a
         // project reset/load (cursor == 0 or last_id < cursor) triggers a clean rebuild.
@@ -1494,16 +1495,18 @@ pub fn sync_site_map(app: &mut App) {
         } else if last_id > app.site_map_cursor {
             // ids are strictly monotonic, so binary search directly to the first unseen entry
             let start = hist.partition_point(|e| e.id <= app.site_map_cursor);
-            hist[start..].iter().map(to_row).collect()
+            hist.range(start..).map(to_row).collect()
         } else {
             Vec::new()
         };
         app.site_map_cursor = last_id;
-        (rebuild, snap)
+        (rebuild, first_id, snap)
     };
     if rebuild {
         app.site_map = crate::target::SiteMap::default();
         app.site_map_baselines.clear();
+    } else if min_id > 1 {
+        app.site_map.prune_before(min_id);
     }
     for row in snapshot {
         let origin = crate::target::origin_for(&row.url);
