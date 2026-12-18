@@ -130,6 +130,15 @@ pub struct EntryRow {
     /// Negotiated HTTP protocol version (`"HTTP/2"`, `"HTTP/1.1"`, etc.). Empty in older
     /// projects, treated as `"HTTP/1.1"`.
     pub protocol: String,
+    /// Explicit Site Map eligibility tag persisted in `.forge` stores.
+    ///
+    /// - `Some(true)`: explicitly eligible (Proxy/Repeater, non-soft-404 crawler pages,
+    ///   confirmed Route Discovery hits, or active-scanner entries linked to a confirmed finding).
+    /// - `Some(false)`: explicitly excluded from the Site Map (speculative active probes,
+    ///   Intruder fuzzing, or soft-404/fallback crawler pages).
+    /// - `None`: unspecified (legacy `.forge` entries saved before explicit tagging), evaluated
+    ///   with consistent tool/response heuristics when rebuilding the Site Map.
+    pub site_map_eligible: Option<bool>,
 }
 
 impl serde::Serialize for EntryRow {
@@ -154,6 +163,8 @@ impl serde::Serialize for EntryRow {
             comment: &'a str,
             tags: &'a [String],
             protocol: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            site_map_eligible: Option<bool>,
         }
         EntryRowWire {
             id: self.id,
@@ -174,6 +185,7 @@ impl serde::Serialize for EntryRow {
             comment: &self.comment,
             tags: &self.tags,
             protocol: &self.protocol,
+            site_map_eligible: self.site_map_eligible,
         }
         .serialize(serializer)
     }
@@ -212,6 +224,8 @@ impl<'de> serde::Deserialize<'de> for EntryRow {
             tags: Vec<String>,
             #[serde(default)]
             protocol: String,
+            #[serde(default)]
+            site_map_eligible: Option<bool>,
         }
         let mut de = EntryRowDe::deserialize(deserializer)?;
         if de.status.trim().is_empty() {
@@ -237,6 +251,7 @@ impl<'de> serde::Deserialize<'de> for EntryRow {
             comment: de.comment,
             tags: de.tags,
             protocol: de.protocol,
+            site_map_eligible: de.site_map_eligible,
         })
     }
 }
