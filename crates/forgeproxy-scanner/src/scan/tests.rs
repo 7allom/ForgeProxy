@@ -1021,6 +1021,8 @@ mod tests {
             while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let Ok(peek) = stream.try_clone() else { continue };
                         let mut reader = BufReader::new(peek);
                         let mut head = String::new();
@@ -1033,6 +1035,9 @@ mod tests {
                                 break;
                             }
                             head.push_str(&line);
+                        }
+                        if head.trim().is_empty() {
+                            continue;
                         }
                         let mut first = head.lines().next().unwrap_or("").split_whitespace();
                         let method = first.next().unwrap_or("GET").to_string();
@@ -1374,6 +1379,7 @@ mod tests {
             while !done_srv.load(std::sync::atomic::Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
                         let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let mut buf = [0u8; 4096];
                         let n = sock.read(&mut buf).unwrap_or(0);

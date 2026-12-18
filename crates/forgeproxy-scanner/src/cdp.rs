@@ -1657,6 +1657,7 @@ mod tests {
             while !done_srv.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
                         let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 4096];
                         let n = sock.read(&mut buf).unwrap_or(0);
