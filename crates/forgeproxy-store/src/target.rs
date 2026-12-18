@@ -8,6 +8,17 @@
 
 use std::collections::BTreeMap;
 
+/// Maximum distinct origin roots retained in a [`SiteMap`].
+pub const MAX_SITEMAP_ORIGINS: usize = 2_000;
+/// Maximum total nodes (origins + path segments) retained across a [`SiteMap`].
+pub const MAX_SITEMAP_NODES: usize = 50_000;
+/// Maximum history ids retained per individual [`SiteMapNode`].
+pub const MAX_NODE_HISTORY_IDS: usize = 1_000;
+/// Maximum distinct query parameter names retained per [`SiteMapNode`].
+pub const MAX_NODE_PARAMS: usize = 256;
+/// Maximum path segment depth indexed under an origin.
+pub const MAX_PATH_DEPTH: usize = 32;
+
 /// One node in the site map: an origin (the root) or a single path segment under it.
 /// `history_ids` are the requests whose endpoint is exactly this node; descendants carry the
 /// rest. `children` is a `BTreeMap`, so the tree is always in a stable, sorted order.
@@ -45,12 +56,18 @@ impl SiteMapNode {
             None => true,
         };
         if fresh {
+            if self.history_ids.len() >= MAX_NODE_HISTORY_IDS {
+                self.history_ids.remove(0);
+            }
             self.history_ids.push(history_id);
         }
         if !method.is_empty() && !self.methods.iter().any(|m| m == method) {
             self.methods.push(method.to_string());
         }
         for p in query_params {
+            if self.params.len() >= MAX_NODE_PARAMS {
+                break;
+            }
             if !p.is_empty() && !self.params.iter().any(|x| x == p) {
                 self.params.push(p.clone());
             }
@@ -60,6 +77,26 @@ impl SiteMapNode {
         }
     }
 
+    /// Prune history ids strictly less than `min_id` from this subtree, removing child nodes
+    /// that become empty leaves. Returns how many child nodes were removed.
+    fn prune_before(&mut self, min_id: usize) -> usize {
+        self.history_ids.retain(|&id| id >= min_id);
+        let mut removed = 0;
+        let mut empty_keys = Vec::new();
+        for (k, child) in self.children.iter_mut() {
+            removed += child.prune_before(min_id);
+            if child.history_ids.is_empty() && child.children.is_empty() {
+                empty_keys.push(k.clone());
+            }
+        }
+        for k in empty_keys {
+            if self.children.remove(&k).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// All history ids on this node and every descendant, sorted and de-duplicated.
     fn collect(&self, out: &mut Vec<usize>) {
         out.extend_from_slice(&self.history_ids);
@@ -67,14 +104,23 @@ impl SiteMapNode {
             child.collect(out);
         }
     }
+}
 
-    /// The node whose `full_url` equals `target`, searched over this subtree.
-    fn find(&self, target: &str) -> Option<&SiteMapNode> {
-        if self.full_url == target {
-            return Some(self);
-        }
-        self.children.values().find_map(|c| c.find(target))
+/// Zero-allocation case-insensitive substring check for ASCII strings, falling back to
+/// Unicode lowercasing only when non-ASCII characters are present.
+fn contains_ignore_case(haystack: &str, needle_trimmed: &str) -> bool {
+    if needle_trimmed.is_empty() {
+        return true;
     }
+    if haystack.is_ascii() && needle_trimmed.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_trimmed.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle_trimmed.to_lowercase())
 }
 
 /// What the site map's filter bar is asking for: the scope toggle and the search text.
@@ -103,10 +149,8 @@ impl SiteMapFilter<'_> {
     /// Does the node itself read as a match for the search text? A node with no text to
     /// search for matches everything.
     pub fn hits(&self, node: &SiteMapNode) -> bool {
-        let query = self.query.trim().to_lowercase();
-        query.is_empty()
-            || node.name.to_lowercase().contains(&query)
-            || node.full_url.to_lowercase().contains(&query)
+        let q = self.query.trim();
+        q.is_empty() || contains_ignore_case(&node.name, q) || contains_ignore_case(&node.full_url, q)
     }
 
     /// Is this node an endpoint of its own (a request was filed on it) that the scope covers?
@@ -135,8 +179,7 @@ impl SiteMapFilter<'_> {
         if self.scope_only && !self.scope.is_in_scope(url) {
             return false;
         }
-        let query = self.query.trim().to_lowercase();
-        query.is_empty() || url.to_lowercase().contains(&query)
+        contains_ignore_case(url, self.query.trim())
     }
 }
 
@@ -145,35 +188,16 @@ impl SiteMapFilter<'_> {
 pub struct SiteMap {
     /// Keyed by origin ("https://example.com:443"); `BTreeMap` keeps hosts sorted.
     pub roots: BTreeMap<String, SiteMapNode>,
+    /// Total nodes across all origins and path segments (bounded by [`MAX_SITEMAP_NODES`]).
+    node_count: usize,
+    /// Lowest history id already pruned up to, avoiding redundant tree walks.
+    pruned_before: usize,
 }
 
-/// Split a URL into its normalized origin ("scheme://authority") and its path (no query or fragment).
-/// Hostnames are lowercased and scheme default ports (`:80` / `:443`) stripped so equivalent URLs
-/// share one root node.
+/// Split a URL into its normalized origin ("scheme://authority") and its path (no query or fragment),
+/// sharing the exact normalization rules of [`crate::scope`].
 fn split_origin_path(url: &str) -> (String, String) {
-    let s = url.trim();
-    let (scheme, rest) = match s.find("://") {
-        Some(i)
-            if i > 0
-                && s[..i]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
-        {
-            (s[..i].to_ascii_lowercase(), &s[i + 3..])
-        }
-        _ => ("http".to_string(), s),
-    };
-    let cut = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, after) = rest.split_at(cut);
-    let authority = authority.rsplit('@').next().unwrap_or(authority); // drop user:pass@
-    let authority = authority.to_ascii_lowercase();
-    let authority = match (scheme.as_str(), authority.strip_suffix(":80"), authority.strip_suffix(":443")) {
-        ("http", Some(h), _) if !h.is_empty() => h.to_string(),
-        ("https", _, Some(h)) if !h.is_empty() => h.to_string(),
-        _ => authority,
-    };
-    let path = after.split(['?', '#']).next().unwrap_or("");
-    (format!("{scheme}://{authority}"), path.to_string())
+    crate::scope::normalize_url_origin_and_path(url)
 }
 
 /// The normalized origin ("scheme://authority") that [`SiteMap::insert_url`] groups `url` under.
@@ -184,7 +208,7 @@ pub fn origin_for(url: &str) -> String {
 /// The `SiteMapNode::full_url` key that [`SiteMap::insert_url`] files `url` under.
 pub fn node_url_for(url: &str) -> String {
     let (mut full, path) = split_origin_path(url);
-    for seg in path.split('/').filter(|s| !s.is_empty()) {
+    for seg in path.split('/').filter(|s| !s.is_empty()).take(MAX_PATH_DEPTH) {
         full.push('/');
         full.push_str(seg);
     }
@@ -192,46 +216,85 @@ pub fn node_url_for(url: &str) -> String {
 }
 
 impl SiteMap {
+    /// Total number of nodes (origins + path segments) currently held in the map.
+    pub fn node_count(&self) -> usize {
+        self.node_count
+    }
+
     /// File a recorded request: build (or walk to) the origin root and then one node per path
-    /// segment, and record the request on the deepest node.
+    /// segment (bounded by [`MAX_SITEMAP_ORIGINS`], [`MAX_SITEMAP_NODES`], and [`MAX_PATH_DEPTH`]),
+    /// and record the request on the deepest node.
     pub fn insert_url(&mut self, url: &str, history_id: usize, method: &str, status: Option<&str>) {
         let (origin, path) = split_origin_path(url);
         let qparams = extract_query_params(url);
-        let root = self
-            .roots
-            .entry(origin.clone())
-            .or_insert_with(|| SiteMapNode::new(origin.clone(), origin.clone()));
-        let mut node = root;
-        for seg in path.split('/').filter(|s| !s.is_empty()) {
+        if !self.roots.contains_key(&origin) {
+            if self.roots.len() >= MAX_SITEMAP_ORIGINS || self.node_count >= MAX_SITEMAP_NODES {
+                return;
+            }
+            self.roots
+                .insert(origin.clone(), SiteMapNode::new(origin.clone(), origin.clone()));
+            self.node_count += 1;
+        }
+        let Some(mut node) = self.roots.get_mut(&origin) else {
+            return;
+        };
+        for seg in path.split('/').filter(|s| !s.is_empty()).take(MAX_PATH_DEPTH) {
+            let exists = node.children.contains_key(seg);
+            if !exists && self.node_count >= MAX_SITEMAP_NODES {
+                break;
+            }
             let full = format!("{}/{}", node.full_url, seg);
-            node = node
-                .children
-                .entry(seg.to_string())
-                .or_insert_with(|| SiteMapNode::new(seg, full));
+            node = node.children.entry(seg.to_string()).or_insert_with(|| {
+                self.node_count += 1;
+                SiteMapNode::new(seg, full)
+            });
         }
         node.record(history_id, method, status, &qparams);
     }
 
-    /// Whether a node for `url` already exists in the site map.
-    pub fn contains_url(&self, url: &str) -> bool {
-        let (origin, path) = split_origin_path(url);
-        let Some(mut node) = self.roots.get(&origin) else {
-            return false;
-        };
-        for seg in path.split('/').filter(|s| !s.is_empty()) {
-            match node.children.get(seg) {
-                Some(child) => node = child,
-                None => return false,
+    /// Remove any history ids strictly less than `min_id` (evicted from the ring buffer) and
+    /// prune empty leaf nodes. No-op if `min_id <= self.pruned_before`.
+    pub fn prune_before(&mut self, min_id: usize) {
+        if min_id <= self.pruned_before {
+            return;
+        }
+        self.pruned_before = min_id;
+        let mut removed = 0;
+        let mut empty_roots = Vec::new();
+        for (origin, root) in self.roots.iter_mut() {
+            removed += root.prune_before(min_id);
+            if root.history_ids.is_empty() && root.children.is_empty() {
+                empty_roots.push(origin.clone());
             }
         }
-        true
+        for origin in empty_roots {
+            if self.roots.remove(&origin).is_some() {
+                removed += 1;
+            }
+        }
+        self.node_count = self.node_count.saturating_sub(removed);
+    }
+
+    /// Whether a node for `url` already exists in the site map.
+    pub fn contains_url(&self, url: &str) -> bool {
+        self.node_at(url).is_some()
+    }
+
+    /// Look up the node for `url` in `O(depth)` by walking origin and path segments directly.
+    fn node_at(&self, url: &str) -> Option<&SiteMapNode> {
+        let (origin, path) = split_origin_path(url);
+        let mut node = self.roots.get(&origin)?;
+        for seg in path.split('/').filter(|s| !s.is_empty()).take(MAX_PATH_DEPTH) {
+            node = node.children.get(seg)?;
+        }
+        Some(node)
     }
 
     /// Every history id filed under the node whose `full_url` is `path` (the node itself and
     /// all of its descendants), sorted and de-duplicated. Empty if no such node exists.
     pub fn collect_history_ids(&self, path: &str) -> Vec<usize> {
         let mut out = Vec::new();
-        if let Some(node) = self.roots.values().find_map(|r| r.find(path)) {
+        if let Some(node) = self.node_at(path) {
             node.collect(&mut out);
         }
         out.sort_unstable();
@@ -890,5 +953,69 @@ mod tests {
             Some((1, crate::findings::Severity::High))
         );
         assert_eq!(node_issue_summary("https://shop.test/login", &refs), None);
+    }
+
+    #[test]
+    fn sitemap_url_normalization_matches_scope_rules() {
+        let mut scope = crate::scope::TargetScope::default();
+        scope.include.push(crate::scope::ScopeRule::new("https://shop.test/admin"));
+
+        let variants = [
+            "https://Shop.TEST.:443/x/../%61dmin/panel?a=1#frag",
+            "https://shop.test/./admin\\panel",
+            "https://shop.test/admin%2fpanel",
+            "https://user:pass@shop.test:443//admin/panel",
+        ];
+
+        let mut map = SiteMap::default();
+        for (i, url) in variants.iter().enumerate() {
+            assert!(scope.is_in_scope(url), "scope admits {url}");
+            map.insert_url(url, i + 1, "GET", Some("200 OK"));
+        }
+
+        // All equivalent variants collapse onto a single origin and a single normalized node.
+        assert_eq!(map.roots.len(), 1);
+        assert_eq!(origin_for(variants[0]), "https://shop.test");
+        assert_eq!(node_url_for(variants[0]), "https://shop.test/admin/panel");
+        let ids = map.collect_history_ids("https://shop.test/admin/panel");
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+
+        // IPv6 default port stripping and non-default port preservation.
+        assert_eq!(origin_for("http://[::1]:80/api"), "http://[::1]");
+        assert_eq!(origin_for("http://[::1]:8080/api"), "http://[::1]:8080");
+    }
+
+    #[test]
+    fn sitemap_enforces_bounds_and_prunes_evicted_history_ids() {
+        let mut map = SiteMap::default();
+
+        // Deep path is capped at MAX_PATH_DEPTH segments.
+        let deep_path = (0..(MAX_PATH_DEPTH + 10)).map(|i| format!("s{i}")).collect::<Vec<_>>().join("/");
+        let deep_url = format!("https://deep.test/{deep_path}");
+        map.insert_url(&deep_url, 1, "GET", Some("200 OK"));
+        assert_eq!(map.node_count(), 1 + MAX_PATH_DEPTH, "origin + MAX_PATH_DEPTH segments");
+
+        // Per-node history_ids are capped at MAX_NODE_HISTORY_IDS (retaining newest).
+        for id in 2..=(MAX_NODE_HISTORY_IDS + 25) {
+            map.insert_url("https://busy.test/api", id, "GET", Some("200 OK"));
+        }
+        let api_ids = map.collect_history_ids("https://busy.test/api");
+        assert_eq!(api_ids.len(), MAX_NODE_HISTORY_IDS);
+        assert_eq!(api_ids.first().copied(), Some(26));
+        assert_eq!(api_ids.last().copied(), Some(MAX_NODE_HISTORY_IDS + 25));
+
+        // Per-node params are capped at MAX_NODE_PARAMS.
+        let many_params = (0..(MAX_NODE_PARAMS + 20)).map(|i| format!("p{i}=1")).collect::<Vec<_>>().join("&");
+        map.insert_url(&format!("https://params.test/q?{many_params}"), 9999, "GET", Some("200 OK"));
+        let params_node = map.node_at("https://params.test/q").unwrap();
+        assert_eq!(params_node.params.len(), MAX_NODE_PARAMS);
+
+        // Pruning evicted ids removes dead ids and empty leaf/origin nodes, updating node_count.
+        let before_nodes = map.node_count();
+        map.prune_before(100);
+        assert!(!map.contains_url(&deep_url), "evicted deep.test origin pruned completely");
+        assert!(map.node_count() < before_nodes);
+        let remaining_api = map.collect_history_ids("https://busy.test/api");
+        assert!(remaining_api.iter().all(|&id| id >= 100));
     }
 }

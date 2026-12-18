@@ -243,6 +243,26 @@ fn parse(s: &str) -> Target {
     Target { scheme, host: host.trim_end_matches('.').to_ascii_lowercase(), port, explicit_port, path }
 }
 
+/// Parse and normalize a URL into `(origin, path)` using the exact same rules as
+/// [`TargetScope`] (lowercased scheme/host, stripped trailing hostname dots, stripped default
+/// ports `:80`/`:443`, IPv6 brackets preserved, backslashes normalized to `/`, unreserved
+/// percent-escapes decoded, dot-segments resolved, query/fragment stripped).
+pub fn normalize_url_origin_and_path(url: &str) -> (String, String) {
+    let t = parse(url);
+    let scheme = t.scheme.unwrap_or_else(|| "http".to_string());
+    let host = if t.host.contains(':') && !t.host.starts_with('[') {
+        format!("[{}]", t.host)
+    } else {
+        t.host
+    };
+    let authority = match t.explicit_port {
+        Some(p) if Some(p) != default_port(&scheme) && !host.is_empty() => format!("{host}:{p}"),
+        _ => host,
+    };
+    let path = t.path.split('?').next().unwrap_or("").to_string();
+    (format!("{scheme}://{authority}"), path)
+}
+
 /// Path prefix match respecting segment boundaries: `/app` matches `/app`, `/app/x`, and
 /// `/app?x=1`, but not `/app-admin`.
 fn path_prefix_matches(target_path: &str, rule_path: &str) -> bool {
