@@ -371,10 +371,23 @@ mod tests {
             let _ = l.set_nonblocking(true);
             while !stop_srv_bg.load(Ordering::SeqCst) {
                 if let Ok((mut s, _)) = l.accept() {
+                    let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut buf = Vec::with_capacity(512);
+                    let mut chunk = [0u8; 512];
+                    while let Ok(n) = s.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                            || buf.windows(2).any(|w| w == b"\n\n")
+                            || buf.len() >= 4096
+                        {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
                     if let Some(cl) = req.lines().find_map(|line| {
                         let (k, v) = line.split_once(':')?;
                         k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().to_string())
