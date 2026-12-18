@@ -2820,4 +2820,150 @@ mod tests {
             assert_eq!(label, expected);
         }
     }
+
+    #[test]
+    fn read_chunked_body_rejects_overflow_bad_crlf_and_excess_trailers() {
+        let mut first_overflow = std::io::Cursor::new(format!("{:x}\r\n", usize::MAX).into_bytes());
+        assert_eq!(read_chunked_body(&mut first_overflow), None);
+
+        let mut second_overflow = std::io::Cursor::new(format!("1\r\na\r\n{:x}\r\n", usize::MAX).into_bytes());
+        assert_eq!(read_chunked_body(&mut second_overflow), None);
+
+        let mut bad_crlf = std::io::Cursor::new(b"4\r\nbodyXX0\r\n\r\n".to_vec());
+        assert_eq!(read_chunked_body(&mut bad_crlf), None);
+
+        let mut many_trailers = Vec::from(&b"1\r\na\r\n0\r\n"[..]);
+        for i in 0..130 {
+            many_trailers.extend_from_slice(format!("X-T{i}: v\r\n").as_bytes());
+        }
+        many_trailers.extend_from_slice(b"\r\n");
+        let mut cursor_trailers = std::io::Cursor::new(many_trailers);
+        assert_eq!(read_chunked_body(&mut cursor_trailers), None);
+
+        let mut valid = std::io::Cursor::new(b"2;ext=1\r\nhi\r\n3\r\n!\r\n\r\n0;last=yes\r\nX-Checksum: 123\r\n\r\n".to_vec());
+        assert_eq!(read_chunked_body(&mut valid).as_deref(), Some(&b"hi!\r\n"[..]));
+    }
+
+    #[test]
+    fn chunked_request_usize_max_returns_400_without_panic() {
+        let up = upstream();
+        let sh = shared();
+        let pp = free_port();
+        let listener = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{pp}"),
+            ListenerOptions::default(),
+            sh.running.clone(),
+            sh.stop.clone(),
+        )
+        .unwrap();
+
+        let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "POST http://127.0.0.1:{up}/overflow HTTP/1.1\r\nHost: 127.0.0.1:{up}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n{:x}\r\n",
+            usize::MAX
+        );
+        c.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = c.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "unexpected response: {resp}");
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+    }
+
+    #[test]
+    fn response_complete_handles_trailers_extensions_and_embedded_terminator() {
+        // Embedded `0\r\n\r\n` inside a chunk payload must not falsely complete the response.
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nab0\r\n\r\n",
+            false
+        ));
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nab0\r\n\r\n\r\n",
+            false
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nab0\r\n\r\n\r\n0\r\n\r\n",
+            false
+        ));
+
+        // Chunk extensions and leading zeros on the terminating chunk.
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;foo=1\r\nok\r\n0;bar=2\r\n\r\n",
+            false
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n00\r\n\r\n",
+            false
+        ));
+
+        // Trailers must be terminated by the final empty CRLF line.
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Checksum: abc\r\n",
+            false
+        ));
+        assert!(response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Checksum: abc\r\n\r\n",
+            false
+        ));
+    }
+
+    #[test]
+    fn chunked_response_with_embedded_terminator_and_trailers_does_not_stall_or_truncate() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = l.incoming().next() {
+                let _ = read_head(&mut BufReader::new(s.try_clone().unwrap()));
+                let chunk1 = b"prefix-0\r\n\r\n";
+                let chunk2 = b"-after";
+                let resp = [
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+                    format!("{:x}\r\n", chunk1.len()).as_bytes(),
+                    chunk1,
+                    b"\r\n",
+                    format!("{:x};ext=val\r\n", chunk2.len()).as_bytes(),
+                    chunk2,
+                    b"\r\n0;end=1\r\nX-Digest: sha256\r\n\r\n",
+                ]
+                .concat();
+                let _ = s.write_all(&resp);
+                let _ = s.flush();
+                // Keep socket open well past STREAM_AFTER (1500 ms) so naive response_complete would stall.
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        let sh = shared();
+        let pp = free_port();
+        let listener = listen_with(
+            sh.clone(),
+            format!("127.0.0.1:{pp}"),
+            ListenerOptions::default(),
+            sh.running.clone(),
+            sh.stop.clone(),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let mut c = TcpStream::connect(("127.0.0.1", pp)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(format!("GET http://127.0.0.1:{up}/chunked HTTP/1.1\r\nHost: 127.0.0.1:{up}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut raw = Vec::new();
+        let _ = c.read_to_end(&mut raw);
+        let elapsed = started.elapsed();
+
+        let text = String::from_utf8_lossy(&raw);
+        assert!(elapsed < Duration::from_secs(1), "chunked response stalled for {elapsed:?}");
+        assert!(text.contains("prefix-0\r\n\r\n-after"), "response body was truncated or corrupted: {text}");
+        let entries = sh.history.entries();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].row.truncated, "history entry should not be marked truncated");
+        let resp_body = entries[0].response.text();
+        assert!(resp_body.contains("prefix-0\r\n\r\n-after"), "recorded body missing full payload: {resp_body}");
+
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+        let _ = server.join();
+    }
 }

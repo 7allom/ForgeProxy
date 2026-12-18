@@ -40,6 +40,60 @@ const STREAM_AFTER: Duration = Duration::from_millis(1500);
 /// How long one read waits while a response is being buffered, so the clock above is looked at.
 const POLL_WAIT: Duration = Duration::from_millis(200);
 
+/// Return `true` only when `body` holds a syntactically complete HTTP/1.1 chunked body
+/// (all chunks through the terminating `0`-size chunk, optional trailers, and final `\r\n`).
+fn chunked_body_complete(body: &[u8]) -> bool {
+    let mut pos = 0usize;
+    loop {
+        let rest = &body[pos..];
+        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let size_line = &rest[..crlf];
+        let size_part = size_line.split(|&b| b == b';').next().unwrap_or(size_line);
+        let Ok(size_str) = std::str::from_utf8(size_part) else {
+            return false;
+        };
+        let trimmed = size_str.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let Ok(size) = usize::from_str_radix(trimmed, 16) else {
+            return false;
+        };
+        let Some(after_line) = pos.checked_add(crlf).and_then(|p| p.checked_add(2)) else {
+            return false;
+        };
+        pos = after_line;
+        if size == 0 {
+            let mut tpos = pos;
+            loop {
+                let trest = &body[tpos..];
+                let Some(tcrlf) = trest.windows(2).position(|w| w == b"\r\n") else {
+                    return false;
+                };
+                if tcrlf == 0 {
+                    return true;
+                }
+                let Some(next_tpos) = tpos.checked_add(tcrlf).and_then(|p| p.checked_add(2)) else {
+                    return false;
+                };
+                tpos = next_tpos;
+            }
+        }
+        let Some(data_end) = pos.checked_add(size) else {
+            return false;
+        };
+        let Some(next_pos) = data_end.checked_add(2) else {
+            return false;
+        };
+        if next_pos > body.len() || &body[data_end..next_pos] != b"\r\n" {
+            return false;
+        }
+        pos = next_pos;
+    }
+}
+
 /// Whether `buf` holds a whole response: its head, and then as much body as the head says
 /// there is -- `Content-Length` bytes, a chunked body through its last chunk, or none for a
 /// HEAD request and the statuses that never carry one. A response framed only by the
@@ -54,7 +108,7 @@ pub(super) fn response_complete(buf: &[u8], head_request: bool) -> bool {
         return true;
     }
     if header_has_token(&head, "transfer-encoding", "chunked") {
-        return body.ends_with(b"0\r\n\r\n");
+        return chunked_body_complete(body);
     }
     match header(&head, "content-length").and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(n) => body.len() >= n,
