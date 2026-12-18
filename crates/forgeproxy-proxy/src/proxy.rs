@@ -523,6 +523,9 @@ fn request_body_length(head: &str) -> Result<BodyLen, (u16, &'static str, String
     }
 }
 
+/// Maximum number of trailer header lines accepted after the terminating zero-length chunk.
+const MAX_CHUNK_TRAILERS: usize = 128;
+
 /// Read a chunked request body from the client, joined up, refusing more than
 /// `MAX_REQUEST_BODY`. Trailer fields are read and dropped. `None` when the client stops early
 /// or sends something that is not chunked framing.
@@ -530,27 +533,47 @@ fn read_chunked_body(r: &mut impl BufRead) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut line = Vec::new();
-        r.by_ref().take(MAX_HEADER_LINE as u64).read_until(b'\n', &mut line).ok()?;
-        let text = String::from_utf8_lossy(&line);
-        let size = usize::from_str_radix(text.split(';').next()?.trim(), 16).ok()?;
-        if size == 0 {
+        let n = r.by_ref().take(MAX_HEADER_LINE as u64 + 1).read_until(b'\n', &mut line).ok()?;
+        if n == 0 || line.len() > MAX_HEADER_LINE || !line.ends_with(b"\n") {
+            return None;
+        }
+        let text = std::str::from_utf8(&line).ok()?;
+        let size_str = text.split(';').next()?.trim();
+        if size_str.is_empty() || !size_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let size_u64 = u64::from_str_radix(size_str, 16).ok()?;
+        if size_u64 == 0 {
             // trailers, up to the blank line that ends the body
+            let mut trailer_lines = 0usize;
             loop {
                 let mut t = Vec::new();
-                let n = r.by_ref().take(MAX_HEADER_LINE as u64).read_until(b'\n', &mut t).ok()?;
-                if n == 0 || t == b"\r\n" || t == b"\n" {
+                let n = r.by_ref().take(MAX_HEADER_LINE as u64 + 1).read_until(b'\n', &mut t).ok()?;
+                if n == 0 || t.len() > MAX_HEADER_LINE {
+                    return None;
+                }
+                if t == b"\r\n" || t == b"\n" {
                     return Some(out);
+                }
+                trailer_lines += 1;
+                if trailer_lines > MAX_CHUNK_TRAILERS {
+                    return None;
                 }
             }
         }
-        if (out.len() + size) as u64 > MAX_REQUEST_BODY {
+        let new_len_u64 = (out.len() as u64).checked_add(size_u64)?;
+        if new_len_u64 > MAX_REQUEST_BODY {
             return None;
         }
+        let new_len = usize::try_from(new_len_u64).ok()?;
         let start = out.len();
-        out.resize(start + size, 0);
+        out.resize(new_len, 0);
         r.read_exact(&mut out[start..]).ok()?;
         let mut crlf = [0u8; 2];
         r.read_exact(&mut crlf).ok()?;
+        if &crlf != b"\r\n" {
+            return None;
+        }
     }
 }
 
