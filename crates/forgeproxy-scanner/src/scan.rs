@@ -589,12 +589,14 @@ pub(crate) fn wait_if_paused(
     }
 }
 
-/// How a scan sends: the network options, the resource pool every request goes through, and
-/// the stop flag its waits watch.
+/// How a scan sends: the network options, the resource pool every request goes through,
+/// the stop/pause flags its waits watch, and the pooled per-host HTTP client.
 pub struct ScanNet<'a> {
     pub opts: &'a crate::http::SendOptions,
     pub pool: &'a crate::pool::ResourcePool,
     pub stop: &'a std::sync::atomic::AtomicBool,
+    pub pause: Option<&'a std::sync::atomic::AtomicBool>,
+    pub agent: &'a crate::http::HostAgentPool,
 }
 
 /// The settle window a scan waits between planting its out-of-band canaries and polling the
@@ -726,7 +728,9 @@ impl ScanInteractor {
         if !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
             req.headers.extend(cookies.iter().cloned());
         }
-        let result = net.pool.send(net.stop, || crate::http::send(&req.method, &req.url, &req.headers, &req.body, crate::rules::AUDIT_FOLLOW_REDIRECTS, true, net.opts));
+        let result = net.pool.send_with_pause(net.stop, net.pause, || {
+            net.agent.send(&req.method, &req.url, &req.headers, &req.body, true)
+        });
         ProbeExchange { method: req.method.clone(), url: req.url.clone(), request: req.to_raw(), elapsed: result.elapsed, result }
     }
 
@@ -742,8 +746,12 @@ impl ScanInteractor {
         cookies: &[(String, String)],
         net: &ScanNet<'_>,
     ) -> Vec<ProbeExchange> {
+        use std::sync::atomic::Ordering;
         let (host, path) = crate::http::split_url(start);
         let mut out = Vec::new();
+        if net.stop.load(Ordering::Relaxed) {
+            return out;
+        }
         let get = |url: &str, headers: Vec<(String, String)>| crate::insertion::PreparedRequest {
             method: "GET".into(),
             url: url.to_string(),
@@ -758,6 +766,9 @@ impl ScanInteractor {
         let ex = Self::fire(get(start, vec![("X-Forwarded-Host".into(), payload.clone()), ("Referer".into(), canary_url)]), cookies, net);
         self.remember(uid, BLIND_SSRF, &host, &path, "X-Forwarded-Host and Referer forwarding headers", ex.request.clone());
         out.push(ex);
+        if net.stop.load(Ordering::Relaxed) {
+            return out;
+        }
 
         // Blind XXE: an XML body declaring an external entity that points at the relay.
         let (uid, payload) = self.mint();
@@ -779,7 +790,7 @@ impl ScanInteractor {
         let mut planted = 0;
         let mut xml_urls_probed = std::collections::HashSet::from([start.to_string()]);
         'targets: for target in targets {
-            if net.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if net.stop.load(Ordering::Relaxed) {
                 break;
             }
             let (thost, tpath) = crate::http::split_url(&target.url);
@@ -801,7 +812,7 @@ impl ScanInteractor {
                 out.push(ex);
             }
             for point in target.points() {
-                if planted >= MAX_OOB_POINTS || net.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if planted >= MAX_OOB_POINTS || net.stop.load(Ordering::Relaxed) {
                     break 'targets;
                 }
                 planted += 1;
@@ -809,6 +820,9 @@ impl ScanInteractor {
                 let ex = Self::fire(target.apply(&point, &format!("http://{payload}/")), cookies, net);
                 self.remember(uid, BLIND_SSRF, &thost, &tpath, &point.label(), ex.request.clone());
                 out.push(ex);
+                if net.stop.load(Ordering::Relaxed) {
+                    break 'targets;
+                }
 
                 let (uid, payload) = self.mint();
                 let ex = Self::fire(target.apply(&point, &command_substitution_vector(&payload)), cookies, net);
@@ -818,12 +832,15 @@ impl ScanInteractor {
         }
         // nothing audited takes a parameter: try the names such parameters usually have, so a
         // bare start page is still probed
-        if planted == 0 {
+        if planted == 0 && !net.stop.load(Ordering::Relaxed) {
             let (uid, payload) = self.mint();
             let url = add_query_param(start, "url", &format!("http://{payload}/"));
             let ex = Self::fire(get(&url, Vec::new()), cookies, net);
             self.remember(uid, BLIND_SSRF, &host, &path, "url query parameter (added by the scanner)", ex.request.clone());
             out.push(ex);
+            if net.stop.load(Ordering::Relaxed) {
+                return out;
+            }
 
             let (uid, payload) = self.mint();
             let url = add_query_param(start, "cmd", &command_substitution_vector(&payload));
@@ -1016,7 +1033,7 @@ fn attempt_login(
         if !cookie_str.is_empty() {
             cur_headers.push(("Cookie".to_string(), cookie_str));
         }
-        let resp = net.pool.send(net.stop, || {
+        let resp = net.pool.send_with_pause(net.stop, net.pause, || {
             crate::http::send(&cur_method, &cur_url, &cur_headers, &cur_body, false, true, net.opts)
         });
         let elapsed = resp.elapsed;
@@ -1174,7 +1191,8 @@ pub fn test_login(target_url: &str, login: &Login, opts: &crate::http::SendOptio
     }
     let stop = std::sync::atomic::AtomicBool::new(false);
     let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings::default());
-    let net = ScanNet { opts, pool: &pool, stop: &stop };
+    let agent = crate::http::HostAgentPool::new(crate::rules::AUDIT_FOLLOW_REDIRECTS, opts.clone());
+    let net = ScanNet { opts, pool: &pool, stop: &stop, pause: None, agent: &agent };
     let pre = crate::http::send("GET", &page, &[], "", true, true, opts);
     if let Some(err) = pre.error {
         return Err(format!("Could not fetch {page}: {err}"));
@@ -1543,8 +1561,8 @@ pub fn run_scan(
     // sessions while honoring per-host upstream routing rules and mTLS client certificates.
     let agent = crate::http::HostAgentPool::new(crate::rules::AUDIT_FOLLOW_REDIRECTS, opts.clone());
     // A second pool that does not follow redirects, used for location-based session expiry
-    // detection, active header/redirect probes, and multi-identity access-control replay.
-    let agent_nf = crate::http::HostAgentPool::new(false, opts.clone());
+    // detection, active header/redirect probes, Rhai active checks, and multi-identity replay.
+    let agent_nf = std::sync::Arc::new(crate::http::HostAgentPool::new(false, opts.clone()));
     let mut push_warning = |msg: String| {
         if !warnings.contains(&msg) {
             warnings.push(msg);
@@ -1563,7 +1581,7 @@ pub fn run_scan(
     // every request the scan makes goes through one pool: paced, retried, and held back when
     // the target says it is overloaded
     let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings { concurrency: 1, ..limits.pool.clone() });
-    let net = ScanNet { opts, pool: &pool, stop };
+    let net = ScanNet { opts, pool: &pool, stop, pause: limits.pause.as_deref(), agent: &agent };
 
     // Scope is a hard boundary: a configured scope gates every crawled link and submitted form,
     // and an empty scope lets the same-origin rule stand, so behaviour is unchanged until one is
@@ -1577,6 +1595,7 @@ pub fn run_scan(
     // and before these were collected the active audit only ever saw the start URL and the
     // forms, so everything a click in went unprobed.
     let mut page_targets: Vec<crate::insertion::BaseRequest> = Vec::new();
+    let mut seed_targets: Vec<crate::insertion::BaseRequest> = Vec::new();
     let mut page_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut form_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -1602,7 +1621,7 @@ pub fn run_scan(
         let login = ctx.login.as_ref().expect("checked by wants_login");
         let target_login_url = resolve_login_url(start, &login.login_url);
         let sent_at = std::time::Instant::now();
-        let pre = pool.send(stop, || scan_send(&agent, "GET", &target_login_url, &carried(&cookie_header), ""));
+        let pre = pool.send_with_pause(stop, limits.pause.as_deref(), || scan_send(&agent, "GET", &target_login_url, &carried(&cookie_header), ""));
         let elapsed = sent_at.elapsed();
         let raw = get_raw(&target_login_url, &carried(&cookie_header));
         history.record("GET", &target_login_url, &raw, elapsed, &pre);
@@ -1653,6 +1672,9 @@ pub fn run_scan(
                 .flatten(),
             initial_cookies,
             verify_runtime_dom: true,
+            upstream: opts.net.upstream.clone(),
+            verify_tls: opts.net.verify_tls,
+            pause: limits.pause.clone(),
             ..Default::default()
         };
         let browser_in_scope = |u: &str| match ctx.scope {
@@ -1718,7 +1740,7 @@ pub fn run_scan(
             if in_scope(&robots_url) {
                 wait_if_paused(limits.pause.as_ref(), stop);
                 if !stop.load(Ordering::Relaxed) {
-                    let r = pool.send(stop, || scan_send(&agent, "GET", &robots_url, &carried(&cookie_header), ""));
+                    let r = pool.send_with_pause(stop, limits.pause.as_deref(), || scan_send(&agent, "GET", &robots_url, &carried(&cookie_header), ""));
                     if crate::http::status_code(&r.status) == Some(200) {
                         let (paths, sms) = parse_robots_txt(&origin, &r.body);
                         for u in paths {
@@ -1741,7 +1763,7 @@ pub fn run_scan(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let r = pool.send(stop, || scan_send(&agent, "GET", &sm, &carried(&cookie_header), ""));
+                let r = pool.send_with_pause(stop, limits.pause.as_deref(), || scan_send(&agent, "GET", &sm, &carried(&cookie_header), ""));
                 if crate::http::status_code(&r.status) == Some(200) && r.body.to_ascii_lowercase().contains("<loc>") {
                     for u in parse_sitemap_xml(&origin, &r.body).into_iter().take(limits.max_pages) {
                         if !is_static_link(&u) && in_scope(&u) && seen.insert(u.clone()) {
@@ -1788,7 +1810,7 @@ pub fn run_scan(
         });
         let send_crawl = |follow_redirects: bool, hdrs: &[(String, String)]| {
             let client = if follow_redirects { &agent } else { &agent_nf };
-            pool.send(stop, || client.send(&method, &page, hdrs, &body, true))
+            pool.send_with_pause(stop, limits.pause.as_deref(), || client.send(&method, &page, hdrs, &body, true))
         };
         let mut r = send_crawl(!inspect_redirects, &headers);
         if session_active && !stop.load(Ordering::Relaxed) {
@@ -1950,7 +1972,7 @@ pub fn run_scan(
                 let out_ind = login.logged_out_indicator.trim();
                 if !out_ind.is_empty() && r.body.contains(out_ind) && !stop.load(Ordering::Relaxed) {
                     relogin_count += 1;
-                    let pre = pool.send(stop, || scan_send(&agent, "GET", lp, &carried(&cookie_header), ""));
+                    let pre = pool.send_with_pause(stop, limits.pause.as_deref(), || scan_send(&agent, "GET", lp, &carried(&cookie_header), ""));
                     if let LoginOutcome::Succeeded { cookies, .. } = attempt_login(
                         lp,
                         &pre,
@@ -2087,8 +2109,8 @@ pub fn run_scan(
                     (false, 0)
                 }
             });
-            let client = if follow { &agent } else { &agent_nf };
-            let mut r = pool.send(stop, || client.send(&p.method, &p.url, &hdrs, &p.body, true));
+            let client = if follow { &agent } else { agent_nf.as_ref() };
+            let mut r = pool.send_with_pause(stop, limits.pause.as_deref(), || client.send(&p.method, &p.url, &hdrs, &p.body, true));
             if session_active && !stop.load(Ordering::Relaxed) {
                 if let Some(sess) = ctx.session.as_ref() {
                     let retry = match crate::session::on_response_shared(
@@ -2112,7 +2134,7 @@ pub fn run_scan(
                         sess.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .prepare_request(crate::session::SessionTool::Scanner, &p.url, &mut hdrs);
-                        r = pool.send(stop, || client.send(&p.method, &p.url, &hdrs, &p.body, true));
+                        r = pool.send_with_pause(stop, limits.pause.as_deref(), || client.send(&p.method, &p.url, &hdrs, &p.body, true));
                     }
                 }
             }
@@ -2140,10 +2162,13 @@ pub fn run_scan(
             &limits.disabled_checks,
             &mut send,
         ));
-        findings.extend(crate::checks::active::tls::audit_websocket_origin_filtered(
+        findings.extend(crate::checks::active::tls::audit_websocket_origin_paced(
             &base,
             opts,
             &limits.disabled_checks,
+            &pool,
+            stop,
+            limits.pause.as_deref(),
         ));
         findings.extend(crate::checks::active::audit_endpoint_scoped(
             start,
@@ -2167,14 +2192,21 @@ pub fn run_scan(
                 if let Some((scheme, h, p)) = origin_of_url(origin_url) {
                     if scheme == "https" && tls_audited.insert((h.clone(), p)) {
                         findings.extend(
-                            crate::checks::active::tls::audit_tls_origin(&h, p, opts)
-                                .into_iter()
-                                .map(|mut f| {
-                                    if f.scheme.is_empty() {
-                                        f.scheme = "https".into();
-                                    }
-                                    f
-                                }),
+                            crate::checks::active::tls::audit_tls_origin_paced(
+                                &h,
+                                p,
+                                opts,
+                                &pool,
+                                stop,
+                                limits.pause.as_deref(),
+                            )
+                            .into_iter()
+                            .map(|mut f| {
+                                if f.scheme.is_empty() {
+                                    f.scheme = "https".into();
+                                }
+                                f
+                            }),
                         );
                     }
                 }
@@ -2186,11 +2218,10 @@ pub fn run_scan(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                findings.extend(crate::checks::active::files::exposed_files_scoped(root, &in_scope, &mut send));
+                findings.extend(crate::checks::active::files::exposed_files_scoped_with_stop(root, &in_scope, stop, &mut send));
             }
         }
         // Seed requests from API importers (OpenAPI, Postman, HAR, GraphQL) and browser crawls
-        let mut seed_targets: Vec<crate::insertion::BaseRequest> = Vec::new();
         let mut seed_sigs = std::collections::HashSet::new();
         for s in ctx.seeds.iter().chain(cdp_seeds.iter()) {
             if !in_scope(&s.url) {
@@ -2240,10 +2271,13 @@ pub fn run_scan(
                 &limits.disabled_checks,
                 &mut send,
             ));
-            findings.extend(crate::checks::active::tls::audit_websocket_origin_filtered(
+            findings.extend(crate::checks::active::tls::audit_websocket_origin_paced(
                 ft,
                 opts,
                 &limits.disabled_checks,
+                &pool,
+                stop,
+                limits.pause.as_deref(),
             ));
         }
         drop(send);
@@ -2257,6 +2291,14 @@ pub fn run_scan(
             let opts_owned = opts.clone();
             let extra_owned = extra.clone();
             let cookie_owned = cookie_header.clone();
+            let pool_cb = std::sync::Arc::clone(&pool);
+            let agent_cb = std::sync::Arc::clone(&agent_nf);
+            let pause_cb = limits.pause.clone();
+            let session_cb = ctx.session.clone();
+            let stop_arc = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(stop.load(Ordering::Relaxed)));
+            let stop_cb = std::sync::Arc::clone(&stop_arc);
+            let script_warnings = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let script_warnings_cb = std::sync::Arc::clone(&script_warnings);
             let sent_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
                 String,
                 String,
@@ -2265,42 +2307,99 @@ pub fn run_scan(
                 crate::http::SendResult,
             )>::new()));
             let sent_log_cb = std::sync::Arc::clone(&sent_log);
-            let (script_findings, script_msgs) = crate::script::run_active_checks(
-                &ctx.scripts,
-                start,
-                &host,
-                &path,
-                move |u| match &scope_owned {
-                    Some(sc) => sc.is_in_scope(u),
-                    None => origin_of_url(u) == origin_owned,
-                },
-                move |method, url, mut hdrs, body| {
-                    if !cookie_owned.is_empty() && !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
-                        hdrs.extend(cookie_owned.iter().cloned());
-                    }
-                    for (k, v) in &extra_owned {
-                        if !hdrs.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
-                            hdrs.push((k.clone(), v.clone()));
+            let (script_findings, script_msgs) = std::thread::scope(|s| {
+                let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let done_w = std::sync::Arc::clone(&done);
+                let stop_w = std::sync::Arc::clone(&stop_arc);
+                s.spawn(move || {
+                    while !done_w.load(Ordering::Relaxed) {
+                        if stop.load(Ordering::Relaxed) {
+                            stop_w.store(true, Ordering::SeqCst);
+                            break;
                         }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    let res = crate::http::send(method, url, &hdrs, body, false, true, &opts_owned);
-                    let code = crate::http::status_code(&res.status).unwrap_or(0);
-                    let out = crate::script::ActiveResponse {
-                        status: code,
-                        headers: res.headers.clone(),
-                        body: res.body.clone(),
-                    };
-                    let err = res.error.clone();
-                    sent_log_cb
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((method.to_string(), url.to_string(), hdrs, body.to_string(), res));
-                    match err {
-                        Some(e) => Err(e),
-                        None => Ok(out),
-                    }
-                },
-            );
+                });
+                let res = crate::script::run_active_checks_with_stop(
+                    &ctx.scripts,
+                    start,
+                    &host,
+                    &path,
+                    std::sync::Arc::clone(&stop_arc),
+                    move |u| match &scope_owned {
+                        Some(sc) => sc.is_in_scope(u),
+                        None => origin_of_url(u) == origin_owned,
+                    },
+                    move |method, url, mut hdrs, body| {
+                        if !cookie_owned.is_empty() && !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+                            hdrs.extend(cookie_owned.iter().cloned());
+                        }
+                        for (k, v) in &extra_owned {
+                            if !hdrs.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
+                                hdrs.push((k.clone(), v.clone()));
+                            }
+                        }
+                        let (session_active, sent_gen) = session_cb.as_ref().map_or((false, 0u64), |s| {
+                            let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+                            if mgr.has_active_rule(crate::session::SessionTool::Scanner, url) {
+                                (true, mgr.prepare_request(crate::session::SessionTool::Scanner, url, &mut hdrs))
+                            } else {
+                                (false, 0)
+                            }
+                        });
+                        let mut res = pool_cb.send_with_pause(&stop_cb, pause_cb.as_deref(), || {
+                            agent_cb.send(method, url, &hdrs, body, true)
+                        });
+                        if session_active && !stop_cb.load(Ordering::Relaxed) {
+                            if let Some(sess) = session_cb.as_ref() {
+                                let retry = match crate::session::on_response_shared(
+                                    sess,
+                                    crate::session::SessionTool::Scanner,
+                                    url,
+                                    &res,
+                                    sent_gen,
+                                    &opts_owned,
+                                    Some(&stop_cb),
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        let mut ws = script_warnings_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                        if !ws.contains(&e) {
+                                            ws.push(e);
+                                        }
+                                        false
+                                    }
+                                };
+                                if retry {
+                                    sess.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .prepare_request(crate::session::SessionTool::Scanner, url, &mut hdrs);
+                                    res = pool_cb.send_with_pause(&stop_cb, pause_cb.as_deref(), || {
+                                        agent_cb.send(method, url, &hdrs, body, true)
+                                    });
+                                }
+                            }
+                        }
+                        let code = crate::http::status_code(&res.status).unwrap_or(0);
+                        let out = crate::script::ActiveResponse {
+                            status: code,
+                            headers: res.headers.clone(),
+                            body: res.body.clone(),
+                        };
+                        let err = res.error.clone();
+                        sent_log_cb
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((method.to_string(), url.to_string(), hdrs, body.to_string(), res));
+                        match err {
+                            Some(e) => Err(e),
+                            None => Ok(out),
+                        }
+                    },
+                );
+                done.store(true, Ordering::Relaxed);
+                res
+            });
             let script_findings_start = findings.len();
             let script_history_start = history.meta_len();
             findings.extend(script_findings);
@@ -2310,6 +2409,9 @@ pub fn run_scan(
                 sink(&m, &u, &raw, res.elapsed, &res);
             }
             attach_entry_ids(&mut findings[script_findings_start..], &history.meta[script_history_start..]);
+            for w in script_warnings.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                push_warning(w);
+            }
             for msg in script_msgs {
                 push_warning(msg);
             }
@@ -2325,7 +2427,7 @@ pub fn run_scan(
                     mgr.has_enabled_identities().then(|| mgr.clone())
                 };
                 if let Some(mgr_snap) = snapshot {
-                    let (resolved, id_warnings) = mgr_snap.resolve_identities(opts);
+                    let (resolved, id_warnings) = mgr_snap.resolve_identities_with_stop(opts, Some(stop), limits.pause.as_deref());
                     for w in id_warnings {
                         push_warning(w);
                     }
@@ -2344,7 +2446,7 @@ pub fn run_scan(
                             ..Default::default()
                         };
                         let send_nf = |req: &crate::insertion::PreparedRequest| -> crate::http::SendResult {
-                            pool.send(stop, || agent_nf.send_without_auth(&req.method, &req.url, &req.headers, &req.body, true))
+                            pool.send_with_pause(stop, limits.pause.as_deref(), || agent_nf.send_without_auth(&req.method, &req.url, &req.headers, &req.body, true))
                         };
                         for candidate in &auth_candidates {
                             wait_if_paused(limits.pause.as_ref(), stop);
@@ -2416,8 +2518,11 @@ pub fn run_scan(
                 push_warning(note);
             }
             let start_base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
-            let targets: Vec<&crate::insertion::BaseRequest> =
-                std::iter::once(&start_base).chain(form_targets.iter()).chain(page_targets.iter()).collect();
+            let targets: Vec<&crate::insertion::BaseRequest> = std::iter::once(&start_base)
+                .chain(form_targets.iter())
+                .chain(page_targets.iter())
+                .chain(seed_targets.iter())
+                .collect();
             let mut oast_headers = carried(&cookie_header);
             if let Some(sess) = ctx.session.as_ref() {
                 let mgr = sess.lock().unwrap_or_else(|e| e.into_inner());

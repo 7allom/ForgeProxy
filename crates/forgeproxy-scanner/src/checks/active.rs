@@ -357,9 +357,9 @@ pub fn audit_endpoint_scoped(
     let mut out = Vec::new();
     // each exposed file carries the exchange that found it already
     if check_files {
-        out.extend(files::exposed_files_scoped(start, in_scope, &mut send));
+        out.extend(files::exposed_files_scoped_with_stop(start, in_scope, stop, &mut send));
         if intensity >= crate::checks::Intensity::Standard && !stop.load(Ordering::Relaxed) {
-            out.extend(files::backup_copies(start, in_scope, &mut send));
+            out.extend(files::backup_copies_with_stop(start, in_scope, stop, &mut send));
         }
     }
     if !stop.load(Ordering::Relaxed) {

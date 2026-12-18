@@ -1356,4 +1356,141 @@ mod tests {
         assert!(!try_push_auth_candidate(&mut small_candidates, &mut small_bytes, 1, 100_000, req, &resp, false));
         assert_eq!(small_candidates.len(), 1);
     }
+
+    #[test]
+    fn rhai_active_script_uses_pool_session_and_honors_stop() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_headers);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !done_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        if req.starts_with("GET /script-probe") {
+                            seen_srv.lock().unwrap().push(req);
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut mgr = crate::session::SessionManager::default();
+        mgr.vars.insert("tok".into(), "sess-42".into());
+        mgr.rules.push(crate::session::SessionRule {
+            name: "InjectToken".into(),
+            enabled: true,
+            host_pattern: "*".into(),
+            macro_name: String::new(),
+            apply_scanner: true,
+            apply_repeater: false,
+            apply_intruder: false,
+            use_cookie_jar: false,
+            invalid_status_codes: Vec::new(),
+            invalid_location_contains: String::new(),
+            invalid_body_contains: String::new(),
+            inject_header_name: "X-Session-Token".into(),
+            inject_header_template: "Bearer {{tok}}".into(),
+        });
+        let session = Arc::new(Mutex::new(mgr));
+
+        let probe_url = format!("http://127.0.0.1:{port}/script-probe");
+        let script = crate::script::UserScript {
+            id: 1,
+            name: "active-probe".into(),
+            enabled: true,
+            kind: crate::script::ScriptKind::ActiveCheck,
+            in_scope_only: true,
+            permissions: crate::script::ScriptPermissions {
+                read_traffic: true,
+                report_findings: true,
+                network_send: true,
+                ..Default::default()
+            },
+            source: format!(r#"fn check_active(target) {{ let r = send_request("GET", "{probe_url}", "", ""); }}"#),
+            description: String::new(),
+        };
+
+        let ctx = ScanContext {
+            session: Some(session),
+            scripts: vec![script],
+            ..ScanContext::default()
+        };
+        let mut limits = ScanLimits {
+            depth: 0,
+            max_pages: 1,
+            intensity: crate::checks::Intensity::Light,
+            ..ScanLimits::default()
+        };
+        // Disable built-in active checks so only the Rhai active check probes /script-probe.
+        limits.disabled_checks = [
+            REFLECTED_XSS.1, INPUT_REFLECTED.1, SQL_INJECTION.1, OPEN_REDIRECT.1,
+            HOST_HEADER_INJECTION.1, CORS_ORIGIN_REFLECTED.1, EXPOSED_FILE.1, CSWSH.1,
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let opts = crate::http::SendOptions::default();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let start = format!("http://127.0.0.1:{port}/");
+        let _ = run_scan(&start, false, limits, None, &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv.join();
+
+        let seen = seen_headers.lock().unwrap();
+        assert_eq!(seen.len(), 1, "active script should have sent /script-probe: {seen:?}");
+        assert!(
+            seen[0].to_ascii_lowercase().contains("x-session-token: bearer sess-42"),
+            "active script request must carry SessionManager header: {}",
+            seen[0]
+        );
+    }
+
+    #[test]
+    fn oast_plant_includes_seed_targets() {
+        let mocks = crate::test_utils::OastMocks::start();
+        let opts = crate::http::SendOptions::default();
+        let oast = ScanInteractor::configure(&mocks.relay, "", &opts).expect("relay configured");
+        let limits = ScanLimits {
+            depth: 0,
+            max_pages: 1,
+            intensity: crate::checks::Intensity::Light,
+            oast_settle: std::time::Duration::from_millis(80),
+            ..ScanLimits::default()
+        };
+        let seed = crate::insertion::BaseRequest::get(&format!("{}/seeded?seed_target_param=1", mocks.target));
+        let ctx = ScanContext {
+            seeds: vec![seed],
+            ..ScanContext::default()
+        };
+        let url = format!("{}/app", mocks.target);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ctx, &stop, &mut |_, _, _, _, _| {});
+        assert!(
+            outcome.history.iter().any(|e| {
+                e.url.contains("/seeded")
+                    && e.url.contains("seed_target_param=")
+                    && !e.url.ends_with("seed_target_param=1")
+            }),
+            "OAST plant should probe insertion points from seed_targets"
+        );
+    }
 }

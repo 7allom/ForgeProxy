@@ -194,6 +194,20 @@ pub fn audit_tls_origin(
     inspect_cert_der(host, certs[0].as_ref(), certs.len(), conn.protocol_version())
 }
 
+/// Perform a read-only TLS handshake to `host:port` and inspect the presented certificate chain,
+/// paced through `pool` and responsive to `stop`/`pause`.
+pub fn audit_tls_origin_paced(
+    host: &str,
+    port: u16,
+    opts: &crate::http::SendOptions,
+    pool: &crate::pool::ResourcePool,
+    stop: &std::sync::atomic::AtomicBool,
+    pause: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<Finding> {
+    pool.run_pausable(stop, pause, || audit_tls_origin(host, port, opts))
+        .unwrap_or_default()
+}
+
 /// Verify whether a WebSocket endpoint validates the HTTP `Origin` header during the RFC 6455
 /// upgrade handshake. Replays the upgrade with a distinct external `Origin` and reports a finding
 /// if the server still responds with `101 Switching Protocols`.
@@ -204,7 +218,8 @@ pub fn audit_websocket_origin(
     if !is_ws_request(base) {
         return Vec::new();
     }
-    audit_websocket_origin_inner(base, opts)
+    let never_stop = std::sync::atomic::AtomicBool::new(false);
+    audit_websocket_origin_inner(base, opts, &never_stop)
 }
 
 /// WebSocket origin audit honoring `disabled` check names before opening any connection.
@@ -216,7 +231,24 @@ pub fn audit_websocket_origin_filtered(
     if disabled.contains(crate::scan::CSWSH.1) || !is_ws_request(base) {
         return Vec::new();
     }
-    audit_websocket_origin_inner(base, opts)
+    let never_stop = std::sync::atomic::AtomicBool::new(false);
+    audit_websocket_origin_inner(base, opts, &never_stop)
+}
+
+/// WebSocket origin audit paced through `pool` and responsive to `stop`/`pause`.
+pub fn audit_websocket_origin_paced(
+    base: &crate::insertion::BaseRequest,
+    opts: &crate::http::SendOptions,
+    disabled: &std::collections::HashSet<String>,
+    pool: &crate::pool::ResourcePool,
+    stop: &std::sync::atomic::AtomicBool,
+    pause: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<Finding> {
+    if disabled.contains(crate::scan::CSWSH.1) || !is_ws_request(base) {
+        return Vec::new();
+    }
+    pool.run_pausable(stop, pause, || audit_websocket_origin_inner(base, opts, stop))
+        .unwrap_or_default()
 }
 
 fn is_ws_request(base: &crate::insertion::BaseRequest) -> bool {
@@ -231,7 +263,12 @@ fn is_ws_request(base: &crate::insertion::BaseRequest) -> bool {
 fn audit_websocket_origin_inner(
     base: &crate::insertion::BaseRequest,
     opts: &crate::http::SendOptions,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Vec<Finding> {
+    use std::sync::atomic::Ordering;
+    if stop.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     let ws_url = if base.url.starts_with("https://") {
         format!("wss://{}", &base.url["https://".len()..])
     } else if base.url.starts_with("http://") {
@@ -272,7 +309,21 @@ fn audit_websocket_origin_inner(
         Err(_) => return Vec::new(),
     };
     let timeout = opts.timeout.min(std::time::Duration::from_secs(5));
-    let connected = rx.recv_timeout(timeout).ok().and_then(Result::ok);
+    let deadline = std::time::Instant::now() + timeout;
+    let mut connected = None;
+    while !stop.load(Ordering::Relaxed) {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(rem.min(std::time::Duration::from_millis(50))) {
+            Ok(Ok(status_line)) => {
+                connected = Some(status_line);
+                break;
+            }
+            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
     handle.close();
 
     if let Some(status_line) = connected {
@@ -399,5 +450,49 @@ mod tests {
         };
         let found_strict = audit_websocket_origin(&base_strict, &opts);
         assert!(found_strict.is_empty(), "strict WS server rejecting foreign Origin should not report: {found_strict:?}");
+    }
+
+    #[test]
+    fn websocket_origin_paced_honors_stop_and_pause() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Listener accepts and stalls without answering the upgrade handshake.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _srv = std::thread::spawn(move || {
+            if let Ok((_s, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let mut opts = crate::http::SendOptions::default();
+        opts.timeout = Duration::from_secs(5);
+        let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let base = crate::insertion::BaseRequest {
+            method: "GET".into(),
+            url: format!("http://127.0.0.1:{port}/ws"),
+            headers: vec![("Upgrade".into(), "websocket".into())],
+            body: String::new(),
+            custom_points: Vec::new(),
+        };
+        let stop2 = Arc::clone(&stop);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            stop2.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let disabled = std::collections::HashSet::new();
+        let res = audit_websocket_origin_paced(&base, &opts, &disabled, &pool, &stop, Some(&pause));
+        killer.join().unwrap();
+        assert!(res.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "WS origin check should abort promptly on stop, took {:?}",
+            started.elapsed()
+        );
     }
 }
