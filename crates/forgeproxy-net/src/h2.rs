@@ -2589,6 +2589,9 @@ mod tests {
                     )
                     .unwrap();
                 }
+                // Wait for the client to drain the response and close its side so Windows
+                // does not emit WSAECONNRESET (10054) on unread SETTINGS ACK bytes.
+                let _ = h2s.next_request();
             }
         });
 
