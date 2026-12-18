@@ -145,6 +145,14 @@ pub fn record_bg_full(
 /// kept whatever its size).
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Current SQLite schema version recorded in `PRAGMA user_version`.
+///
+/// Bumped whenever the on-disk schema changes so future migrations can run incrementally.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// How long SQLite connections wait for a concurrent writer before returning `SQLITE_BUSY`.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A project file (format 2) is this database: `meta` holds the project itself as JSON under
 /// [`PROJECT_KEY`], `entries` the traffic (each row as JSON beside its request and response),
 /// and `websocket_messages` the captured WebSocket messages as JSON.
@@ -223,9 +231,84 @@ struct Inner {
     revision: AtomicU64,
 }
 
+/// Exclusive cross-platform advisory lock for a `.forge` project file.
+///
+/// Uses a sidecar `<path>.lock` file with `std::fs::File::try_lock()` (`flock` on Unix,
+/// `LockFileEx` on Windows) so SQLite's own file handles on `<path>` are never blocked by
+/// mandatory Windows locks while concurrent ForgeProxy instances still fail fast.
+struct ProjectLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl ProjectLock {
+    fn acquire(db_path: &Path) -> Result<Self, String> {
+        let lock_path = lock_file_path(db_path);
+        crate::paths::refuse_symlink(&lock_path)
+            .map_err(|e| format!("Couldn't lock {}: {e}", db_path.display()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("Couldn't lock {}: {e}", db_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file: Some(file),
+                path: lock_path,
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "Project {} is already open in another ForgeProxy instance.",
+                db_path.display()
+            )),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(format!("Couldn't lock {}: {e}", db_path.display()))
+            }
+        }
+    }
+}
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // Remove while still holding the lock (after SQLite has closed) so we never
+            // unlink a newly created lock file belonging to another process.
+            let _ = std::fs::remove_file(&self.path);
+            self.file = None;
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows forbids deleting an open handle; release first, then remove best-effort.
+            self.file = None;
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn lock_file_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".lock")
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 struct Db {
     /// `None` when no database could be opened: bodies are then kept in `fallback`.
     conn: Option<Connection>,
+    /// Exclusive advisory lock on `path` (declared after `conn` so SQLite closes first).
+    lock: Option<ProjectLock>,
     path: Option<PathBuf>,
     /// A database the app made for a temporary project: deleted when it is let go of.
     temporary: bool,
@@ -283,7 +366,7 @@ impl Drop for Db {
 
 impl Db {
     fn none() -> Db {
-        Db { conn: None, path: None, temporary: false, fallback: HashMap::new(), error: None }
+        Db { conn: None, lock: None, path: None, temporary: false, fallback: HashMap::new(), error: None }
     }
 
     /// Let go of the database, deleting it (and SQLite's side files) when it was temporary.
@@ -296,6 +379,7 @@ impl Db {
                 }
             }
         }
+        self.lock = None;
         self.path = None;
         self.temporary = false;
         self.fallback.clear();
@@ -371,16 +455,92 @@ fn insert_entry(conn: &Connection, e: &HttpEntry) -> rusqlite::Result<()> {
 /// window and the searches can read while the recorders write. A new file is made owner-only
 /// first, since it will hold captured traffic (cookies, tokens); SQLite's journal files take
 /// the same permissions.
-fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+fn open_db(path: &Path) -> Result<Connection, String> {
     if !path.exists() {
-        crate::paths::write_private(path, b"").map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        crate::paths::write_private(path, b"").map_err(|e| e.to_string())?;
     }
-    let conn = Connection::open(path)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.execute_batch(SCHEMA)?;
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "synchronous", "NORMAL").map_err(|e| e.to_string())?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT).map_err(|e| e.to_string())?;
+    let current_version: u32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if current_version > SCHEMA_VERSION {
+        return Err(format!(
+            "database schema version {current_version} is newer than this version of ForgeProxy supports (max {SCHEMA_VERSION})"
+        ));
+    }
+    conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    if current_version == 0 {
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(conn)
+}
+
+/// Open an existing project database read-only with a busy timeout so concurrent writes do not
+/// immediately trigger `SQLITE_BUSY` and cause silent partial reads.
+fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+/// Remove orphaned `temporary-*.forge` databases (along with their `-wal`, `-shm`, and `.lock`
+/// side files) left behind in the app's temporary folder by crashed sessions. Any database
+/// currently locked by a live ForgeProxy process is left untouched.
+pub fn sweep_orphaned_temporary_stores() -> usize {
+    sweep_orphaned_temporary_stores_in(&temporary_dir())
+}
+
+/// Testable implementation of [`sweep_orphaned_temporary_stores`].
+pub fn sweep_orphaned_temporary_stores_in(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut candidates = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with("temporary-") {
+            continue;
+        }
+        let base = if name.ends_with(".forge") {
+            Some(name)
+        } else if let Some(prefix) = name.strip_suffix("-wal") {
+            prefix.ends_with(".forge").then(|| prefix.to_string())
+        } else if let Some(prefix) = name.strip_suffix("-shm") {
+            prefix.ends_with(".forge").then(|| prefix.to_string())
+        } else if let Some(prefix) = name.strip_suffix(".lock") {
+            prefix.ends_with(".forge").then(|| prefix.to_string())
+        } else {
+            None
+        };
+        if let Some(base) = base {
+            candidates.insert(dir.join(base));
+        }
+    }
+    let mut removed = 0;
+    for db_path in candidates {
+        let Ok(lock) = ProjectLock::acquire(&db_path) else {
+            continue;
+        };
+        remove_database(&db_path);
+        drop(lock);
+        removed += 1;
+    }
+    removed
 }
 
 /// Where temporary projects keep their traffic: the app's data folder (the system's
@@ -443,10 +603,17 @@ impl Store {
         let mut db = self.db();
         db.close();
         let path = temporary_path();
-        let opened = crate::paths::create_private_dir(&temporary_dir()).map_err(|e| e.to_string()).and_then(|()| open_db(&path).map_err(|e| e.to_string()));
+        let opened = crate::paths::create_private_dir(&temporary_dir())
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                let lock = ProjectLock::acquire(&path)?;
+                let conn = open_db(&path)?;
+                Ok((conn, lock))
+            });
         match opened {
-            Ok(conn) => {
+            Ok((conn, lock)) => {
                 db.conn = Some(conn);
+                db.lock = Some(lock);
                 db.path = Some(path);
                 db.temporary = true;
             }
@@ -615,7 +782,7 @@ impl Store {
             let db = self.db();
             (db.path.clone(), db.fallback.clone())
         };
-        let reader = path.and_then(|p| Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok());
+        let reader = path.and_then(|p| open_readonly(&p).ok());
         let mut stmt = reader.as_ref().and_then(|c| c.prepare("SELECT request, response FROM entries WHERE id = ?1").ok());
         for row in rows {
             let bodies = match fallback.get(&row.id) {
@@ -650,7 +817,7 @@ impl Store {
             (db.path.clone(), db.fallback.iter().filter(|(id, _)| **id > after_id).map(|(id, b)| (*id, b.clone())).collect::<Vec<_>>())
         };
         let mut hits: Vec<usize> = fallback.into_iter().filter(|(_, (req, resp))| matches(req.bytes()) || matches(resp.bytes())).map(|(id, _)| id).collect();
-        if let Some(conn) = path.and_then(|p| Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()) {
+        if let Some(conn) = path.and_then(|p| open_readonly(&p).ok()) {
             let found = (|| -> rusqlite::Result<Vec<usize>> {
                 let mut st = conn.prepare("SELECT id, request, response FROM entries WHERE id > ?1 ORDER BY id")?;
                 let mut rows = st.query(params![after_id as i64])?;
@@ -672,15 +839,24 @@ impl Store {
     /// its bodies stay on disk. What the store held before is let go of (deleted, when it was
     /// a temporary project's). Nothing changes when the file cannot be opened.
     pub fn open(&self, path: &Path) -> Result<(), String> {
-        let conn = open_db(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
-        let rows = load_rows(&conn).map_err(|e| format!("Couldn't read the traffic in {}: {e}", path.display()))?;
         let mut kept = self.rows();
         let mut db = self.db();
+        let already_open = db.path.as_deref().is_some_and(|p| same_path(p, path));
+        let new_lock = if already_open && db.lock.is_some() {
+            None
+        } else {
+            Some(ProjectLock::acquire(path)?)
+        };
+        let conn = open_db(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+        let rows = load_rows(&conn).map_err(|e| format!("Couldn't read the traffic in {}: {e}", path.display()))?;
+        let kept_lock = if already_open { db.lock.take() } else { None };
         db.close();
         db.conn = Some(conn);
+        db.lock = new_lock.or(kept_lock);
         db.path = Some(path.to_path_buf());
         *kept = rows;
         drop(db);
+        drop(kept);
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
         self.bump_revision();
         Ok(())
@@ -688,32 +864,60 @@ impl Store {
 
     /// Copy everything to a new project file at `path` and carry on there: "Save project as".
     /// The copy is made beside `path` and moved over it once whole, so a failed save leaves
-    /// whatever was there.
+    /// whatever was there. Holds `rows` and `db` across the snapshot and swap so concurrent
+    /// recorders wait for the switch rather than writing into the old database and losing rows.
     pub fn save_as(&self, path: &Path) -> Result<(), String> {
+        let rows = self.rows();
+        let mut db = self.db();
+        let already_open = db.path.as_deref().is_some_and(|p| same_path(p, path));
+        let target_lock = if already_open && db.lock.is_some() {
+            None
+        } else {
+            Some(ProjectLock::acquire(path)?)
+        };
         let saving = with_suffix(path, ".saving");
         remove_database(&saving);
         let copied = (|| -> Result<(), String> {
             crate::paths::write_private(&saving, b"").map_err(|e| e.to_string())?;
-            let db = self.db();
             match &db.conn {
                 Some(conn) => {
-                    conn.execute("VACUUM INTO ?1", params![saving.to_string_lossy()]).map_err(|e| e.to_string())?;
+                    conn.execute("VACUUM INTO ?1", params![saving.to_string_lossy()])
+                        .map_err(|e| e.to_string())?;
+                    if !db.fallback.is_empty() {
+                        let out = open_db(&saving)?;
+                        let tx = out.unchecked_transaction().map_err(|e| e.to_string())?;
+                        for row in rows.iter() {
+                            if let Some((req, resp)) = db.fallback.get(&row.id) {
+                                let entry = HttpEntry {
+                                    row: (**row).clone(),
+                                    request: req.clone(),
+                                    response: resp.clone(),
+                                };
+                                insert_entry(&tx, &entry).map_err(|e| e.to_string())?;
+                            }
+                        }
+                        tx.commit().map_err(|e| e.to_string())?;
+                        out.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
                 // no database (bodies in memory): write one out from what is held
                 None => {
-                    drop(db);
-                    let conn = open_db(&saving).map_err(|e| e.to_string())?;
-                    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-                    let mut failed = None;
-                    self.for_each(|e| {
-                        if failed.is_none() {
-                            failed = insert_entry(&tx, &e).err();
-                        }
-                    });
-                    if let Some(e) = failed {
-                        return Err(e.to_string());
+                    let out = open_db(&saving)?;
+                    let tx = out.unchecked_transaction().map_err(|e| e.to_string())?;
+                    for row in rows.iter() {
+                        let (request, response) =
+                            db.fallback.get(&row.id).cloned().unwrap_or_default();
+                        let entry = HttpEntry {
+                            row: (**row).clone(),
+                            request,
+                            response,
+                        };
+                        insert_entry(&tx, &entry).map_err(|e| e.to_string())?;
                     }
                     tx.commit().map_err(|e| e.to_string())?;
+                    out.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                        .map_err(|e| e.to_string())?;
                 }
             }
             Ok(())
@@ -722,8 +926,29 @@ impl Store {
             remove_database(&saving);
             return Err(format!("Couldn't save to {}: {e}", path.display()));
         }
-        replace_database(&saving, path)?;
-        self.open(path)
+        if already_open {
+            // Release the open handle before renaming over the same path (required on Windows).
+            db.conn = None;
+            if let Err(e) = replace_database(&saving, path) {
+                if let Ok(reopened) = open_db(path) {
+                    db.conn = Some(reopened);
+                }
+                return Err(e);
+            }
+        } else {
+            replace_database(&saving, path)?;
+        }
+        let new_conn = open_db(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+        let kept_lock = if already_open { db.lock.take() } else { None };
+        db.close();
+        db.conn = Some(new_conn);
+        db.lock = target_lock.or(kept_lock);
+        db.path = Some(path.to_path_buf());
+        drop(db);
+        drop(rows);
+        self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
+        self.bump_revision();
+        Ok(())
     }
 
     /// Save the project's own state beside its traffic: `meta` is the project as JSON, and
@@ -979,7 +1204,7 @@ pub fn is_database(path: &Path) -> bool {
 /// What a project file holds besides its traffic: the project's JSON and its WebSocket
 /// messages, read without loading a single request or response.
 pub fn read_project(path: &Path) -> Result<StoredProject, String> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let conn = open_readonly(path)
         .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
     let read = || -> rusqlite::Result<StoredProject> {
         let meta = conn.query_row("SELECT value FROM meta WHERE key = ?1", params![PROJECT_KEY], |r| r.get::<_, String>(0)).optional()?;
@@ -997,6 +1222,8 @@ pub fn read_project(path: &Path) -> Result<StoredProject, String> {
 /// whatever was at its path as it was.
 pub struct ProjectWriter {
     conn: Option<Connection>,
+    /// Exclusive advisory lock on `path` (declared after `conn` so SQLite closes first).
+    lock: Option<ProjectLock>,
     /// Where the file is being written: beside `path` when it is made anew.
     target: PathBuf,
     path: PathBuf,
@@ -1007,11 +1234,12 @@ impl ProjectWriter {
     /// format-2 project, the file is made anew; otherwise entries are added to the project
     /// already there.
     pub fn create(path: &Path, fresh: bool) -> Result<ProjectWriter, String> {
+        let lock = ProjectLock::acquire(path)?;
         let target = if fresh || !is_database(path) { with_suffix(path, ".writing") } else { path.to_path_buf() };
         if target != path {
             remove_database(&target);
         }
-        let mut w = ProjectWriter { conn: None, target, path: path.to_path_buf() };
+        let mut w = ProjectWriter { conn: None, lock: Some(lock), target, path: path.to_path_buf() };
         let conn = open_db(&w.target).map_err(|e| w.fail(e))?;
         conn.execute_batch("BEGIN").map_err(|e| w.fail(e))?;
         w.conn = Some(conn);
@@ -1023,7 +1251,9 @@ impl ProjectWriter {
     }
 
     pub fn add(&mut self, e: &HttpEntry) -> Result<(), String> {
-        let conn = self.conn.as_ref().expect("open until finished");
+        let Some(conn) = self.conn.as_ref() else {
+            return Err(self.fail("writer already finished"));
+        };
         insert_entry(conn, e).map_err(|err| self.fail(err))
     }
 
@@ -1036,7 +1266,9 @@ impl ProjectWriter {
 
     /// Save the project's JSON and WebSocket messages, and put the file in place.
     pub fn finish(mut self, meta: &str, websocket_messages: &[(usize, String)]) -> Result<(), String> {
-        let conn = self.conn.take().expect("open until finished");
+        let Some(conn) = self.conn.take() else {
+            return Err(self.fail("writer already finished"));
+        };
         let written = (|| -> rusqlite::Result<()> {
             conn.execute_batch("COMMIT")?;
             write_project_into(&conn, meta, websocket_messages)?;
@@ -1055,6 +1287,7 @@ impl ProjectWriter {
         }
         // nothing left for `drop` to clean up
         self.target = self.path.clone();
+        self.lock = None;
         Ok(())
     }
 
@@ -1063,6 +1296,7 @@ impl ProjectWriter {
         if self.target != self.path {
             remove_database(&self.target);
         }
+        self.lock = None;
     }
 }
 
@@ -1159,6 +1393,7 @@ mod tests {
 
         // Survives save_as + reopen from disk
         store.save_as(&saved).unwrap();
+        drop(store);
         let reopened = Store::at(&saved).unwrap();
         let row = reopened.row(1).unwrap();
         assert_eq!(row.highlight, Some(0));
@@ -1166,7 +1401,6 @@ mod tests {
         assert_eq!(row.tags, vec!["auth", "idor"]);
         assert_eq!(row.note_summary(), "check auth bypass [auth, idor]");
 
-        drop(store);
         drop(reopened);
         remove_database(&saved);
     }
@@ -1303,13 +1537,13 @@ mod tests {
         assert_eq!(store.list_tool_runs().unwrap(), vec![r1.clone(), r2.clone()]);
 
         store.save_as(&saved).unwrap();
+        drop(store);
         let reopened = Store::at(&saved).unwrap();
         assert_eq!(reopened.list_tool_runs().unwrap(), vec![r1, r2]);
 
         reopened.clear_tool_runs().unwrap();
         assert!(reopened.list_tool_runs().unwrap().is_empty());
 
-        drop(store);
         drop(reopened);
         remove_database(&saved);
     }
@@ -1374,5 +1608,176 @@ mod tests {
         assert_eq!(loaded.len(), MAX_TOOL_RUNS_STORED);
         assert_eq!(loaded.first().map(|r| r.id), Some(16));
         assert_eq!(loaded.last().map(|r| r.id), Some(total));
+    }
+
+    #[test]
+    fn concurrent_open_refuses_when_locked_and_recovers_after_drop() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.forge");
+
+        let first = Store::at(&path).expect("first open acquires lock");
+        first.push(entry(1, "GET /1 HTTP/1.1\n\n", "ok"));
+
+        // A second Store instance fails fast instead of clobbering rows.
+        let err = Store::at(&path).err().expect("second Store::at must be refused");
+        assert!(err.contains("already open in another ForgeProxy instance"), "{err}");
+
+        // ProjectWriter (CLI --project) also fails fast while locked.
+        let writer_err = ProjectWriter::create(&path, false)
+            .err()
+            .expect("ProjectWriter::create must be refused while locked");
+        assert!(writer_err.contains("already open in another ForgeProxy instance"), "{writer_err}");
+
+        // Another Store's save_as cannot clobber a locked target.
+        let other = Store::temporary();
+        other.push(entry(9, "GET /other HTTP/1.1\n\n", "other"));
+        let save_err = other.save_as(&path).expect_err("save_as onto locked target must fail");
+        assert!(save_err.contains("already open in another ForgeProxy instance"), "{save_err}");
+        assert_eq!(other.len(), 1, "failed save_as leaves source store intact");
+
+        // Reopening the same file on the same Store reuses its own lock.
+        first.open(&path).expect("same Store can reopen its own file");
+        assert_eq!(first.len(), 1);
+
+        // Dropping the first Store releases the lock and cleans up the sidecar .lock file.
+        drop(first);
+        assert!(!lock_file_path(&path).exists(), "sidecar lock file is cleaned up on close");
+
+        let second = Store::at(&path).expect("open succeeds after first instance closes");
+        assert_eq!(second.len(), 1);
+        drop(second);
+        drop(other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_as_preserves_concurrent_writes_and_fallback_entries() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-saveas-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("saved.forge");
+
+        let store = Store::temporary();
+        // Seed initial entries plus a simulated fallback entry while db.conn is Some.
+        for id in 1..=10 {
+            store.push(entry(id, format!("GET /{id} HTTP/1.1\n\n"), format!("resp-{id}")));
+        }
+        {
+            let mut rows = store.rows();
+            let mut db = store.db();
+            let fb = entry(11, "GET /fallback HTTP/1.1\n\n", "fallback-body");
+            rows.push(Arc::new(fb.row.clone()));
+            db.fallback.insert(11, (fb.request, fb.response));
+        }
+
+        // Concurrent writer threads continuously push entries while save_as runs.
+        let writer_store = store.clone();
+        let handle = std::thread::spawn(move || {
+            for id in 12..=80 {
+                writer_store.push(entry(id, format!("GET /{id} HTTP/1.1\n\n"), format!("resp-{id}")));
+                if id % 10 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        std::thread::yield_now();
+        store.save_as(&dest).expect("save_as succeeds under concurrent writes");
+        handle.join().expect("writer thread finished");
+
+        assert_eq!(store.len(), 80, "all entries remain in memory");
+        drop(store);
+
+        let reopened = Store::at(&dest).expect("saved file reopens");
+        let ids: Vec<usize> = reopened.rows().iter().map(|r| r.id).collect();
+        let expected: Vec<usize> = (1..=80).collect();
+        assert_eq!(ids, expected, "every concurrent write and fallback entry persisted to disk");
+        assert_eq!(reopened.load(11).unwrap().response.text(), "fallback-body");
+        assert_eq!(reopened.load(80).unwrap().response.text(), "resp-80");
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_orphaned_temporary_stores_removes_unlocked_and_keeps_live_and_user_files() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Orphaned temporary DB with -wal, -shm, and stale .lock (not locked by any process).
+        let orphan = dir.join("temporary-999999-deadbeef-0.forge");
+        std::fs::write(&orphan, b"orphan-db").unwrap();
+        std::fs::write(with_suffix(&orphan, "-wal"), b"orphan-wal").unwrap();
+        std::fs::write(with_suffix(&orphan, "-shm"), b"orphan-shm").unwrap();
+        std::fs::write(lock_file_path(&orphan), b"").unwrap();
+
+        // 2. Live temporary DB held locked by a running instance.
+        let live = dir.join("temporary-111111-cafebabe-1.forge");
+        let live_lock = ProjectLock::acquire(&live).expect("acquire live temp lock");
+        std::fs::write(&live, b"live-db").unwrap();
+        std::fs::write(with_suffix(&live, "-wal"), b"live-wal").unwrap();
+
+        // 3. Unrelated user file in the same directory.
+        let user_file = dir.join("my-engagement.forge");
+        std::fs::write(&user_file, b"user-db").unwrap();
+
+        let removed = sweep_orphaned_temporary_stores_in(&dir);
+        assert_eq!(removed, 1, "exactly one orphaned temp store removed");
+        assert!(!orphan.exists());
+        assert!(!with_suffix(&orphan, "-wal").exists());
+        assert!(!with_suffix(&orphan, "-shm").exists());
+        assert!(!lock_file_path(&orphan).exists());
+
+        assert!(live.exists(), "live locked temp DB is preserved");
+        assert!(with_suffix(&live, "-wal").exists(), "live WAL is preserved");
+        assert!(user_file.exists(), "non-temporary files are untouched");
+
+        drop(live_lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pragma_user_version_is_initialized_upgraded_and_future_rejected() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-userver-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Newly created Store initializes PRAGMA user_version = SCHEMA_VERSION.
+        let fresh = dir.join("fresh.forge");
+        let store = Store::at(&fresh).expect("fresh store opens");
+        drop(store);
+        let conn = open_readonly(&fresh).expect("readonly opens");
+        let ver: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        drop(conn);
+
+        // Legacy database with user_version = 0 is upgraded to SCHEMA_VERSION on open.
+        let legacy = dir.join("legacy.forge");
+        {
+            let c = Connection::open(&legacy).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            let v0: u32 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            assert_eq!(v0, 0);
+        }
+        let upgraded = Store::at(&legacy).expect("legacy store opens");
+        drop(upgraded);
+        let c = open_readonly(&legacy).unwrap();
+        let v1: u32 = c.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v1, SCHEMA_VERSION);
+        drop(c);
+
+        // Future database with user_version > SCHEMA_VERSION is rejected.
+        let future = dir.join("future.forge");
+        {
+            let c = Connection::open(&future).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        }
+        let err = Store::at(&future).err().expect("future schema version must be rejected");
+        assert!(err.contains("schema version"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,6 +42,7 @@ fn fallback_icon() -> egui::IconData {
 
 fn main() -> eframe::Result<()> {
     let _ = tooling::sweep_stale_temp_files();
+    let _ = forgeproxy_ui::project_app::sweep_orphaned_temporary_stores();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     // a subcommand (scan, intruder, repeat, proxy, sequence, decode) runs its own engine and
     // ends the process; anything else is the flat flags, exactly as before
