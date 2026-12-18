@@ -40,6 +40,17 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// Build a recorder backed by `history` with shared `next_id` and entry `limit`.
+    pub fn for_store(history: History, next_id: Arc<Mutex<usize>>, limit: usize) -> Self {
+        Self {
+            history,
+            next_id,
+            paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            limit: Arc::new(std::sync::atomic::AtomicUsize::new(limit.max(1))),
+            pause_when_full: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
     /// A store nothing else can reach, for a tool that is being tested on its own.
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(limit: usize) -> Self {
@@ -110,8 +121,22 @@ pub fn record_bg_full(
     elapsed: Duration,
     r: &http::SendResult,
 ) -> usize {
+    record_bg_full_message(rec, tool, method, url, request.into(), elapsed, r)
+}
+
+/// Byte-safe counterpart to [`record_bg_full`] that stores binary request payloads losslessly in
+/// SQLite `entries.request` BLOBs.
+pub fn record_bg_full_message(
+    rec: &Recorder,
+    tool: &str,
+    method: &str,
+    url: &str,
+    request: Message,
+    elapsed: Duration,
+    r: &http::SendResult,
+) -> usize {
     let (host, path) = http::split_url(url);
-    let graphql = crate::graphql::operation_label(&request);
+    let graphql = crate::graphql::operation_label(&request.text());
     rec.record(|id| HttpEntry {
         row: EntryRow {
             id,
@@ -134,7 +159,7 @@ pub fn record_bg_full(
             },
             ..Default::default()
         },
-        request: request.into(),
+        request,
         response: r.recorded_response(),
     })
     .unwrap_or(0)
@@ -148,7 +173,8 @@ const CACHE_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// - v1: initial `meta`, `entries(id, row, request, response)`, `websocket_messages`, `tool_runs`.
 /// - v2: adds indexed metadata columns (`host`, `method`, `status`, `tool`, `time`, `mime`) on `entries`.
-pub const SCHEMA_VERSION: u32 = 2;
+/// - v3: adds SQLite-backed `intruder_results` table + indexes for bounded-RAM batch request runs.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// How long SQLite connections wait for a concurrent writer before returning `SQLITE_BUSY`.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -189,6 +215,21 @@ const BASE_SCHEMA: &str = "
         imported_count INTEGER NOT NULL,
         output_segments_json TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS intruder_results (
+        attack_id INTEGER NOT NULL,
+        request_idx INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        status_code INTEGER,
+        length INTEGER NOT NULL,
+        elapsed_ms INTEGER NOT NULL,
+        differs_from_baseline INTEGER NOT NULL DEFAULT 0,
+        grep_matches_json TEXT NOT NULL DEFAULT '[]',
+        extracts_json TEXT NOT NULL DEFAULT '[]',
+        error TEXT NOT NULL DEFAULT '',
+        history_id INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (attack_id, request_idx)
+    );
 ";
 
 const INDEX_SCHEMA: &str = "
@@ -198,6 +239,9 @@ const INDEX_SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS idx_entries_tool ON entries(tool);
     CREATE INDEX IF NOT EXISTS idx_entries_time ON entries(time);
     CREATE INDEX IF NOT EXISTS idx_entries_mime ON entries(mime);
+    CREATE INDEX IF NOT EXISTS idx_intruder_results_attack_status ON intruder_results(attack_id, status_code);
+    CREATE INDEX IF NOT EXISTS idx_intruder_results_attack_length ON intruder_results(attack_id, length);
+    CREATE INDEX IF NOT EXISTS idx_intruder_results_attack_elapsed ON intruder_results(attack_id, elapsed_ms);
 ";
 
 const V2_COLUMNS: [(&str, &str); 6] = [
@@ -230,6 +274,141 @@ pub struct StoredToolRun {
     pub output_segments_json: String,
 }
 
+/// One batch-request (Intruder) result row persisted in the SQLite `intruder_results` table so
+/// large parameter substitution runs stay strictly within the memory budget.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredIntruderResult {
+    pub attack_id: u64,
+    pub request: usize,
+    pub payload: String,
+    pub status: String,
+    pub status_code: Option<u16>,
+    pub length: usize,
+    pub elapsed_ms: u64,
+    pub differs_from_baseline: bool,
+    pub grep_matches: Vec<String>,
+    pub extracts: Vec<String>,
+    pub error: String,
+    pub history_id: usize,
+}
+
+/// Sort column for SQLite-backed Intruder result queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IntruderStoreSort {
+    #[default]
+    Request,
+    Payload,
+    StatusCode,
+    Length,
+    ElapsedMs,
+    DiffersBaseline,
+    GrepMatches,
+    Extract(usize),
+    Error,
+}
+
+/// Filter criteria for SQLite-backed Intruder result queries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntruderStoreFilter {
+    pub search: String,
+    pub differs_only: bool,
+    pub matched_only: bool,
+    pub status_filter: String,
+}
+
+impl IntruderStoreFilter {
+    pub fn is_empty(&self) -> bool {
+        self.search.trim().is_empty()
+            && !self.differs_only
+            && !self.matched_only
+            && self.status_filter.trim().is_empty()
+    }
+
+    pub fn matches(&self, r: &StoredIntruderResult) -> bool {
+        if self.differs_only && !r.differs_from_baseline {
+            return false;
+        }
+        if self.matched_only && r.grep_matches.is_empty() {
+            return false;
+        }
+        let sf = self.status_filter.trim();
+        if !sf.is_empty() && !matches_status_filter(r.status_code, sf) {
+            return false;
+        }
+        let q = self.search.trim();
+        if !q.is_empty() {
+            let ql = q.to_ascii_lowercase();
+            let hit = r.payload.to_ascii_lowercase().contains(&ql)
+                || r.status.to_ascii_lowercase().contains(&ql)
+                || r.error.to_ascii_lowercase().contains(&ql)
+                || r.grep_matches.iter().any(|m| m.to_ascii_lowercase().contains(&ql))
+                || r.extracts.iter().any(|e| e.to_ascii_lowercase().contains(&ql));
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn matches_status_filter(code: Option<u16>, filter: &str) -> bool {
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    for tok in filter.split([',', ' ']).map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(rest) = tok.strip_prefix('!') {
+            excludes.push(rest);
+        } else {
+            includes.push(tok);
+        }
+    }
+    let token_matches = |tok: &str, c: Option<u16>| -> bool {
+        let Some(c) = c else { return false };
+        let tl = tok.to_ascii_lowercase();
+        if let Some(d) = tl.strip_suffix("xx") {
+            d.parse::<u16>().is_ok_and(|cls| c / 100 == cls)
+        } else {
+            tl.parse::<u16>().is_ok_and(|n| n == c)
+        }
+    };
+    if excludes.iter().any(|t| token_matches(t, code)) {
+        return false;
+    }
+    if !includes.is_empty() && !includes.iter().any(|t| token_matches(t, code)) {
+        return false;
+    }
+    true
+}
+
+fn cmp_stored_intruder(
+    a: &StoredIntruderResult,
+    b: &StoredIntruderResult,
+    col: IntruderStoreSort,
+    ascending: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ord = match col {
+        IntruderStoreSort::Request => a.request.cmp(&b.request),
+        IntruderStoreSort::Payload => a.payload.cmp(&b.payload),
+        IntruderStoreSort::StatusCode => a.status_code.unwrap_or(0).cmp(&b.status_code.unwrap_or(0)),
+        IntruderStoreSort::Length => a.length.cmp(&b.length),
+        IntruderStoreSort::ElapsedMs => a.elapsed_ms.cmp(&b.elapsed_ms),
+        IntruderStoreSort::DiffersBaseline => a.differs_from_baseline.cmp(&b.differs_from_baseline),
+        IntruderStoreSort::GrepMatches => a.grep_matches.len().cmp(&b.grep_matches.len()),
+        IntruderStoreSort::Extract(i) => {
+            let av = a.extracts.get(i).map(String::as_str).unwrap_or("");
+            let bv = b.extracts.get(i).map(String::as_str).unwrap_or("");
+            av.cmp(bv)
+        }
+        IntruderStoreSort::Error => a.error.cmp(&b.error),
+    };
+    let ord = if ascending { ord } else { ord.reverse() };
+    if ord == Ordering::Equal {
+        a.request.cmp(&b.request)
+    } else {
+        ord
+    }
+}
+
 /// The `meta` key the project's own state is kept under.
 const PROJECT_KEY: &str = "project";
 
@@ -254,6 +433,8 @@ enum WriteOp {
     Insert(Arc<HttpEntry>),
     Delete(Vec<usize>),
     UpdateRow(EntryRow),
+    InsertIntruderResult(StoredIntruderResult),
+    ClearIntruderResults(Option<u64>),
     Flush(mpsc::Sender<()>),
     Shutdown,
 }
@@ -415,6 +596,8 @@ struct Inner {
     /// Bumped whenever rows are added, evicted, replaced, or annotated, so table caches
     /// notice in-place annotation edits as well as new traffic.
     revision: AtomicU64,
+    /// Bumped whenever SQLite-backed Intruder results are added or cleared.
+    intruder_revision: AtomicU64,
 }
 
 /// Exclusive cross-platform advisory lock for a `.forge` project file.
@@ -500,6 +683,8 @@ struct Db {
     temporary: bool,
     /// Bodies with nowhere else to go: no database, or a write that failed (disk full).
     fallback: HashMap<usize, (Message, Message)>,
+    /// In-memory fallback for `intruder_results` when no SQLite connection is open.
+    intruder_fallback: HashMap<(u64, usize), StoredIntruderResult>,
     /// The last write that failed, until someone takes it to report.
     error: Option<String>,
 }
@@ -552,7 +737,15 @@ impl Drop for Db {
 
 impl Db {
     fn none() -> Db {
-        Db { conn: None, lock: None, path: None, temporary: false, fallback: HashMap::new(), error: None }
+        Db {
+            conn: None,
+            lock: None,
+            path: None,
+            temporary: false,
+            fallback: HashMap::new(),
+            intruder_fallback: HashMap::new(),
+            error: None,
+        }
     }
 
     /// Let go of the database, deleting it (and SQLite's side files) when it was temporary.
@@ -569,6 +762,7 @@ impl Db {
         self.path = None;
         self.temporary = false;
         self.fallback.clear();
+        self.intruder_fallback.clear();
     }
 
     fn insert(&mut self, e: &HttpEntry) {
@@ -613,6 +807,38 @@ impl Db {
         }
     }
 
+    fn insert_intruder_result(&mut self, row: &StoredIntruderResult) {
+        let written = match &self.conn {
+            Some(conn) => insert_intruder_result_conn(conn, row).map_err(|e| e.to_string()),
+            None => Err(String::new()),
+        };
+        if let Err(err) = written {
+            if !err.is_empty() {
+                self.error = Some(format!(
+                    "Couldn't write Intruder result #{} to the project database: {err}",
+                    row.request
+                ));
+            }
+            self.intruder_fallback.insert((row.attack_id, row.request), row.clone());
+        }
+    }
+
+    fn clear_intruder_results(&mut self, attack_id: Option<u64>) {
+        match attack_id {
+            Some(id) => self.intruder_fallback.retain(|(aid, _), _| *aid != id),
+            None => self.intruder_fallback.clear(),
+        }
+        if let Some(conn) = &self.conn {
+            let res = match attack_id {
+                Some(id) => conn.execute("DELETE FROM intruder_results WHERE attack_id = ?1", params![id as i64]),
+                None => conn.execute("DELETE FROM intruder_results", []),
+            };
+            if let Err(err) = res {
+                self.error = Some(format!("Couldn't clear Intruder results from the project database: {err}"));
+            }
+        }
+    }
+
     /// Execute a coalesced batch of inserts, deletes, and row updates inside one SQLite
     /// transaction so recording throughput is decoupled from per-request fsync latency.
     fn apply_batch(&mut self, ops: &[WriteOp], committed_inserts: &mut Vec<(usize, Arc<HttpEntry>)>) {
@@ -628,6 +854,13 @@ impl Db {
                             self.fallback.remove(id);
                         }
                     }
+                    WriteOp::InsertIntruderResult(row) => {
+                        self.intruder_fallback.insert((row.attack_id, row.request), row.clone());
+                    }
+                    WriteOp::ClearIntruderResults(attack_id) => match attack_id {
+                        Some(id) => self.intruder_fallback.retain(|(aid, _), _| *aid != *id),
+                        None => self.intruder_fallback.clear(),
+                    },
                     WriteOp::UpdateRow(_) | WriteOp::Flush(_) | WriteOp::Shutdown => {}
                 }
             }
@@ -647,6 +880,16 @@ impl Db {
                             }
                         }
                         WriteOp::UpdateRow(row) => update_row_conn(&tx, row)?,
+                        WriteOp::InsertIntruderResult(row) => insert_intruder_result_conn(&tx, row)?,
+                        WriteOp::ClearIntruderResults(attack_id) => match attack_id {
+                            Some(id) => {
+                                tx.prepare_cached("DELETE FROM intruder_results WHERE attack_id = ?1")?
+                                    .execute(params![*id as i64])?;
+                            }
+                            None => {
+                                tx.prepare_cached("DELETE FROM intruder_results")?.execute([])?;
+                            }
+                        },
                         WriteOp::Flush(_) | WriteOp::Shutdown => {}
                     }
                 }
@@ -665,7 +908,14 @@ impl Db {
                                 self.fallback.remove(id);
                             }
                         }
-                        WriteOp::UpdateRow(_) | WriteOp::Flush(_) | WriteOp::Shutdown => {}
+                        WriteOp::ClearIntruderResults(attack_id) => match attack_id {
+                            Some(id) => self.intruder_fallback.retain(|(aid, _), _| *aid != *id),
+                            None => self.intruder_fallback.clear(),
+                        },
+                        WriteOp::UpdateRow(_)
+                        | WriteOp::InsertIntruderResult(_)
+                        | WriteOp::Flush(_)
+                        | WriteOp::Shutdown => {}
                     }
                 }
             }
@@ -680,6 +930,8 @@ impl Db {
                         }
                         WriteOp::Delete(ids) => self.delete(ids),
                         WriteOp::UpdateRow(row) => self.update_row(row),
+                        WriteOp::InsertIntruderResult(row) => self.insert_intruder_result(row),
+                        WriteOp::ClearIntruderResults(attack_id) => self.clear_intruder_results(*attack_id),
                         WriteOp::Flush(_) | WriteOp::Shutdown => {}
                     }
                 }
@@ -718,6 +970,51 @@ fn insert_entry(conn: &Connection, e: &HttpEntry) -> rusqlite::Result<()> {
         &e.row.mime,
     ])?;
     Ok(())
+}
+
+fn insert_intruder_result_conn(conn: &Connection, r: &StoredIntruderResult) -> rusqlite::Result<()> {
+    let grep_json = serde_json::to_string(&r.grep_matches).unwrap_or_else(|_| "[]".into());
+    let ext_json = serde_json::to_string(&r.extracts).unwrap_or_else(|_| "[]".into());
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO intruder_results \
+         (attack_id, request_idx, payload, status, status_code, length, elapsed_ms, \
+          differs_from_baseline, grep_matches_json, extracts_json, error, history_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?
+    .execute(params![
+        r.attack_id as i64,
+        r.request as i64,
+        &r.payload,
+        &r.status,
+        r.status_code.map(i64::from),
+        r.length as i64,
+        r.elapsed_ms as i64,
+        if r.differs_from_baseline { 1i64 } else { 0i64 },
+        &grep_json,
+        &ext_json,
+        &r.error,
+        r.history_id as i64,
+    ])?;
+    Ok(())
+}
+
+fn read_intruder_result_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredIntruderResult> {
+    let grep_json: String = r.get(8)?;
+    let ext_json: String = r.get(9)?;
+    Ok(StoredIntruderResult {
+        attack_id: r.get::<_, i64>(0)?.max(0) as u64,
+        request: r.get::<_, i64>(1)?.max(0) as usize,
+        payload: r.get(2)?,
+        status: r.get(3)?,
+        status_code: r.get::<_, Option<i64>>(4)?.and_then(|v| u16::try_from(v).ok()),
+        length: r.get::<_, i64>(5)?.max(0) as usize,
+        elapsed_ms: r.get::<_, i64>(6)?.max(0) as u64,
+        differs_from_baseline: r.get::<_, i64>(7)? != 0,
+        grep_matches: serde_json::from_str(&grep_json).unwrap_or_default(),
+        extracts: serde_json::from_str(&ext_json).unwrap_or_default(),
+        error: r.get(10)?,
+        history_id: r.get::<_, i64>(11)?.max(0) as usize,
+    })
 }
 
 fn update_row_conn(conn: &Connection, row: &EntryRow) -> rusqlite::Result<()> {
@@ -930,6 +1227,7 @@ impl Store {
             cache: Mutex::new(Cache::default()),
             pending,
             revision: AtomicU64::new(0),
+            intruder_revision: AtomicU64::new(0),
         }))
     }
 
@@ -1155,15 +1453,22 @@ impl Store {
         self.flush();
         let mut db = self.db();
         db.fallback.clear();
+        db.intruder_fallback.clear();
+        let mut clear_err = None;
         if let Some(conn) = &db.conn {
             if let Err(e) = conn.execute("DELETE FROM entries", []) {
-                db.error = Some(format!("Couldn't clear the project database: {e}"));
+                clear_err = Some(format!("Couldn't clear the project database: {e}"));
             }
+            let _ = conn.execute("DELETE FROM intruder_results", []);
+        }
+        if let Some(err) = clear_err {
+            db.error = Some(err);
         }
         drop(db);
         self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget(&ids);
         self.bump_revision();
+        self.0.intruder_revision.fetch_add(1, Ordering::Release);
     }
 
     /// Entry `id` whole: its row, and its request and response read from disk (or the cache).
@@ -1498,6 +1803,265 @@ impl Store {
             let msg = format!("Couldn't clear tool runs from the project database: {e}");
             db.error = Some(msg.clone());
             return Err(msg);
+        }
+        Ok(())
+    }
+
+    /// Queue one Intruder result row for batched SQLite persistence.
+    pub fn insert_intruder_result(&self, row: StoredIntruderResult) {
+        self.0.writer.send(WriteOp::InsertIntruderResult(row));
+        self.0.intruder_revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Clear persisted Intruder results for one `attack_id` (or all attacks when `None`).
+    pub fn clear_intruder_results(&self, attack_id: Option<u64>) {
+        self.0.writer.send(WriteOp::ClearIntruderResults(attack_id));
+        self.flush();
+        self.0.intruder_revision.fetch_add(1, Ordering::Release);
+    }
+
+    /// Monotonic counter bumped whenever Intruder results are inserted or cleared.
+    pub fn intruder_revision(&self) -> u64 {
+        self.0.intruder_revision.load(Ordering::Acquire)
+    }
+
+    /// Return `(total_rows, error_rows)` stored for `attack_id`.
+    pub fn intruder_result_counts(&self, attack_id: u64) -> (usize, usize) {
+        self.flush();
+        let db = self.db();
+        if let Some(conn) = &db.conn {
+            let q = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN error != '' THEN 1 ELSE 0 END), 0) \
+                 FROM intruder_results WHERE attack_id = ?1",
+                params![attack_id as i64],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, i64>(1)?.max(0) as usize)),
+            );
+            if let Ok(counts) = q {
+                return counts;
+            }
+        }
+        let mut total = 0usize;
+        let mut errs = 0usize;
+        for ((aid, _), row) in &db.intruder_fallback {
+            if *aid == attack_id {
+                total += 1;
+                if !row.error.is_empty() {
+                    errs += 1;
+                }
+            }
+        }
+        (total, errs)
+    }
+
+    /// Load all persisted Intruder results for `attack_id` ordered by request index.
+    pub fn load_intruder_results(&self, attack_id: u64) -> Vec<StoredIntruderResult> {
+        let mut out = Vec::new();
+        let _ = self.for_each_intruder_result(
+            attack_id,
+            &IntruderStoreFilter::default(),
+            IntruderStoreSort::Request,
+            true,
+            |row| out.push(row),
+        );
+        out
+    }
+
+    /// Query a bounded page `(filtered_total, rows)` of SQLite-backed Intruder results.
+    ///
+    /// When `filter` has no complex search/status predicate and `sort` maps to a SQL column,
+    /// executes `LIMIT/OFFSET` directly inside SQLite so memory stays `O(limit)` even for
+    /// 500,000-row attacks.
+    pub fn query_intruder_results_page(
+        &self,
+        attack_id: u64,
+        filter: &IntruderStoreFilter,
+        sort: IntruderStoreSort,
+        ascending: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(usize, Vec<StoredIntruderResult>), String> {
+        self.flush();
+        let dir = if ascending { "ASC" } else { "DESC" };
+        let sql_order = match sort {
+            IntruderStoreSort::Request => Some(format!("request_idx {dir}")),
+            IntruderStoreSort::Payload => Some(format!("payload {dir}, request_idx ASC")),
+            IntruderStoreSort::StatusCode => Some(format!("COALESCE(status_code, 0) {dir}, request_idx ASC")),
+            IntruderStoreSort::Length => Some(format!("length {dir}, request_idx ASC")),
+            IntruderStoreSort::ElapsedMs => Some(format!("elapsed_ms {dir}, request_idx ASC")),
+            IntruderStoreSort::DiffersBaseline => Some(format!("differs_from_baseline {dir}, request_idx ASC")),
+            IntruderStoreSort::Error => Some(format!("error {dir}, request_idx ASC")),
+            IntruderStoreSort::GrepMatches | IntruderStoreSort::Extract(_) => None,
+        };
+        let simple_filter = filter.search.trim().is_empty() && filter.status_filter.trim().is_empty();
+
+        let db = self.db();
+        if let Some(conn) = &db.conn {
+            if let (true, Some(order_clause)) = (simple_filter, sql_order.as_deref()) {
+                let mut where_sql = String::from("WHERE attack_id = ?1");
+                if filter.differs_only {
+                    where_sql.push_str(" AND differs_from_baseline != 0");
+                }
+                if filter.matched_only {
+                    where_sql.push_str(" AND grep_matches_json != '[]'");
+                }
+                let total: usize = conn
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM intruder_results {where_sql}"),
+                        params![attack_id as i64],
+                        |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+                    )
+                    .map_err(|e| format!("Couldn't count Intruder results: {e}"))?;
+                if limit == 0 || offset >= total {
+                    return Ok((total, Vec::new()));
+                }
+                let mut st = conn
+                    .prepare(&format!(
+                        "SELECT attack_id, request_idx, payload, status, status_code, length, elapsed_ms, \
+                         differs_from_baseline, grep_matches_json, extracts_json, error, history_id \
+                         FROM intruder_results {where_sql} ORDER BY {order_clause} LIMIT ?2 OFFSET ?3"
+                    ))
+                    .map_err(|e| format!("Couldn't query Intruder results: {e}"))?;
+                let rows = st
+                    .query_map(
+                        params![attack_id as i64, limit as i64, offset as i64],
+                        read_intruder_result_row,
+                    )
+                    .map_err(|e| format!("Couldn't query Intruder results: {e}"))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| format!("Couldn't read Intruder results: {e}"))?;
+                return Ok((total, rows));
+            }
+            // Filtered or JSON-column-sorted query: stream matching rows without buffering HTTP bodies.
+            let mut where_sql = String::from("WHERE attack_id = ?1");
+            if filter.differs_only {
+                where_sql.push_str(" AND differs_from_baseline != 0");
+            }
+            if filter.matched_only {
+                where_sql.push_str(" AND grep_matches_json != '[]'");
+            }
+            let order_by = sql_order.as_deref().unwrap_or("request_idx ASC");
+            let mut st = conn
+                .prepare(&format!(
+                    "SELECT attack_id, request_idx, payload, status, status_code, length, elapsed_ms, \
+                     differs_from_baseline, grep_matches_json, extracts_json, error, history_id \
+                     FROM intruder_results {where_sql} ORDER BY {order_by}"
+                ))
+                .map_err(|e| format!("Couldn't query Intruder results: {e}"))?;
+            let mut rows = st.query(params![attack_id as i64]).map_err(|e| e.to_string())?;
+            if sql_order.is_some() {
+                // Already sorted by SQL: stream-filter in O(limit) RAM!
+                let mut total = 0usize;
+                let mut page = Vec::with_capacity(limit.min(256));
+                while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                    let row = read_intruder_result_row(r).map_err(|e| e.to_string())?;
+                    if filter.matches(&row) {
+                        if total >= offset && page.len() < limit {
+                            page.push(row);
+                        }
+                        total += 1;
+                    }
+                }
+                return Ok((total, page));
+            }
+            let mut matched = Vec::new();
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                let row = read_intruder_result_row(r).map_err(|e| e.to_string())?;
+                if filter.matches(&row) {
+                    matched.push(row);
+                }
+            }
+            matched.sort_by(|a, b| cmp_stored_intruder(a, b, sort, ascending));
+            let total = matched.len();
+            let page = matched.into_iter().skip(offset).take(limit).collect();
+            return Ok((total, page));
+        }
+
+        // DB-less in-memory fallback.
+        let mut matched: Vec<StoredIntruderResult> = db
+            .intruder_fallback
+            .iter()
+            .filter(|((aid, _), _)| *aid == attack_id)
+            .map(|(_, r)| r.clone())
+            .filter(|r| filter.matches(r))
+            .collect();
+        matched.sort_by(|a, b| cmp_stored_intruder(a, b, sort, ascending));
+        let total = matched.len();
+        let page = matched.into_iter().skip(offset).take(limit).collect();
+        Ok((total, page))
+    }
+
+    /// Stream every Intruder result matching `filter` in `sort` order without materializing
+    /// HTTP bodies or full result tables in RAM (for CSV/HAR export and CLI output).
+    pub fn for_each_intruder_result(
+        &self,
+        attack_id: u64,
+        filter: &IntruderStoreFilter,
+        sort: IntruderStoreSort,
+        ascending: bool,
+        mut f: impl FnMut(StoredIntruderResult),
+    ) -> Result<(), String> {
+        self.flush();
+        let dir = if ascending { "ASC" } else { "DESC" };
+        let sql_order = match sort {
+            IntruderStoreSort::Request => Some(format!("request_idx {dir}")),
+            IntruderStoreSort::Payload => Some(format!("payload {dir}, request_idx ASC")),
+            IntruderStoreSort::StatusCode => Some(format!("COALESCE(status_code, 0) {dir}, request_idx ASC")),
+            IntruderStoreSort::Length => Some(format!("length {dir}, request_idx ASC")),
+            IntruderStoreSort::ElapsedMs => Some(format!("elapsed_ms {dir}, request_idx ASC")),
+            IntruderStoreSort::DiffersBaseline => Some(format!("differs_from_baseline {dir}, request_idx ASC")),
+            IntruderStoreSort::Error => Some(format!("error {dir}, request_idx ASC")),
+            IntruderStoreSort::GrepMatches | IntruderStoreSort::Extract(_) => None,
+        };
+        let db = self.db();
+        if let Some(conn) = &db.conn {
+            let mut where_sql = String::from("WHERE attack_id = ?1");
+            if filter.differs_only {
+                where_sql.push_str(" AND differs_from_baseline != 0");
+            }
+            if filter.matched_only {
+                where_sql.push_str(" AND grep_matches_json != '[]'");
+            }
+            let order_by = sql_order.as_deref().unwrap_or("request_idx ASC");
+            let mut st = conn
+                .prepare(&format!(
+                    "SELECT attack_id, request_idx, payload, status, status_code, length, elapsed_ms, \
+                     differs_from_baseline, grep_matches_json, extracts_json, error, history_id \
+                     FROM intruder_results {where_sql} ORDER BY {order_by}"
+                ))
+                .map_err(|e| format!("Couldn't stream Intruder results: {e}"))?;
+            let mut rows = st.query(params![attack_id as i64]).map_err(|e| e.to_string())?;
+            if sql_order.is_some() {
+                while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                    let row = read_intruder_result_row(r).map_err(|e| e.to_string())?;
+                    if filter.matches(&row) {
+                        f(row);
+                    }
+                }
+                return Ok(());
+            }
+            let mut matched = Vec::new();
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                let row = read_intruder_result_row(r).map_err(|e| e.to_string())?;
+                if filter.matches(&row) {
+                    matched.push(row);
+                }
+            }
+            matched.sort_by(|a, b| cmp_stored_intruder(a, b, sort, ascending));
+            for row in matched {
+                f(row);
+            }
+            return Ok(());
+        }
+        let mut matched: Vec<StoredIntruderResult> = db
+            .intruder_fallback
+            .iter()
+            .filter(|((aid, _), _)| *aid == attack_id)
+            .map(|(_, r)| r.clone())
+            .filter(|r| filter.matches(r))
+            .collect();
+        matched.sort_by(|a, b| cmp_stored_intruder(a, b, sort, ascending));
+        for row in matched {
+            f(row);
         }
         Ok(())
     }
@@ -2559,5 +3123,94 @@ mod tests {
             inspected.load(Ordering::Relaxed) < 10,
             "cancelled search stopped early instead of scanning all 20 entries"
         );
+    }
+
+    #[test]
+    fn intruder_results_stream_filter_sort_paginate_and_survive_save_as() {
+        let store = Store::temporary();
+        for i in 1..=25usize {
+            let is_err = i % 5 == 0;
+            let status_code = if is_err { None } else if i % 2 == 0 { Some(200) } else { Some(404) };
+            store.insert_intruder_result(StoredIntruderResult {
+                attack_id: 7,
+                request: i,
+                payload: format!("word-{i:02}"),
+                status: match status_code {
+                    Some(200) => "200 OK".into(),
+                    Some(404) => "404 Not Found".into(),
+                    _ => String::new(),
+                },
+                status_code,
+                length: i * 10,
+                elapsed_ms: (30 - i) as u64,
+                differs_from_baseline: i % 3 == 0,
+                grep_matches: if i % 4 == 0 { vec!["hit".into()] } else { Vec::new() },
+                extracts: vec![format!("ex-{i:02}")],
+                error: if is_err { "timeout".into() } else { String::new() },
+                history_id: i,
+            });
+        }
+
+        assert_eq!(store.intruder_result_counts(7), (25, 5));
+
+        // Paged SQL query with sort by length descending.
+        let (total, page) = store
+            .query_intruder_results_page(7, &IntruderStoreFilter::default(), IntruderStoreSort::Length, false, 2, 3)
+            .unwrap();
+        assert_eq!(total, 25);
+        assert_eq!(page.len(), 3);
+        assert_eq!(page.iter().map(|r| r.request).collect::<Vec<_>>(), vec![23, 22, 21]);
+
+        // Filtered query: 2xx + differs_only + search.
+        let filt = IntruderStoreFilter {
+            search: "word-".into(),
+            differs_only: true,
+            matched_only: false,
+            status_filter: "2xx".into(),
+        };
+        let (f_total, f_rows) = store
+            .query_intruder_results_page(7, &filt, IntruderStoreSort::Request, true, 0, 50)
+            .unwrap();
+        // Multiples of 6 not divisible by 5 (since i%5==0 are errors): 6, 12, 18, 24.
+        assert_eq!(f_total, 4);
+        assert_eq!(f_rows.iter().map(|r| r.request).collect::<Vec<_>>(), vec![6, 12, 18, 24]);
+
+        // save_as preserves intruder_results on disk.
+        let dir = std::env::temp_dir().join(format!("fp_int_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("saved.forge");
+        store.save_as(&saved).unwrap();
+        drop(store);
+
+        let reopened = Store::at(&saved).unwrap();
+        assert_eq!(reopened.intruder_result_counts(7), (25, 5));
+        reopened.clear_intruder_results(Some(7));
+        assert_eq!(reopened.intruder_result_counts(7), (0, 0));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_bg_full_message_preserves_binary_request_bytes() {
+        let store = Store::temporary();
+        let rec = Recorder::for_store(store.clone(), Arc::new(Mutex::new(0)), 100);
+        let raw_req = b"POST /bin HTTP/1.1\r\nHost: b.test\r\nContent-Length: 4\r\n\r\n\x00\xff\x89\x50".to_vec();
+        let res = http::SendResult {
+            status: "200 OK".into(),
+            version: "HTTP/1.1".into(),
+            headers: "Content-Length: 2\n".into(),
+            body: "ok".into(),
+            raw_body: None,
+            elapsed: Duration::from_millis(5),
+            length: 2,
+            mime: "text/plain".into(),
+            error: None,
+        };
+        let id = record_bg_full_message(&rec, "Repeater", "POST", "http://b.test/bin", raw_req.clone().into(), Duration::from_millis(5), &res);
+        assert_eq!(id, 1);
+        store.flush();
+        let loaded = store.load(1).unwrap();
+        assert_eq!(loaded.request.bytes(), raw_req.as_slice());
     }
 }
