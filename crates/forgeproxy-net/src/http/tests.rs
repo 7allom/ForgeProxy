@@ -1249,4 +1249,142 @@ mod client_tests {
             seen_via_proxy.lock().unwrap()
         );
     }
+
+    #[test]
+    fn send_raw_bytes_preserves_binary_body_and_custom_content_length() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let rec_srv = received.clone();
+        let srv = std::thread::spawn(move || {
+            for s in l.incoming().take(2).flatten() {
+                let mut s = s;
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = s.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some((i, sep)) = find_head_body_sep(&buf) {
+                        if buf.len() >= i + sep.len() + 6 {
+                            break;
+                        }
+                    }
+                }
+                rec_srv.lock().unwrap().push(buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+
+        let binary = vec![0x89, 0x50, 0x4e, 0x47, 0x00, 0xff];
+        let hdrs = vec![
+            ("Content-Type".into(), "application/octet-stream".into()),
+            ("Content-Length".into(), "99".into()),
+        ];
+        // 1. With preserve_content_length = true: sends exact Content-Length: 99 and exact binary bytes.
+        let r1 = send_raw_bytes(
+            "POST",
+            &format!("http://127.0.0.1:{port}/bin"),
+            &hdrs,
+            &binary,
+            RawSendConfig {
+                follow_redirects: false,
+                unpack: true,
+                preserve_content_length: true,
+                cancel: None,
+            },
+            &SendOptions::default(),
+        );
+        assert_eq!(r1.error, None);
+        // 2. With preserve_content_length = false: recomputes Content-Length: 6 and keeps binary bytes.
+        let r2 = send_raw_bytes(
+            "POST",
+            &format!("http://127.0.0.1:{port}/bin"),
+            &hdrs,
+            &binary,
+            RawSendConfig {
+                follow_redirects: false,
+                unpack: true,
+                preserve_content_length: false,
+                cancel: None,
+            },
+            &SendOptions::default(),
+        );
+        assert_eq!(r2.error, None);
+        srv.join().unwrap();
+
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        let (h1, b1) = split_head_body_bytes(&got[0]);
+        assert!(String::from_utf8_lossy(h1).contains("Content-Length: 99\r\n"), "custom CL kept: {}", String::from_utf8_lossy(h1));
+        assert_eq!(b1, binary.as_slice(), "binary body preserved byte-for-byte");
+        let (h2, b2) = split_head_body_bytes(&got[1]);
+        assert!(String::from_utf8_lossy(h2).contains("Content-Length: 6\r\n"), "CL recomputed: {}", String::from_utf8_lossy(h2));
+        assert_eq!(b2, binary.as_slice());
+    }
+
+    #[test]
+    fn send_raw_bytes_cancels_in_flight_slow_server_promptly() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let release = Arc::new(AtomicBool::new(false));
+        let rel_srv = release.clone();
+        let srv = std::thread::spawn(move || {
+            if let Ok((_s, _)) = l.accept() {
+                while !rel_srv.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let kicker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let mut opts = SendOptions::default();
+        opts.timeout = Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let r = send_raw_bytes(
+            "GET",
+            &format!("http://127.0.0.1:{port}/hang"),
+            &[],
+            b"",
+            RawSendConfig {
+                follow_redirects: false,
+                unpack: true,
+                preserve_content_length: false,
+                cancel: Some(&cancel),
+            },
+            &opts,
+        );
+        let elapsed = started.elapsed();
+        release.store(true, Ordering::SeqCst);
+        kicker.join().unwrap();
+        srv.join().unwrap();
+        assert_eq!(r.error.as_deref(), Some("Cancelled"));
+        assert!(elapsed < Duration::from_secs(2), "cancel must abort promptly instead of waiting for 10s timeout: {elapsed:?}");
+    }
+
+    #[test]
+    fn parse_raw_request_bytes_preserves_binary_body_and_framing() {
+        let mut raw = b"POST /upload HTTP/1.1\r\nHost: bin.test\r\nContent-Length: 42\r\nX-Test: yes\r\n\r\n".to_vec();
+        raw.extend_from_slice(&[0x00, 0xfe, 0xff, 0x0d, 0x0a, 0x89]);
+        let parts = parse_raw_request_bytes(&raw);
+        assert_eq!(parts.method, "POST");
+        assert_eq!(parts.path, "/upload");
+        assert_eq!(parts.host.as_deref(), Some("bin.test"));
+        assert_eq!(parts.content_length.as_deref(), Some("42"));
+        assert_eq!(parts.headers, vec![("X-Test".into(), "yes".into())]);
+        assert_eq!(parts.body, vec![0x00, 0xfe, 0xff, 0x0d, 0x0a, 0x89]);
+    }
 }

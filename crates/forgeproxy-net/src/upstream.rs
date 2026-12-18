@@ -204,9 +204,20 @@ pub fn authority(host: &str, port: u16) -> String {
     if bare.contains(':') { format!("[{bare}]:{port}") } else { format!("{bare}:{port}") }
 }
 
-/// Connect to `host:port` honoring a shared `timeout` deadline across all resolved addresses.
-pub fn connect_tcp_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+/// Connect to `host:port` honoring a shared `timeout` deadline across all resolved addresses,
+/// aborting early if `cancel` turns true.
+pub fn connect_tcp_timeout_cancellable(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<TcpStream> {
     use std::net::ToSocketAddrs;
+    use std::sync::atomic::Ordering;
+    let cancelled = || io::Error::new(io::ErrorKind::ConnectionAborted, "Cancelled");
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(cancelled());
+    }
     let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
     if bare.is_empty() || bare.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid host: {host:?}")));
@@ -218,6 +229,9 @@ pub fn connect_tcp_timeout(host: &str, port: u16, timeout: Duration) -> io::Resu
     let deadline = std::time::Instant::now() + timeout;
     let mut last_err = None;
     for (idx, addr) in addrs.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(cancelled());
+        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             last_err = Some(io::Error::new(io::ErrorKind::TimedOut, format!("timed out connecting to {bare}:{port}")));
@@ -233,19 +247,45 @@ pub fn connect_tcp_timeout(host: &str, port: u16, timeout: Duration) -> io::Resu
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, format!("no address for {bare}:{port}"))))
 }
 
+/// Connect to `host:port` honoring a shared `timeout` deadline across all resolved addresses.
+pub fn connect_tcp_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    connect_tcp_timeout_cancellable(host, port, timeout, None)
+}
+
 /// Open a TCP connection to `host:port`, directly or through `route`. `timeout` bounds the
 /// TCP connect and proxy handshake, and is set as both the read and write timeout on the stream.
 pub fn connect(route: Option<&Route>, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    connect_cancellable(route, host, port, timeout, None)
+}
+
+/// Like [`connect`], aborting promptly if `cancel` is raised before connect or proxy handshake.
+pub fn connect_cancellable(
+    route: Option<&Route>,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<TcpStream> {
+    use std::sync::atomic::Ordering;
+    let check_cancel = || -> io::Result<()> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Cancelled"))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     let Some(r) = route else {
-        let s = connect_tcp_timeout(host, port, timeout)?;
+        let s = connect_tcp_timeout_cancellable(host, port, timeout, cancel)?;
         let _ = s.set_read_timeout(Some(timeout));
         let _ = s.set_write_timeout(Some(timeout));
         return Ok(s);
     };
-    let mut s = connect_tcp_timeout(&r.host, r.port, timeout)
+    let mut s = connect_tcp_timeout_cancellable(&r.host, r.port, timeout, cancel)
         .map_err(|e| io::Error::new(e.kind(), format!("upstream proxy {}: {e}", authority(&r.host, r.port))))?;
     let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(timeout));
+    check_cancel()?;
     match r.kind {
         UpstreamProxyType::HttpConnect => http_connect(&mut s, host, port, r.proxy_authorization().as_deref())?,
         UpstreamProxyType::Socks5 => socks5_connect(&mut s, host, port, &r.username, &r.password)?,
