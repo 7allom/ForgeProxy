@@ -716,7 +716,7 @@ pub fn start_attack(app: &mut App) {
                     mgr.prepare_request(crate::session::SessionTool::Intruder, &full, &mut headers);
                 }
             }
-            let agent = http::agent(false, &opts);
+            let agent = http::agent_for_url(false, &opts, &full);
             let r = pool.send(&stop, || match &agent {
                 Ok(a) => http::send_with(a, &method, &full, &headers, &body, true, &opts),
                 Err(_) => http::send(&method, &full, &headers, &body, false, true, &opts),
@@ -744,7 +744,7 @@ pub fn start_attack(app: &mut App) {
             let (grep_match, grep_extract, baseline) = (grep_match.clone(), grep_extract.clone(), baseline.clone());
             let opts = opts.clone();
             std::thread::spawn(move || {
-                let agent = http::agent(false, &opts);
+                let agent = http::agent_for_url(false, &opts, &origin);
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if i >= total {
@@ -2076,7 +2076,7 @@ pub fn start_sequencer(app: &mut App) {
         let (rec, raw) = (app.recorder(), raw.clone());
         let opts = opts.clone();
         std::thread::spawn(move || {
-            let agent = http::agent(false, &opts);
+            let agent = http::agent_for_url(false, &opts, &url);
             // a few responses in a row without a token (a rate limit, a blip) are waited out;
             // only a run of them means the request no longer yields one
             const MAX_MISSES: u32 = 5;

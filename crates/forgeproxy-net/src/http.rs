@@ -636,6 +636,13 @@ impl Default for SendOptions {
     }
 }
 
+/// Extract the normalized destination hostname from a URL (`https://api.example.com:8443/v1` -> `api.example.com`).
+pub fn host_from_url(url: &str) -> String {
+    let (authority, _) = split_url(url.trim());
+    let (host, _) = split_authority(&authority);
+    host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()
+}
+
 /// The HTTP client for one request: HTTP/1.1 (the only version this client speaks),
 /// redirects followed or not, the upstream proxy when one is on, and certificates checked
 /// against Mozilla's roots or not checked at all. Err when the upstream proxy is on but
@@ -644,14 +651,18 @@ pub fn agent(follow_redirects: bool, opts: &SendOptions) -> Result<ureq::Agent, 
     agent_for_host(follow_redirects, opts, "")
 }
 
-/// Like [`agent`], resolving per-host upstream routing rules for `host`.
+/// Like [`agent_for_host`], resolving the host from `url`.
+pub fn agent_for_url(follow_redirects: bool, opts: &SendOptions, url: &str) -> Result<ureq::Agent, String> {
+    let host = host_from_url(url);
+    agent_for_host(follow_redirects, opts, &host)
+}
+
+/// Like [`agent`], resolving per-host upstream routing rules and mTLS client certificates for `host`.
 pub fn agent_for_host(follow_redirects: bool, opts: &SendOptions, host: &str) -> Result<ureq::Agent, String> {
     let mut b = ureq::AgentBuilder::new()
         .timeout(opts.timeout)
-        .redirects(if follow_redirects { 5 } else { 0 });
-    if !opts.net.verify_tls || (!host.is_empty() && crate::auth::matching_cert(&opts.net.client_certs, host).is_some()) {
-        b = b.tls_config(crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, host)?);
-    }
+        .redirects(if follow_redirects { 5 } else { 0 })
+        .tls_config(crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, host)?);
     let route = if host.is_empty() {
         opts.net.upstream.route()?
     } else {
@@ -661,6 +672,80 @@ pub fn agent_for_host(follow_redirects: bool, opts: &SendOptions, host: &str) ->
         b = b.proxy(crate::upstream::ureq_proxy(&route)?);
     }
     Ok(b.build())
+}
+
+/// Per-host pooled `ureq::Agent` cache so multi-host tools (Scanner, Discovery, Intruder) reuse
+/// HTTP/1.1 connection pools and TLS sessions while still honoring per-host upstream routing
+/// rules (`upstream.route_for(host)`) and per-host mTLS client certificates (`client_certs`).
+pub struct HostAgentPool {
+    follow_redirects: bool,
+    opts: SendOptions,
+    agents: std::sync::Mutex<std::collections::HashMap<String, ureq::Agent>>,
+}
+
+impl HostAgentPool {
+    const MAX_HOSTS: usize = 64;
+
+    pub fn new(follow_redirects: bool, opts: SendOptions) -> Self {
+        Self {
+            follow_redirects,
+            opts,
+            agents: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub fn agent_for_host(&self, host: &str) -> Result<ureq::Agent, String> {
+        let key = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        {
+            let guard = self.agents.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(a) = guard.get(&key) {
+                return Ok(a.clone());
+            }
+        }
+        let built = agent_for_host(self.follow_redirects, &self.opts, &key)?;
+        let mut guard = self.agents.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= Self::MAX_HOSTS {
+            guard.clear();
+        }
+        guard.insert(key, built.clone());
+        Ok(built)
+    }
+
+    pub fn agent_for_url(&self, url: &str) -> Result<ureq::Agent, String> {
+        let host = host_from_url(url);
+        self.agent_for_host(&host)
+    }
+
+    /// Send a request using the pooled per-host agent, applying matching platform auth.
+    pub fn send(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+        unpack: bool,
+    ) -> SendResult {
+        match self.agent_for_url(url) {
+            Ok(a) => send_with(&a, method, url, headers, body, unpack, &self.opts),
+            Err(e) => SendResult::transport_error(&format!("Request not sent: {e}")),
+        }
+    }
+
+    /// Send a request using the pooled per-host agent without applying platform auth
+    /// (used for unauthenticated / alternate-identity access-control replays).
+    pub fn send_without_auth(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+        unpack: bool,
+    ) -> SendResult {
+        match self.agent_for_url(url) {
+            Ok(a) => send_with_limit(&a, method, url, headers, body, unpack, self.opts.max_body),
+            Err(e) => SendResult::transport_error(&format!("Request not sent: {e}")),
+        }
+    }
 }
 
 /// Perform a blocking HTTP request. Returns a human-readable result even on error.
@@ -761,10 +846,10 @@ fn run_ntlm_for_url(
         let name = rustls::pki_types::ServerName::try_from(host).ok()?;
         let conn = rustls::ClientConnection::new(config, name).ok()?;
         let mut tls = rustls::StreamOwned::new(conn, tcp);
-        exchange_ntlm(&mut tls, &wire, rule, unpack, opts)
+        exchange_ntlm(&mut tls, &wire, method.eq_ignore_ascii_case("HEAD"), rule, unpack, opts)
     } else {
         let mut plain = tcp;
-        exchange_ntlm(&mut plain, &wire, rule, unpack, opts)
+        exchange_ntlm(&mut plain, &wire, method.eq_ignore_ascii_case("HEAD"), rule, unpack, opts)
     }
 }
 
@@ -1089,6 +1174,7 @@ fn send_raw_once(
         Err(e) => return SendResult::transport_error(&e),
     };
 
+    let is_head = method.eq_ignore_ascii_case("HEAD");
     let run_wire = |wire_bytes: &[u8]| -> SendResult {
         let tcp = match crate::upstream::connect(route.as_ref(), &host, port, opts.timeout) {
             Ok(t) => t,
@@ -1110,10 +1196,10 @@ fn send_raw_once(
                 Err(e) => return SendResult::transport_error(&format!("TLS to {host}:{port} failed: {e}")),
             };
             let mut tls = rustls::StreamOwned::new(conn, tcp);
-            exchange(&mut tls, wire_bytes, unpack, opts)
+            exchange(&mut tls, wire_bytes, is_head, unpack, opts)
         } else {
             let mut plain = tcp;
-            exchange(&mut plain, wire_bytes, unpack, opts)
+            exchange(&mut plain, wire_bytes, is_head, unpack, opts)
         }
     };
 
@@ -1163,10 +1249,10 @@ fn send_raw_once(
                 let Ok(name) = rustls::pki_types::ServerName::try_from(host.clone()) else { return first_res };
                 let Ok(conn) = rustls::ClientConnection::new(config, name) else { return first_res };
                 let mut tls = rustls::StreamOwned::new(conn, tcp);
-                exchange_ntlm(&mut tls, &wire, rule, unpack, opts).unwrap_or(first_res)
+                exchange_ntlm(&mut tls, &wire, is_head, rule, unpack, opts).unwrap_or(first_res)
             } else {
                 let mut plain = tcp;
-                exchange_ntlm(&mut plain, &wire, rule, unpack, opts).unwrap_or(first_res)
+                exchange_ntlm(&mut plain, &wire, is_head, rule, unpack, opts).unwrap_or(first_res)
             }
         }
         _ => first_res,
@@ -1177,6 +1263,7 @@ fn send_raw_once(
 fn exchange_ntlm(
     s: &mut (impl std::io::Read + std::io::Write),
     wire: &[u8],
+    is_head: bool,
     rule: &crate::auth::PlatformAuthRule,
     unpack: bool,
     opts: &SendOptions,
@@ -1186,18 +1273,8 @@ fn exchange_ntlm(
     std::io::Write::write_all(s, &t1).and_then(|()| std::io::Write::flush(s)).ok()?;
     let mut reader = std::io::BufReader::new(&mut *s);
     let head = read_head_bytes(&mut reader).ok()?;
-    let cl = head
-        .lines()
-        .skip(1)
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
-        })
-        .unwrap_or(0);
-    if cl > 0 {
-        let mut discard = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, cl.min(opts.max_body)), &mut discard);
-    }
+    // Drain the 401 Type 2 challenge body (Content-Length OR chunked) so the stream stays aligned.
+    let _ = read_framed_body(&mut reader, &head, is_head, opts.max_body);
     drop(reader);
     let ch = head.lines().skip(1).find_map(|l| {
         let (k, v) = l.split_once(':')?;
@@ -1207,11 +1284,13 @@ fn exchange_ntlm(
     let (cc, ft) = crate::auth::ntlm_now();
     let t3_hdr = crate::auth::ntlm_type3(ch, &rule.username, &rule.password, &rule.domain, crate::auth::ntlm_workstation(rule), cc, ft)?;
     let t3 = crate::auth::set_wire_header(wire, "Authorization", &t3_hdr, false)?;
-    Some(exchange(s, &t3, unpack, opts))
+    Some(exchange(s, &t3, is_head, unpack, opts))
 }
 
-/// Write the request and read the answer off one stream.
-fn exchange(s: &mut (impl std::io::Read + std::io::Write), wire: &[u8], unpack: bool, opts: &SendOptions) -> SendResult {
+/// Write the request and read the answer off one stream, honoring RFC 9112 §6.3 response framing
+/// (`HEAD`/1xx/204/304 bodyless responses, `Transfer-Encoding: chunked`, and `Content-Length`) so
+/// keep-alive servers that ignore `Connection: close` do not stall until the read timeout.
+fn exchange(s: &mut (impl std::io::Read + std::io::Write), wire: &[u8], is_head: bool, unpack: bool, opts: &SendOptions) -> SendResult {
     if let Err(e) = std::io::Write::write_all(s, wire).and_then(|()| std::io::Write::flush(s)) {
         return SendResult::transport_error(&format!("Could not send the request: {e}"));
     }
@@ -1227,9 +1306,108 @@ fn exchange(s: &mut (impl std::io::Read + std::io::Write), wire: &[u8], unpack: 
             break head;
         }
     };
+    let (raw, already_dechunked) = read_framed_body(&mut reader, &head, is_head, opts.max_body);
+    parse_raw_response(&head, raw, already_dechunked, is_head, unpack)
+}
+
+/// Read an HTTP/1.1 response body according to `head`'s framing, returning `(body, dechunked)`.
+fn read_framed_body(
+    reader: &mut impl std::io::BufRead,
+    head: &str,
+    is_head_req: bool,
+    max_body: u64,
+) -> (Vec<u8>, bool) {
+    use std::io::Read;
+    let code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    if is_head_req || (100..200).contains(&code) || code == 204 || code == 304 {
+        return (Vec::new(), false);
+    }
+    let is_chunked = head.lines().skip(1).any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
+    if is_chunked {
+        return (read_chunked_stream(reader, max_body), true);
+    }
+    let content_length = head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<u64>().ok()).flatten()
+    });
+    if let Some(cl) = content_length {
+        let target = cl.min(max_body) as usize;
+        let mut out = Vec::with_capacity(target.min(64 * 1024));
+        let mut buf = [0u8; 16 * 1024];
+        while out.len() < target {
+            let want = (target - out.len()).min(buf.len());
+            match reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        return (out, false);
+    }
     let mut raw = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, opts.max_body), &mut raw);
-    parse_raw_response(&head, raw, unpack)
+    let _ = reader.by_ref().take(max_body).read_to_end(&mut raw);
+    (raw, false)
+}
+
+/// Read an HTTP/1.1 `Transfer-Encoding: chunked` body directly from a buffered stream, stopping
+/// immediately at the terminating zero-length chunk and trailer blank line (never waiting for EOF).
+fn read_chunked_stream(reader: &mut impl std::io::BufRead, max_body: u64) -> Vec<u8> {
+    use std::io::{BufRead, Read};
+    const MAX_LINE: u64 = 64 * 1024;
+    const MAX_TRAILERS: usize = 128;
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+    loop {
+        let mut line = Vec::new();
+        let Ok(n) = reader.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut line) else { break };
+        if n == 0 || line.len() as u64 > MAX_LINE {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let size_str = text.split(';').next().unwrap_or("").trim();
+        let Ok(size) = u64::from_str_radix(size_str, 16) else { break };
+        if size == 0 {
+            for _ in 0..MAX_TRAILERS {
+                let mut t = Vec::new();
+                let Ok(tn) = reader.by_ref().take(MAX_LINE + 1).read_until(b'\n', &mut t) else { break };
+                if tn == 0 || t == b"\r\n" || t == b"\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        let mut rem = size;
+        while rem > 0 {
+            let want = (rem as usize).min(scratch.len());
+            match reader.read(&mut scratch[..want]) {
+                Ok(0) => return out,
+                Ok(got) => {
+                    let room = (max_body as usize).saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&scratch[..got.min(room)]);
+                    }
+                    rem -= got as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return out,
+            }
+        }
+        // Consume the trailing CRLF (or LF) terminating the chunk data.
+        let mut crlf = Vec::new();
+        let _ = reader.by_ref().take(2).read_until(b'\n', &mut crlf);
+    }
+    out
 }
 
 /// Read up to and including the blank line that ends the head.
@@ -1260,13 +1438,15 @@ fn read_head_bytes(r: &mut impl std::io::BufRead) -> Result<String, String> {
 
 /// Turn a verbatim head and the bytes after it into a [`SendResult`], keeping the header names
 /// as they were written.
-fn parse_raw_response(head: &str, raw: Vec<u8>, unpack: bool) -> SendResult {
+fn parse_raw_response(head: &str, raw: Vec<u8>, already_dechunked: bool, is_head_req: bool, unpack: bool) -> SendResult {
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("").trim_end();
     let (version, status) = match status_line.split_once(' ') {
         Some((v, rest)) if v.starts_with("HTTP/") => (v.to_string(), rest.trim().to_string()),
         _ => (String::new(), status_line.to_string()),
     };
+    let code = status_code(&status).unwrap_or(0);
+    let bodyless = is_head_req || (100..200).contains(&code) || code == 204 || code == 304;
 
     let mut kept: Vec<(String, String)> = Vec::new();
     let mut chunked = false;
@@ -1290,11 +1470,12 @@ fn parse_raw_response(head: &str, raw: Vec<u8>, unpack: bool) -> SendResult {
         kept.push((name.to_string(), value.to_string()));
     }
 
-    let mut data = if chunked { dechunk(&raw) } else { raw };
-    let wire_len = data.len();
-    if unpack {
+    let mut data = if chunked && !already_dechunked { dechunk(&raw) } else { raw };
+    let mut unpacked = false;
+    if unpack && !bodyless {
         if let Some(plain) = unpack_body(&encoding, &data) {
             data = plain;
+            unpacked = true;
         }
     }
     let body_len = data.len();
@@ -1306,21 +1487,28 @@ fn parse_raw_response(head: &str, raw: Vec<u8>, unpack: bool) -> SendResult {
         .unwrap_or_default();
 
     // the length has to describe the body that is actually carried, so it is rewritten when the
-    // body was joined up or unpacked, and added when the response never gave one
+    // body was joined up or unpacked, and added when the response never gave one (unless bodyless)
     let mut headers = String::new();
     let mut wrote_length = false;
     for (name, value) in &kept {
+        if unpacked && name.eq_ignore_ascii_case("content-encoding") {
+            continue;
+        }
         if name.eq_ignore_ascii_case("content-length") {
-            headers.push_str(&format!("{name}: {body_len}\n"));
+            if bodyless && !unpacked && !chunked {
+                headers.push_str(&format!("{name}: {value}\n"));
+            } else {
+                headers.push_str(&format!("{name}: {body_len}\n"));
+            }
             wrote_length = true;
         } else {
             headers.push_str(&format!("{name}: {value}\n"));
         }
     }
-    if !wrote_length {
+    if !wrote_length && !bodyless {
         headers.push_str(&format!("Content-Length: {body_len}\n"));
     }
-    SendResult { status, version, body: text, raw_body, elapsed: Default::default(), headers, length: wire_len, mime, error: None }
+    SendResult { status, version, body: text, raw_body, elapsed: Default::default(), headers, length: body_len, mime, error: None }
 }
 
 /// Join a chunked body. A malformed chunk ends the body where it stops, which is what a

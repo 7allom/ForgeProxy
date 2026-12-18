@@ -465,7 +465,7 @@ pub fn poll_all(
     if srv.is_empty() {
         return Err("No Interactor server set.".into());
     }
-    let agent = crate::http::agent(false, &relay_opts(opts))?;
+    let agent = crate::http::agent_for_url(false, &relay_opts(opts), &relay_url(srv, "/"))?;
     if payloads.is_empty() {
         return poll_payload(&agent, srv, "");
     }
@@ -748,8 +748,8 @@ pub fn register(session: &OastSession, token: &str, opts: &crate::http::SendOpti
         "correlation-id": session.correlation_id,
     })
     .to_string();
-    let agent = crate::http::agent(false, &relay_opts(opts)).map_err(RegisterError::Failed)?;
     let url = relay_url(&session.server, "/register");
+    let agent = crate::http::agent_for_url(false, &relay_opts(opts), &url).map_err(RegisterError::Failed)?;
     let mut req = agent.post(&url).set("Content-Type", "application/json");
     if let Some(auth) = authorization_for(token, session.raw_auth) {
         req = req.set("Authorization", &auth);
@@ -822,8 +822,8 @@ pub fn deregister(session: &OastSession, token: &str, opts: &crate::http::SendOp
         "secret-key": session.secret_key,
     })
     .to_string();
-    let agent = crate::http::agent(false, &relay_opts(opts))?;
     let url = relay_url(&session.server, "/deregister");
+    let agent = crate::http::agent_for_url(false, &relay_opts(opts), &url)?;
     let mut req = agent.post(&url).set("Content-Type", "application/json");
     if let Some(auth) = authorization_for(token, session.raw_auth) {
         req = req.set("Authorization", &auth);
@@ -998,13 +998,13 @@ fn read_sealed(session: &OastSession, body: &str) -> Result<Vec<InteractorIntera
 
 /// Ask a relay what has come in for this session.
 pub fn poll_session(session: &OastSession, token: &str, opts: &crate::http::SendOptions) -> Result<Vec<InteractorInteraction>, PollError> {
-    let agent = crate::http::agent(false, &relay_opts(opts)).map_err(PollError::Failed)?;
     let url = format!(
         "{}?id={}&secret={}",
         relay_url(&session.server, "/poll"),
         session.correlation_id,
         session.secret_key
     );
+    let agent = crate::http::agent_for_url(false, &relay_opts(opts), &url).map_err(PollError::Failed)?;
     let mut req = agent.get(&url).set("Accept", "application/json");
     if let Some(auth) = authorization_for(token, session.raw_auth) {
         req = req.set("Authorization", &auth);
