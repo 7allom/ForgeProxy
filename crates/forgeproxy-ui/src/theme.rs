@@ -148,18 +148,18 @@ pub const DARK_WORKSTATION: Palette = Palette {
     low: c(0x6AA8E0),
     info: c(0x9DA2A7),
     ed_text: c(0xCECECE),
-    ed_header_name: c(0xD1E8F9),
-    ed_header_value: c(0xBABABA),
-    ed_first_line: c(0xD1E8F9),
-    ed_line_numbers: c(0xBDBDBD),
-    ed_param_name: c(0xBBCDFF),
-    ed_param_value: c(0xA5C35B),
-    syn_key: c(0x9CDCFE),
-    syn_string: c(0xA5C35B),
-    syn_number: c(0xD7BA7D),
+    ed_header_name: c(0x79B8FF),
+    ed_header_value: c(0xD0D2D9),
+    ed_first_line: c(0x79B8FF),
+    ed_line_numbers: c(0x8B909D),
+    ed_param_name: c(0x9CDCFE),
+    ed_param_value: c(0xE5A07B),
+    syn_key: c(0x79B8FF),
+    syn_string: c(0xE5A07B),
+    syn_number: c(0x56D4C2),
     syn_literal: c(0xC586C0),
     ed_gutter: c(0x141418),
-    ed_lozenge: c(0x2A2A32),
+    ed_lozenge: c(0x363A48),
     st_new: c(0xCADAF0),
     st_progress: c(0x7E8AF0),
     st_postponed: c(0x648EF6),
@@ -1134,18 +1134,32 @@ pub fn caret(ui: &Ui, center: egui::Pos2, color: Color32) {
     ui.painter().add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-/// Draw one cell's text, clipped to the cell so a long value cannot run into the next column.
+/// Draw one cell's text with right padding and ellipsis truncation so long values do not collide.
 pub fn cell_text(ui: &Ui, cell: egui::Rect, text: &str, color: Color32) {
-    let clip = cell.intersect(ui.clip_rect());
-    if clip.is_positive() {
-        ui.painter().with_clip_rect(clip).text(
-            egui::pos2(cell.left(), cell.center().y),
-            egui::Align2::LEFT_CENTER,
-            text,
-            FontId::proportional(12.5),
-            color,
-        );
+    let max_w = (cell.width() - 6.0).max(0.0);
+    if max_w <= 2.0 {
+        return;
     }
+    let clip = cell.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat { font_id: FontId::proportional(12.5), color, ..Default::default() },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+    };
+    let galley = ui.painter().layout_job(job);
+    ui.painter().with_clip_rect(clip).galley(
+        egui::pos2(cell.left(), cell.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
 }
 
 /// Draw one numeric/tabular cell right-aligned in monospace so digits line up vertically.
@@ -1645,9 +1659,14 @@ pub fn status_pill(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egu
     status_pill_inner(ui, p, text, None, colour, true)
 }
 
-/// Non-interactive status badge (no click sense or hover highlight), for passive state readouts.
+/// Non-interactive status badge (flat, borderless, no click sense) for passive state readouts.
 pub fn status_badge(ui: &mut Ui, p: &Palette, text: &str, colour: Color32) -> egui::Response {
-    status_pill_inner(ui, p, text, None, colour, false)
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(FONT_CAPTION), p.text);
+    let size = egui::vec2(galley.size().x + 20.0, (galley.size().y + 6.0).max(20.0));
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().circle_filled(egui::pos2(rect.left() + 6.0, rect.center().y), 3.5, colour);
+    ui.painter().galley(egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0), galley, p.text);
+    resp
 }
 
 fn status_pill_inner(ui: &mut Ui, p: &Palette, text: &str, count: Option<usize>, colour: Color32, clickable: bool) -> egui::Response {
