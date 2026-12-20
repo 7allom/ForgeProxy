@@ -2503,4 +2503,170 @@ mod kittest_ui_tests {
             "empty Dashboard live crawl should omit redundant right-hand config pane"
         );
     }
+
+    #[test]
+    fn panel_width_range_never_crushes_central_or_inverts() {
+        for avail in [1600.0, 1200.0, 960.0, 800.0, 640.0, 480.0, 320.0, 120.0, 0.0] {
+            let r = theme::panel_width_range(avail, 220.0, 420.0, 0.45, 260.0);
+            assert!(
+                r.start() <= r.end(),
+                "avail={avail}: inverted range {r:?}"
+            );
+            assert!(
+                *r.end() <= avail + 0.01,
+                "avail={avail}: max {} exceeds available width",
+                r.end()
+            );
+            if avail > 340.0 {
+                assert!(
+                    avail - *r.end() >= 259.9,
+                    "avail={avail}: max {} leaves less than 260px for CentralPanel",
+                    r.end()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_viewports_keep_controls_inside_screen_and_central_alive() {
+        use egui::accesskit::Role;
+
+        let entry = crate::test_utils::HttpFixture::get("api.example.test", "/v1/orders")
+            .with_response("200 OK", r#"{"orders":[]}"#)
+            .into_history_entry(1, "Proxy");
+
+        let views: &[(&str, Tab, fn(&mut App))] = &[
+            ("Dashboard", Tab::Dashboard, |app| {
+                app.dash_sub = 0;
+            }),
+            ("Findings", Tab::Dashboard, |app| {
+                app.dash_sub = 1;
+            }),
+            ("Proxy", Tab::Proxy, |app| {
+                app.proxy_sub = 1;
+            }),
+            ("Target", Tab::Target, |app| {
+                app.target_sub = 0;
+            }),
+            ("Repeater", Tab::Repeater, |app| {
+                app.repeater_tabs[0].url = "https://api.example.test/v1/orders".into();
+                app.repeater_tabs[0].request = "GET /v1/orders HTTP/1.1\r\nHost: api.example.test\r\n\r\n".into();
+            }),
+            ("Intruder", Tab::Intruder, |app| {
+                app.int_target = "https://api.example.test/v1/orders".into();
+                app.int_template = "GET /v1/orders?id=§1§ HTTP/1.1\r\nHost: api.example.test\r\n\r\n".into();
+            }),
+            ("Automation", Tab::Automation, |app| {
+                app.global.automation_subtab = 0;
+                app.global.settings.external_tools.push(crate::tooling::ExternalTool {
+                    name: "Inspect".into(),
+                    command: "python3".into(),
+                    args: "-c pass {url}".into(),
+                    ..Default::default()
+                });
+                app.global.automation_sel = crate::ui_automation::AutomationSel::Program(0);
+            }),
+        ];
+
+        let mut failures = Vec::new();
+        // Column headers inside horizontally scrollable data tables (`fitted_table`) intentionally
+        // overflow horizontally on narrow windows so columns stay readable.
+        let table_headers = [
+            "#", "Time", "Tool", "Method", "Host", "Path", "Operation",
+            "Status code", "Length", "MIME type", "Proto", "Note",
+            "Duration", "Findings", "Status", "Target",
+        ];
+        for size in [egui::vec2(960.0, 700.0), egui::vec2(800.0, 600.0)] {
+            for &(name, tab, setup) in views {
+                let mut harness = build_harness(tab, ThemeMode::DarkWorkstation, size);
+                harness.state_mut().global.history.push(entry.clone());
+                crate::actions::sync_site_map(harness.state_mut());
+                setup(harness.state_mut());
+                // Settle atomic wrapping toolbar width caches across frames.
+                harness.run_steps(4);
+
+                let right_limit = size.x + 1.5;
+                let mut clipped = Vec::new();
+                for role in [Role::Button, Role::ComboBox, Role::CheckBox, Role::TextInput] {
+                    for node in harness.query_all_by_role(role) {
+                        let Some(r) = rect_from_node(&node) else { continue };
+                        if r.width() <= 0.0 || r.height() <= 0.0 {
+                            continue;
+                        }
+                        if role == Role::Button
+                            && matches!(name, "Proxy" | "Target" | "Automation")
+                            && node.label().is_some_and(|l| table_headers.contains(&l.as_str()))
+                        {
+                            continue;
+                        }
+                        if r.right() > right_limit {
+                            clipped.push(format!(
+                                "{role:?} {:?} right={:.1} > {right_limit:.1}",
+                                node.label().or_else(|| node.value()),
+                                r.right()
+                            ));
+                        }
+                    }
+                }
+                if !clipped.is_empty() {
+                    failures.push(format!(
+                        "{name} @ {}x{}: controls clipped past right edge:\n  {}",
+                        size.x,
+                        size.y,
+                        clipped.join("\n  ")
+                    ));
+                }
+
+                // Verify core workbench controls remain visible and CentralPanel didn't collapse.
+                let central_ok = match name {
+                    "Dashboard" => harness.query_by_label("New scan").is_some(),
+                    "Findings" => {
+                        let min_sev_lbl = harness.query_by_label("Min severity:").and_then(|n| rect_from_node(&n));
+                        let sev_combo = harness
+                            .query_all_by_role(Role::ComboBox)
+                            .find(|n| matches!(n.label().as_deref().or(n.value().as_deref()), Some("Low" | "Info" | "Medium" | "Information")))
+                            .and_then(|n| rect_from_node(&n));
+                        let atomic_pair = match (min_sev_lbl, sev_combo) {
+                            (Some(lr), Some(cr)) => (lr.center().y - cr.center().y).abs() <= 6.0 && cr.left() >= lr.right() - 2.0,
+                            _ => min_sev_lbl.is_some(),
+                        };
+                        harness.query_by_label("Export").is_some()
+                            && atomic_pair
+                            && harness.query_by_label("Include FP").is_some()
+                    }
+                    "Proxy" => {
+                        harness.query_by_label("Expr").is_some()
+                            && harness.query_by_label("Showing 1 of 1 requests").is_some()
+                    }
+                    "Target" => {
+                        harness.query_by_label("Import API…").is_some()
+                            && harness.query_by_label("Scope only").is_some()
+                    }
+                    "Repeater" => {
+                        harness.query_by_label("Send").is_some()
+                            && harness.query_by_label("Actions").is_some()
+                            && harness.query_by_label("Auto CL").is_some()
+                            && harness.query_by_label("Split: H").is_some()
+                    }
+                    "Intruder" => {
+                        harness.query_by_label("Start attack").is_some()
+                            && harness.query_all_by_label("Payloads").next().is_some()
+                    }
+                    "Automation" => {
+                        harness.query_by_label("+ New").is_some()
+                            && harness.query_by_label("Run").is_some()
+                            && harness.query_by_label("Run history").is_some()
+                    }
+                    _ => true,
+                };
+                if !central_ok {
+                    failures.push(format!(
+                        "{name} @ {}x{}: expected key controls missing or collapsed",
+                        size.x, size.y
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
