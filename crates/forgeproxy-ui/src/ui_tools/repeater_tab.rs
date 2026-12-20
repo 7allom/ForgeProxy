@@ -378,16 +378,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                     let is_act = i == active;
                     let group_col = t.group.as_ref().map(|g| {
                         let raw = theme::HIGHLIGHTS[App::repeater_group_color_idx(g)].1;
-                        // Darken bright neon tints on Light theme so tab accents stay clearly visible.
-                        if p.panel.r() > 128 {
-                            egui::Color32::from_rgb(
-                                (raw.r() as f32 * 0.65) as u8,
-                                (raw.g() as f32 * 0.65) as u8,
-                                (raw.b() as f32 * 0.65) as u8,
-                            )
-                        } else {
-                            raw
-                        }
+                        theme::highlight_border(p, raw)
                     });
                     let border_col = group_col.unwrap_or(p.border_subtle);
                     let hover = match (&t.group, t.url.is_empty()) {
@@ -429,16 +420,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                                 )
                                 .on_hover_text(hover);
                             if can_close {
-                                let x_col = if is_act { p.selection_text } else { p.disabled };
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new("×").size(theme::FONT_UI).color(x_col))
-                                            .frame(false)
-                                            .min_size(egui::vec2(14.0, 14.0)),
-                                    )
-                                    .on_hover_text("Close tab")
-                                    .clicked()
-                                {
+                                if theme::close_button_sized(ui, p, 14.0, "Close tab").clicked() {
                                     action = Some(TabAction::Close(i));
                                 }
                             }
@@ -462,18 +444,18 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                         action = Some(TabAction::Close(i));
                     }
                     r.context_menu(|ui| {
-                        if ui.button("Rename").clicked() {
+                        if theme::context_menu_item(ui, p, "Rename", None, true).clicked() {
                             app.project.rep_renaming = Some((t.id, t.title.clone()));
                             ui.close_menu();
                         }
-                        if ui.button("Duplicate").clicked() {
+                        if theme::context_menu_item(ui, p, "Duplicate", None, true).clicked() {
                             action = Some(TabAction::Duplicate(i));
                             ui.close_menu();
                         }
                         ui.menu_button("Group", |ui| {
                             for g in &existing_groups {
                                 let checked = t.group.as_deref() == Some(g.as_str());
-                                if ui.selectable_label(checked, g).clicked() {
+                                if theme::menu_check_item(ui, p, g, checked, None).clicked() {
                                     action = Some(TabAction::SetGroup(i, Some(g.clone())));
                                     ui.close_menu();
                                 }
@@ -481,21 +463,21 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                             if !existing_groups.is_empty() {
                                 ui.separator();
                             }
-                            if ui.button("New group…").clicked() {
+                            if theme::context_menu_item(ui, p, "New group…", None, true).clicked() {
                                 app.project.rep_grouping = Some((t.id, t.group.clone().unwrap_or_default()));
                                 ui.close_menu();
                             }
-                            if t.group.is_some() && ui.button("Remove from group").clicked() {
+                            if t.group.is_some() && theme::context_menu_item(ui, p, "Remove from group", None, true).clicked() {
                                 action = Some(TabAction::SetGroup(i, None));
                                 ui.close_menu();
                             }
                         });
                         if let Some(g) = &t.group {
-                            if ui.button(format!("Send group \"{g}\" sequentially")).clicked() {
+                            if theme::context_menu_item(ui, p, &format!("Send group \"{g}\" sequentially"), None, true).clicked() {
                                 *send_group = Some((g.clone(), crate::repeater::GroupSendMode::Sequential));
                                 ui.close_menu();
                             }
-                            if ui.button(format!("Send group \"{g}\" in parallel")).clicked() {
+                            if theme::context_menu_item(ui, p, &format!("Send group \"{g}\" in parallel"), None, true).clicked() {
                                 *send_group = Some((g.clone(), crate::repeater::GroupSendMode::Parallel));
                                 ui.close_menu();
                             }
@@ -506,7 +488,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                         ui.add_enabled_ui(can, |ui| {
                             ui.menu_button("Compare response with…", |ui| {
                                 for (j, title) in &others {
-                                    if ui.button(format!("Tab {title}")).clicked() {
+                                    if theme::context_menu_item(ui, p, &format!("Tab {title}"), None, true).clicked() {
                                         action = Some(TabAction::Compare(i, *j));
                                         ui.close_menu();
                                     }
@@ -514,11 +496,11 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                             });
                         }).response.on_disabled_hover_text("Both tabs need a response: send their requests first");
                         ui.separator();
-                        if ui.button("Close").clicked() {
+                        if theme::context_menu_item(ui, p, "Close", None, true).clicked() {
                             action = Some(TabAction::Close(i));
                             ui.close_menu();
                         }
-                        if ui.add_enabled(app.project.repeater_tabs.len() > 1, egui::Button::new("Close others")).clicked() {
+                        if theme::context_menu_item(ui, p, "Close others", None, app.project.repeater_tabs.len() > 1).clicked() {
                             action = Some(TabAction::CloseOthers(i));
                             ui.close_menu();
                         }
@@ -526,13 +508,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                 }
             });
         });
-        if ui.add(
-            egui::Button::new(RichText::new("+").size(theme::FONT_TITLE).color(p.strong))
-                .fill(p.header)
-                .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                .corner_radius(egui::CornerRadius::same(p.corner))
-                .min_size(egui::vec2(26.0, theme::TOOLBAR_H)),
-        ).on_hover_text("New tab").clicked() {
+        if theme::plain_button(ui, p, "+", true).on_hover_text("New tab").clicked() {
             action = Some(TabAction::New);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -847,12 +823,12 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                             load_draft = Some((m.payload.clone(), is_bin));
                         }
                         row.context_menu(|ui| {
-                            if ui.button("Load into composer").clicked() {
+                            if theme::context_menu_item(ui, p, "Load into composer", None, true).clicked() {
                                 let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
                                 load_draft = Some((m.payload.clone(), is_bin));
                                 ui.close_menu();
                             }
-                            if ui.button("Copy payload").clicked() {
+                            if theme::context_menu_item(ui, p, "Copy payload", None, true).clicked() {
                                 ui.ctx().copy_text(m.payload.clone());
                                 ui.close_menu();
                             }

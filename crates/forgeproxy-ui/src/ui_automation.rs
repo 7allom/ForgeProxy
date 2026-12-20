@@ -1040,11 +1040,11 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
             .filter(|(_, t)| program_matches(t, &query))
             .collect();
 
-        ui.label(bold("Registered programs", 12.5).color(p.strong));
+        ui.label(bold("Registered programs", theme::FONT_UI).color(p.strong));
         if app.global.settings.external_tools.is_empty() {
-            ui.label(RichText::new("None yet. \"+ New tool\" adds one.").size(11.5).color(p.disabled));
+            ui.label(RichText::new("None yet. \"+ New tool\" adds one.").size(theme::FONT_CAPTION).color(p.disabled));
         } else if programs.is_empty() {
-            ui.label(RichText::new("No program matches the search.").size(11.5).color(p.disabled));
+            ui.label(RichText::new("No program matches the search.").size(theme::FONT_CAPTION).color(p.disabled));
         }
         for (i, tool) in programs {
             let sel = app.global.automation_sel == AutomationSel::Program(i);
@@ -1075,10 +1075,8 @@ fn search_box(app: &mut App, ui: &mut Ui) {
                 .desired_width(room),
         )
         .on_hover_text("Matches a name or executable, ignoring case");
-        if ui
-            .add_enabled(!app.global.automation_filter.is_empty(), egui::Button::new("×").frame(false))
-            .on_hover_text("Clear the search")
-            .clicked()
+        if !app.global.automation_filter.is_empty()
+            && theme::close_button_sized(ui, &theme::palette_for(ui), 18.0, "Clear the search").clicked()
         {
             app.global.automation_filter.clear();
         }

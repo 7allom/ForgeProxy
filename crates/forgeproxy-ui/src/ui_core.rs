@@ -611,13 +611,7 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     theme::TOOLBAR_H,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (xr, xs) = ui.allocate_exact_size(egui::vec2(theme::TOOLBAR_H, theme::TOOLBAR_H), egui::Sense::click());
-                    xs.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
-                    if xs.hovered() {
-                        ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
-                    }
-                    ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(theme::FONT_TITLE), if xs.hovered() { p.strong } else { p.text });
-                    if xs.on_hover_text("Close").clicked() {
+                    if theme::close_button(ui, p, "Close").clicked() {
                         close = true;
                     }
                     if tab == DrawerTab::EventLog {

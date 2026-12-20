@@ -826,11 +826,11 @@ pub(super) fn output_pane(
                                         .show(ui);
                                     let selected = crate::editor::prepare_context_menu(&out, plain);
                                     out.response.context_menu(|ui| {
+                                    let pal = theme::palette_for(ui);
                                     let sel_text = selected.as_deref().unwrap_or("");
                                     let url_candidate = extract_first_url(sel_text);
                                     let scope_candidate = extract_scope_prefix(sel_text);
-                                    if ui
-                                        .add_enabled(!sel_text.is_empty(), egui::Button::new("Copy selection"))
+                                    if theme::context_menu_item(ui, &pal, "Copy selection", None, !sel_text.is_empty())
                                         .clicked()
                                     {
                                         ui.ctx().copy_text(sel_text.to_string());
@@ -841,22 +841,14 @@ pub(super) fn output_pane(
                                         );
                                         ui.close_menu();
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            url_candidate.is_some(),
-                                            egui::Button::new("Send URL to Repeater"),
-                                        )
+                                    if theme::context_menu_item(ui, &pal, "Send URL to Repeater", None, url_candidate.is_some())
                                         .on_disabled_hover_text("Select an http:// or https:// URL first")
                                         .clicked()
                                     {
                                         send_url = url_candidate;
                                         ui.close_menu();
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            scope_candidate.is_some(),
-                                            egui::Button::new("Add host to Scope"),
-                                        )
+                                    if theme::context_menu_item(ui, &pal, "Add host to Scope", None, scope_candidate.is_some())
                                         .on_disabled_hover_text("Select a URL or hostname first")
                                         .clicked()
                                     {

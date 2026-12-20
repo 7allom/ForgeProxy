@@ -603,19 +603,19 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
                     label,
                     crate::theme::PopupEdge::Right,
                     |ui| {
-                        if ui.button("Copy message").clicked() {
+                        if crate::theme::menu_item(ui, p, "Copy message", None).clicked() {
                             ui.ctx().copy_text(text.to_string());
                             crate::theme::mark_copied(ui.ctx(), copy_id);
                             crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied message");
                             crate::theme::close_bar_popup(ui);
                         }
-                        if !body.is_empty() && ui.button("Copy body").clicked() {
+                        if !body.is_empty() && crate::theme::menu_item(ui, p, "Copy body", None).clicked() {
                             ui.ctx().copy_text(body.to_string());
                             crate::theme::mark_copied(ui.ctx(), copy_id);
                             crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied body");
                             crate::theme::close_bar_popup(ui);
                         }
-                        if is_request && ui.button("Copy as cURL").clicked() {
+                        if is_request && crate::theme::menu_item(ui, p, "Copy as cURL", None).clicked() {
                             let origin = infer_origin_from_raw(text);
                             let curl = crate::export::to_curl(text, &origin);
                             ui.ctx().copy_text(curl);
@@ -1267,10 +1267,7 @@ fn find_bar(
                         replace_action = Some(ReplaceAction::All);
                     }
                 }
-                let close = ui
-                    .add(egui::Button::new(egui::RichText::new("×").size(crate::theme::FONT_TITLE).color(p.disabled)).frame(false))
-                    .on_hover_text("Close (Esc)")
-                    .clicked();
+                let close = crate::theme::close_button(ui, p, "Close (Esc)").clicked();
                 if close || (typing && escape) {
                     st.open = false;
                 }

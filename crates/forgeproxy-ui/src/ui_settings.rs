@@ -160,12 +160,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette, search: &mut String) {
         ui.spacing_mut().item_spacing.x = 4.0;
         let w = (ui.available_width() - if search.is_empty() { 0.0 } else { 20.0 }).max(40.0);
         ui.add(egui::TextEdit::singleline(search).desired_width(w).hint_text("Search"));
-        if !search.is_empty()
-            && ui
-                .add(egui::Button::new(RichText::new("×").size(theme::FONT_UI).color(p.disabled)).frame(false))
-                .on_hover_text("Clear search")
-                .clicked()
-        {
+        if !search.is_empty() && theme::close_button_sized(ui, p, 18.0, "Clear search").clicked() {
             search.clear();
         }
     });
@@ -284,11 +279,11 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
             theme::menu_button_aligned(ui, p, "settings_manage", "Manage settings", theme::PopupEdge::Right, |ui| {
-                if ui.button("Load settings from a configuration file…").clicked() {
+                if theme::menu_item(ui, p, "Load settings from a configuration file…", None).clicked() {
                     theme::close_bar_popup(ui);
                     crate::ui_core::load_config_native(app);
                 }
-                if ui.button("Save project (includes project settings)").clicked() {
+                if theme::menu_item(ui, p, "Save project (includes project settings)", None).clicked() {
                     theme::close_bar_popup(ui);
                     crate::ui_core::save_project(app);
                 }

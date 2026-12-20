@@ -194,14 +194,11 @@ pub(super) fn hotkeys_editor(app: &mut App, ui: &mut Ui, p: &Palette) {
             let changed = app.global.settings.hotkeys.contains_key(meta.id);
             let mut reset_clicked = false;
             if changed {
-                let r = ui.put(
-                    cells[2].shrink2(egui::vec2(2.0, 2.0)),
-                    egui::Button::new(RichText::new("Reset").size(theme::FONT_CAPTION).color(p.text))
-                        .fill(p.header)
-                        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                        .corner_radius(p.corner)
-                        .min_size(egui::vec2(0.0, 18.0)),
-                );
+                let r = ui
+                    .allocate_new_ui(egui::UiBuilder::new().max_rect(cells[2].shrink2(egui::vec2(2.0, 2.0))), |ui| {
+                        theme::compact_button(ui, p, "Reset", true)
+                    })
+                    .inner;
                 if r.on_hover_text(format!("Back to {}", meta.default.display_label())).clicked() {
                     reset = Some(meta.id.to_string());
                     reset_clicked = true;

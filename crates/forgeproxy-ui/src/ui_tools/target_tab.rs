@@ -431,7 +431,7 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.add_space(10.0);
                     ui.label(bold("Remediation", theme::FONT_UI).color(p.strong));
                     for m in &w.mitigations {
-                        ui.add(egui::Label::new(RichText::new(format!("• {m}")).color(p.text)).wrap());
+                        ui.add(egui::Label::new(RichText::new(format!("- {m}")).color(p.text)).wrap());
                         ui.add_space(4.0);
                     }
                 }
@@ -625,21 +625,21 @@ fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
                             row_pick = Some(id);
                         }
                         row.context_menu(|ui| {
-                            if ui.button("Copy URL").clicked() {
+                            if theme::context_menu_item(ui, p, "Copy URL", None, true).clicked() {
                                 ui.ctx().copy_text(h.url.clone());
                                 ui.close_menu();
                             }
                             if id != 0 {
                                 ui.separator();
-                                if ui.button("Send to Repeater").clicked() {
+                                if theme::context_menu_item(ui, p, "Send to Repeater", None, true).clicked() {
                                     send_pick = Some((id, actions::SendTo::Repeater));
                                     ui.close_menu();
                                 }
-                                if ui.button("Send to Intruder").clicked() {
+                                if theme::context_menu_item(ui, p, "Send to Intruder", None, true).clicked() {
                                     send_pick = Some((id, actions::SendTo::Intruder));
                                     ui.close_menu();
                                 }
-                                if ui.button("Scan this request").clicked() {
+                                if theme::context_menu_item(ui, p, "Scan this request", None, true).clicked() {
                                     send_pick = Some((id, actions::SendTo::Scanner));
                                     ui.close_menu();
                                 }

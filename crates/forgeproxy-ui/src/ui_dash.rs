@@ -1380,9 +1380,9 @@ fn finding_row_context_menu(
     entry_exists: bool,
     out: &mut Option<FindingAction>,
 ) {
+    let pal = theme::palette_for(ui);
     if let Some(eid) = entry_id {
-        if ui
-            .add_enabled(entry_exists, egui::Button::new("Open in HTTP History"))
+        if theme::context_menu_item(ui, &pal, "Open in HTTP History", None, entry_exists)
             .clicked()
         {
             *out = Some(FindingAction::OpenInHistory(eid));
@@ -1390,17 +1390,16 @@ fn finding_row_context_menu(
         }
         ui.separator();
     }
-    if ui.button("Send to Repeater").clicked() {
+    if theme::context_menu_item(ui, &pal, "Send to Repeater", None, true).clicked() {
         *out = Some(FindingAction::Repeater);
         ui.close_menu();
     }
-    if ui.button("Send to Intruder").clicked() {
+    if theme::context_menu_item(ui, &pal, "Send to Intruder", None, true).clicked() {
         *out = Some(FindingAction::Intruder);
         ui.close_menu();
     }
     ui.separator();
-    if ui
-        .button("Open in Terminal")
+    if theme::context_menu_item(ui, &pal, "Open in Terminal", None, true)
         .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
         .clicked()
     {
@@ -1411,7 +1410,7 @@ fn finding_row_context_menu(
         *out = Some(FindingAction::External(pick));
     }
     ui.separator();
-    if ui.button("Delete finding").clicked() {
+    if theme::context_menu_item(ui, &pal, "Delete finding", None, true).clicked() {
         *out = Some(FindingAction::Delete);
         ui.close_menu();
     }

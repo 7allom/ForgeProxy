@@ -429,13 +429,10 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 }
                             }
                         });
-                        if is_last && ui.add(
-                            egui::Button::new(RichText::new("Smart decode").size(theme::FONT_UI).color(p.text))
-                                .fill(p.header)
-                                .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                                .corner_radius(egui::CornerRadius::same(p.corner))
-                                .min_size(egui::vec2(190.0, theme::CONTROL_H)),
-                        ).clicked() {
+                        if is_last && ui.allocate_ui(egui::vec2(190.0, theme::CONTROL_H), |ui| {
+                            ui.set_min_width(190.0);
+                            theme::plain_button(ui, p, "Smart decode", true)
+                        }).inner.clicked() {
                             let layers: Vec<_> = decoder_ops::smart_decode(&data)
                                 .into_iter()
                                 .map(|(cc, out)| dec_output(out, format!("Smart decode: {}", cc.label())))
@@ -488,12 +485,7 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add(egui::Label::new(RichText::new(msg).color(p.text)).wrap());
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let del_btn = egui::Button::new(bold("Delete", theme::FONT_UI).color(theme::text_on(p.error)))
-                        .fill(p.error)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(egui::CornerRadius::same(p.corner))
-                        .min_size(egui::vec2(72.0, theme::CONTROL_H));
-                    if ui.add(del_btn).clicked() {
+                    if theme::danger_button(ui, p, "Delete", true).clicked() {
                         do_delete = true;
                     }
                     if theme::plain_button(ui, p, "Cancel", true).clicked() {

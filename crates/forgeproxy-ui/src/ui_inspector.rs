@@ -452,13 +452,7 @@ fn inspector_panel_inner(
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (xr, xs) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
-                    xs.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Hide Inspector"));
-                    if xs.hovered() {
-                        ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
-                    }
-                    ui.painter().text(xr.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(crate::theme::FONT_TITLE), if xs.hovered() { p.strong } else { p.disabled });
-                    if xs.on_hover_text("Hide Inspector").clicked() {
+                    if crate::theme::close_button_sized(ui, p, 20.0, "Hide Inspector").clicked() {
                         state.show_inspector = false;
                     }
                 });
@@ -765,28 +759,29 @@ impl Rows<'_> {
             }
         });
         hit.context_menu(|ui| {
-            if ui.button("Copy value").clicked() {
+            let pal = crate::theme::palette_for(ui);
+            if crate::theme::context_menu_item(ui, &pal, "Copy value", None, true).clicked() {
                 ui.ctx().copy_text(v.to_string());
                 crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied value");
                 ui.close_menu();
             }
-            if ui.button("Copy name and value").clicked() {
+            if crate::theme::context_menu_item(ui, &pal, "Copy name and value", None, true).clicked() {
                 let sep = if kind.contains("eader") { ": " } else { "=" };
                 ui.ctx().copy_text(format!("{k}{sep}{v}"));
                 crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied name and value");
                 ui.close_menu();
             }
-            if ui.button("Decode").clicked() {
+            if crate::theme::context_menu_item(ui, &pal, "Decode", None, true).clicked() {
                 crate::editor::offer_to_decoder(ui.ctx(), &source, v);
                 ui.close_menu();
             }
             if self.can_edit && kind == "Header" {
                 ui.separator();
-                if ui.button("Edit header").clicked() {
+                if crate::theme::context_menu_item(ui, &pal, "Edit header", None, true).clicked() {
                     *self.start_edit_header = Some((k.to_string(), v.to_string()));
                     ui.close_menu();
                 }
-                if ui.button("Delete header").clicked() {
+                if crate::theme::context_menu_item(ui, &pal, "Delete header", None, true).clicked() {
                     *self.delete_header = Some(k.to_string());
                     ui.close_menu();
                 }
