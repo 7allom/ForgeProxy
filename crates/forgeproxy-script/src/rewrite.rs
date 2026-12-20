@@ -125,9 +125,24 @@ pub fn filter_for_target(rules: &[Rule], host: &str, in_scope: bool) -> Vec<Rule
     rules.iter().filter(|r| r.applies_to(host, in_scope)).cloned().collect()
 }
 
-fn matcher(rule: &Rule) -> Option<Regex> {
+fn matcher_with_warning(rule: &Rule) -> (Option<Regex>, Option<String>) {
     let pattern = if rule.regex { rule.match_text.clone() } else { regex::escape(&rule.match_text) };
-    crate::regex_cache::get_with(&pattern, !rule.case_sensitive)
+    if let Some(re) = crate::regex_cache::get_with(&pattern, !rule.case_sensitive) {
+        return (Some(re), None);
+    }
+    let err_msg = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!rule.case_sensitive)
+        .build()
+        .err()
+        .map(|e| {
+            let label = if rule.comment.trim().is_empty() {
+                "unnamed rule"
+            } else {
+                rule.comment.trim()
+            };
+            format!("Invalid regex in {} rule '{label}' ({}): {e}", rule.kind.label(), rule.match_text)
+        });
+    (None, err_msg)
 }
 
 fn header_line_matches(existing: &str, candidate: &str) -> bool {
@@ -141,7 +156,7 @@ fn header_line_matches(existing: &str, candidate: &str) -> bool {
     }
 }
 
-fn apply_headers(rule: &Rule, headers: &str) -> String {
+fn apply_headers(rule: &Rule, headers: &str, warnings: &mut Vec<String>) -> String {
     if rule.match_text.is_empty() {
         if rule.replace_text.is_empty() {
             return headers.to_string();
@@ -156,7 +171,15 @@ fn apply_headers(rule: &Rule, headers: &str) -> String {
         h.push_str(&rule.replace_text);
         return h;
     }
-    let Some(re) = matcher(rule) else { return headers.to_string() };
+    let re = match matcher_with_warning(rule) {
+        (Some(re), _) => re,
+        (None, warn) => {
+            if let Some(w) = warn {
+                warnings.push(w);
+            }
+            return headers.to_string();
+        }
+    };
     let mut out = Vec::new();
     for line in headers.lines() {
         if re.is_match(line) {
@@ -175,11 +198,12 @@ fn apply_headers(rule: &Rule, headers: &str) -> String {
     out.join("\n")
 }
 
-fn apply_body(rule: &Rule, body: &str) -> String {
+fn apply_body(rule: &Rule, body: &str, warnings: &mut Vec<String>) -> String {
     if rule.match_text.is_empty() {
         return body.to_string();
     }
-    match matcher(rule) {
+    let (re, warn) = matcher_with_warning(rule);
+    match re {
         Some(re) => {
             if rule.regex {
                 re.replace_all(body, rule.replace_text.as_str()).into_owned()
@@ -187,7 +211,12 @@ fn apply_body(rule: &Rule, body: &str) -> String {
                 re.replace_all(body, regex::NoExpand(&rule.replace_text)).into_owned()
             }
         }
-        None => body.to_string(),
+        None => {
+            if let Some(w) = warn {
+                warnings.push(w);
+            }
+            body.to_string()
+        }
     }
 }
 
@@ -243,17 +272,18 @@ pub fn apply(rules: &[Rule], request: bool, headers: &str, body: &str) -> (Strin
 pub fn apply_collecting(rules: &[Rule], request: bool, headers: &str, body: &str) -> (String, String, Vec<String>) {
     let mut h = headers.to_string();
     let mut b = body.to_string();
+    let mut warnings = Vec::new();
     for r in rules.iter().filter(|r| r.enabled && r.kind.is_request() == request && !r.kind.is_first_line()) {
         if r.kind.is_header() {
-            h = apply_headers(r, &h);
+            h = apply_headers(r, &h, &mut warnings);
         } else {
-            b = apply_body(r, &b);
+            b = apply_body(r, &b, &mut warnings);
         }
     }
     if b.len() != body.len() {
         h = reconcile_content_length(&h, b.len());
     }
-    (h, b, Vec::new())
+    (h, b, warnings)
 }
 
 /// Apply the enabled "Request first line" rules to a request line ("GET /a?b=1 HTTP/1.1").
@@ -261,8 +291,9 @@ pub fn apply_collecting(rules: &[Rule], request: bool, headers: &str, body: &str
 /// same text in a header or in the body.
 pub fn apply_first_line(rules: &[Rule], line: &str) -> String {
     let mut out = line.to_string();
+    let mut warnings = Vec::new();
     for r in rules.iter().filter(|r| r.enabled && r.kind.is_first_line()) {
-        out = apply_body(r, &out);
+        out = apply_body(r, &out, &mut warnings);
     }
     out.replace(['\r', '\n'], "")
 }
@@ -744,5 +775,35 @@ mod tests {
         assert_eq!(filter_for_target(&rules, "api.internal.test", false).len(), 1);
         assert_eq!(filter_for_target(&rules, "evil-internal.test", true).len(), 1);
         assert_eq!(filter_for_target(&rules, "other.example", false).len(), 0);
+    }
+
+    #[test]
+    fn apply_collecting_surfaces_invalid_regex_warnings() {
+        let mut bad_header = r(RuleType::RequestHeader, true, "(unclosed_hdr", "X: 1");
+        bad_header.comment = "Bad header rule".into();
+        let bad_body = r(RuleType::RequestBody, true, "[unclosed_body", "X");
+        let good_body = r(RuleType::RequestBody, false, "hello", "world");
+
+        let (h, b, warnings) = apply_collecting(
+            &[bad_header, bad_body, good_body],
+            true,
+            "Host: example.test",
+            "hello",
+        );
+        assert_eq!(h, "Host: example.test");
+        assert_eq!(b, "world");
+        assert_eq!(warnings.len(), 2, "expected 2 warnings, got: {warnings:?}");
+        assert!(warnings[0].contains("Bad header rule"), "got: {}", warnings[0]);
+        assert!(warnings[0].contains("(unclosed_hdr"), "got: {}", warnings[0]);
+        assert!(warnings[1].contains("Request body"), "got: {}", warnings[1]);
+        assert!(warnings[1].contains("[unclosed_body"), "got: {}", warnings[1]);
+
+        let (_, _, clean_warnings) = apply_collecting(
+            &[r(RuleType::RequestBody, true, "^hello$", "hi")],
+            true,
+            "",
+            "hello",
+        );
+        assert!(clean_warnings.is_empty(), "valid regex must produce no warnings: {clean_warnings:?}");
     }
 }

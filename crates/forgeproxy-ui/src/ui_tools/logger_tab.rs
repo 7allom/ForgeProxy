@@ -161,12 +161,21 @@ struct TrafficRows {
     key: TrafficKey,
     rows: std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>,
     in_view: usize,
+    filter_errors: std::sync::Arc<Vec<String>>,
 }
 
-/// The rows the table shows, how many entries the view holds before filtering, and whether a
-/// search of the messages is still reading: from the cache when nothing it was built from has
-/// changed, else rebuilt and cached.
-fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>, usize, bool) {
+/// The rows the table shows, how many entries the view holds before filtering, whether a
+/// search of the messages is still reading, and any traffic-filter script diagnostics:
+/// from the cache when nothing it was built from has changed, else rebuilt and cached.
+fn traffic_rows(
+    app: &App,
+    ctx: &egui::Context,
+) -> (
+    std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>,
+    usize,
+    bool,
+    std::sync::Arc<Vec<String>>,
+) {
     let id = egui::Id::new("traffic_rows");
     let (hits, searching) = filter_hits(app, ctx);
     let all = app.global.history.rows();
@@ -187,7 +196,7 @@ fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync
         project_epoch: app.global.project_epoch,
     };
     if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
-        return (c.rows, c.in_view, searching);
+        return (c.rows, c.in_view, searching, c.filter_errors);
     }
     let in_view: Vec<&std::sync::Arc<crate::http::EntryRow>> = all
         .iter()
@@ -196,26 +205,40 @@ fn traffic_rows(app: &App, ctx: &egui::Context) -> (std::sync::Arc<Vec<std::sync
             None => true,
         })
         .collect();
-    let use_script_filters = crate::script::has_active_traffic_filters(&app.global.settings.scripts);
+    let compiled_filters = if crate::script::has_active_traffic_filters(&app.global.settings.scripts) {
+        Some(crate::script::CompiledTrafficFilters::compile(&app.global.settings.scripts))
+    } else {
+        None
+    };
     let mut rows: Vec<std::sync::Arc<crate::http::EntryRow>> = in_view
         .iter()
         .filter(|e| {
             app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, &hits)
-                && (!use_script_filters
-                    || crate::script::run_traffic_filters(
-                        &app.global.settings.scripts,
-                        e,
-                        app.target_scope.is_in_scope(&e.url),
-                    ))
+                && compiled_filters
+                    .as_ref()
+                    .is_none_or(|f| f.matches(e, app.target_scope.is_in_scope(&e.url)))
         })
         .map(|e| (*e).clone())
         .collect();
+    let filter_errors = std::sync::Arc::new(
+        compiled_filters.map(|f| f.errors()).unwrap_or_default(),
+    );
     let in_view_len = in_view.len();
     drop(all);
     app.history_filter.sort(&mut rows);
     let rows = std::sync::Arc::new(rows);
-    ctx.data_mut(|d| d.insert_temp(id, TrafficRows { key, rows: rows.clone(), in_view: in_view_len }));
-    (rows, in_view_len, searching)
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            TrafficRows {
+                key,
+                rows: rows.clone(),
+                in_view: in_view_len,
+                filter_errors: filter_errors.clone(),
+            },
+        );
+    });
+    (rows, in_view_len, searching, filter_errors)
 }
 
 /// What the workers reading the messages have found for the filter bar's search and
@@ -237,7 +260,7 @@ pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHit
 /// Recorded HTTP traffic in Proxy > HTTP history, with a single-select `Tool:` filter,
 /// filter ribbon, sortable table, and resizable request/response inspector pane.
 pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let (hist, in_view_len, searching) = traffic_rows(app, ui.ctx());
+    let (hist, in_view_len, searching, filter_errors) = traffic_rows(app, ui.ctx());
     let hist: &[std::sync::Arc<crate::http::EntryRow>] = &hist;
     let history_handle = app.global.history.clone();
     let tool_options = history_tool_options(&app.global.history);
@@ -284,6 +307,20 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
             {
                 app.global.tab = Tab::Automation;
                 app.global.automation_subtab = 1;
+            }
+            if !filter_errors.is_empty() {
+                let label = if filter_errors.len() == 1 {
+                    "1 filter error".to_string()
+                } else {
+                    format!("{} filter errors", filter_errors.len())
+                };
+                if theme::status_pill(ui, p, &label, p.error)
+                    .on_hover_text(filter_errors.join("\n"))
+                    .clicked()
+                {
+                    app.global.tab = Tab::Automation;
+                    app.global.automation_subtab = 1;
+                }
             }
         });
     }
