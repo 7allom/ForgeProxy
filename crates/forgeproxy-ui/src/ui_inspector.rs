@@ -436,7 +436,7 @@ fn inspector_panel_inner(
     let default_w = state.panel_width.clamp(min_w, max_w.max(min_w));
     let shown = egui::SidePanel::right(egui::Id::new(("inspector", id))).resizable(true)
         .default_width(default_w).width_range(min_w..=max_w.max(min_w))
-        .frame(egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(8)))
+        .frame(egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(8)))
         .show_separator_line(false)
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {

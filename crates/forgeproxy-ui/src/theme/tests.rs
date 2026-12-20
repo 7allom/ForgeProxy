@@ -334,18 +334,16 @@ mod tests {
             );
         }
 
-        // Light Workstation: neutral gray chrome below pure white reading wells, with `header`
-        // intentionally slightly darker than `panel` so controls stand out against `#FFFFFF` inputs:
-        // strong < text < hover < deep < header < panel < bg_input
+        // Light Workstation: neutral gray chrome below crisp white raised controls and reading wells:
+        // strong < text < hover < deep < panel < header == bg_input
         let l = &LIGHT_WORKSTATION;
         let light_ladder = [
             ("strong", l.strong),
             ("text", l.text),
             ("hover", l.hover),
             ("deep", l.deep),
-            ("header", l.header),
             ("panel", l.panel),
-            ("bg_input", l.bg_input),
+            ("header", l.header),
         ];
         for pair in light_ladder.windows(2) {
             let (a_name, a) = pair[0];
@@ -357,6 +355,7 @@ mod tests {
                 luminance(b)
             );
         }
+        assert_eq!(l.header, l.bg_input);
 
         // Focus ring is visibly legible on both inputs and panels in both themes
         for (name, p) in [("dark", d), ("light", l)] {
@@ -503,13 +502,18 @@ mod tests {
             assert_eq!(v.window_fill, p.panel, "{mode:?}: window_fill");
             assert_eq!(v.extreme_bg_color, p.bg_input, "{mode:?}: extreme_bg_color");
             assert_eq!(v.faint_bg_color, p.row_stripe, "{mode:?}: faint_bg_color");
-            assert_eq!(v.override_text_color, Some(p.text), "{mode:?}: override_text_color");
+            assert_eq!(v.override_text_color, None, "{mode:?}: override_text_color");
+            assert_ne!(v.weak_text_color(), p.text, "{mode:?}: weak_text_color must be dimmer than text");
             assert_eq!(v.hyperlink_color, p.link, "{mode:?}: hyperlink_color");
             assert_eq!(v.selection.bg_fill, p.selection_soft, "{mode:?}: selection.bg_fill");
+            assert_eq!(v.selection.stroke.color, p.border_focus, "{mode:?}: selection.stroke");
             assert_eq!(v.window_stroke.color, p.border_subtle, "{mode:?}: window_stroke");
             assert_eq!(v.menu_corner_radius, corner, "{mode:?}: menu_corner_radius");
             assert_eq!(v.window_corner_radius, corner, "{mode:?}: window_corner_radius");
             assert_eq!(style.spacing.interact_size.y, CONTROL_H, "{mode:?}: uniform control height");
+            assert_eq!(v.widgets.hovered.expansion, 0.0, "{mode:?}: hovered.expansion");
+            assert_eq!(v.widgets.active.expansion, 0.0, "{mode:?}: active.expansion");
+            assert_ne!(v.widgets.hovered.bg_stroke.color, p.border_subtle, "{mode:?}: hovered.bg_stroke");
             for (name, w) in [
                 ("noninteractive", &v.widgets.noninteractive),
                 ("inactive", &v.widgets.inactive),
