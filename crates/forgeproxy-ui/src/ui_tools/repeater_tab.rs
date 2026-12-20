@@ -30,43 +30,47 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let active_group = app.repeater_tabs[i].group.clone();
     ui.horizontal(|ui| {
         let tab = &mut app.project.repeater_tabs[i];
-        // Per-tab history navigation (Back / Forward / History jump) (A13)
-        if theme::plain_button(ui, p, "<", tab.can_go_back()).on_hover_text("Previous exchange in tab history").clicked() {
-            tab.go_back();
-        }
-        if theme::plain_button(ui, p, ">", tab.can_go_forward()).on_hover_text("Next exchange in tab history").clicked() {
-            tab.go_forward();
-        }
-        if !tab.history.is_empty() {
-            let cur = tab.history_pos.map_or(tab.history.len(), |p| p + 1);
-            let hist_label = format!("{cur}/{}", tab.history.len());
-            theme::menu_button(ui, p, ("rep_hist", tab_id), &hist_label, |ui| {
-                let mut jump = None;
-                egui::ScrollArea::vertical().id_salt(("rep_hist_scroll", tab_id)).max_height(280.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for (hidx, ex) in tab.history.iter().enumerate().rev() {
-                        let time = crate::history::time_of_day(ex.time_ms);
-                        let timing = ex.response_time_ms.map(|ms| format!(" ({ms} ms)")).unwrap_or_default();
-                        let entry_lbl = format!("#{} {time} {} {}{timing}", hidx + 1, ex.method, ex.status_text);
-                        if ui.selectable_label(tab.history_pos == Some(hidx), entry_lbl).clicked() {
-                            jump = Some(hidx);
-                            theme::close_bar_popup(ui);
+        // Compact Back / Forward / History jump pair
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if theme::plain_button(ui, p, "<", tab.can_go_back()).on_hover_text("Previous exchange in tab history").clicked() {
+                tab.go_back();
+            }
+            if theme::plain_button(ui, p, ">", tab.can_go_forward()).on_hover_text("Next exchange in tab history").clicked() {
+                tab.go_forward();
+            }
+            if !tab.history.is_empty() {
+                let cur = tab.history_pos.map_or(tab.history.len(), |p| p + 1);
+                let hist_label = format!("{cur}/{}", tab.history.len());
+                theme::menu_button(ui, p, ("rep_hist", tab_id), &hist_label, |ui| {
+                    let mut jump = None;
+                    egui::ScrollArea::vertical().id_salt(("rep_hist_scroll", tab_id)).max_height(280.0).auto_shrink([false, true]).show(ui, |ui| {
+                        for (hidx, ex) in tab.history.iter().enumerate().rev() {
+                            let time = crate::history::time_of_day(ex.time_ms);
+                            let timing = ex.response_time_ms.map(|ms| format!(" ({ms} ms)")).unwrap_or_default();
+                            let entry_lbl = format!("#{} {time} {} {}{timing}", hidx + 1, ex.method, ex.status_text);
+                            if ui.selectable_label(tab.history_pos == Some(hidx), entry_lbl).clicked() {
+                                jump = Some(hidx);
+                                theme::close_bar_popup(ui);
+                            }
                         }
+                    });
+                    if let Some(hidx) = jump {
+                        tab.select_history(hidx);
                     }
-                });
-                if let Some(hidx) = jump {
-                    tab.select_history(hidx);
-                }
-            }).on_hover_text("Tab send history");
-        }
+                }).on_hover_text("Tab send history");
+            }
+        });
+        theme::chrome_divider(ui, p);
         if let Some(m) = actions::request_method(&tab.request) { tab.method = m; }
         let shown = tab.method.clone();
-        egui::ComboBox::from_id_salt(("rep_m", tab_id)).width(86.0).selected_text(&shown)
+        egui::ComboBox::from_id_salt(("rep_m", tab_id)).width(76.0).selected_text(&shown)
             .show_ui(ui, |ui| { for m in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] { ui.selectable_value(&mut tab.method, m.to_string(), m); } });
         if tab.method != shown {
             tab.request = actions::set_request_method(&tab.request, &tab.method);
         }
         egui::ComboBox::from_id_salt(("rep_hver", tab_id))
-            .width(78.0)
+            .width(70.0)
             .selected_text(tab.http_version.label())
             .show_ui(ui, |ui| {
                 for v in crate::repeater::HttpVersion::ALL {
@@ -81,6 +85,7 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         {
             tab.update_content_length = !tab.update_content_length;
         }
+        theme::chrome_divider(ui, p);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let split_id = egui::Id::new("rep_vertical_split");
             let mut vertical_split: bool = ui.ctx().data(|d| d.get_temp(split_id)).unwrap_or(false);
@@ -93,48 +98,48 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.ctx().data_mut(|d| d.insert_temp(split_id, vertical_split));
             }
             crate::ui_inspector::toggle_button(ui, &mut app.global.inspector);
+            theme::chrome_divider(ui, p);
             let can_add_finding = !tab.url.trim().is_empty() || !tab.request.trim().is_empty();
-            if theme::plain_button(ui, p, "Add finding", can_add_finding)
-                .on_hover_text("Create a manual finding pre-filled from this Repeater request and response")
-                .clicked()
-            {
-                add_manual_finding = Some(crate::state::ManualFindingDraft::from_exchange(
-                    &tab.url,
-                    &tab.method,
-                    &tab.request,
-                    tab.response.as_deref().unwrap_or(""),
-                    None,
-                ));
-            }
-            if theme::plain_button(ui, p, "Sequencer", tab.can_send()).on_hover_text("Send to Sequencer").clicked() {
-                to_sequencer = Some((tab.url.clone(), tab.request.clone()));
-            }
-            if theme::plain_button(ui, p, "Copy cURL", tab.can_send()).on_hover_text("Copy request as curl").clicked() {
-                ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
-                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
-            }
-            if let Some(grp) = &active_group {
-                theme::menu_button_aligned(ui, p, ("rep_send_grp", tab_id), "Send group", theme::PopupEdge::Right, |ui| {
-                    if ui.button("Send sequentially (in order)").clicked() {
+            let can_send = tab.can_send();
+            theme::menu_button_aligned(ui, p, ("rep_actions", tab_id), "Actions", theme::PopupEdge::Right, |ui| {
+                if let Some(grp) = &active_group {
+                    if theme::context_menu_item(ui, p, &format!("Send group \"{grp}\" sequentially"), None, true).clicked() {
                         send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Sequential));
                         theme::close_bar_popup(ui);
                     }
-                    if ui.button("Send in parallel (race burst)").clicked() {
+                    if theme::context_menu_item(ui, p, &format!("Send group \"{grp}\" in parallel"), None, true).clicked() {
                         send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Parallel));
                         theme::close_bar_popup(ui);
                     }
-                }).on_hover_text(format!("Send all tabs in group \"{grp}\""));
-            }
+                    ui.separator();
+                }
+                if theme::context_menu_item(ui, p, "Copy as cURL", None, can_send).clicked() {
+                    ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
+                    theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
+                    theme::close_bar_popup(ui);
+                }
+                if theme::context_menu_item(ui, p, "Send to Sequencer", None, can_send).clicked() {
+                    to_sequencer = Some((tab.url.clone(), tab.request.clone()));
+                    theme::close_bar_popup(ui);
+                }
+                if theme::context_menu_item(ui, p, "Add manual finding…", None, can_add_finding).clicked() {
+                    add_manual_finding = Some(crate::state::ManualFindingDraft::from_exchange(
+                        &tab.url,
+                        &tab.method,
+                        &tab.request,
+                        tab.response.as_deref().unwrap_or(""),
+                        None,
+                    ));
+                    theme::close_bar_popup(ui);
+                }
+            }).on_hover_text("More request actions");
             if tab.waiting {
                 if theme::plain_button(ui, p, "Cancel", true).on_hover_text("Cancel waiting for this response").clicked() {
                     cancel_active = true;
                 }
-            } else {
-                let can_send = tab.can_send();
-                if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
-                    .on_disabled_hover_text("Write a request first").clicked() {
-                    send = true;
-                }
+            } else if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
+                .on_disabled_hover_text("Write a request first").clicked() {
+                send = true;
             }
             let room = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0);
             if room >= 24.0 {
@@ -252,16 +257,11 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             .resizable(true)
             .default_height((avail_h / 2.0).clamp(min_h, max_h))
             .height_range(min_h..=max_h)
-            .frame(egui::Frame::new().inner_margin(egui::Margin { top: GAP, ..Default::default() }))
-            .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("rep_resp_v_scroll")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| draw_response_pane(app, ui));
-            });
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: GAP, ..Default::default() }))
+            .show_separator_line(true)
+            .show_inside(ui, |ui| draw_response_pane(app, ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(egui::Margin { bottom: GAP, ..Default::default() }))
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { bottom: GAP, ..Default::default() }))
             .show_inside(ui, |ui| draw_request_pane(app, ui));
     } else {
         let min_w = (width * 0.25).max(0.0);
@@ -270,10 +270,11 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             .resizable(true)
             .default_width((width / 2.0).clamp(min_w, max_w))
             .width_range(min_w..=max_w)
-            .frame(egui::Frame::new().inner_margin(egui::Margin { left: GAP, ..Default::default() }))
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: GAP, ..Default::default() }))
+            .show_separator_line(true)
             .show_inside(ui, |ui| draw_response_pane(app, ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(egui::Margin { right: GAP, ..Default::default() }))
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { right: GAP, ..Default::default() }))
             .show_inside(ui, |ui| draw_request_pane(app, ui));
     }
     if let Some(draft) = add_manual_finding {
@@ -337,7 +338,12 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
     let active_changed = prev_active != Some(active);
     ui.ctx().data_mut(|d| d.insert_temp(prev_active_id, active));
     ui.horizontal(|ui| {
-        let room = (ui.available_width() - 208.0).max(60.0);
+        let seg_font = FontId::proportional(theme::FONT_CAPTION);
+        let http_w = ui.painter().layout_no_wrap("HTTP".to_string(), seg_font.clone(), p.text).size().x + 20.0;
+        let ws_w = ui.painter().layout_no_wrap("WebSocket".to_string(), seg_font, p.text).size().x + 20.0;
+        let plus_w = 34.0;
+        let reserved_w = http_w + ws_w + plus_w + 18.0;
+        let room = (ui.available_width() - reserved_w).max(60.0);
         egui::ScrollArea::horizontal().id_salt("rep_tab_strip").max_width(room).auto_shrink([true, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -619,8 +625,8 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         .resizable(true)
         .default_width(300.0_f32.clamp(min_iter, max_iter.max(min_iter)))
         .width_range(min_iter..=max_iter.max(min_iter))
-        .frame(egui::Frame::new().fill(p.deep).stroke(Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(10)))
-        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(10)))
+        .show_separator_line(true)
         .show_inside(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("ws_iter_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(bold("WebSocket Iterator", theme::FONT_TITLE).color(p.strong));
@@ -631,17 +637,15 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add_space(4.0);
                 if input_source_picker(ui, p, &mut app.project.ws_iter_source, &app.global.settings.scripts, "ws_iter") {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                        egui::ScrollArea::vertical().id_salt("ws_iter_list_scroll").max_height(110.0).auto_shrink([false, true]).show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut app.project.ws_iter_list)
-                                    .id_salt("ws_iter_list")
-                                    .desired_rows(5)
-                                    .desired_width(f32::INFINITY)
-                                    .font(FontId::monospace(theme::FONT_CODE))
-                                    .frame(false)
-                                    .hint_text("One value per line"),
-                            );
-                        });
+                        ui.add(
+                            egui::TextEdit::multiline(&mut app.project.ws_iter_list)
+                                .id_salt("ws_iter_list")
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY)
+                                .font(FontId::monospace(theme::FONT_CODE))
+                                .frame(false)
+                                .hint_text("One value per line"),
+                        );
                     });
                     ui.add_space(4.0);
                     payload_controls(ui, p, &mut app.project.ws_iter_list, &mut app.project.ws_iter_msg, "ws_iter");
@@ -725,8 +729,10 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let h = (ui.available_height() - 2.0).max(40.0);
-                    let _ = editor::message_editor(ui, p, "ws_rep_draft", &mut app.ws_rep_draft, true, true, h);
+                    let h = (ui.available_height() - 2.0).max(0.0);
+                    if h > 8.0 {
+                        let _ = editor::message_editor(ui, p, "ws_rep_draft", &mut app.ws_rep_draft, true, true, h);
+                    }
                 });
         });
 
@@ -773,14 +779,10 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                             });
                         });
                         ui.add_space(2.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("ws_rep_preview_scroll")
-                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let ph = (ui.available_height() - 2.0).max(36.0);
-                                let _ = editor::message_view(ui, p, "ws_rep_sel_payload", &m.payload, ph);
-                            });
+                        let ph = (ui.available_height() - 2.0).max(0.0);
+                        if ph > 8.0 {
+                            let _ = editor::message_view(ui, p, "ws_rep_sel_payload", &m.payload, ph);
+                        }
                     });
             }
             const WS_REP_COLS: [(f32, f32); 6] = [(48.0, 0.0), (70.0, 0.0), (84.0, 0.0), (74.0, 0.0), (62.0, 0.0), (180.0, 1.0)];
