@@ -1280,9 +1280,8 @@ mod chrome_tests {
         click_at(&ctx, &mut app, anchor);
         let open = labels(&frame(&ctx, &mut app));
         // items of every group, without hovering anything
-        let inspector = format!("Inspector panel   {}", crate::hotkeys::command_chord("Shift+N"));
         let about = crate::menus::about_line();
-        for want in ["Light theme", inspector.as_str(), "Keyboard shortcuts", about.as_str(), "Exit"] {
+        for want in ["Light theme", "Inspector panel", "Keyboard shortcuts", about.as_str(), "Exit"] {
             assert!(open.iter().any(|l| l == want), "{want:?} shows as soon as the menu opens: {open:?}");
         }
         // it is global: nothing that belongs to one tool, and nothing the rail or the status
@@ -2159,7 +2158,7 @@ mod kittest_ui_tests {
             harness.run_steps(2);
             assert!(!harness.state().global.show_palette, "{vp_name}: Escape closed command palette");
 
-            // 3. New scan modal: open via Dashboard button -> check OK/Cancel -> Cancel closes
+            // 3. New scan modal: open via Dashboard button -> check Start scan/Cancel -> Cancel closes
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "New scan").simulate_click();
             harness.run();
             assert!(harness.state().show_new_scan, "{vp_name}: New scan opened");
@@ -2168,9 +2167,9 @@ mod kittest_ui_tests {
                 viewport.contains_rect(scan_rect.shrink(1.0)),
                 "{vp_name}: New scan modal fits viewport ({scan_rect:?})"
             );
-            let ok_r = rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, "OK")).unwrap();
+            let ok_r = rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, "Start scan")).unwrap();
             let cancel_r = rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel")).unwrap();
-            assert_no_overlap(&[("OK", ok_r), ("Cancel", cancel_r)], &format!("{vp_name} new_scan"));
+            assert_no_overlap(&[("Start scan", ok_r), ("Cancel", cancel_r)], &format!("{vp_name} new_scan"));
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
             harness.run();
             assert!(!harness.state().show_new_scan, "{vp_name}: Cancel closed New scan");
