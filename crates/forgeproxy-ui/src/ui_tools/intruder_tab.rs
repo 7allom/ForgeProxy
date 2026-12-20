@@ -40,12 +40,6 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.ctx().data_mut(|d| d.insert_temp(sub_id, 1u8));
                 }
             }
-            if running || done_count > 0 {
-                let label = if running { "View results".to_string() } else { format!("View results ({done_count})") };
-                if theme::plain_button(ui, p, &label, true).clicked() {
-                    ui.ctx().data_mut(|d| d.insert_temp(sub_id, 1u8));
-                }
-            }
             if theme::plain_button(ui, p, "Load…", !running).on_hover_text("Load saved attack configuration (JSON)").clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Attack config", &["json"]).add_filter("All files", &["*"]).pick_file() {
                     match std::fs::read_to_string(&path).and_then(|s| serde_json::from_str::<intruder::AttackConfig>(&s).map_err(std::io::Error::other)) {
@@ -97,8 +91,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
     let max_pay = (avail_w * 0.55).min(640.0).max(0.0);
     let min_pay = 310.0_f32.min(max_pay);
     egui::SidePanel::right("payloads").resizable(true).default_width(360.0_f32.clamp(min_pay, max_pay.max(min_pay))).width_range(min_pay..=max_pay.max(min_pay))
-        .frame(egui::Frame::new().fill(p.deep).stroke(Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(10)))
-        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(10)))
+        .show_separator_line(true)
         .show_inside(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("int_payloads_panel").auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(bold("Payloads", theme::FONT_TITLE).color(p.strong));
@@ -156,10 +150,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add_space(6.0);
                 let payload_box = |ui: &mut Ui, text: &mut String, rows: usize, salt: &str| {
                     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                        egui::ScrollArea::vertical().id_salt(salt).max_height(rows as f32 * 18.0).auto_shrink([false, true]).show(ui, |ui| {
-                            ui.add(egui::TextEdit::multiline(text).id_salt(salt).desired_rows(rows).desired_width(f32::INFINITY)
-                                .font(FontId::monospace(theme::FONT_CODE)).frame(false).hint_text("One payload per line"));
-                        });
+                        ui.add(egui::TextEdit::multiline(text).id_salt(salt).desired_rows(rows).desired_width(f32::INFINITY)
+                            .font(FontId::monospace(theme::FONT_CODE)).frame(false).hint_text("One payload per line"));
                     });
                 };
                 let set_idx = app.project.int_active_set;
@@ -930,19 +922,16 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                 }
             }
             if filtered_total > 0 {
-                egui::ComboBox::from_id_salt(("int_export", id_tag))
-                    .selected_text("Export")
-                    .width(86.0)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(false, "CSV — filtered results…").clicked() {
-                            export_intruder_results(ui.ctx(), app, &order, &extract_names, false);
-                            ui.close_menu();
-                        }
-                        if ui.selectable_label(false, "HAR — filtered results…").clicked() {
-                            export_intruder_results(ui.ctx(), app, &order, &extract_names, true);
-                            ui.close_menu();
-                        }
-                    });
+                theme::menu_button_aligned(ui, p, ("int_export", id_tag), "Export", theme::PopupEdge::Right, |ui| {
+                    if theme::context_menu_item(ui, p, "CSV — filtered results…", None, true).clicked() {
+                        export_intruder_results(ui.ctx(), app, &order, &extract_names, false);
+                        theme::close_bar_popup(ui);
+                    }
+                    if theme::context_menu_item(ui, p, "HAR — filtered results…", None, true).clicked() {
+                        export_intruder_results(ui.ctx(), app, &order, &extract_names, true);
+                        theme::close_bar_popup(ui);
+                    }
+                });
             }
         });
     });

@@ -170,7 +170,11 @@ pub fn automation(app: &mut App, ui: &mut Ui, p: &Palette) {
             .default_height(CONSOLE_DEFAULT)
             .height_range(shortest..=tallest.max(shortest))
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(6)))
-            .show_inside(ui, |ui| console(app, ui, p));
+            .show_separator_line(true)
+            .show_inside(ui, |ui| {
+                ui.set_min_height(ui.max_rect().height());
+                console(app, ui, p);
+            });
         egui::ScrollArea::vertical().id_salt("automation_editor_scroll").auto_shrink([false, false]).show(
             ui,
             |ui| editor(app, ui, p),
@@ -982,11 +986,12 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut edit: Option<SidebarEdit> = None;
     let mut pick: Option<AutomationSel> = None;
 
-    ui.horizontal_wrapped(|ui| {
-        if theme::plain_button(ui, p, "+ New tool", true).clicked() {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if theme::plain_button(ui, p, "+ New", true).on_hover_text("Create a new external tool").clicked() {
             edit = Some(SidebarEdit::NewProgram);
         }
-        theme::menu_button(ui, p, "automation_presets", "+ Preset", |ui| {
+        theme::menu_button(ui, p, "automation_presets", "Preset", |ui| {
             for preset in &STARTER_PRESETS {
                 let tip = format!(
                     "{} {}\nInput: {}\n{}",
@@ -995,36 +1000,39 @@ fn sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                     preset.stdin_mode.label(),
                     preset.description
                 );
-                if ui.button(preset.name).on_hover_text(tip).clicked() {
+                if theme::context_menu_item(ui, p, preset.name, None, true).on_hover_text(tip).clicked() {
                     edit = Some(SidebarEdit::AddPreset(preset));
                     theme::close_bar_popup(ui);
                 }
             }
         });
-    });
-    ui.horizontal_wrapped(|ui| {
         let chosen = app.global.automation_sel != AutomationSel::None;
-        if theme::plain_button(ui, p, "Duplicate", chosen).clicked() {
-            edit = Some(SidebarEdit::Duplicate);
-        }
-        if theme::plain_button(ui, p, "Delete", chosen).clicked() {
-            edit = Some(SidebarEdit::Delete);
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        if theme::plain_button(ui, p, "Import...", true)
-            .on_hover_text("Read external tools from a JSON file. Tools are shown for review before registering.")
-            .clicked()
-        {
-            edit = Some(SidebarEdit::Import);
-        }
-        let what = match app.global.automation_sel {
-            AutomationSel::Program(_) => "Write the selected program out as a JSON file.",
-            AutomationSel::None => "Write every registered program out as a JSON file.",
-        };
-        if theme::plain_button(ui, p, "Export...", true).on_hover_text(what).clicked() {
-            edit = Some(SidebarEdit::Export);
-        }
+        theme::menu_button(ui, p, "automation_more", "…", |ui| {
+            if theme::context_menu_item(ui, p, "Duplicate", None, chosen).clicked() {
+                edit = Some(SidebarEdit::Duplicate);
+                theme::close_bar_popup(ui);
+            }
+            if theme::context_menu_item(ui, p, "Delete", None, chosen).clicked() {
+                edit = Some(SidebarEdit::Delete);
+                theme::close_bar_popup(ui);
+            }
+            ui.separator();
+            if theme::context_menu_item(ui, p, "Import…", None, true)
+                .on_hover_text("Read external tools from a JSON file. Tools are shown for review before registering.")
+                .clicked()
+            {
+                edit = Some(SidebarEdit::Import);
+                theme::close_bar_popup(ui);
+            }
+            let what = match app.global.automation_sel {
+                AutomationSel::Program(_) => "Write the selected program out as a JSON file.",
+                AutomationSel::None => "Write every registered program out as a JSON file.",
+            };
+            if theme::context_menu_item(ui, p, "Export…", None, true).on_hover_text(what).clicked() {
+                edit = Some(SidebarEdit::Export);
+                theme::close_bar_popup(ui);
+            }
+        }).on_hover_text("More tool actions (Duplicate, Delete, Import, Export)");
     });
     search_box(app, ui);
     ui.add_space(6.0);
@@ -1738,37 +1746,49 @@ fn console_inner(app: &mut App, ui: &mut Ui, p: &Palette, id_salt_prefix: &str) 
     let mut clear = false;
     let mut pick: Option<u64> = None;
 
-    ui.horizontal(|ui| {
-        ui.label(bold("Run history", theme::FONT_UI).color(p.strong));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let running = selected.as_ref().is_some_and(|r| !r.status.finished());
-            if theme::plain_button(ui, p, "Clear", rows.iter().any(|r| r.status.finished()))
-                .on_hover_text("Drop the runs that have finished.")
-                .clicked()
-            {
-                clear = true;
-            }
-            if theme::plain_button(ui, p, "Cancel", running).clicked() {
-                cancel = selected.as_ref().map(|r| r.id);
-            }
+    let avail_w = ui.available_width().max(0.0);
+    let max_left = (avail_w * 0.5).max(180.0);
+    let min_left = 180.0_f32.min(max_left);
+    egui::SidePanel::left(egui::Id::new((id_salt_prefix, "automation_runs_panel")))
+        .resizable(true)
+        .default_width(260.0_f32.clamp(min_left, max_left))
+        .width_range(min_left..=max_left)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { right: 6, ..Default::default() }))
+        .show_separator_line(true)
+        .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(bold("Run history", theme::FONT_UI).color(p.strong));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let running = selected.as_ref().is_some_and(|r| !r.status.finished());
+                    if theme::compact_button(ui, p, "Clear", rows.iter().any(|r| r.status.finished()))
+                        .on_hover_text("Drop the runs that have finished.")
+                        .clicked()
+                    {
+                        clear = true;
+                    }
+                    if theme::compact_button(ui, p, "Cancel", running).clicked() {
+                        cancel = selected.as_ref().map(|r| r.id);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            let hist_h = (ui.available_height() - 2.0).max(40.0);
+            run_history(
+                ui,
+                p,
+                &rows,
+                selected.as_ref().map(|r| r.id),
+                hist_h,
+                &mut pick,
+                id_salt_prefix,
+            );
         });
-    });
-    ui.add_space(2.0);
-
-    // the two halves of the console: what has been run, and what the selected run said
-    let pane_h = (ui.available_height() - 4.0).max(40.0);
-    theme::columns(ui, 2, |cols| {
-        run_history(
-            &mut cols[0],
-            p,
-            &rows,
-            selected.as_ref().map(|r| r.id),
-            pane_h,
-            &mut pick,
-            id_salt_prefix,
-        );
-        console::output_pane(app, &mut cols[1], p, selected.as_ref(), pane_h, id_salt_prefix);
-    });
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 6, ..Default::default() }))
+        .show_inside(ui, |ui| {
+            let pane_h = (ui.available_height() - 2.0).max(40.0);
+            console::output_pane(app, ui, p, selected.as_ref(), pane_h, id_salt_prefix);
+        });
 
     if let Some(id) = pick {
         app.automation_run_sel = Some(id);

@@ -170,7 +170,9 @@ pub fn interactor(app: &mut App, ui: &mut Ui, p: &Palette) {
     // above it reserves room the bars have already taken, and dragging up far enough
     // leaves no table at all. The traffic tables place theirs the same way.
     interactor_detail_pane(app, ui, p);
-    interactor_table(app, ui, p, &rows, &mut action);
+    egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
+        interactor_table(app, ui, p, &rows, &mut action);
+    });
     interactor_keyboard_navigation(app, ui, &rows);
     if let Some(action) = action {
         interactor_apply(app, action);
@@ -672,13 +674,16 @@ fn interactor_detail_pane(app: &mut App, ui: &mut Ui, p: &Palette) {
     };
     let label = crate::interactor::label_of(app.interactor_session.as_ref(), &hit);
     let avail = ui.available_height();
+    let max_int_h = (avail - 120.0).max(80.0);
+    let min_int_h = 120.0_f32.min(max_int_h);
     egui::TopBottomPanel::bottom("interactor_detail")
         .resizable(true)
-        .default_height(280.0)
-        .min_height(120.0)
+        .default_height(280.0_f32.clamp(min_int_h, max_int_h))
+        .min_height(min_int_h)
         // as in the traffic tables: the pane can never grow over the table above it
-        .max_height((avail - 120.0).max(120.0))
+        .max_height(max_int_h)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
+        .show_separator_line(true)
         .show_inside(ui, |ui| {
             if hit.has_message() {
                 interactor_transcript(app, ui, p, &hit, &label);
