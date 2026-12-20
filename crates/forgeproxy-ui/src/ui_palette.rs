@@ -299,7 +299,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
     }
 
     let screen = ctx.screen_rect();
-    let width = WIDTH.min((screen.width() - 24.0).max(260.0));
+    let width = crate::theme::modal_width(ctx, WIDTH);
     let top = ctx.available_rect().top() + 4.0; // cleanly below the command bar
     let left = (screen.center().x - width / 2.0).max(screen.left() + 12.0);
     let mut run: Option<usize> = if enter { Some(app.global.palette_sel) } else { None };
@@ -309,12 +309,16 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(left, top))
         .show(ctx, |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
             egui::Frame::new()
                 .fill(p.panel)
                 .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
                 .corner_radius(egui::CornerRadius::same(p.corner))
                 .shadow(ui.visuals().popup_shadow)
                 .show(ui, |ui| {
+                    ui.set_min_width(width);
+                    ui.set_max_width(width);
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     // search row: magnifier, input, close (explicit height so it never expands inside Area)
@@ -347,15 +351,18 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     ui.separator();
                     if commands.is_empty() {
                         egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                            ui.set_width((width - 24.0).max(120.0));
                             ui.label(egui::RichText::new("No matching commands").size(crate::theme::FONT_UI).color(p.disabled));
                         });
                         return;
                     }
                     let max_list_h = (screen.bottom() - top - 64.0).clamp(ROW_H * 3.0, ROW_H * MAX_ROWS as f32);
                     let query_words: Vec<String> = app.global.palette_query.split_whitespace().map(|w| w.to_lowercase()).collect();
-                    egui::ScrollArea::vertical().max_height(max_list_h).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(max_list_h).max_width(width).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.set_min_width(width);
+                        ui.set_max_width(width);
                         for (i, c) in commands.iter().enumerate() {
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::click());
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW_H), Sense::click());
                             let moved = ui.input(|inp| inp.pointer.delta() != egui::Vec2::ZERO);
                             if resp.hovered() && moved && avail[i] { app.global.palette_sel = i; }
                             if resp.clicked() && avail[i] { run = Some(i); }
@@ -619,6 +626,31 @@ mod tests {
                 c.title,
                 c.icon
             );
+        }
+    }
+
+    #[test]
+    fn command_palette_width_stays_fixed_across_queries() {
+        let (ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        app.global.show_palette = true;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let p = app.p();
+        let mut widths = Vec::new();
+        for q in ["", "save", "zzzz_no_match", ""] {
+            app.global.palette_query = q.to_string();
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    show(&mut app, ctx, &p);
+                });
+            }
+            let rect = egui::AreaState::load(&ctx, egui::Id::new("command_palette"))
+                .expect("palette area rendered")
+                .rect();
+            widths.push((q, rect.width()));
+        }
+        let base_w = widths[0].1;
+        for (q, w) in widths {
+            assert!((w - base_w).abs() <= 1.0, "palette width drifted for query {q:?}: {w:.1} vs {base_w:.1}");
         }
     }
 }
