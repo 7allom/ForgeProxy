@@ -28,9 +28,9 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let url_before = app.repeater_tabs[i].url.clone();
     let request_before = app.repeater_tabs[i].request.clone();
     let active_group = app.repeater_tabs[i].group.clone();
-    ui.horizontal(|ui| {
-        let tab = &mut app.project.repeater_tabs[i];
-        // Compact Back / Forward / History jump pair
+    let bar_avail = ui.available_width().max(0.0);
+    let compact_bar = bar_avail < 860.0;
+    let draw_nav_group = |ui: &mut Ui, tab: &mut crate::repeater::RepeaterTab| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if theme::plain_button(ui, p, "<", tab.can_go_back()).on_hover_text("Previous exchange in tab history").clicked() {
@@ -61,7 +61,8 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }).on_hover_text("Tab send history");
             }
         });
-        theme::chrome_divider(ui, p);
+    };
+    let draw_method_combo = |ui: &mut Ui, tab: &mut crate::repeater::RepeaterTab| {
         if let Some(m) = actions::request_method(&tab.request) { tab.method = m; }
         let shown = tab.method.clone();
         egui::ComboBox::from_id_salt(("rep_m", tab_id)).width(76.0).selected_text(&shown)
@@ -69,6 +70,8 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         if tab.method != shown {
             tab.request = actions::set_request_method(&tab.request, &tab.method);
         }
+    };
+    let draw_proto_controls = |ui: &mut Ui, tab: &mut crate::repeater::RepeaterTab| {
         egui::ComboBox::from_id_salt(("rep_hver", tab_id))
             .width(70.0)
             .selected_text(tab.http_version.label())
@@ -85,71 +88,112 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         {
             tab.update_content_length = !tab.update_content_length;
         }
+    };
+    let draw_right_controls = |ui: &mut Ui,
+                               tab: &mut crate::repeater::RepeaterTab,
+                               inspector: &mut crate::ui_inspector::InspectorState,
+                               send: &mut bool,
+                               cancel_active: &mut bool,
+                               send_group: &mut Option<(String, crate::repeater::GroupSendMode)>,
+                               to_sequencer: &mut Option<(String, String)>,
+                               add_manual_finding: &mut Option<crate::state::ManualFindingDraft>| {
+        let split_id = egui::Id::new("rep_vertical_split");
+        let mut vertical_split: bool = ui.ctx().data(|d| d.get_temp(split_id)).unwrap_or(false);
+        let split_lbl = if vertical_split { "Split: V" } else { "Split: H" };
+        if theme::compact_button(ui, p, split_lbl, true)
+            .on_hover_text("Toggle side-by-side (H) or top-bottom (V) Request/Response layout")
+            .clicked()
+        {
+            vertical_split = !vertical_split;
+            ui.ctx().data_mut(|d| d.insert_temp(split_id, vertical_split));
+        }
+        crate::ui_inspector::toggle_button(ui, inspector);
         theme::chrome_divider(ui, p);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let split_id = egui::Id::new("rep_vertical_split");
-            let mut vertical_split: bool = ui.ctx().data(|d| d.get_temp(split_id)).unwrap_or(false);
-            let split_lbl = if vertical_split { "Split: V" } else { "Split: H" };
-            if theme::compact_button(ui, p, split_lbl, true)
-                .on_hover_text("Toggle side-by-side (H) or top-bottom (V) Request/Response layout")
-                .clicked()
-            {
-                vertical_split = !vertical_split;
-                ui.ctx().data_mut(|d| d.insert_temp(split_id, vertical_split));
+        let can_add_finding = !tab.url.trim().is_empty() || !tab.request.trim().is_empty();
+        let can_send = tab.can_send();
+        theme::menu_button_aligned(ui, p, ("rep_actions", tab_id), "Actions", theme::PopupEdge::Right, |ui| {
+            if let Some(grp) = &active_group {
+                if theme::context_menu_item(ui, p, &format!("Send group \"{grp}\" sequentially"), None, true).clicked() {
+                    *send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Sequential));
+                    theme::close_bar_popup(ui);
+                }
+                if theme::context_menu_item(ui, p, &format!("Send group \"{grp}\" in parallel"), None, true).clicked() {
+                    *send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Parallel));
+                    theme::close_bar_popup(ui);
+                }
+                ui.separator();
             }
-            crate::ui_inspector::toggle_button(ui, &mut app.global.inspector);
-            theme::chrome_divider(ui, p);
-            let can_add_finding = !tab.url.trim().is_empty() || !tab.request.trim().is_empty();
-            let can_send = tab.can_send();
-            theme::menu_button_aligned(ui, p, ("rep_actions", tab_id), "Actions", theme::PopupEdge::Right, |ui| {
-                if let Some(grp) = &active_group {
-                    if theme::context_menu_item(ui, p, &format!("Send group \"{grp}\" sequentially"), None, true).clicked() {
-                        send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Sequential));
-                        theme::close_bar_popup(ui);
+            if theme::context_menu_item(ui, p, "Copy as cURL", None, can_send).clicked() {
+                ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
+                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
+                theme::close_bar_popup(ui);
+            }
+            if theme::context_menu_item(ui, p, "Send to Sequencer", None, can_send).clicked() {
+                *to_sequencer = Some((tab.url.clone(), tab.request.clone()));
+                theme::close_bar_popup(ui);
+            }
+            if theme::context_menu_item(ui, p, "Add manual finding…", None, can_add_finding).clicked() {
+                *add_manual_finding = Some(crate::state::ManualFindingDraft::from_exchange(
+                    &tab.url,
+                    &tab.method,
+                    &tab.request,
+                    tab.response.as_deref().unwrap_or(""),
+                    None,
+                ));
+                theme::close_bar_popup(ui);
+            }
+        }).on_hover_text("More request actions");
+        if tab.waiting {
+            if theme::plain_button(ui, p, "Cancel", true).on_hover_text("Cancel waiting for this response").clicked() {
+                *cancel_active = true;
+            }
+        } else if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
+            .on_disabled_hover_text("Write a request first").clicked() {
+            *send = true;
+        }
+    };
+    if compact_bar {
+        ui.horizontal(|ui| {
+            let tab = &mut app.project.repeater_tabs[i];
+            draw_method_combo(ui, tab);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_right_controls(ui, tab, &mut app.global.inspector, &mut send, &mut cancel_active, &mut send_group, &mut to_sequencer, &mut add_manual_finding);
+                let room = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0);
+                if room >= 24.0 {
+                    let url_resp = ui.add(egui::TextEdit::singleline(&mut tab.url).id_salt(("rep_url", tab_id)).hint_text("https://target.example/").desired_width(room));
+                    if !tab.url.is_empty() {
+                        url_resp.on_hover_text(&tab.url);
                     }
-                    if theme::context_menu_item(ui, p, &format!("Send group \"{grp}\" in parallel"), None, true).clicked() {
-                        send_group = Some((grp.clone(), crate::repeater::GroupSendMode::Parallel));
-                        theme::close_bar_popup(ui);
-                    }
-                    ui.separator();
                 }
-                if theme::context_menu_item(ui, p, "Copy as cURL", None, can_send).clicked() {
-                    ui.ctx().copy_text(crate::export::to_curl(&tab.request, &actions::origin_of(&tab.url)));
-                    theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
-                    theme::close_bar_popup(ui);
-                }
-                if theme::context_menu_item(ui, p, "Send to Sequencer", None, can_send).clicked() {
-                    to_sequencer = Some((tab.url.clone(), tab.request.clone()));
-                    theme::close_bar_popup(ui);
-                }
-                if theme::context_menu_item(ui, p, "Add manual finding…", None, can_add_finding).clicked() {
-                    add_manual_finding = Some(crate::state::ManualFindingDraft::from_exchange(
-                        &tab.url,
-                        &tab.method,
-                        &tab.request,
-                        tab.response.as_deref().unwrap_or(""),
-                        None,
-                    ));
-                    theme::close_bar_popup(ui);
-                }
-            }).on_hover_text("More request actions");
-            if tab.waiting {
-                if theme::plain_button(ui, p, "Cancel", true).on_hover_text("Cancel waiting for this response").clicked() {
-                    cancel_active = true;
-                }
-            } else if theme::action_button(ui, p, "Send", can_send, egui::vec2(72.0, theme::CONTROL_H))
-                .on_disabled_hover_text("Write a request first").clicked() {
-                send = true;
-            }
-            let room = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0);
-            if room >= 24.0 {
-                let url_resp = ui.add(egui::TextEdit::singleline(&mut tab.url).id_salt(("rep_url", tab_id)).hint_text("https://target.example/").desired_width(room));
-                if !tab.url.is_empty() {
-                    url_resp.on_hover_text(&tab.url);
-                }
-            }
+            });
         });
-    });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let tab = &mut app.project.repeater_tabs[i];
+            draw_nav_group(ui, tab);
+            theme::chrome_divider(ui, p);
+            draw_proto_controls(ui, tab);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            let tab = &mut app.project.repeater_tabs[i];
+            draw_nav_group(ui, tab);
+            theme::chrome_divider(ui, p);
+            draw_method_combo(ui, tab);
+            draw_proto_controls(ui, tab);
+            theme::chrome_divider(ui, p);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_right_controls(ui, tab, &mut app.global.inspector, &mut send, &mut cancel_active, &mut send_group, &mut to_sequencer, &mut add_manual_finding);
+                let room = (ui.available_width() - ui.spacing().item_spacing.x).max(0.0);
+                if room >= 24.0 {
+                    let url_resp = ui.add(egui::TextEdit::singleline(&mut tab.url).id_salt(("rep_url", tab_id)).hint_text("https://target.example/").desired_width(room));
+                    if !tab.url.is_empty() {
+                        url_resp.on_hover_text(&tab.url);
+                    }
+                }
+            });
+        });
+    }
     ui.add_space(6.0);
     {
         let tab = &mut app.project.repeater_tabs[i];
@@ -619,12 +663,11 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
 
     // Right panel: WebSocket Iterator (run input iteration sets over §...§ in the message draft)
     let avail_w = ui.available_width().max(0.0);
-    let max_iter = (avail_w * 0.45).min(420.0).max(0.0);
-    let min_iter = 260.0_f32.min(max_iter);
+    let iter_range = theme::panel_width_range(avail_w, 220.0, 420.0, 0.45, 260.0);
     egui::SidePanel::right("ws_iterator_panel")
         .resizable(true)
-        .default_width(300.0_f32.clamp(min_iter, max_iter.max(min_iter)))
-        .width_range(min_iter..=max_iter.max(min_iter))
+        .default_width(300.0_f32.clamp(*iter_range.start(), *iter_range.end()))
+        .width_range(iter_range)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(10)))
         .show_separator_line(true)
         .show_inside(ui, |ui| {

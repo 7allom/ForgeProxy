@@ -24,14 +24,17 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
     // the two sides of the target/Host sync as they stood before this frame's edits
     let (target_before, template_before) = (app.int_target.clone(), app.int_template.clone());
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let combo_w = ui.available_width().min(220.0).max(130.0);
-        egui::ComboBox::from_id_salt("attack").width(combo_w)
-            .selected_text(format!("{} attack", app.int_attack.label()))
-            .show_ui(ui, |ui| { for t in AttackType::ALL { ui.selectable_value(&mut app.int_attack, t, format!("{} attack", t.label())); } });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let running = app.int_running;
-            let problem = actions::attack_problem_cached(app);
+    let top_avail = ui.available_width().max(0.0);
+    theme::wrapping_toolbar(ui, p, "intruder_top_bar", 6.0, 4.0, |ui, bar| {
+        let running = app.int_running;
+        let problem = actions::attack_problem_cached(app);
+        bar.item(ui, |ui| {
+            let combo_w = top_avail.min(220.0).max(130.0);
+            egui::ComboBox::from_id_salt("attack").width(combo_w)
+                .selected_text(format!("{} attack", app.int_attack.label()))
+                .show_ui(ui, |ui| { for t in AttackType::ALL { ui.selectable_value(&mut app.int_attack, t, format!("{} attack", t.label())); } });
+        });
+        bar.item(ui, |ui| {
             let start = theme::action_button(ui, p, "Start attack", !running && problem.is_none(), egui::vec2(110.0, theme::CONTROL_H));
             if start.clicked() {
                 actions::start_attack(app);
@@ -40,6 +43,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui.ctx().data_mut(|d| d.insert_temp(sub_id, 1u8));
                 }
             }
+        });
+        bar.item(ui, |ui| {
             if theme::plain_button(ui, p, "Load…", !running).on_hover_text("Load saved attack configuration (JSON)").clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Attack config", &["json"]).add_filter("All files", &["*"]).pick_file() {
                     match std::fs::read_to_string(&path).and_then(|s| serde_json::from_str::<intruder::AttackConfig>(&s).map_err(std::io::Error::other)) {
@@ -51,6 +56,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                 }
             }
+        });
+        bar.item(ui, |ui| {
             if theme::plain_button(ui, p, "Save…", true).on_hover_text("Save attack configuration (JSON)").clicked() {
                 if let Some(path) = rfd::FileDialog::new().set_file_name("attack.json").add_filter("Attack config", &["json"]).save_file() {
                     let cfg = actions::intruder_export_config(app);
@@ -60,17 +67,14 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                 }
             }
-            let note = if running { None } else { problem.or_else(|| (!app.int_msg.is_empty()).then(|| app.int_msg.clone())) };
-            if let Some(note) = note {
-                let room = (ui.available_width() - 8.0).max(0.0);
-                if room > 40.0 {
-                    ui.allocate_ui_with_layout(egui::vec2(room, theme::CONTROL_H), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&note).size(theme::FONT_CAPTION).color(p.warning)).truncate())
-                            .on_hover_text(&note);
-                    });
-                }
-            }
         });
+        let note = if running { None } else { problem.or_else(|| (!app.int_msg.is_empty()).then(|| app.int_msg.clone())) };
+        if let Some(note) = note {
+            bar.item(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(&note).size(theme::FONT_CAPTION).color(p.warning)).truncate())
+                    .on_hover_text(&note);
+            });
+        }
     });
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -78,7 +82,7 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.checkbox(&mut app.global.int_update_host, "Update Host header to match target")
                 .on_hover_text("Off sends the Host header written below verbatim");
-            let room = (ui.available_width() - ui.spacing().item_spacing.x).max(80.0);
+            let room = (ui.available_width() - ui.spacing().item_spacing.x).max(60.0);
             ui.add(egui::TextEdit::singleline(&mut app.int_target).desired_width(room));
         });
     });
@@ -88,9 +92,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     ui.add_space(6.0);
     let avail_w = ui.available_width().max(0.0);
-    let max_pay = (avail_w * 0.55).min(640.0).max(0.0);
-    let min_pay = 310.0_f32.min(max_pay);
-    egui::SidePanel::right("payloads").resizable(true).default_width(360.0_f32.clamp(min_pay, max_pay.max(min_pay))).width_range(min_pay..=max_pay.max(min_pay))
+    let pay_range = theme::panel_width_range(avail_w, 220.0, 640.0, 0.48, 260.0);
+    egui::SidePanel::right("payloads").resizable(true).default_width(360.0_f32.clamp(*pay_range.start(), *pay_range.end())).width_range(pay_range)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(10)))
         .show_separator_line(true)
         .show_inside(ui, |ui| {
@@ -445,7 +448,8 @@ pub(super) fn input_source_picker(
     let mut kind = source.kind_index();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Source").size(theme::FONT_CAPTION).color(p.disabled));
-        egui::ComboBox::from_id_salt(("int_source", salt)).selected_text(S::KINDS[kind]).width(130.0).show_ui(ui, |ui| {
+        let src_w = (ui.available_width() - 4.0).clamp(100.0, 260.0);
+        egui::ComboBox::from_id_salt(("int_source", salt)).selected_text(S::KINDS[kind]).width(src_w).show_ui(ui, |ui| {
             for (i, name) in S::KINDS.iter().enumerate() {
                 ui.selectable_value(&mut kind, i, *name);
             }

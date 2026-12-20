@@ -320,28 +320,29 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let bar_w = ui.max_rect().width();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            theme::wrapping_toolbar(ui, p, "site_map_filter_bar", 6.0, 4.0, |ui, bar| {
                 if expr_mode {
-                    crate::ui_proxy::expression_field(ui, p, &mut app.site_map_expression, "site_map_expression");
+                    bar.item(ui, |ui| {
+                        crate::ui_proxy::expression_field(ui, p, &mut app.site_map_expression, "site_map_expression");
+                    });
                 } else {
-                    let search_w = (bar_w * 0.28).clamp(160.0, 300.0);
-                    let (buf, salt, hint, tip) = if msg_mode {
-                        (
-                            &mut app.site_map_global_search,
-                            "site_map_global_search",
-                            "Search all traffic headers & bodies…",
-                            "Search request and response headers and bodies across all captured traffic",
-                        )
-                    } else {
-                        (
-                            &mut app.site_map_search,
-                            "site_map_search",
-                            "Filter site map host, path, URL…",
-                            "Matches host, path segment, or full address (case-insensitive)",
-                        )
-                    };
-                    ui.horizontal(|ui| {
+                    bar.item(ui, |ui| {
+                        let search_w = (bar_w * 0.30).clamp(140.0, 300.0).min((bar_w - 24.0).max(100.0));
+                        let (buf, salt, hint, tip) = if msg_mode {
+                            (
+                                &mut app.site_map_global_search,
+                                "site_map_global_search",
+                                "Search all traffic headers & bodies…",
+                                "Search request and response headers and bodies across all captured traffic",
+                            )
+                        } else {
+                            (
+                                &mut app.site_map_search,
+                                "site_map_search",
+                                "Filter site map host, path, URL…",
+                                "Matches host, path segment, or full address (case-insensitive)",
+                            )
+                        };
                         ui.spacing_mut().item_spacing.x = 2.0;
                         ui.add(egui::TextEdit::singleline(buf).id_salt(salt).hint_text(hint).desired_width(search_w))
                             .on_hover_text(tip);
@@ -352,46 +353,53 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                         }
                     });
                 }
-                if theme::pill(ui, p, "Expr", expr_mode)
-                    .on_hover_text("Switch between quick search and filter expression syntax")
-                    .clicked()
-                {
-                    let next = !expr_mode;
-                    app.site_map_expr_mode = next;
-                    if next {
-                        app.site_map_search.clear();
-                        app.site_map_global_search.clear();
-                        app.site_map_search_messages = false;
-                    } else {
-                        app.site_map_expression.clear();
-                    }
-                }
-                if !expr_mode
-                    && theme::pill(ui, p, "In messages", msg_mode)
-                        .on_hover_text("Search full request and response headers and bodies across all traffic")
+                bar.item(ui, |ui| {
+                    if theme::pill(ui, p, "Expr", expr_mode)
+                        .on_hover_text("Switch between quick search and filter expression syntax")
                         .clicked()
-                {
-                    let next = !msg_mode;
-                    app.site_map_search_messages = next;
-                    if next {
-                        if app.site_map_global_search.is_empty() && !app.site_map_search.is_empty() {
-                            app.site_map_global_search = std::mem::take(&mut app.site_map_search);
-                        } else {
+                    {
+                        let next = !expr_mode;
+                        app.site_map_expr_mode = next;
+                        if next {
                             app.site_map_search.clear();
+                            app.site_map_global_search.clear();
+                            app.site_map_search_messages = false;
+                        } else {
+                            app.site_map_expression.clear();
                         }
-                    } else if app.site_map_search.is_empty() && !app.site_map_global_search.is_empty() {
-                        app.site_map_search = std::mem::take(&mut app.site_map_global_search);
-                    } else {
-                        app.site_map_global_search.clear();
                     }
+                });
+                if !expr_mode {
+                    bar.item(ui, |ui| {
+                        if theme::pill(ui, p, "In messages", msg_mode)
+                            .on_hover_text("Search full request and response headers and bodies across all traffic")
+                            .clicked()
+                        {
+                            let next = !msg_mode;
+                            app.site_map_search_messages = next;
+                            if next {
+                                if app.site_map_global_search.is_empty() && !app.site_map_search.is_empty() {
+                                    app.site_map_global_search = std::mem::take(&mut app.site_map_search);
+                                } else {
+                                    app.site_map_search.clear();
+                                }
+                            } else if app.site_map_search.is_empty() && !app.site_map_global_search.is_empty() {
+                                app.site_map_search = std::mem::take(&mut app.site_map_global_search);
+                            } else {
+                                app.site_map_global_search.clear();
+                            }
+                        }
+                    });
                 }
-                if theme::pill(ui, p, "Scope only", app.site_map_scope_only)
-                    .on_hover_text("Hide items outside Target > Scope")
-                    .clicked()
-                {
-                    app.site_map_scope_only = !app.site_map_scope_only;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                bar.item(ui, |ui| {
+                    if theme::pill(ui, p, "Scope only", app.site_map_scope_only)
+                        .on_hover_text("Hide items outside Target > Scope")
+                        .clicked()
+                    {
+                        app.site_map_scope_only = !app.site_map_scope_only;
+                    }
+                });
+                bar.item(ui, |ui| {
                     if theme::plain_button(ui, p, "Import API…", true)
                         .on_hover_text("Import OpenAPI/Swagger, Postman, HAR, or GraphQL schema JSON into the site map")
                         .clicked()
@@ -517,14 +525,13 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     // is, so the requests beside it always have room, and the splitter cannot be dragged past
     // either edge. On a window too narrow for the usual minimum, that minimum gives way too.
     let avail_w = ui.available_width().max(0.0);
-    let tree_widest = (avail_w * 0.6).max(0.0);
-    let tree_narrowest = 180.0_f32.min(tree_widest);
+    let tree_range = theme::panel_width_range(avail_w, 160.0, 420.0, 0.42, 280.0);
     let query = app.site_map_search.clone();
     let filter = crate::target::SiteMapFilter { scope: &scope, scope_only: app.site_map_scope_only, query: &query };
     egui::SidePanel::left("site_map_tree")
         .resizable(true)
-        .default_width(280.0)
-        .width_range(tree_narrowest..=tree_widest.max(tree_narrowest))
+        .default_width(280.0_f32.clamp(*tree_range.start(), *tree_range.end()))
+        .width_range(tree_range)
         .frame(egui::Frame::new().fill(p.row_bg).inner_margin(egui::Margin::same(8)))
         .show_separator_line(true)
         .show_inside(ui, |ui| {

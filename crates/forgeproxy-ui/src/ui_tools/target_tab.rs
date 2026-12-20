@@ -377,7 +377,8 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
     // fixed at a width that shows all of them, with nothing to drag: there is no reading of
     // this table that wants a narrower Name column. It gives way only on a window too narrow
     // to hold that and a definition beside it, and never below 300px.
-    let list_w = 560.0_f32.min((ui.max_rect().width() - 220.0).max((ui.max_rect().width() * 0.58).min(300.0)).max(60.0));
+    let list_range = theme::panel_width_range(ui.max_rect().width(), 220.0, 560.0, 0.58, 220.0);
+    let list_w = *list_range.end();
     egui::SidePanel::left("issuelist").resizable(false).exact_width(list_w)
         .frame(egui::Frame::NONE)
         .show_separator_line(false)
@@ -448,14 +449,13 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
 fn target_discovery(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(4.0);
     let avail_w = ui.available_width().max(0.0);
-    let max_cfg = (avail_w * 0.45).min(420.0).max(0.0);
-    let min_cfg = 280.0_f32.min(max_cfg);
+    let cfg_range = theme::panel_width_range(avail_w, 220.0, 420.0, 0.45, 260.0);
     egui::SidePanel::left("disc_config_panel")
         .resizable(true)
-        .default_width(330.0_f32.clamp(min_cfg, max_cfg.max(min_cfg)))
-        .width_range(min_cfg..=max_cfg.max(min_cfg))
-        .frame(egui::Frame::new().fill(p.deep).stroke(Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(10)))
-        .show_separator_line(false)
+        .default_width(330.0_f32.clamp(*cfg_range.start(), *cfg_range.end()))
+        .width_range(cfg_range)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(10)))
+        .show_separator_line(true)
         .show_inside(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("disc_cfg_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(bold("Route Discovery", theme::FONT_TITLE).color(p.strong));

@@ -336,7 +336,8 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn tasks_view(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let tasks_w = 256.0_f32.min((ui.available_width() * 0.34).max(170.0));
+    let tasks_range = theme::panel_width_range(ui.available_width(), 170.0, 256.0, 0.34, 240.0);
+    let tasks_w = *tasks_range.end();
     egui::SidePanel::left("tasks").resizable(false).exact_width(tasks_w)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 4, right: 10, top: 4, bottom: 4 }))
         .show_separator_line(true)
@@ -589,7 +590,7 @@ const DETAILS_W: f32 = 224.0;
 /// The task's details panel: flush borderless side panel separated by a 1px hairline,
 /// holding sections of label/value pairs.
 fn details_card(ui: &mut Ui, p: &Palette, id: &str, sections: &[(&str, Vec<(&str, String)>)], extra: impl FnOnce(&mut Ui)) {
-    let w = DETAILS_W.min((ui.available_width() * 0.34).max(140.0));
+    let w = *theme::panel_width_range(ui.available_width(), 140.0, DETAILS_W, 0.34, 240.0).end();
     egui::SidePanel::right(id.to_owned()).resizable(false).exact_width(w)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(10)))
         .show_separator_line(true)
@@ -1341,59 +1342,81 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
         _ => None,
     };
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if theme::plain_button(ui, p, "+ Manual finding", true)
-            .on_hover_text("Record a manually discovered finding")
-            .clicked()
-        {
-            open_manual_finding(app, crate::state::ManualFindingDraft::blank());
-        }
-        if theme::plain_button(ui, p, "Import…", true)
-            .on_hover_text("Import findings from a SARIF 2.1.0, ForgeJSON, or Nuclei JSONL file")
-            .clicked()
-        {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Import findings")
-                .add_filter("Findings (SARIF, JSON, JSONL)", &["sarif", "json", "jsonl", "ndjson"])
-                .pick_file()
+    let source_label = match app.finding_source_filter {
+        FindingSourceFilter::All => "All sources".to_string(),
+        FindingSourceFilter::Imported => "Imported".to_string(),
+        FindingSourceFilter::Task(tid) => app
+            .tasks
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.title())
+            .unwrap_or_else(|| "All sources".to_string()),
+    };
+    let scan_tasks: Vec<(u64, String)> = app
+        .tasks
+        .iter()
+        .filter(|t| matches!(t.kind, TaskKind::Scan { .. }))
+        .map(|t| (t.id, t.title()))
+        .collect();
+    let search_w = if layout == FindingsLayout::SideBySide { 120.0 } else { 150.0 };
+    theme::wrapping_toolbar(ui, p, ("findings_toolbar", layout_salt), 6.0, 4.0, |ui, bar| {
+        bar.item(ui, |ui| {
+            if theme::plain_button(ui, p, "+ Manual finding", true)
+                .on_hover_text("Record a manually discovered finding")
+                .clicked()
             {
-                app.report_msg = import_findings_from_path(app, &path);
+                open_manual_finding(app, crate::state::ManualFindingDraft::blank());
             }
-        }
-        theme::chrome_divider(ui, p);
-        let export_enabled = matched_count > 0;
-        ui.add_enabled_ui(export_enabled, |ui| {
-            theme::menu_button(ui, p, ("findings_export", layout_salt), "Export", |ui| {
-                for fmt in [
-                    crate::export::ReportFormat::Html,
-                    crate::export::ReportFormat::Markdown,
-                    crate::export::ReportFormat::Sarif,
-                    crate::export::ReportFormat::Json,
-                    crate::export::ReportFormat::Xml,
-                ] {
-                    let label = fmt.label();
-                    if theme::context_menu_item(ui, p, label, None, true)
-                        .on_hover_text(format!("Export {matched_count} matching finding(s) as {label}"))
-                        .clicked()
-                    {
-                        let findings: Vec<Finding> = filtered.iter().map(|row| row.finding.clone()).collect();
-                        let meta = report_meta_for(app, source_task_idx);
-                        if let Some(msg) = export_report(&findings, &app.global.history, fmt, &app.report_filter, &meta) {
-                            app.report_msg = msg;
-                        }
-                        theme::close_bar_popup(ui);
-                    }
-                }
-            }).on_hover_text("Export matching findings");
         });
-        theme::chrome_divider(ui, p);
-        ui.horizontal(|ui| {
+        bar.item(ui, |ui| {
+            if theme::plain_button(ui, p, "Import…", true)
+                .on_hover_text("Import findings from a SARIF 2.1.0, ForgeJSON, or Nuclei JSONL file")
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import findings")
+                    .add_filter("Findings (SARIF, JSON, JSONL)", &["sarif", "json", "jsonl", "ndjson"])
+                    .pick_file()
+                {
+                    app.report_msg = import_findings_from_path(app, &path);
+                }
+            }
+        });
+        bar.divider();
+        bar.item(ui, |ui| {
+            let export_enabled = matched_count > 0;
+            ui.add_enabled_ui(export_enabled, |ui| {
+                theme::menu_button(ui, p, ("findings_export", layout_salt), "Export", |ui| {
+                    for fmt in [
+                        crate::export::ReportFormat::Html,
+                        crate::export::ReportFormat::Markdown,
+                        crate::export::ReportFormat::Sarif,
+                        crate::export::ReportFormat::Json,
+                        crate::export::ReportFormat::Xml,
+                    ] {
+                        let label = fmt.label();
+                        if theme::context_menu_item(ui, p, label, None, true)
+                            .on_hover_text(format!("Export {matched_count} matching finding(s) as {label}"))
+                            .clicked()
+                        {
+                            let findings: Vec<Finding> = filtered.iter().map(|row| row.finding.clone()).collect();
+                            let meta = report_meta_for(app, source_task_idx);
+                            if let Some(msg) = export_report(&findings, &app.global.history, fmt, &app.report_filter, &meta) {
+                                app.report_msg = msg;
+                            }
+                            theme::close_bar_popup(ui);
+                        }
+                    }
+                }).on_hover_text("Export matching findings");
+            });
+        });
+        bar.divider();
+        bar.item(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.add(
                 egui::TextEdit::singleline(&mut app.finding_search)
                     .id_salt(("finding_search", layout_salt))
-                    .desired_width(if layout == FindingsLayout::SideBySide { 120.0 } else { 150.0 })
+                    .desired_width(search_w)
                     .hint_text("Search findings…"),
             );
             if !app.finding_search.is_empty()
@@ -1402,95 +1425,80 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                 app.finding_search.clear();
             }
         });
-        let source_label = match app.finding_source_filter {
-            FindingSourceFilter::All => "All sources".to_string(),
-            FindingSourceFilter::Imported => "Imported".to_string(),
-            FindingSourceFilter::Task(tid) => app
-                .tasks
-                .iter()
-                .find(|t| t.id == tid)
-                .map(|t| t.title())
-                .unwrap_or_else(|| "All sources".to_string()),
-        };
-        let scan_tasks: Vec<(u64, String)> = app
-            .tasks
-            .iter()
-            .filter(|t| matches!(t.kind, TaskKind::Scan { .. }))
-            .map(|t| (t.id, t.title()))
-            .collect();
         if layout == FindingsLayout::SideBySide {
-            theme::menu_button(ui, p, ("finding_filters_pop", layout_salt), "Filter", |ui| {
-                ui.set_min_width(240.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Source:").size(theme::FONT_CAPTION).color(p.disabled));
-                    egui::ComboBox::from_id_salt(("finding_source", layout_salt))
-                        .width(136.0)
-                        .selected_text(&source_label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::All, "All sources");
-                            ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::Imported, "Imported");
-                            for (tid, title) in &scan_tasks {
-                                ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::Task(*tid), title);
-                            }
-                        });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Min severity:").size(theme::FONT_CAPTION).color(p.disabled));
-                    egui::ComboBox::from_id_salt(("rep_min_sev", layout_salt))
-                        .width(96.0)
-                        .selected_text(app.report_filter.min_severity.label())
-                        .show_ui(ui, |ui| {
-                            for sev in [Severity::Info, Severity::Low, Severity::Medium, Severity::High, Severity::Critical] {
-                                ui.selectable_value(&mut app.report_filter.min_severity, sev, sev.label());
-                            }
-                        });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Min confidence:").size(theme::FONT_CAPTION).color(p.disabled));
-                    egui::ComboBox::from_id_salt(("rep_min_conf", layout_salt))
-                        .width(104.0)
-                        .selected_text(app.report_filter.min_confidence.label())
-                        .show_ui(ui, |ui| {
-                            for conf in [
-                                crate::scan::Confidence::Tentative,
-                                crate::scan::Confidence::Firm,
-                                crate::scan::Confidence::Certain,
-                            ] {
-                                ui.selectable_value(&mut app.report_filter.min_confidence, conf, conf.label());
-                            }
-                        });
-                });
-                let status_label = match app.report_filter.statuses.as_slice() {
-                    [] => "All statuses",
-                    [one] => one.label(),
-                    _ => "Custom",
-                };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Status:").size(theme::FONT_CAPTION).color(p.disabled));
-                    egui::ComboBox::from_id_salt(("rep_status", layout_salt))
-                        .width(126.0)
-                        .selected_text(status_label)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(app.report_filter.statuses.is_empty(), "All statuses").clicked() {
-                                app.report_filter.statuses.clear();
-                            }
-                            for st in FindingStatus::ALL {
-                                let selected = app.report_filter.statuses == [st];
-                                if ui.selectable_label(selected, st.label()).clicked() {
-                                    app.report_filter.statuses = vec![st];
-                                    if st == FindingStatus::FalsePositive {
-                                        app.report_filter.include_false_positives = true;
+            bar.item(ui, |ui| {
+                theme::menu_button(ui, p, ("finding_filters_pop", layout_salt), "Filter", |ui| {
+                    ui.set_min_width(240.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Source:").size(theme::FONT_CAPTION).color(p.disabled));
+                        egui::ComboBox::from_id_salt(("finding_source", layout_salt))
+                            .width(136.0)
+                            .selected_text(&source_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::All, "All sources");
+                                ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::Imported, "Imported");
+                                for (tid, title) in &scan_tasks {
+                                    ui.selectable_value(&mut app.finding_source_filter, FindingSourceFilter::Task(*tid), title);
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Min severity:").size(theme::FONT_CAPTION).color(p.disabled));
+                        egui::ComboBox::from_id_salt(("rep_min_sev", layout_salt))
+                            .width(96.0)
+                            .selected_text(app.report_filter.min_severity.label())
+                            .show_ui(ui, |ui| {
+                                for sev in [Severity::Info, Severity::Low, Severity::Medium, Severity::High, Severity::Critical] {
+                                    ui.selectable_value(&mut app.report_filter.min_severity, sev, sev.label());
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Min confidence:").size(theme::FONT_CAPTION).color(p.disabled));
+                        egui::ComboBox::from_id_salt(("rep_min_conf", layout_salt))
+                            .width(104.0)
+                            .selected_text(app.report_filter.min_confidence.label())
+                            .show_ui(ui, |ui| {
+                                for conf in [
+                                    crate::scan::Confidence::Tentative,
+                                    crate::scan::Confidence::Firm,
+                                    crate::scan::Confidence::Certain,
+                                ] {
+                                    ui.selectable_value(&mut app.report_filter.min_confidence, conf, conf.label());
+                                }
+                            });
+                    });
+                    let status_label = match app.report_filter.statuses.as_slice() {
+                        [] => "All statuses",
+                        [one] => one.label(),
+                        _ => "Custom",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Status:").size(theme::FONT_CAPTION).color(p.disabled));
+                        egui::ComboBox::from_id_salt(("rep_status", layout_salt))
+                            .width(126.0)
+                            .selected_text(status_label)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(app.report_filter.statuses.is_empty(), "All statuses").clicked() {
+                                    app.report_filter.statuses.clear();
+                                }
+                                for st in FindingStatus::ALL {
+                                    let selected = app.report_filter.statuses == [st];
+                                    if ui.selectable_label(selected, st.label()).clicked() {
+                                        app.report_filter.statuses = vec![st];
+                                        if st == FindingStatus::FalsePositive {
+                                            app.report_filter.include_false_positives = true;
+                                        }
                                     }
                                 }
-                            }
-                        });
-                });
-                ui.checkbox(&mut app.report_filter.include_false_positives, "Include FP")
-                    .on_hover_text("Include findings marked as False positive");
-            }).on_hover_text("Filter findings by source, severity, confidence, and status");
+                            });
+                    });
+                    ui.checkbox(&mut app.report_filter.include_false_positives, "Include FP")
+                        .on_hover_text("Include findings marked as False positive");
+                }).on_hover_text("Filter findings by source, severity, confidence, and status");
+            });
         } else {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            bar.item(ui, |ui| {
                 ui.label(RichText::new("Source:").size(theme::FONT_CAPTION).color(p.disabled));
                 egui::ComboBox::from_id_salt(("finding_source", layout_salt))
                     .width(136.0)
@@ -1503,8 +1511,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                         }
                     });
             });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            bar.item(ui, |ui| {
                 ui.label(RichText::new("Min severity:").size(theme::FONT_CAPTION).color(p.disabled));
                 egui::ComboBox::from_id_salt(("rep_min_sev", layout_salt))
                     .width(92.0)
@@ -1515,8 +1522,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                         }
                     });
             });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            bar.item(ui, |ui| {
                 ui.label(RichText::new("Min confidence:").size(theme::FONT_CAPTION).color(p.disabled));
                 egui::ComboBox::from_id_salt(("rep_min_conf", layout_salt))
                     .width(104.0)
@@ -1531,45 +1537,53 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                         }
                     });
             });
-            let status_label = match app.report_filter.statuses.as_slice() {
-                [] => "All statuses",
-                [one] => one.label(),
-                _ => "Custom",
-            };
-            egui::ComboBox::from_id_salt(("rep_status", layout_salt))
-                .width(126.0)
-                .selected_text(status_label)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(app.report_filter.statuses.is_empty(), "All statuses").clicked() {
-                        app.report_filter.statuses.clear();
-                    }
-                    for st in FindingStatus::ALL {
-                        let selected = app.report_filter.statuses == [st];
-                        if ui.selectable_label(selected, st.label()).clicked() {
-                            app.report_filter.statuses = vec![st];
-                            if st == FindingStatus::FalsePositive {
-                                app.report_filter.include_false_positives = true;
+            bar.item(ui, |ui| {
+                let status_label = match app.report_filter.statuses.as_slice() {
+                    [] => "All statuses",
+                    [one] => one.label(),
+                    _ => "Custom",
+                };
+                egui::ComboBox::from_id_salt(("rep_status", layout_salt))
+                    .width(126.0)
+                    .selected_text(status_label)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(app.report_filter.statuses.is_empty(), "All statuses").clicked() {
+                            app.report_filter.statuses.clear();
+                        }
+                        for st in FindingStatus::ALL {
+                            let selected = app.report_filter.statuses == [st];
+                            if ui.selectable_label(selected, st.label()).clicked() {
+                                app.report_filter.statuses = vec![st];
+                                if st == FindingStatus::FalsePositive {
+                                    app.report_filter.include_false_positives = true;
+                                }
                             }
                         }
-                    }
-                });
-            ui.checkbox(&mut app.report_filter.include_false_positives, "Include FP")
-                .on_hover_text("Include findings marked as False positive");
+                    });
+            });
+            bar.item(ui, |ui| {
+                ui.checkbox(&mut app.report_filter.include_false_positives, "Include FP")
+                    .on_hover_text("Include findings marked as False positive");
+            });
         }
-        ui.label(
-            RichText::new(format!("({matched_count}/{total_count})"))
-                .size(theme::FONT_CAPTION)
-                .color(p.disabled),
-        );
+        bar.item(ui, |ui| {
+            ui.label(
+                RichText::new(format!("({matched_count}/{total_count})"))
+                    .size(theme::FONT_CAPTION)
+                    .color(p.disabled),
+            );
+        });
         if !filtered.is_empty() {
-            if theme::compact_button(ui, p, "Select all", true)
-                .on_hover_text("Select all shown findings for bulk triage (or use Ctrl/Shift-click)")
-                .clicked()
-            {
-                for row in &filtered {
-                    app.finding_multi_sel.insert(row.finding.dedup_key());
+            bar.item(ui, |ui| {
+                if theme::compact_button(ui, p, "Select all", true)
+                    .on_hover_text("Select all shown findings for bulk triage (or use Ctrl/Shift-click)")
+                    .clicked()
+                {
+                    for row in &filtered {
+                        app.finding_multi_sel.insert(row.finding.dedup_key());
+                    }
                 }
-            }
+            });
         }
     });
     let mut bulk_deleted = false;

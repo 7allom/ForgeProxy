@@ -431,11 +431,11 @@ fn inspector_panel_inner(
         return;
     }
     let avail = ui.available_width().max(0.0);
-    let max_w = (avail * 0.5).min(*WIDTH_RANGE.end()).max(0.0);
-    let min_w = (*WIDTH_RANGE.start()).min(max_w);
-    let default_w = state.panel_width.clamp(min_w, max_w.max(min_w));
+    let range = crate::theme::panel_width_range(avail, *WIDTH_RANGE.start(), *WIDTH_RANGE.end(), 0.42, 260.0);
+    let (min_w, max_w) = (*range.start(), *range.end());
+    let default_w = state.panel_width.clamp(min_w, max_w);
     let shown = egui::SidePanel::right(egui::Id::new(("inspector", id))).resizable(true)
-        .default_width(default_w).width_range(min_w..=max_w.max(min_w))
+        .default_width(default_w).width_range(range)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(8)))
         .show_separator_line(true)
         .show_inside(ui, |ui| {
