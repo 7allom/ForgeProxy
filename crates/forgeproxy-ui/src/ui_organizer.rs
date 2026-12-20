@@ -78,12 +78,12 @@ pub fn organizer(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// The collections, their counts, and the making, renaming and deleting of them.
 fn collections_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
     let avail_w = ui.available_width().max(0.0);
-    let widest = (avail_w * 0.4).max(160.0);
-    let narrowest = 160.0_f32.min(widest);
+    let range = theme::panel_width_range(avail_w, 160.0, 320.0, 0.40, 260.0);
+    let default_w = 236.0_f32.clamp(*range.start(), *range.end());
     egui::SidePanel::left("org_collections")
         .resizable(true)
-        .default_width(236.0)
-        .width_range(narrowest..=widest)
+        .default_width(default_w)
+        .width_range(range)
         .frame(
             egui::Frame::new()
                 .fill(p.deep)

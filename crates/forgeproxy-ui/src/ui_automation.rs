@@ -151,12 +151,11 @@ pub fn automation(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
 
     let avail_w = ui.available_width().max(0.0);
-    let widest = (avail_w * SIDEBAR_SHARE).max(0.0);
-    let narrowest = SIDEBAR_MIN.min(widest);
+    let side_range = theme::panel_width_range(avail_w, SIDEBAR_MIN, 380.0, SIDEBAR_SHARE, 280.0);
     egui::SidePanel::left("automation_sidebar")
         .resizable(true)
-        .default_width(SIDEBAR_DEFAULT)
-        .width_range(narrowest..=widest.max(narrowest))
+        .default_width(SIDEBAR_DEFAULT.clamp(*side_range.start(), *side_range.end()))
+        .width_range(side_range)
         .frame(egui::Frame::new().fill(p.deep).inner_margin(egui::Margin::same(6)))
         .show_inside(ui, |ui| sidebar(app, ui, p));
 
@@ -406,13 +405,12 @@ fn import_script_source(app: &mut App, name: String, description: String, raw_so
 
 fn scripts_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     let avail_w = ui.available_width().max(0.0);
-    let widest = (avail_w * SIDEBAR_SHARE).max(0.0);
-    let narrowest = SIDEBAR_MIN.min(widest);
+    let side_range = theme::panel_width_range(avail_w, SIDEBAR_MIN, 380.0, SIDEBAR_SHARE, 280.0);
 
     egui::SidePanel::left("scripts_sidebar")
         .resizable(true)
-        .default_width(SIDEBAR_DEFAULT)
-        .width_range(narrowest..=widest.max(narrowest))
+        .default_width(SIDEBAR_DEFAULT.clamp(*side_range.start(), *side_range.end()))
+        .width_range(side_range)
         .frame(egui::Frame::new().fill(p.deep).inner_margin(egui::Margin::same(6)))
         .show_inside(ui, |ui| scripts_sidebar(app, ui, p));
 
@@ -1630,39 +1628,45 @@ fn target_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(4.0);
     let recent = recent_targets(app);
     let mut run = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(bold("Target", theme::FONT_UI).color(p.strong));
-        let target_w = (ui.available_width() * 0.45).clamp(160.0, 340.0);
-        let typed = ui.add(
-            egui::TextEdit::singleline(&mut app.automation_target)
-                .desired_width(target_w)
-                .hint_text("https://example.com"),
-        );
-        if typed.changed() {
-            // an address typed by hand is no longer the exchange that was picked
-            app.automation_source = None;
-        }
-        let picked = recent
-            .iter()
-            .find(|(id, _)| Some(*id) == app.automation_source)
-            .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| "Recent exchanges…".to_string());
-        egui::ComboBox::from_id_salt("automation_quick_pick")
-            .selected_text(picked)
-            .width(220.0)
-            .show_ui(ui, |ui| {
-                if recent.is_empty() {
-                    ui.label(RichText::new("Nothing recorded yet.").size(theme::FONT_CAPTION).color(p.disabled));
-                }
-                for (id, label) in &recent {
-                    if ui.selectable_label(app.automation_source == Some(*id), label).clicked() {
-                        app.automation_source = Some(*id);
-                        if let Some(url) = target_url_of(app, *id) {
-                            app.automation_target = url;
+    let bar_w = ui.available_width().max(0.0);
+    theme::wrapping_toolbar(ui, p, "automation_target_bar", 6.0, 4.0, |ui, bar| {
+        bar.item(ui, |ui| {
+            ui.label(bold("Target", theme::FONT_UI).color(p.strong));
+            let target_w = (bar_w * 0.45).clamp(140.0, 340.0).min((bar_w - 64.0).max(100.0));
+            let typed = ui.add(
+                egui::TextEdit::singleline(&mut app.automation_target)
+                    .desired_width(target_w)
+                    .hint_text("https://example.com"),
+            );
+            if typed.changed() {
+                // an address typed by hand is no longer the exchange that was picked
+                app.automation_source = None;
+            }
+        });
+        bar.item(ui, |ui| {
+            let picked = recent
+                .iter()
+                .find(|(id, _)| Some(*id) == app.automation_source)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| "Recent exchanges…".to_string());
+            let pick_w = (bar_w * 0.35).clamp(140.0, 220.0).min((bar_w - 20.0).max(120.0));
+            egui::ComboBox::from_id_salt("automation_quick_pick")
+                .selected_text(picked)
+                .width(pick_w)
+                .show_ui(ui, |ui| {
+                    if recent.is_empty() {
+                        ui.label(RichText::new("Nothing recorded yet.").size(theme::FONT_CAPTION).color(p.disabled));
+                    }
+                    for (id, label) in &recent {
+                        if ui.selectable_label(app.automation_source == Some(*id), label).clicked() {
+                            app.automation_source = Some(*id);
+                            if let Some(url) = target_url_of(app, *id) {
+                                app.automation_target = url;
+                            }
                         }
                     }
-                }
-            });
+                });
+        });
     });
 
     if !matches!(app.global.automation_sel, AutomationSel::None) {
@@ -1747,12 +1751,11 @@ fn console_inner(app: &mut App, ui: &mut Ui, p: &Palette, id_salt_prefix: &str) 
     let mut pick: Option<u64> = None;
 
     let avail_w = ui.available_width().max(0.0);
-    let max_left = (avail_w * 0.5).max(180.0);
-    let min_left = 180.0_f32.min(max_left);
+    let runs_range = theme::panel_width_range(avail_w, 180.0, 380.0, 0.45, 240.0);
     egui::SidePanel::left(egui::Id::new((id_salt_prefix, "automation_runs_panel")))
         .resizable(true)
-        .default_width(260.0_f32.clamp(min_left, max_left))
-        .width_range(min_left..=max_left)
+        .default_width(260.0_f32.clamp(*runs_range.start(), *runs_range.end()))
+        .width_range(runs_range)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { right: 6, ..Default::default() }))
         .show_separator_line(true)
         .show_inside(ui, |ui| {

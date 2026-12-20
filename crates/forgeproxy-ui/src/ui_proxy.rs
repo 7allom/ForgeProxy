@@ -1399,16 +1399,17 @@ pub fn filter_ribbon_with_trailing(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let bar_w = ui.max_rect().width();
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            theme::wrapping_toolbar(ui, p, "history_filter_ribbon", 6.0, 4.0, |ui, bar| {
                 if expr_mode {
-                    expression_field(ui, p, &mut f.expression, "history_expression");
+                    bar.item(ui, |ui| {
+                        expression_field(ui, p, &mut f.expression, "history_expression");
+                    });
                 } else {
-                    // search, with an "×" to clear it; red while a regex doesn't compile
-                    let bad = f.regex_error();
-                    let hint = if f.is_regex { "Regex search" } else { "Search host, path, status…" };
-                    let search_w = (bar_w * 0.24).clamp(150.0, 260.0);
-                    ui.horizontal(|ui| {
+                    bar.item(ui, |ui| {
+                        // search, with an "×" to clear it; red while a regex doesn't compile
+                        let bad = f.regex_error();
+                        let hint = if f.is_regex { "Regex search" } else { "Search host, path, status…" };
+                        let search_w = (bar_w * 0.28).clamp(140.0, 260.0).min((bar_w - 24.0).max(100.0));
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let mut edit = egui::TextEdit::singleline(&mut f.search_term).id_salt("history_search").hint_text(hint).desired_width(search_w);
                         let tip = "Matches method, host, path, status code or MIME type (case-insensitive)";
@@ -1426,61 +1427,71 @@ pub fn filter_ribbon_with_trailing(
                         }
                     });
                 }
-                if pill(ui, p, "Expr", expr_mode)
-                    .on_hover_text("Switch between quick search and filter expression syntax (e.g. status == 4xx and method == POST)")
-                    .clicked()
-                {
-                    let next = !expr_mode;
-                    app.project.history_expr_mode = next;
-                    if next {
-                        f.search_term.clear();
-                    } else {
-                        f.expression.clear();
+                bar.item(ui, |ui| {
+                    if pill(ui, p, "Expr", expr_mode)
+                        .on_hover_text("Switch between quick search and filter expression syntax (e.g. status == 4xx and method == POST)")
+                        .clicked()
+                    {
+                        let next = !expr_mode;
+                        app.project.history_expr_mode = next;
+                        if next {
+                            f.search_term.clear();
+                        } else {
+                            f.expression.clear();
+                        }
                     }
-                }
+                });
                 if !expr_mode {
-                    if pill(ui, p, ".* Regex", f.is_regex).on_hover_text("Regular expression search (case-insensitive)").clicked() {
-                        f.is_regex = !f.is_regex;
-                    }
-                    if pill(ui, p, "In messages", f.search_messages).on_hover_text("Search the full requests and responses too: headers, parameters and bodies").clicked() {
-                        f.search_messages = !f.search_messages;
-                    }
-                }
-                if pill(ui, p, "Scope only", f.only_in_scope).on_hover_text("Only requests inside Target > Scope").clicked() {
-                    f.only_in_scope = !f.only_in_scope;
-                }
-                let active_more = usize::from(f.only_highlighted)
-                    + usize::from(f.only_annotated)
-                    + usize::from(f.hide_static_assets)
-                    + usize::from(f.hide_browser_noise)
-                    + usize::from(f.hide_no_response)
-                    + usize::from(!f.show_2xx || !f.show_3xx || !f.show_4xx || !f.show_5xx);
-                let filter_lbl = if active_more > 0 {
-                    format!("Filter ({active_more})")
-                } else {
-                    "Filter".to_string()
-                };
-                theme::menu_button(ui, p, "history_filter_pop", &filter_lbl, |ui| {
-                    ui.set_min_width(180.0);
-                    ui.checkbox(&mut f.only_highlighted, "Highlighted only");
-                    ui.checkbox(&mut f.only_annotated, "Annotated only");
-                    ui.separator();
-                    ui.checkbox(&mut f.hide_static_assets, "Hide static assets");
-                    ui.checkbox(&mut f.hide_browser_noise, "Hide browser noise");
-                    ui.checkbox(&mut f.hide_no_response, "Hide failed / no response");
-                    ui.separator();
-                    ui.label(RichText::new("Status classes").size(theme::FONT_CAPTION).color(p.disabled));
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut f.show_2xx, "2xx");
-                        ui.checkbox(&mut f.show_3xx, "3xx");
-                        ui.checkbox(&mut f.show_4xx, "4xx");
-                        ui.checkbox(&mut f.show_5xx, "5xx");
+                    bar.item(ui, |ui| {
+                        if pill(ui, p, ".* Regex", f.is_regex).on_hover_text("Regular expression search (case-insensitive)").clicked() {
+                            f.is_regex = !f.is_regex;
+                        }
                     });
-                }).on_hover_text("Additional visibility and status-class filters");
+                    bar.item(ui, |ui| {
+                        if pill(ui, p, "In messages", f.search_messages).on_hover_text("Search the full requests and responses too: headers, parameters and bodies").clicked() {
+                            f.search_messages = !f.search_messages;
+                        }
+                    });
+                }
+                bar.item(ui, |ui| {
+                    if pill(ui, p, "Scope only", f.only_in_scope).on_hover_text("Only requests inside Target > Scope").clicked() {
+                        f.only_in_scope = !f.only_in_scope;
+                    }
+                });
+                bar.item(ui, |ui| {
+                    let active_more = usize::from(f.only_highlighted)
+                        + usize::from(f.only_annotated)
+                        + usize::from(f.hide_static_assets)
+                        + usize::from(f.hide_browser_noise)
+                        + usize::from(f.hide_no_response)
+                        + usize::from(!f.show_2xx || !f.show_3xx || !f.show_4xx || !f.show_5xx);
+                    let filter_lbl = if active_more > 0 {
+                        format!("Filter ({active_more})")
+                    } else {
+                        "Filter".to_string()
+                    };
+                    theme::menu_button(ui, p, "history_filter_pop", &filter_lbl, |ui| {
+                        ui.set_min_width(180.0);
+                        ui.checkbox(&mut f.only_highlighted, "Highlighted only");
+                        ui.checkbox(&mut f.only_annotated, "Annotated only");
+                        ui.separator();
+                        ui.checkbox(&mut f.hide_static_assets, "Hide static assets");
+                        ui.checkbox(&mut f.hide_browser_noise, "Hide browser noise");
+                        ui.checkbox(&mut f.hide_no_response, "Hide failed / no response");
+                        ui.separator();
+                        ui.label(RichText::new("Status classes").size(theme::FONT_CAPTION).color(p.disabled));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut f.show_2xx, "2xx");
+                            ui.checkbox(&mut f.show_3xx, "3xx");
+                            ui.checkbox(&mut f.show_4xx, "4xx");
+                            ui.checkbox(&mut f.show_5xx, "5xx");
+                        });
+                    }).on_hover_text("Additional visibility and status-class filters");
+                });
             });
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            let show_stacked = bar_w < 540.0;
+            let mut meta = |ui: &mut Ui| {
                 let col = if shown < total { p.accent } else { p.disabled };
                 ui.add(
                     egui::Label::new(
@@ -1502,8 +1513,22 @@ pub fn filter_ribbon_with_trailing(
                     app.project.history_expr_mode = false;
                     app.project.history_tool_filter = Some("Proxy".to_string());
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
-            });
+            };
+            if show_stacked {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    meta(ui);
+                });
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    meta(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
+                });
+            }
         });
 }
 
