@@ -170,7 +170,8 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
                     }
                 };
                 if input_source_picker(ui, p, source, scripts_ref, &salt) {
-                    payload_box(ui, list, 6, &format!("int_payloads_{salt}"));
+                    let dyn_rows = ((ui.available_height() - 180.0) / 17.0).floor().clamp(6.0, 22.0) as usize;
+                    payload_box(ui, list, dyn_rows, &format!("int_payloads_{salt}"));
                     ui.add_space(4.0);
                     payload_controls(ui, p, list, msg, &salt);
                 }
