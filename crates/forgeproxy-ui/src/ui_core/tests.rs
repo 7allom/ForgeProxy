@@ -841,7 +841,8 @@ mod chrome_tests {
                 let p = crate::theme::palette(look);
                 assert_eq!(v.panel_fill, p.panel, "{:?} on {look:?}: the panel surface", tab.label());
                 assert_eq!(v.extreme_bg_color, p.bg_input, "{:?} on {look:?}: the recessed surface", tab.label());
-                assert_eq!(v.override_text_color, Some(p.text), "{:?} on {look:?}: the text colour", tab.label());
+                assert_eq!(v.override_text_color, None, "{:?} on {look:?}: override_text_color", tab.label());
+                assert_eq!(v.widgets.noninteractive.fg_stroke.color, p.text, "{:?} on {look:?}: the text colour", tab.label());
             }
         }
     }

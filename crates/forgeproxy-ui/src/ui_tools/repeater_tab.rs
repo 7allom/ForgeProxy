@@ -389,13 +389,7 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                             raw
                         }
                     });
-                    let border_col = if is_act {
-                        p.accent
-                    } else if let Some(gc) = group_col {
-                        gc
-                    } else {
-                        p.border_subtle
-                    };
+                    let border_col = group_col.unwrap_or(p.border_subtle);
                     let hover = match (&t.group, t.url.is_empty()) {
                         (Some(g), true) => format!("Group: {g} (empty tab)"),
                         (Some(g), false) => format!("Group: {g} · {} {}", t.method, t.url),
@@ -416,44 +410,48 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                         .stroke(Stroke::new(if t.group.is_some() && !is_act { 1.5_f32 } else { 1.0_f32 }, border_col))
                         .corner_radius(egui::CornerRadius::same(p.corner))
                         .inner_margin(egui::Margin { left: 6, right: if can_close { 3 } else { 6 }, top: 2, bottom: 2 });
-                    let r = pill_frame
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if let Some(dc) = status_dot {
-                                    let (dr, _) = ui.allocate_exact_size(egui::vec2(7.0, 14.0), egui::Sense::hover());
-                                    ui.painter().circle_filled(dr.center(), 3.0, dc);
-                                }
-                                let btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label)
-                                                .size(theme::FONT_UI)
-                                                .color(if is_act { p.selection_text } else { p.text }),
-                                        )
-                                        .frame(false)
-                                        .min_size(egui::vec2(18.0, theme::TOOLBAR_H - 6.0)),
+                    let frame_resp = pill_frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if let Some(dc) = status_dot {
+                                let (dr, _) = ui.allocate_exact_size(egui::vec2(7.0, 14.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.0, dc);
+                            }
+                            let btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .size(theme::FONT_UI)
+                                            .color(if is_act { p.selection_text } else { p.text }),
                                     )
-                                    .on_hover_text(hover);
-                                if can_close {
-                                    let x_col = if is_act { p.selection_text } else { p.disabled };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(RichText::new("×").size(theme::FONT_UI).color(x_col))
-                                                .frame(false)
-                                                .min_size(egui::vec2(14.0, 14.0)),
-                                        )
-                                        .on_hover_text("Close tab")
-                                        .clicked()
-                                    {
-                                        action = Some(TabAction::Close(i));
-                                    }
+                                    .frame(false)
+                                    .min_size(egui::vec2(18.0, theme::TOOLBAR_H - 6.0)),
+                                )
+                                .on_hover_text(hover);
+                            if can_close {
+                                let x_col = if is_act { p.selection_text } else { p.disabled };
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("×").size(theme::FONT_UI).color(x_col))
+                                            .frame(false)
+                                            .min_size(egui::vec2(14.0, 14.0)),
+                                    )
+                                    .on_hover_text("Close tab")
+                                    .clicked()
+                                {
+                                    action = Some(TabAction::Close(i));
                                 }
-                                btn
-                            })
-                            .inner
+                            }
+                            btn
                         })
-                        .inner;
+                        .inner
+                    });
+                    if is_act {
+                        let fr = frame_resp.response.rect;
+                        let bar = egui::Rect::from_min_max(egui::pos2(fr.left(), fr.bottom() - 2.0), fr.right_bottom());
+                        ui.painter().rect_filled(bar, 0.0, p.accent);
+                    }
+                    let r = frame_resp.inner;
                     if is_act && active_changed {
                         r.scroll_to_me(None);
                     }

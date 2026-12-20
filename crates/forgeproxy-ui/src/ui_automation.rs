@@ -278,10 +278,24 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let row_top = ui.cursor().top();
+    let row_left = ui.max_rect().left();
+    let row_right = ui.max_rect().right().max(row_left + ui.available_width());
+    let y = row_top + theme::TOOLBAR_H - 0.5;
+    ui.painter().line_segment(
+        [egui::pos2(row_left, y), egui::pos2(row_right, y)],
+        egui::Stroke::new(1.0_f32, p.border_subtle),
+    );
     ui.horizontal(|ui| {
-        ui.label(bold("Automation", theme::FONT_TITLE).color(p.strong));
+        ui.spacing_mut().item_spacing.x = 0.0;
+        theme::underline_tabs(
+            ui,
+            p,
+            &[(0, "External tools"), (1, "Scripts")],
+            &mut app.global.automation_subtab,
+            theme::TOOLBAR_H,
+        );
         ui.add_space(6.0);
-        theme::segmented(ui, p, &["External tools", "Scripts"], &mut app.global.automation_subtab);
         if app.global.automation_subtab == 0 {
             theme::icon_help(ui, p).on_hover_text(
                 "Register an external program and run it on a recorded exchange. Programs run \
