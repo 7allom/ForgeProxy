@@ -1745,6 +1745,183 @@ pub fn chrome_divider(ui: &mut Ui, p: &Palette) {
     );
 }
 
+/// Compute a safe `SidePanel` width range `(min..=max)` relative to `avail_w` so shrinking
+/// the window never pushes a panel off-screen or crushes `CentralPanel` below `min_central`.
+/// Always guarantees `min <= max`.
+pub fn panel_width_range(
+    avail_w: f32,
+    min_pref: f32,
+    max_pref: f32,
+    max_share: f32,
+    min_central: f32,
+) -> std::ops::RangeInclusive<f32> {
+    let avail = avail_w.max(0.0);
+    let max_by_share = avail * max_share;
+    let max_by_central = (avail - min_central).max(0.0);
+    let raw_max = if avail > min_central + 80.0 {
+        max_by_share.min(max_by_central)
+    } else {
+        max_by_share
+    };
+    let max_w = raw_max.min(max_pref).max(0.0);
+    let min_w = min_pref.min(max_w);
+    min_w..=max_w
+}
+
+/// Collector / immediate-mode layout cursor for atomic toolbar groups laid out by
+/// [`wrapping_toolbar`].
+///
+/// Each `.item(...)` executes immediately, so callers can borrow `&mut app` freely inside every
+/// group without closure-aliasing conflicts.
+pub struct WrappingBar {
+    cache_id: egui::Id,
+    max_w: f32,
+    gap_x: f32,
+    gap_y: f32,
+    left: f32,
+    start_top: f32,
+    top: f32,
+    row_x: f32,
+    row_h: f32,
+    row_items: usize,
+    pending_divider: bool,
+    idx: usize,
+    prev_widths: Vec<f32>,
+    new_widths: Vec<f32>,
+    any_overflow: bool,
+}
+
+impl WrappingBar {
+    /// Add one atomic control group (for example, a label paired with a dropdown or input).
+    /// The entire group stays together and wraps to the next row before clipping at the edge.
+    pub fn item(&mut self, ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
+        const DIV_W: f32 = 9.0;
+        let idx = self.idx;
+        self.idx += 1;
+        let est = self.prev_widths.get(idx).copied().unwrap_or(0.0);
+        let div_prefix = if self.pending_divider && self.row_items > 0 {
+            DIV_W + self.gap_x
+        } else {
+            0.0
+        };
+        let gap_prefix = if self.row_items > 0 { self.gap_x } else { 0.0 };
+        if self.row_items > 0 && est > 0.0 && self.row_x + gap_prefix + div_prefix + est > self.max_w + 0.5 {
+            self.top += self.row_h.max(CONTROL_H) + self.gap_y;
+            self.row_x = 0.0;
+            self.row_h = 0.0;
+            self.row_items = 0;
+            self.pending_divider = false;
+        }
+        if self.row_items > 0 {
+            self.row_x += self.gap_x;
+        }
+        let div_rect = if self.pending_divider && self.row_items > 0 {
+            let x = self.left + self.row_x + DIV_W * 0.5;
+            self.row_x += DIV_W + self.gap_x;
+            self.pending_divider = false;
+            Some(x)
+        } else {
+            self.pending_divider = false;
+            None
+        };
+        // Give the child a generous horizontal bound so it measures its true natural width;
+        // on the very next frame the cache wraps it cleanly to a new row.
+        // Keep the vertical bound tight to CONTROL_H so Align::Center never inflates row height.
+        let child_min = egui::pos2(self.left + self.row_x, self.top);
+        let child_max = egui::pos2(child_min.x + self.max_w.max(2000.0), self.top + CONTROL_H);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(child_min, child_max))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.spacing_mut().item_spacing.x = 4.0;
+        let min_row_h = CONTROL_H;
+        child.set_min_height(min_row_h);
+        f(&mut child);
+        let used = child.min_rect();
+        let w = used.width().max(1.0);
+        let h = used.height().max(min_row_h);
+        if let Some(div_x) = div_rect {
+            let cy = self.top + h * 0.5;
+            ui.painter().line_segment(
+                [egui::pos2(div_x, cy - 8.0), egui::pos2(div_x, cy + 8.0)],
+                Stroke::new(1.0_f32, ui.style().visuals.widgets.noninteractive.bg_stroke.color),
+            );
+        }
+        if self.left + self.row_x + w > self.left + self.max_w + 1.0 {
+            self.any_overflow = true;
+        }
+        self.new_widths.push(w);
+        self.row_x += w;
+        self.row_h = self.row_h.max(h);
+        self.row_items += 1;
+    }
+
+    /// Add a chrome divider that is automatically omitted when it lands at a row boundary.
+    pub fn divider(&mut self) {
+        if self.row_items > 0 {
+            self.pending_divider = true;
+        }
+    }
+}
+
+/// Lay out atomic toolbar groups across horizontal rows using cached per-group widths.
+///
+/// Unlike `Ui::horizontal_wrapped`, which cannot look ahead inside a nested `ui.horizontal`
+/// group, this checks each group's cached width from the previous frame against remaining row
+/// width and breaks *before* drawing so `label + control` pairs never clip at the right edge.
+/// When widths change (or on the first frame before widths are cached), a repaint is requested
+/// so rows settle immediately.
+pub fn wrapping_toolbar(
+    ui: &mut Ui,
+    p: &Palette,
+    id: impl std::hash::Hash,
+    gap_x: f32,
+    gap_y: f32,
+    build: impl FnOnce(&mut Ui, &mut WrappingBar),
+) {
+    let _ = p;
+    let cache_id = egui::Id::new(id).with("atomic_wrap_widths");
+    let prev_widths: Vec<f32> = ui.ctx().data(|d| d.get_temp(cache_id)).unwrap_or_default();
+    let avail = ui.available_rect_before_wrap();
+    let max_w = avail.width().max(0.0);
+    let mut bar = WrappingBar {
+        cache_id,
+        max_w,
+        gap_x,
+        gap_y,
+        left: avail.left(),
+        start_top: avail.top(),
+        top: avail.top(),
+        row_x: 0.0,
+        row_h: 0.0,
+        row_items: 0,
+        pending_divider: false,
+        idx: 0,
+        prev_widths,
+        new_widths: Vec::new(),
+        any_overflow: false,
+    };
+    build(ui, &mut bar);
+    let total_h = if bar.row_items > 0 {
+        (bar.top - bar.start_top) + bar.row_h
+    } else {
+        bar.top - bar.start_top
+    };
+    ui.allocate_exact_size(egui::vec2(max_w, total_h.max(0.0)), egui::Sense::hover());
+
+    let changed = bar.prev_widths.len() != bar.new_widths.len()
+        || bar
+            .prev_widths
+            .iter()
+            .zip(bar.new_widths.iter())
+            .any(|(a, b)| (*a - *b).abs() > 1.0);
+    if changed || (bar.any_overflow && bar.prev_widths.is_empty()) {
+        ui.ctx().data_mut(|d| d.insert_temp(bar.cache_id, bar.new_widths));
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Small rounded on/off toggle (the Settings scope filter, the history filter ribbon, Proxy Hold bar).
 pub fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
     let text_col = if on { p.selection_text } else { p.disabled };
