@@ -13,11 +13,6 @@ use crate::ui_core::{method_color, sub_tabs};
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Stroke, Ui};
 
-fn sev_color(p: &Palette, s: &str) -> Color32 {
-    match s { "High" => p.high, "Medium" => p.medium, "Low" => p.low, _ => p.info }
-}
-
-
 mod decoder_tab;
 mod interactor_tab;
 mod intruder_tab;
