@@ -236,7 +236,8 @@ fn project_chip(app: &mut App, ui: &mut Ui, p: &Palette, project: &str) {
     };
     let id = ui.make_persistent_id("project_menu");
     let open = ui.memory(|m| m.is_popup_open(id));
-    let resp = theme::bar_chip(ui, p, &label, Some(colour), true, open).on_hover_text(hint);
+    let max_w = (ui.available_width() - 190.0).max(80.0);
+    let resp = theme::bar_chip_max_w(ui, p, &label, max_w, Some(colour), true, open).on_hover_text(hint);
     theme::bar_popup(ui, id, &resp, theme::PopupEdge::Left, |ui| crate::menus::project_items(app, ui));
 }
 
@@ -1062,10 +1063,16 @@ pub fn sub_tabs(ui: &mut Ui, p: &Palette, labels: &[&str], sel: &mut u8) {
         [egui::pos2(row_left, y), egui::pos2(row_right, y)],
         egui::Stroke::new(1.0_f32, p.border_subtle),
     );
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        theme::underline_tabs(ui, p, &items, sel, theme::TOOLBAR_H);
-    });
+    egui::ScrollArea::horizontal()
+        .id_salt(("sub_tabs_scroll", labels.len(), labels.first().copied().unwrap_or("")))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                theme::underline_tabs(ui, p, &items, sel, theme::TOOLBAR_H);
+            });
+        });
 }
 
 pub fn method_color(p: &Palette, m: &str) -> Color32 {

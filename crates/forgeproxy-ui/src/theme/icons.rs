@@ -551,13 +551,43 @@ pub fn segmented_labeled(ui: &mut Ui, p: &Palette, items: &[(&str, &str)], sel: 
 /// adds a small downward chevron after the label for a chip that opens a menu, and `open`
 /// keeps it lit while that menu is showing.
 pub fn bar_chip(ui: &mut Ui, p: &Palette, text: &str, colour: Option<Color32>, menu: bool, open: bool) -> egui::Response {
+    bar_chip_max_w(ui, p, text, f32::INFINITY, colour, menu, open)
+}
+
+/// Like [`bar_chip`], but caps the chip width and truncates the label with an ellipsis so a
+/// long project name cannot shove trailing command-bar controls off-screen.
+pub fn bar_chip_max_w(
+    ui: &mut Ui,
+    p: &Palette,
+    text: &str,
+    max_w: f32,
+    colour: Option<Color32>,
+    menu: bool,
+    open: bool,
+) -> egui::Response {
     const INSET: f32 = 9.0;
     const DOT: f32 = 14.0;
     const CHEVRON: f32 = 14.0;
-    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(FONT_UI), p.text);
     let dot = if colour.is_some() { DOT } else { 0.0 };
     let chevron = if menu { CHEVRON } else { 0.0 };
-    let w = INSET + dot + galley.size().x + chevron + INSET;
+    let fixed = INSET + dot + chevron + INSET;
+    let avail_text = (max_w - fixed).max(20.0);
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat { font_id: FontId::proportional(FONT_UI), color: p.text, ..Default::default() },
+    );
+    if max_w.is_finite() {
+        job.wrap = egui::text::TextWrapping {
+            max_width: avail_text,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('\u{2026}'),
+        };
+    } else {
+        job.wrap = egui::text::TextWrapping::no_max_width();
+    }
+    let galley = ui.painter().layout_job(job);
+    let w = (fixed + galley.size().x).min(max_w.max(fixed));
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, TOOLBAR_H), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     let fill = if resp.hovered() || open { p.hover } else { p.header };
