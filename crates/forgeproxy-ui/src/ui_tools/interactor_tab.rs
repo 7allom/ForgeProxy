@@ -4,7 +4,7 @@ use super::*;
 /// What the interactions table shows about each interaction, and how wide each column is.
 /// Payload and Comment take the room left over; the rest hold what they hold.
 const INTERACTOR_COLS: [(f32, f32); 7] =
-    [(46.0, 0.0), (162.0, 0.0), (78.0, 0.0), (240.0, 1.0), (120.0, 0.0), (128.0, 0.0), (190.0, 1.0)];
+    [(44.0, 0.0), (156.0, 0.0), (72.0, 0.0), (220.0, 1.0), (76.0, 0.0), (120.0, 0.0), (180.0, 1.0)];
 
 /// What a right-click on a row asked for, named by the interaction's stable id and carried
 /// out once the table has finished drawing -- a row cannot be removed from inside the loop
@@ -100,10 +100,6 @@ pub fn interactor(app: &mut App, ui: &mut Ui, p: &Palette) {
     app.project.interactor_view.reconcile(&app.project.interactor_interactions);
 
     let mut action = None;
-    theme::section_title(ui, p, "Interactor",
-        "Test whether an application can be made to contact an external service via DNS, HTTP, or SMTP. \
-         Put a payload in a request; if the target looks it up, the interaction shows below.");
-    ui.add_space(8.0);
     interactor_toolbar(app, ui, p);
     ui.add_space(5.0);
     let cache_id = egui::Id::new("interactor_rows_cache");
@@ -559,8 +555,8 @@ fn interactor_table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], act
                 let (row, cells) =
                     theme::table_row_cells(ui, p, ("interactor_row", hit_id), w, theme::ROW_HEIGHT, selected, nth % 2 == 1, None);
                 let fg = if selected { p.selection_text } else { p.text };
-                theme::cell_text(ui, cells[0], &hit_id.to_string(), fg);
-                theme::cell_text(ui, cells[1], &hit_ts, fg);
+                theme::cell_text_right(ui, cells[0], &hit_id.to_string(), fg);
+                theme::cell_text_mono(ui, cells[1], &hit_ts, fg);
                 theme::cell_text(ui, cells[2], &hit_type,
                     if selected { p.selection_text } else { crate::ui_core::protocol_color(p, &hit_type) });
                 theme::cell_text(ui, cells[3], &hit_payload, fg);
