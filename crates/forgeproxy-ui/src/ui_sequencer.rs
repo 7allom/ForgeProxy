@@ -201,26 +201,34 @@ fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.add_space(6.0);
         let prev_format = app.seq_format;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Token format:").size(theme::FONT_UI).color(p.text));
-            ui.add_enabled_ui(!running, |ui| {
-                egui::ComboBox::from_id_salt("seq_token_format")
-                    .selected_text(app.seq_format.label())
-                    .width(140.0)
-                    .show_ui(ui, |ui| {
-                        for fmt in TokenFormat::ALL {
-                            ui.selectable_value(&mut app.seq_format, fmt, fmt.label());
-                        }
-                    });
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("Token format:").size(theme::FONT_UI).color(p.text));
+                ui.add_enabled_ui(!running, |ui| {
+                    egui::ComboBox::from_id_salt("seq_token_format")
+                        .selected_text(app.seq_format.label())
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for fmt in TokenFormat::ALL {
+                                ui.selectable_value(&mut app.seq_format, fmt, fmt.label());
+                            }
+                        });
+                });
             });
-            ui.add_space(12.0);
-            ui.label(RichText::new("Sample size:").size(theme::FONT_UI).color(p.text));
-            ui.add_enabled(!running, egui::DragValue::new(&mut app.seq_target_samples).range(1..=sequencer::MAX_TOKENS).speed(10.0));
-            ui.add_enabled_ui(!running, |ui| {
-                for n in [500usize, 1000, 5000] {
-                    if theme::pill(ui, p, &n.to_string(), app.seq_target_samples == n).clicked() {
-                        app.seq_target_samples = n;
-                    }
-                }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("Sample size:").size(theme::FONT_UI).color(p.text));
+                ui.add_enabled_ui(!running, |ui| {
+                    egui::ComboBox::from_id_salt("seq_sample_size")
+                        .selected_text(app.seq_target_samples.to_string())
+                        .width(88.0)
+                        .show_ui(ui, |ui| {
+                            for n in [250usize, 500, 1000, 2000, 5000] {
+                                ui.selectable_value(&mut app.seq_target_samples, n, n.to_string());
+                            }
+                        });
+                });
             });
         });
         if app.seq_format != prev_format && !app.seq_samples.is_empty() {
@@ -516,18 +524,19 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
 }
 
-/// One labelled figure in the Analysis scorecard.
+/// One labelled figure in the compact Analysis metric strip.
 fn scorecard(ui: &mut Ui, p: &Palette, label: &str, value: &str, value_col: egui::Color32, tip: Option<&str>) {
     let resp = ui
-        .vertical(|ui| {
-            ui.label(RichText::new(label).size(theme::FONT_CAPTION).color(p.disabled));
-            ui.label(RichText::new(value).font(FontId::proportional(theme::FONT_TITLE)).color(value_col));
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(format!("{label}:")).size(theme::FONT_CAPTION).color(p.disabled));
+            ui.label(bold(value, theme::FONT_UI).color(value_col));
         })
         .response;
     if let Some(tip) = tip {
         resp.on_hover_text(tip);
     }
-    ui.add_space(18.0);
+    ui.add_space(10.0);
 }
 
 #[cfg(test)]

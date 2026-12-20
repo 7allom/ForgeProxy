@@ -72,7 +72,7 @@ mod tests {
             Case {
                 name: "nothing selected yet",
                 open: |_| {},
-                wants: &["Automation", "+ New tool", "Import...", "Export...", "Nothing selected"],
+                wants: &["Automation", "+ New", "Preset", "…", "Nothing selected"],
             },
             Case {
                 name: "a program selected",
