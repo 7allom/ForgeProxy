@@ -11,12 +11,8 @@ mod tests {
         for page in [
             SettingsPage::Proxy,
             SettingsPage::Scanner,
-            SettingsPage::Intruder,
-            SettingsPage::Repeater,
-            SettingsPage::Sequencer,
-            SettingsPage::Interactor,
-            SettingsPage::NetworkConnections,
-            SettingsPage::NetworkTls,
+            SettingsPage::Tools,
+            SettingsPage::Network,
             SettingsPage::Display,
             SettingsPage::Authentication,
             SettingsPage::Hotkeys,
@@ -34,7 +30,7 @@ mod tests {
         fn search_pages() {
             let proxy = info(SettingsPage::Proxy);
             assert!(page_visible(proxy, ""));
-            assert!(page_visible(proxy, "match and replace")); // card title
+            assert!(page_visible(proxy, "listeners")); // card title
             assert!(page_visible(proxy, "tools")); // group
             assert!(!page_visible(proxy, "zoom"));
             assert!(page_visible(info(SettingsPage::Hotkeys), ""));
@@ -57,11 +53,11 @@ mod tests {
         }
     }
 
-    /// The Interactor page is in the sidebar and findable by what its cards are about.
+    /// The HTTP Client (Tools) page houses Interactor/Sequencer/Repeater/Intruder settings.
     #[test]
     fn the_interactor_page_is_listed_and_searchable() {
-        assert_eq!(PAGES.iter().filter(|i| i.page == SettingsPage::Interactor).count(), 1);
-        let page = info(SettingsPage::Interactor);
+        assert_eq!(PAGES.iter().filter(|i| i.page == SettingsPage::Tools).count(), 1);
+        let page = info(SettingsPage::Tools);
         assert!(page_visible(page, "relay"), "found by what its card is about");
         assert!(page_visible(page, "poll"));
         assert!(!page_visible(page, "zoom"));
@@ -283,13 +279,13 @@ mod tests {
                 "User identities",
             ]
         );
-        let conn_titles: Vec<&str> = info(SettingsPage::NetworkConnections).cards.iter().map(|c| c.title).collect();
-        assert_eq!(conn_titles, vec!["Upstream proxy"]);
+        let net_titles: Vec<&str> = info(SettingsPage::Network).cards.iter().map(|c| c.title).collect();
+        assert_eq!(net_titles, vec!["Upstream proxy", "Upstream TLS", "HTTP/2", "Client TLS certificates"]);
         let auth_page = info(SettingsPage::Authentication);
         assert!(page_visible(auth_page, "ntlm"));
-        assert!(page_visible(auth_page, "login form"));
+        assert!(page_visible(auth_page, "login"));
         assert!(page_visible(auth_page, "cookie jar"));
-        assert!(page_visible(auth_page, "idor"));
+        assert!(page_visible(auth_page, "identities"));
     }
 
     #[test]

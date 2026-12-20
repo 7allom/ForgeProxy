@@ -36,59 +36,49 @@ const fn card(title: &'static str, description: &'static str, home: Home) -> Car
 /// breadcrumb and the cards each page draws.
 const PAGES: &[PageInfo] = &[
     PageInfo { page: SettingsPage::Proxy, group: Some("Tools"), name: "Proxy", cards: &[
-        card("Proxy listeners", "The proxy receives requests from your browser on this interface and port.", Home::User),
-        card("Connection timeouts", "How long the proxy waits for data from the browser or the target before closing the connection.", Home::Override),
-        card("TLS pass-through", "Hosts in this list will be tunneled directly as opaque TCP without TLS decryption (useful for services with certificate pinning).", Home::Project),
-        card("Request interception rules", "Which requests Intercept holds, and how forwarded requests are fixed up.", Home::User),
-        card("Skipped file extensions", "Requests for files with these extensions pass through Intercept without being held.", Home::Project),
-        card("HTTP match and replace rules", "Automatically replace parts of requests and responses passing through the Proxy (and sent from Repeater).", Home::Project),
-        card("Default Proxy interception state", "Whether Intercept is on when this project is opened.", Home::Project),
-        card("Storage and limits", "How much traffic is kept in memory, how much of a body is read, and what gives way when the store is full.", Home::User),
-        card("Browser", "Which browser the Open browser button launches, and how.", Home::User),
+        card("Proxy listeners", "Listening interfaces and ports for browser traffic.", Home::User),
+        card("Connection timeouts", "Idle timeout for browser and target sockets.", Home::Override),
+        card("TLS pass-through", "Hosts tunneled as opaque TCP without decryption.", Home::Project),
+        card("Request interception rules", "Which messages Intercept holds and fixes up.", Home::User),
+        card("Skipped file extensions", "Extensions that bypass Intercept.", Home::Project),
+        card("Default Proxy interception state", "Initial Intercept state for this project.", Home::Project),
+        card("Browser", "Executable and flags for Open browser.", Home::User),
     ]},
     PageInfo { page: SettingsPage::Scanner, group: Some("Tools"), name: "Scanner", cards: &[
-        card("Scan profiles & checks", "Named scan configurations saved with the project: audit intensity, crawl limits, request delay, and per-check enable/disable toggles.", Home::Project),
-        card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
+        card("Scan profiles & checks", "Audit intensity, crawl limits, delay, and active checks.", Home::Project),
     ]},
-    PageInfo { page: SettingsPage::Intruder, group: Some("Tools"), name: "Intruder", cards: &[
-        card("Attack execution", "Concurrency, request pacing, and Host header handling for Intruder attacks.", Home::User),
-        card("Retries and backing off", "What happens when a request gets no response, or the target says it is overloaded (429, 503). Shared by the Scanner and Intruder.", Home::User),
-    ]},
-    PageInfo { page: SettingsPage::Repeater, group: Some("Tools"), name: "Repeater", cards: &[
-        card("Connections", "How long requests sent by the tools (Repeater, Intruder, Scanner, Sequencer) wait for the target.", Home::Override),
-        card("Message modification", "Changes made to requests before sending and to responses before showing them.", Home::User),
+    PageInfo { page: SettingsPage::Tools, group: Some("Tools"), name: "HTTP Client", cards: &[
+        card("Retries and backing off", "Retry and 429/503 backoff policy for Scanner and Intruder.", Home::User),
+        card("Attack execution", "Intruder concurrency, pacing, and Host header handling.", Home::User),
+        card("Connections", "HTTP request timeout for Repeater, Intruder, Scanner, and Sequencer.", Home::Override),
+        card("Message modification", "Response decompression and request formatting defaults.", Home::User),
         card("Redirects", "Whether Repeater follows redirect responses.", Home::User),
+        card("Live capture", "Concurrent threads for Sequencer live capture.", Home::User),
+        card("Default relay server", "Default OOB relay server for new projects.", Home::User),
+        card("Polling", "Auto-poll interval for the Interactor tab.", Home::User),
     ]},
-    PageInfo { page: SettingsPage::Sequencer, group: Some("Tools"), name: "Sequencer", cards: &[
-        card("Live capture", "How many requests live capture sends at once.", Home::User),
-    ]},
-    PageInfo { page: SettingsPage::Interactor, group: Some("Tools"), name: "Interactor", cards: &[
-        card("Default relay server", "The relay a new project starts on. A project that names its own relay keeps it.", Home::User),
-        card("Polling", "How often the Interactor tab asks its relay what has come in, while its timer is on.", Home::User),
-    ]},
-    PageInfo { page: SettingsPage::NetworkConnections, group: Some("Network"), name: "Connections", cards: &[
-        card("Upstream proxy", "Send outgoing traffic through another proxy: the Proxy's connections to targets (including HTTPS and pass-through tunnels) and requests from Repeater, Intruder, Scanner and Sequencer.", Home::Override),
-    ]},
-    PageInfo { page: SettingsPage::NetworkTls, group: Some("Network"), name: "TLS / Protocols", cards: &[
-        card("Upstream TLS", "How ForgeProxy treats the certificates of the servers it connects to.", Home::Override),
-        card("HTTP/2", "Negotiate HTTP/2 (ALPN h2) on browser and upstream TLS connections.", Home::User),
-        card("Client TLS certificates", "Per-host PEM client certificates and private keys presented during mutual TLS (mTLS) handshakes.", Home::Override),
-    ]},
-    PageInfo { page: SettingsPage::Display, group: Some("User interface"), name: "Display", cards: &[
-        card("Display scaling", "Zoom the whole interface.", Home::User),
-        card("Editor font size", "Text size in the HTTP request and response editors.", Home::User),
-        card("Default message view", "Which way a request or response pane opens before it is switched.", Home::User),
-        card("Theme", "Dark Workstation or Light Workstation.", Home::Override),
+    PageInfo { page: SettingsPage::Network, group: None, name: "Network", cards: &[
+        card("Upstream proxy", "Default and per-host HTTP/SOCKS5 upstream routing.", Home::Override),
+        card("Upstream TLS", "Certificate verification for upstream servers.", Home::Override),
+        card("HTTP/2", "ALPN h2 negotiation on browser and upstream TLS.", Home::User),
+        card("Client TLS certificates", "Per-host PEM certificates for mutual TLS (mTLS).", Home::Override),
     ]},
     PageInfo { page: SettingsPage::Authentication, group: None, name: "Authentication", cards: &[
-        card("Platform authentication", "Per-host HTTP authentication (Basic, Bearer, Digest, NTLM, or API Key) applied automatically by the Proxy and tools.", Home::Override),
-        card("Scanner form login", "Credentials the Scanner crawler submits to the first login form it finds, so it can audit pages behind a login. Kept with this project.", Home::Project),
-        card("Login macros", "Recorded multi-step login sequences with response extractors (regex, header, JSON pointer) feeding {{var}} placeholders.", Home::Project),
-        card("Session handling", "Project cookie jar and automatic session rules that detect logged-out responses, re-run a login macro, and retry for Scanner, Repeater, and Intruder.", Home::Project),
-        card("User identities", "Secondary user and anonymous identities used by the Scanner for access-control (IDOR) comparison.", Home::Project),
+        card("Platform authentication", "Per-host HTTP auth (Basic, Bearer, Digest, NTLM, API Key).", Home::Override),
+        card("Scanner form login", "Credentials submitted to login forms during crawls.", Home::Project),
+        card("Login macros", "Multi-step login sequences with response extractors.", Home::Project),
+        card("Session handling", "Cookie jar and automatic re-login rules.", Home::Project),
+        card("User identities", "Secondary identities for access-control comparison.", Home::Project),
+    ]},
+    PageInfo { page: SettingsPage::Display, group: None, name: "Display", cards: &[
+        card("Display scaling", "Interface zoom level.", Home::User),
+        card("Editor font size", "Text size in HTTP message editors.", Home::User),
+        card("Default message view", "Initial view mode for message panes.", Home::User),
+        card("Theme", "Dark Workstation or Light Workstation.", Home::Override),
+        card("Storage and limits", "Memory caps, body limits, and eviction behaviour.", Home::User),
     ]},
     PageInfo { page: SettingsPage::Hotkeys, group: None, name: "Hotkeys", cards: &[
-        card("Keyboard shortcuts", "Keys for the actions this app supports. Copy, paste, undo, redo and select-all also work in every text box.", Home::User),
+        card("Keyboard shortcuts", "Customizable shortcuts for application actions.", Home::User),
     ]},
 ];
 
@@ -219,8 +209,6 @@ fn nav_item(app: &mut App, ui: &mut Ui, p: &Palette, info: &PageInfo) {
     }
 }
 
-use theme::pill;
-
 /// Is this Override card currently overridden by the project?
 fn card_overridden(app: &App, title: &str) -> bool {
     let o = &app.overrides;
@@ -347,21 +335,6 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
                     ui.scroll_to_rect(egui::Rect::from_min_size(top, egui::vec2(10.0, 60.0)), Some(egui::Align::TOP));
                 }
             }
-            if info.page == SettingsPage::Scanner && !any_card_matches {
-                ui.separator();
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Looking for Scanner form login, Login macros, or User identities?")
-                            .size(theme::FONT_CAPTION)
-                            .color(p.disabled),
-                    );
-                    if theme::plain_button(ui, p, "Open Authentication settings", true).clicked() {
-                        app.global.settings_page = SettingsPage::Authentication;
-                        app.global.settings_focus = Some("Scanner form login");
-                    }
-                });
-            }
         });
     });
 }
@@ -386,31 +359,31 @@ fn label_badge(ui: &mut Ui, p: &Palette, text: &str) {
 /// Draw the interactive `[ User | Project ]` segmented toggle. Flips `project` on click.
 fn toggle_badge(ui: &mut Ui, p: &Palette, project: &mut bool) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        if pill(ui, p, "Project", *project).on_hover_text("Override this setting for the current project (.forge)").clicked() {
-            *project = true;
-        }
-        if pill(ui, p, "User", !*project).on_hover_text("Use the global value from settings.json").clicked() {
-            *project = false;
-        }
+        let mut idx = u8::from(*project);
+        ui.scope(|ui| {
+            theme::segmented(ui, p, &["User", "Project"], &mut idx);
+        })
+        .response
+        .on_hover_text("User uses settings.json globally; Project overrides this value in the .forge file.");
+        *project = idx == 1;
     });
 }
 
 /// The shared card frame: bold title, a header control drawn on the right, the description
 /// line, and the padded body.
 fn card_shell<R>(ui: &mut Ui, p: &Palette, title: &str, description: &str, header: impl FnOnce(&mut Ui), add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.label(bold(title, theme::FONT_TITLE).color(p.strong));
         header(ui);
     });
     if !description.is_empty() {
-        ui.add_space(2.0);
+        ui.add_space(1.0);
         ui.add(egui::Label::new(RichText::new(description).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
     }
-    ui.add_space(8.0);
+    ui.add_space(5.0);
     let r = add_contents(ui);
-    ui.add_space(10.0);
+    ui.add_space(6.0);
     r
 }
 
@@ -489,7 +462,6 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 app.global.proxy.update_config(|c| c.fix_length = fix);
             }
         }
-        (SettingsPage::Proxy, "HTTP match and replace rules") => ui_proxy::rules_editor(app, ui, p, "mr_settings", true),
         (SettingsPage::Proxy, "TLS pass-through") => tls_passthrough(app, ui, p),
         (SettingsPage::Proxy, "Skipped file extensions") => skip_extensions(app, ui, p),
         (SettingsPage::Proxy, "Connection timeouts") => {
@@ -602,31 +574,42 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             });
             ui.add_space(4.0);
             let needle = app.project.scan_check_filter.trim().to_ascii_lowercase();
+            let matching_checks: Vec<(u32, &'static str)> = crate::scan::ALL_CHECKS
+                .iter()
+                .filter(|&&(cwe, name, _)| {
+                    needle.is_empty()
+                        || name.to_ascii_lowercase().contains(&needle)
+                        || format!("cwe-{cwe}").contains(&needle)
+                })
+                .map(|&(cwe, name, _)| (cwe, name))
+                .collect();
             theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .id_salt("settings_check_toggles")
-                    .max_height(150.0)
-                    .min_scrolled_height(120.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for &(cwe, name, _) in crate::scan::ALL_CHECKS {
-                            if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) && !format!("cwe-{cwe}").contains(&needle) {
-                                continue;
-                            }
-                            let mut enabled = !prof.disabled_checks.iter().any(|d| d == name);
-                            if ui.checkbox(&mut enabled, format!("{name} (CWE-{cwe})")).changed() {
-                                if enabled {
-                                    prof.disabled_checks.retain(|d| d != name);
-                                } else if !prof.disabled_checks.iter().any(|d| d == name) {
-                                    prof.disabled_checks.push(name.to_string());
-                                }
+                let mut render_checks = |ui: &mut Ui| {
+                    for &(cwe, name) in &matching_checks {
+                        let mut enabled = !prof.disabled_checks.iter().any(|d| d == name);
+                        if ui.checkbox(&mut enabled, format!("{name} (CWE-{cwe})")).changed() {
+                            if enabled {
+                                prof.disabled_checks.retain(|d| d != name);
+                            } else if !prof.disabled_checks.iter().any(|d| d == name) {
+                                prof.disabled_checks.push(name.to_string());
                             }
                         }
-                    });
+                    }
+                };
+                if matching_checks.len() > 10 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_check_toggles")
+                        .max_height(150.0)
+                        .min_scrolled_height(120.0)
+                        .auto_shrink([false, true])
+                        .show(ui, render_checks);
+                } else {
+                    render_checks(ui);
+                }
             });
         }
-        (SettingsPage::Scanner | SettingsPage::Intruder, "Retries and backing off") => {
+        (SettingsPage::Tools, "Retries and backing off") => {
             egui::Grid::new(("settings_pool", title)).num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 theme::grid_label(ui, p, "Retries on network failure:");
                 ui.add(egui::DragValue::new(&mut app.global.settings.pool_retries).range(0..=10));
@@ -638,9 +621,9 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.checkbox(&mut app.global.settings.pool_back_off, "Pause and retry when the target answers 429 or 503")
                 .on_hover_text("Every request waits: for the Retry-After the target gave, or a pause that doubles each time");
             ui.add_space(2.0);
-            ui.label(RichText::new("A request that got no response is tried again after 0.5 s, then 1 s, 2 s…; the delay between requests applies across every worker.").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.label(RichText::new("Backoff starts at 0.5 s and doubles per retry.").size(theme::FONT_CAPTION).color(p.disabled));
         }
-        (SettingsPage::Intruder, "Attack execution") => {
+        (SettingsPage::Tools, "Attack execution") => {
             egui::Grid::new("settings_intruder_exec").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 theme::grid_label(ui, p, "Concurrent connections:");
                 ui.add(egui::Slider::new(&mut app.global.int_concurrency, 1..=50));
@@ -653,7 +636,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             ui.checkbox(&mut app.global.int_update_host, "Update Host header to match target")
                 .on_hover_text("Off: send the Host header written in the request template");
         }
-        (SettingsPage::Repeater, "Connections") => {
+        (SettingsPage::Tools, "Connections") => {
             let timeout = match &mut app.overrides.http_timeout_secs {
                 Some(v) => v,
                 None => &mut app.global.settings.http_timeout_secs,
@@ -667,31 +650,36 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             });
             ui.label(RichText::new("Raise for slow or time-based tests.").size(theme::FONT_CAPTION).color(p.disabled));
         }
-        (SettingsPage::Repeater, "Message modification") => {
+        (SettingsPage::Tools, "Message modification") => {
             ui.checkbox(&mut app.global.rep_unpack, "Unpack compressed responses")
                 .on_hover_text("Decompress gzip and deflate response bodies. Brotli is shown as received.");
-            ui.label(RichText::new("Content-Length is calculated from the body and requests use CRLF line endings.").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.label(RichText::new("Repeater Auto CL toggles Content-Length calculation per tab.").size(theme::FONT_CAPTION).color(p.disabled));
         }
-        (SettingsPage::Repeater, "Redirects") => {
+        (SettingsPage::Tools, "Redirects") => {
             ui.horizontal(|ui| {
-                ui.radio_value(&mut app.global.rep_follow, false, "Never");
-                ui.radio_value(&mut app.global.rep_follow, true, "Always").on_hover_text("Follow up to 5 redirects");
+                let mut idx = u8::from(app.global.rep_follow);
+                ui.scope(|ui| {
+                    theme::segmented(ui, p, &["Never", "Always"], &mut idx);
+                })
+                .response
+                .on_hover_text("Always follows up to 5 redirects");
+                app.global.rep_follow = idx == 1;
             });
         }
-        (SettingsPage::Sequencer, "Live capture") => {
+        (SettingsPage::Tools, "Live capture") => {
             ui.horizontal(|ui| {
                 theme::grid_label(ui, p, "Capture threads:");
                 ui.add(egui::Slider::new(&mut app.global.sequencer_threads, 1..=20));
             });
         }
-        (SettingsPage::NetworkConnections, "Upstream proxy") => upstream_proxy(app, ui, p),
+        (SettingsPage::Network, "Upstream proxy") => upstream_proxy(app, ui, p),
         (SettingsPage::Authentication, "Platform authentication") => platform_auth(app, ui, p),
         (SettingsPage::Authentication, "Scanner form login") => scanner_form_login(app, ui, p),
         (SettingsPage::Authentication, "Login macros") => login_macros(app, ui, p),
         (SettingsPage::Authentication, "Session handling") => session_handling(app, ui, p),
         (SettingsPage::Authentication, "User identities") => user_identities(app, ui, p),
-        (SettingsPage::NetworkTls, "Client TLS certificates") => client_certs(app, ui, p),
-        (SettingsPage::NetworkTls, "Upstream TLS") => {
+        (SettingsPage::Network, "Client TLS certificates") => client_certs(app, ui, p),
+        (SettingsPage::Network, "Upstream TLS") => {
             let verify = match &mut app.overrides.verify_upstream_tls {
                 Some(v) => v,
                 None => &mut app.global.settings.protocol.verify_upstream_tls,
@@ -705,7 +693,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             };
             ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_CAPTION).color(col)).wrap());
         }
-        (SettingsPage::NetworkTls, "HTTP/2") => {
+        (SettingsPage::Network, "HTTP/2") => {
             ui.checkbox(&mut app.global.settings.protocol.enable_http2, "Enable HTTP/2 (ALPN h2)")
                 .on_hover_text("Negotiate HTTP/2 over TLS ALPN with browsers and upstream servers, and in Repeater Auto mode.");
             let h2_note = if app.global.settings.protocol.enable_http2 {
@@ -717,16 +705,21 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
         }
         (SettingsPage::Display, "Display scaling") => {
             let zoom = ui.ctx().zoom_factor();
+            const ZOOMS: [f32; 4] = [0.8, 1.0, 1.25, 1.5];
+            let mut idx = ZOOMS
+                .iter()
+                .position(|&z| (zoom - z).abs() < 0.01)
+                .unwrap_or(1) as u8;
+            let prev = idx;
             ui.horizontal(|ui| {
                 theme::grid_label(ui, p, "Zoom:");
-                for z in [0.8_f32, 1.0, 1.25, 1.5] {
-                    let on = (zoom - z).abs() < 0.01;
-                    if pill(ui, p, &format!("{z}x"), on).clicked() {
-                        app.global.settings.zoom_factor = z;
-                        ui.ctx().set_zoom_factor(z);
-                    }
-                }
+                theme::segmented(ui, p, &["0.8x", "1.0x", "1.25x", "1.5x"], &mut idx);
             });
+            if idx != prev {
+                let z = ZOOMS[idx as usize];
+                app.global.settings.zoom_factor = z;
+                ui.ctx().set_zoom_factor(z);
+            }
         }
         (SettingsPage::Display, "Editor font size") => {
             ui.horizontal(|ui| {
@@ -737,9 +730,9 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 }
             });
         }
-        (SettingsPage::Proxy, "Storage and limits") => storage_limits(app, ui, p),
+        (SettingsPage::Display, "Storage and limits") => storage_limits(app, ui, p),
         (SettingsPage::Proxy, "Browser") => browser_profile(app, ui, p),
-        (SettingsPage::Interactor, "Default relay server") => {
+        (SettingsPage::Tools, "Default relay server") => {
             ui.horizontal_wrapped(|ui| {
                 theme::grid_label(ui, p, "Relay:");
                 let w = (ui.available_width() - 90.0).clamp(120.0, 240.0);
@@ -753,7 +746,7 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
                 }
             });
         }
-        (SettingsPage::Interactor, "Polling") => {
+        (SettingsPage::Tools, "Polling") => {
             ui.horizontal(|ui| {
                 theme::grid_label(ui, p, "Poll every:");
                 ui.add(
@@ -769,22 +762,20 @@ fn card_body(app: &mut App, ui: &mut Ui, p: &Palette, page: SettingsPage, title:
             });
         }
         (SettingsPage::Display, "Default message view") => {
-            let mut mode = app.global.settings.default_message_view;
-            ui.horizontal(|ui| {
-                for m in crate::viewer::MessageViewMode::ALL {
-                    ui.radio_value(&mut mode, m, m.label());
-                }
-            });
-            app.global.settings.default_message_view = mode;
+            let modes = crate::viewer::MessageViewMode::ALL;
+            let labels: Vec<&str> = modes.iter().map(|m| m.label()).collect();
+            let mut idx = modes.iter().position(|&m| m == app.global.settings.default_message_view).unwrap_or(0) as u8;
+            theme::segmented(ui, p, &labels, &mut idx);
+            app.global.settings.default_message_view = modes[idx as usize];
         }
         (SettingsPage::Display, "Theme") => {
-            let mut mode = app.eff().theme;
-            ui.horizontal(|ui| {
-                for m in ThemeMode::ALL {
-                    ui.radio_value(&mut mode, m, m.label());
-                }
-            });
-            if mode != app.eff().theme {
+            let modes = ThemeMode::ALL;
+            let labels: Vec<&str> = modes.iter().map(|m| m.label()).collect();
+            let mut idx = modes.iter().position(|&m| m == app.eff().theme).unwrap_or(0) as u8;
+            let prev = idx;
+            theme::segmented(ui, p, &labels, &mut idx);
+            if idx != prev {
+                let mode = modes[idx as usize];
                 app.set_theme(mode);
                 theme::apply_theme(ui.ctx(), mode);
             }
