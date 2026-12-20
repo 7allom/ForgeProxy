@@ -1788,10 +1788,6 @@ pub(crate) fn quick_launch_modal(app: &mut App, ctx: &egui::Context, p: &Palette
     if app.quick_launch.is_none() {
         return;
     }
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        app.quick_launch = None;
-        return;
-    }
 
     let mut action: Option<ToolLaunchMode> = None;
     let mut close = false;
@@ -1800,137 +1796,144 @@ pub(crate) fn quick_launch_modal(app: &mut App, ctx: &egui::Context, p: &Palette
 
     if let Some(ql) = app.quick_launch.as_mut() {
         let title = format!("Run {} — Quick-Launch", ql.tool_name);
-        egui::Window::new(title)
-            .id(egui::Id::new("quick_launch_modal"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(560.0)
-            .max_width(560.0)
-            .show(ctx, |ui| {
-                // Target summary
-                let target_summary = if !ql.ctx.urls.is_empty() || !ql.ctx.hosts.is_empty() {
-                    format!(
-                        "Batch: {} URL(s), {} host(s)",
-                        ql.ctx.urls.len(),
-                        ql.ctx.hosts.len()
-                    )
-                } else if !ql.ctx.url.trim().is_empty() {
-                    ql.ctx.url.trim().to_string()
-                } else {
-                    "(no target URL)".to_string()
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(bold("Target:", theme::FONT_CAPTION).color(p.strong));
-                    ui.label(
-                        RichText::new(target_summary)
-                            .size(theme::FONT_CAPTION)
-                            .monospace()
-                            .color(p.ed_text),
-                    );
-                    if !ql.ctx.selection.is_empty() {
-                        ui.label(
-                            RichText::new(format!("({} B selection)", ql.ctx.selection.len()))
-                                .size(theme::FONT_CAPTION)
-                                .color(p.badge_info),
-                        );
-                    }
-                });
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(bold("Arguments:", theme::FONT_CAPTION).color(p.strong));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::compact_button(ui, p, "Insert file…", true)
-                            .on_hover_text("Pick a file (e.g., wordlist) and insert its path at the cursor")
-                            .clicked()
-                        {
-                            insert_file = true;
-                        }
-                    });
-                });
-                ui.add_space(2.0);
-                arguments_field_with_chips(
-                    ui,
-                    p,
-                    &mut ql.args,
-                    ArgsFieldConfig {
-                        id: args_id,
-                        width: 536.0,
-                        hint: "-u {url} -w /path/to/wordlist.txt",
-                        chips: &PLACEHOLDERS,
-                        show_insert_label: true,
-                    },
-                );
-
-                ui.add_space(6.0);
-                ui.checkbox(&mut ql.route_via_proxy, "Route via ForgeProxy")
-                    .on_hover_text("Inject HTTP_PROXY, HTTPS_PROXY, SSL_CERT_FILE, and REQUESTS_CA_BUNDLE when the proxy listener is active.");
-
-                ui.add_space(6.0);
-                let preview_tool = ql.as_temp_tool(ToolLaunchMode::Console);
-                let prev = preview_tool_command(&preview_tool, &ql.ctx, None);
-                egui::Frame::new()
-                    .fill(p.deep)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(p.corner)
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(bold("Command preview", theme::FONT_CAPTION).color(p.strong));
-                        let cmd_col = match prev.severity {
-                            PreviewSeverity::Error => p.error,
-                            PreviewSeverity::Warning | PreviewSeverity::Ok => p.ed_text,
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format_preview_line(&prev))
-                                    .size(theme::FONT_CAPTION)
-                                    .monospace()
-                                    .color(cmd_col),
-                            )
-                            .wrap(),
-                        );
-                        if let Some(ref msg) = prev.warning {
-                            let col = match prev.severity {
-                                PreviewSeverity::Error => Some(p.error),
-                                PreviewSeverity::Warning => Some(p.warning),
-                                PreviewSeverity::Ok => None,
-                            };
-                            if let Some(col) = col {
-                                ui.add_space(2.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(msg).size(theme::FONT_CAPTION).color(col),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        }
-                    });
-
-                ui.add_space(10.0);
-                let can_run = prev.severity != PreviewSeverity::Error;
+        let dlg_w = theme::modal_width(ctx, 560.0);
+        let modal = egui::Modal::new(egui::Id::new("quick_launch_modal")).show(ctx, |ui| {
+            ui.set_width(dlg_w);
+            ui.horizontal(|ui| {
+                ui.label(bold(&title, theme::FONT_TITLE).color(p.strong));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::action_button(ui, p, "Run", can_run, egui::vec2(64.0, theme::CONTROL_H))
-                        .on_hover_text("Run in the integrated console")
-                        .clicked()
-                    {
-                        action = Some(ToolLaunchMode::Console);
-                    }
-                    ui.add_space(4.0);
-                    if theme::plain_button(ui, p, "Run in Terminal", can_run)
-                        .on_hover_text("Launch in your native system terminal")
-                        .clicked()
-                    {
-                        action = Some(ToolLaunchMode::Terminal);
-                    }
-                    ui.add_space(4.0);
-                    if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                    if theme::close_button(ui, p, "Close").clicked() {
                         close = true;
                     }
                 });
             });
+            ui.add_space(6.0);
+            // Target summary
+            let target_summary = if !ql.ctx.urls.is_empty() || !ql.ctx.hosts.is_empty() {
+                format!(
+                    "Batch: {} URL(s), {} host(s)",
+                    ql.ctx.urls.len(),
+                    ql.ctx.hosts.len()
+                )
+            } else if !ql.ctx.url.trim().is_empty() {
+                ql.ctx.url.trim().to_string()
+            } else {
+                "(no target URL)".to_string()
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(bold("Target:", theme::FONT_CAPTION).color(p.strong));
+                ui.label(
+                    RichText::new(target_summary)
+                        .size(theme::FONT_CAPTION)
+                        .monospace()
+                        .color(p.ed_text),
+                );
+                if !ql.ctx.selection.is_empty() {
+                    ui.label(
+                        RichText::new(format!("({} B selection)", ql.ctx.selection.len()))
+                            .size(theme::FONT_CAPTION)
+                            .color(p.badge_info),
+                    );
+                }
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label(bold("Arguments:", theme::FONT_CAPTION).color(p.strong));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::compact_button(ui, p, "Insert file…", true)
+                        .on_hover_text("Pick a file (e.g., wordlist) and insert its path at the cursor")
+                        .clicked()
+                    {
+                        insert_file = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            arguments_field_with_chips(
+                ui,
+                p,
+                &mut ql.args,
+                ArgsFieldConfig {
+                    id: args_id,
+                    width: (dlg_w - 16.0).max(200.0),
+                    hint: "-u {url} -w /path/to/wordlist.txt",
+                    chips: &PLACEHOLDERS,
+                    show_insert_label: true,
+                },
+            );
+
+            ui.add_space(6.0);
+            ui.checkbox(&mut ql.route_via_proxy, "Route via ForgeProxy")
+                .on_hover_text("Inject HTTP_PROXY, HTTPS_PROXY, SSL_CERT_FILE, and REQUESTS_CA_BUNDLE when the proxy listener is active.");
+
+            ui.add_space(6.0);
+            let preview_tool = ql.as_temp_tool(ToolLaunchMode::Console);
+            let prev = preview_tool_command(&preview_tool, &ql.ctx, None);
+            egui::Frame::new()
+                .fill(p.deep)
+                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                .corner_radius(p.corner)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(bold("Command preview", theme::FONT_CAPTION).color(p.strong));
+                    let cmd_col = match prev.severity {
+                        PreviewSeverity::Error => p.error,
+                        PreviewSeverity::Warning | PreviewSeverity::Ok => p.ed_text,
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format_preview_line(&prev))
+                                .size(theme::FONT_CAPTION)
+                                .monospace()
+                                .color(cmd_col),
+                        )
+                        .wrap(),
+                    );
+                    if let Some(ref msg) = prev.warning {
+                        let col = match prev.severity {
+                            PreviewSeverity::Error => Some(p.error),
+                            PreviewSeverity::Warning => Some(p.warning),
+                            PreviewSeverity::Ok => None,
+                        };
+                        if let Some(col) = col {
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(msg).size(theme::FONT_CAPTION).color(col),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                });
+
+            ui.add_space(10.0);
+            let can_run = prev.severity != PreviewSeverity::Error;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::action_button(ui, p, "Run", can_run, egui::vec2(64.0, theme::CONTROL_H))
+                    .on_hover_text("Run in the integrated console")
+                    .clicked()
+                {
+                    action = Some(ToolLaunchMode::Console);
+                }
+                ui.add_space(4.0);
+                if theme::plain_button(ui, p, "Run in Terminal", can_run)
+                    .on_hover_text("Launch in your native system terminal")
+                    .clicked()
+                {
+                    action = Some(ToolLaunchMode::Terminal);
+                }
+                ui.add_space(4.0);
+                if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
     }
 
     if insert_file {

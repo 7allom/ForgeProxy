@@ -2259,85 +2259,90 @@ fn highlighted_evidence_job(
 /// Floating windows: "New scan".
 pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
     if app.show_new_scan {
-        let mut open = true;
+        let mut close = false;
         let mut start = false;
         let err_id = egui::Id::new("new_scan_error");
         let err_msg: String = ctx.data(|d| d.get_temp(err_id)).unwrap_or_default();
         let dlg_w = theme::modal_width(ctx, 500.0);
-        egui::Window::new(bold("New scan", theme::FONT_TITLE).color(p.strong))
-            .id(egui::Id::new("new_scan_dialog"))
-            .open(&mut open).collapsible(false).resizable(false).fixed_size(egui::vec2(dlg_w, 0.0))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(bold("Scan type", theme::FONT_UI).color(p.strong));
-                ui.radio_value(&mut app.new_scan_crawl, true, "Crawl and audit");
-                ui.radio_value(&mut app.new_scan_crawl, false, "Audit only (no crawl)");
-                if app.new_scan_crawl {
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut app.new_scan_browser_crawl, "Browser crawl (headless Chromium / CDP)")
-                        .on_hover_text("Render JS-heavy SPAs in headless Chromium over CDP to discover dynamic routes, capture XHR/fetch requests, sync cookies, and inspect runtime DOM sinks.");
-                }
-                if !app.scan_profiles.is_empty() {
-                    ui.add_space(6.0);
-                    app.active_scan_profile = app.active_scan_profile.min(app.scan_profiles.len() - 1);
-                    let cur_name = app.scan_profiles[app.active_scan_profile].name.clone();
-                    ui.horizontal(|ui| {
-                        ui.label(bold("Profile:", theme::FONT_UI).color(p.strong));
-                        egui::ComboBox::from_id_salt("new_scan_profile")
-                            .selected_text(&cur_name)
-                            .width(220.0)
-                            .show_ui(ui, |ui| {
-                                for (idx, prof) in app.project.scan_profiles.iter().enumerate() {
-                                    ui.selectable_value(&mut app.project.active_scan_profile, idx, &prof.name);
-                                }
-                            });
-                    });
-                }
-                ui.add_space(8.0);
-                ui.label(bold("URLs to scan", theme::FONT_UI).color(p.strong));
-                theme::input_frame(p).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("new_scan_urls_scroll")
-                        .max_height(160.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if ui
-                                .add(
-                                    egui::TextEdit::multiline(&mut app.new_scan_urls)
-                                        .desired_rows(4)
-                                        .desired_width(f32::INFINITY)
-                                        .frame(false)
-                                        .hint_text("https://example.com/ — one per line"),
-                                )
-                                .changed()
-                            {
-                                ui.ctx().data_mut(|d| d.remove::<String>(err_id));
-                            }
-                        });
-                });
-                if !err_msg.is_empty() {
-                    ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(&err_msg).size(theme::FONT_CAPTION).color(p.error)).wrap());
-                }
-                ui.add_space(6.0);
-                let (eff_intensity, eff_depth, eff_pages) = app
-                    .scan_profiles
-                    .get(app.active_scan_profile)
-                    .map(|pr| (pr.intensity, pr.depth, pr.max_pages))
-                    .unwrap_or((app.global.settings.scan_intensity, app.global.settings.scan_depth, app.global.settings.scan_max_pages));
-                ui.add(egui::Label::new(RichText::new(format!(
-                    "{} intensity · depth {} · max {} locations · {} min cap (Settings > Scanner). Only scan authorized targets.",
-                    eff_intensity.label(), eff_depth, eff_pages, rules::CRAWL_MAX_TIME_MIN
-                )).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
-                ui.add_space(10.0);
+        let modal = egui::Modal::new(egui::Id::new("new_scan_dialog")).show(ctx, |ui| {
+            ui.set_width(dlg_w);
+            ui.horizontal(|ui| {
+                ui.label(bold("New scan", theme::FONT_TITLE).color(p.strong));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::primary_button(ui, p, "OK").clicked() { start = true; }
-                    if theme::plain_button(ui, p, "Cancel", true).clicked() {
-                        app.show_new_scan = false;
-                        ui.ctx().data_mut(|d| d.remove::<String>(err_id));
+                    if theme::close_button(ui, p, "Close").clicked() {
+                        close = true;
                     }
                 });
             });
+            ui.add_space(6.0);
+            ui.label(bold("Scan type", theme::FONT_UI).color(p.strong));
+            ui.radio_value(&mut app.new_scan_crawl, true, "Crawl and audit");
+            ui.radio_value(&mut app.new_scan_crawl, false, "Audit only (no crawl)");
+            if app.new_scan_crawl {
+                ui.add_space(4.0);
+                ui.checkbox(&mut app.new_scan_browser_crawl, "Browser crawl (headless Chromium / CDP)")
+                    .on_hover_text("Render JS-heavy SPAs in headless Chromium over CDP to discover dynamic routes, capture XHR/fetch requests, sync cookies, and inspect runtime DOM sinks.");
+            }
+            if !app.scan_profiles.is_empty() {
+                ui.add_space(6.0);
+                app.active_scan_profile = app.active_scan_profile.min(app.scan_profiles.len() - 1);
+                let cur_name = app.scan_profiles[app.active_scan_profile].name.clone();
+                ui.horizontal(|ui| {
+                    ui.label(bold("Profile:", theme::FONT_UI).color(p.strong));
+                    egui::ComboBox::from_id_salt("new_scan_profile")
+                        .selected_text(&cur_name)
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for (idx, prof) in app.project.scan_profiles.iter().enumerate() {
+                                ui.selectable_value(&mut app.project.active_scan_profile, idx, &prof.name);
+                            }
+                        });
+                });
+            }
+            ui.add_space(8.0);
+            ui.label(bold("URLs to scan", theme::FONT_UI).color(p.strong));
+            theme::input_frame(p).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("new_scan_urls_scroll")
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut app.new_scan_urls)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY)
+                                    .frame(false)
+                                    .hint_text("https://example.com/ — one per line"),
+                            )
+                            .changed()
+                        {
+                            ui.ctx().data_mut(|d| d.remove::<String>(err_id));
+                        }
+                    });
+            });
+            if !err_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(&err_msg).size(theme::FONT_CAPTION).color(p.error)).wrap());
+            }
+            ui.add_space(6.0);
+            let (eff_intensity, eff_depth, eff_pages) = app
+                .scan_profiles
+                .get(app.active_scan_profile)
+                .map(|pr| (pr.intensity, pr.depth, pr.max_pages))
+                .unwrap_or((app.global.settings.scan_intensity, app.global.settings.scan_depth, app.global.settings.scan_max_pages));
+            ui.add(egui::Label::new(RichText::new(format!(
+                "{} intensity · depth {} · max {} locations · {} min cap (Settings > Scanner). Only scan authorized targets.",
+                eff_intensity.label(), eff_depth, eff_pages, rules::CRAWL_MAX_TIME_MIN
+            )).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, p, "Start scan").clicked() { start = true; }
+                if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                    close = true;
+                }
+            });
+        });
         if start {
             let urls: Vec<String> = app
                 .new_scan_urls
@@ -2359,7 +2364,7 @@ pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 app.show_new_scan = false;
             }
         }
-        if !open {
+        if modal.should_close() || close {
             app.show_new_scan = false;
             ctx.data_mut(|d| d.remove::<String>(err_id));
         }
@@ -2371,149 +2376,166 @@ fn manual_finding_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
     let Some(mut draft) = app.manual_finding.take() else {
         return;
     };
-    let mut open = true;
     let mut save = false;
     let mut cancel = false;
     let dlg_w = theme::modal_width(ctx, 560.0);
-    egui::Window::new(bold("Add manual finding", theme::FONT_TITLE).color(p.strong))
-        .id(egui::Id::new("manual_finding_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .fixed_size(egui::vec2(dlg_w, 0.0))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            egui::Grid::new("manual_finding_grid")
-                .num_columns(2)
-                .spacing([10.0, 6.0])
-                .show(ui, |ui| {
-                    theme::grid_label(ui, p, "Title:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.name)
-                            .desired_width(390.0)
-                            .hint_text("e.g. Insecure direct object reference"),
-                    );
-                    ui.end_row();
-
-                    theme::grid_label(ui, p, "CWE:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.cwe_input)
-                            .desired_width(140.0)
-                            .hint_text("e.g. 639 (optional)"),
-                    );
-                    ui.end_row();
-
-                    theme::grid_label(ui, p, "Severity / Confidence:");
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("manual_sev")
-                            .selected_text(draft.severity.label())
-                            .width(120.0)
-                            .show_ui(ui, |ui| {
-                                for s in [
-                                    Severity::Critical,
-                                    Severity::High,
-                                    Severity::Medium,
-                                    Severity::Low,
-                                    Severity::Info,
-                                ] {
-                                    ui.selectable_value(&mut draft.severity, s, s.label());
-                                }
-                            });
-                        egui::ComboBox::from_id_salt("manual_conf")
-                            .selected_text(draft.confidence.label())
-                            .width(120.0)
-                            .show_ui(ui, |ui| {
-                                for c in [
-                                    crate::scan::Confidence::Certain,
-                                    crate::scan::Confidence::Firm,
-                                    crate::scan::Confidence::Tentative,
-                                ] {
-                                    ui.selectable_value(&mut draft.confidence, c, c.label());
-                                }
-                            });
-                    });
-                    ui.end_row();
-
-                    theme::grid_label(ui, p, "Target:");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut draft.scheme).desired_width(52.0).hint_text("https"));
-                        ui.add(egui::TextEdit::singleline(&mut draft.method).desired_width(58.0).hint_text("GET"));
-                        ui.add(egui::TextEdit::singleline(&mut draft.host).desired_width(130.0).hint_text("api.example.com"));
-                        ui.add(egui::TextEdit::singleline(&mut draft.path).desired_width(126.0).hint_text("/v1/orders"));
-                    });
-                    ui.end_row();
-
-                    theme::grid_label(ui, p, "Insertion point:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.point)
-                            .desired_width(390.0)
-                            .hint_text("e.g. path segment \"id\" (optional)"),
-                    );
-                    ui.end_row();
-
-                    theme::grid_label(ui, p, "Detail:");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut draft.detail)
-                            .desired_rows(3)
-                            .desired_width(390.0)
-                            .hint_text("Observed behavior and reproduction steps…"),
-                    );
-                    ui.end_row();
-
-                    theme::grid_label(ui, p, "Remediation:");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut draft.remediation)
-                            .desired_rows(2)
-                            .desired_width(390.0)
-                            .hint_text("Recommended fix (optional)…"),
-                    );
-                    ui.end_row();
-
-                    theme::grid_label(ui, p, "Analyst notes:");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut draft.notes)
-                            .desired_rows(2)
-                            .desired_width(390.0)
-                            .hint_text("Notes…"),
-                    );
-                    ui.end_row();
-                });
-            if !draft.request.trim().is_empty() || !draft.response.trim().is_empty() {
-                ui.add_space(4.0);
-                let eid_note = draft
-                    .entry_id
-                    .map(|id| format!(" (linked to history #{id})"))
-                    .unwrap_or_default();
-                ui.label(
-                    RichText::new(format!(
-                        "Attached HTTP evidence: {} B request, {} B response{eid_note}",
-                        draft.request.len(),
-                        draft.response.len()
-                    ))
-                    .size(theme::FONT_CAPTION)
-                    .color(p.disabled),
-                );
-            }
-            if !draft.error.is_empty() {
-                ui.add_space(4.0);
-                ui.label(RichText::new(&draft.error).color(p.error));
-            }
-            ui.add_space(8.0);
+    let field_w = (dlg_w - 150.0).max(160.0);
+    let scroll_h = (ctx.screen_rect().height() - 180.0).clamp(160.0, 520.0);
+    let modal = egui::Modal::new(egui::Id::new("manual_finding_dialog")).show(ctx, |ui| {
+        ui.set_width(dlg_w);
+        ui.horizontal(|ui| {
+            ui.label(bold("Add manual finding", theme::FONT_TITLE).color(p.strong));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::action_button(ui, p, "Add finding", true, egui::vec2(104.0, theme::CONTROL_H))
-                    .clicked()
-                {
-                    save = true;
-                }
-                if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                if theme::close_button(ui, p, "Close").clicked() {
                     cancel = true;
                 }
             });
         });
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("manual_finding_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                egui::Grid::new("manual_finding_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        theme::grid_label(ui, p, "Title:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.name)
+                                .desired_width(field_w)
+                                .hint_text("e.g. Insecure direct object reference"),
+                        );
+                        ui.end_row();
+
+                        theme::grid_label(ui, p, "CWE:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.cwe_input)
+                                .desired_width(140.0_f32.min(field_w))
+                                .hint_text("e.g. 639 (optional)"),
+                        );
+                        ui.end_row();
+
+                        theme::grid_label(ui, p, "Severity / Confidence:");
+                        ui.horizontal(|ui| {
+                            let combo_w = ((field_w - 8.0) * 0.5).clamp(80.0, 120.0);
+                            egui::ComboBox::from_id_salt("manual_sev")
+                                .selected_text(draft.severity.label())
+                                .width(combo_w)
+                                .show_ui(ui, |ui| {
+                                    for s in [
+                                        Severity::Critical,
+                                        Severity::High,
+                                        Severity::Medium,
+                                        Severity::Low,
+                                        Severity::Info,
+                                    ] {
+                                        ui.selectable_value(&mut draft.severity, s, s.label());
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt("manual_conf")
+                                .selected_text(draft.confidence.label())
+                                .width(combo_w)
+                                .show_ui(ui, |ui| {
+                                    for c in [
+                                        crate::scan::Confidence::Certain,
+                                        crate::scan::Confidence::Firm,
+                                        crate::scan::Confidence::Tentative,
+                                    ] {
+                                        ui.selectable_value(&mut draft.confidence, c, c.label());
+                                    }
+                                });
+                        });
+                        ui.end_row();
+
+                        theme::grid_label(ui, p, "Target:");
+                        ui.horizontal(|ui| {
+                            let avail = (field_w - 24.0).max(120.0);
+                            let scheme_w = (avail * 0.14).clamp(38.0, 52.0);
+                            let method_w = (avail * 0.16).clamp(42.0, 58.0);
+                            let rem = (avail - scheme_w - method_w).max(40.0);
+                            let host_w = rem * 0.5;
+                            let path_w = rem * 0.5;
+                            ui.add(egui::TextEdit::singleline(&mut draft.scheme).desired_width(scheme_w).hint_text("https"));
+                            ui.add(egui::TextEdit::singleline(&mut draft.method).desired_width(method_w).hint_text("GET"));
+                            ui.add(egui::TextEdit::singleline(&mut draft.host).desired_width(host_w).hint_text("api.example.com"));
+                            ui.add(egui::TextEdit::singleline(&mut draft.path).desired_width(path_w).hint_text("/v1/orders"));
+                        });
+                        ui.end_row();
+
+                        theme::grid_label(ui, p, "Insertion point:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.point)
+                                .desired_width(field_w)
+                                .hint_text("e.g. path segment \"id\" (optional)"),
+                        );
+                        ui.end_row();
+
+                        theme::grid_label(ui, p, "Detail:");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut draft.detail)
+                                .desired_rows(3)
+                                .desired_width(field_w)
+                                .hint_text("Observed behavior and reproduction steps…"),
+                        );
+                        ui.end_row();
+
+                        theme::grid_label(ui, p, "Remediation:");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut draft.remediation)
+                                .desired_rows(2)
+                                .desired_width(field_w)
+                                .hint_text("Recommended fix (optional)…"),
+                        );
+                        ui.end_row();
+
+                        theme::grid_label(ui, p, "Analyst notes:");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut draft.notes)
+                                .desired_rows(2)
+                                .desired_width(field_w)
+                                .hint_text("Notes…"),
+                        );
+                        ui.end_row();
+                    });
+                if !draft.request.trim().is_empty() || !draft.response.trim().is_empty() {
+                    ui.add_space(4.0);
+                    let eid_note = draft
+                        .entry_id
+                        .map(|id| format!(" (linked to history #{id})"))
+                        .unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!(
+                            "Attached HTTP evidence: {} B request, {} B response{eid_note}",
+                            draft.request.len(),
+                            draft.response.len()
+                        ))
+                        .size(theme::FONT_CAPTION)
+                        .color(p.disabled),
+                    );
+                }
+            });
+        if !draft.error.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(&draft.error).color(p.error));
+        }
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::action_button(ui, p, "Add finding", true, egui::vec2(104.0, theme::CONTROL_H))
+                .clicked()
+            {
+                save = true;
+            }
+            if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                cancel = true;
+            }
+        });
+    });
     if save {
         app.manual_finding = Some(draft);
         let _ = submit_manual_finding(app);
-    } else if open && !cancel {
+    } else if !modal.should_close() && !cancel {
         app.manual_finding = Some(draft);
     }
 }
