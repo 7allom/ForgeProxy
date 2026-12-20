@@ -183,17 +183,6 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
     }
 }
 
-fn sev_color(p: &Palette, s: crate::scan::Severity) -> egui::Color32 {
-    match s {
-        crate::scan::Severity::Critical => p.critical,
-        crate::scan::Severity::High => p.high,
-        crate::scan::Severity::Medium => p.medium,
-        crate::scan::Severity::Low => p.low,
-        crate::scan::Severity::Info => p.info,
-        crate::scan::Severity::FalsePositive => p.disabled,
-    }
-}
-
 /// One tree node and its subtree. Branches are `CollapsingHeader`s; leaves are selectable rows.
 /// Out-of-scope nodes are dimmed, or left out altogether when the filter bar says so. Clicking
 /// a node selects its branch for the right pane.
@@ -267,7 +256,7 @@ fn draw_node(
                 .on_hover_text(format!("{req_count} recorded request(s) under this node"));
             }
             if let Some((cnt, sev)) = badge {
-                ui.label(RichText::new(format!("[{cnt}]")).size(theme::FONT_CAPTION).monospace().color(sev_color(p, sev)))
+                ui.label(RichText::new(format!("[{cnt}]")).size(theme::FONT_CAPTION).monospace().color(theme::sev_color(p, sev)))
                     .on_hover_text(format!("{cnt} issue(s) under this branch (highest: {})", sev.label()));
             }
             resp
@@ -1026,7 +1015,7 @@ fn draw_branch_insights(app: &mut App, ui: &mut Ui, p: &Palette, ins: &crate::ta
                 } else {
                     for f in &ins.issues {
                         ui.horizontal(|ui| {
-                            theme::status_badge(ui, p, f.severity.label(), sev_color(p, f.severity));
+                            theme::status_badge(ui, p, f.severity.label(), theme::sev_color(p, f.severity));
                             if ui
                                 .link(RichText::new(&f.name).size(theme::FONT_UI))
                                 .on_hover_text("Open in Dashboard > Findings")

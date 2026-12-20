@@ -421,14 +421,23 @@ fn draw_row(
     let painter = ui.painter();
     let y = rect.center().y;
     let main = if !available { p.disabled } else if selected { p.selection_text } else { p.text };
-    let hit_col = if !available { p.disabled } else { p.accent };
-    let dim = if selected { p.text } else { p.disabled };
+    let hit_col = if !available { p.disabled } else if selected { p.selection_text } else { p.accent };
+    let dim = if selected { crate::theme::blend(p.selection, p.selection_text, 0.78) } else { p.disabled };
     paint_icon(painter, egui::pos2(rect.left() + 17.0, y), c.icon, main);
     let cat_galley = painter.layout_no_wrap(c.category.to_string(), FontId::proportional(crate::theme::FONT_CAPTION), dim);
     let cat_left = (rect.right() - 10.0 - cat_galley.size().x).max(rect.left() + 140.0);
+    let sc_info = live_shortcut(c, overrides).map(|sc| {
+        let sc_galley = painter.layout_no_wrap(sc, FontId::proportional(crate::theme::FONT_CAPTION), dim);
+        let badge_w = sc_galley.size().x + 8.0;
+        (sc_galley, badge_w)
+    });
+    let title_right = match &sc_info {
+        Some((_, bw)) => (cat_left - 8.0 - *bw - 8.0).max(rect.left() + 32.0),
+        None => (cat_left - 8.0).max(rect.left() + 32.0),
+    };
     let left_clip = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 32.0, rect.top()),
-        egui::pos2((cat_left - 8.0).max(rect.left() + 32.0), rect.bottom()),
+        egui::pos2(title_right, rect.bottom()),
     )
     .intersect(ui.clip_rect());
     let hits: Vec<usize> = if words.is_empty() {
@@ -436,13 +445,16 @@ fn draw_row(
     } else {
         score_command(c, words).map(|(_, h)| h).unwrap_or_default()
     };
+    let hit_font = crate::theme::bold_font(ui, crate::theme::FONT_UI);
     let mut job = egui::text::LayoutJob::default();
     let mut run_start = 0usize;
     let mut run_hit = false;
     let flush_run = |job: &mut egui::text::LayoutJob, text: &str, is_hit: bool| {
         if !text.is_empty() {
             let col = if is_hit { hit_col } else { main };
-            job.append(text, 0.0, egui::text::TextFormat { font_id: FontId::proportional(crate::theme::FONT_UI), color: col, ..Default::default() });
+            let font_id = if is_hit { hit_font.clone() } else { FontId::proportional(crate::theme::FONT_UI) };
+            let underline = if is_hit && selected { egui::Stroke::new(1.0_f32, hit_col) } else { egui::Stroke::NONE };
+            job.append(text, 0.0, egui::text::TextFormat { font_id, color: col, underline, ..Default::default() });
         }
     };
     for (ci, (byte_idx, _)) in c.title.char_indices().enumerate() {
@@ -457,16 +469,13 @@ fn draw_row(
     }
     flush_run(&mut job, &c.title[run_start..], run_hit);
     let title_galley = painter.layout_job(job);
-    let title_w = title_galley.size().x;
     if left_clip.is_positive() {
         let title_pos = Align2::LEFT_CENTER.anchor_size(egui::pos2(rect.left() + 32.0, y), title_galley.size()).min;
         painter.with_clip_rect(left_clip).galley(title_pos, title_galley, main);
     }
-    if let Some(sc) = live_shortcut(c, overrides) {
-        let sc_galley = painter.layout_no_wrap(sc, FontId::proportional(crate::theme::FONT_CAPTION), dim);
-        let badge_w = sc_galley.size().x + 8.0;
-        let bx = rect.left() + 32.0 + title_w + 8.0;
-        if bx + badge_w <= left_clip.right() {
+    if let Some((sc_galley, badge_w)) = sc_info {
+        let bx = cat_left - 8.0 - badge_w;
+        if bx >= rect.left() + 32.0 {
             let badge = egui::Rect::from_min_max(egui::pos2(bx, y - 8.0), egui::pos2(bx + badge_w, y + 8.0));
             painter.rect_filled(badge, egui::CornerRadius::same(2), if selected { p.deep } else { p.header });
             painter.galley(Align2::CENTER_CENTER.anchor_size(badge.center(), sc_galley.size()).min, sc_galley, dim);
@@ -504,6 +513,13 @@ fn paint_icon(painter: &egui::Painter, c: egui::Pos2, icon: &str, col: egui::Col
         "log" => crate::theme::paint_log_icon(painter, c, col),
         "warn" => crate::theme::paint_warning_icon(painter, c, col),
         "bars" => crate::theme::paint_rail_handle(painter, c, col),
+        "run" => {
+            let frame = egui::Rect::from_center_size(c, v(11.0, 9.5));
+            painter.rect_stroke(frame, egui::CornerRadius::same(1), s, egui::StrokeKind::Middle);
+            painter.line_segment([c + v(-3.0, -2.0), c + v(-0.5, 0.0)], s);
+            painter.line_segment([c + v(-0.5, 0.0), c + v(-3.0, 2.0)], s);
+            painter.line_segment([c + v(0.5, 2.0), c + v(3.5, 2.0)], s);
+        }
         _ => { painter.text(c, Align2::CENTER_CENTER, icon, FontId::proportional(crate::theme::FONT_UI), col); }
     }
 }
@@ -594,5 +610,19 @@ mod tests {
         assert_eq!(entry.shortcut, Some("F1"));
         let app = crate::test_utils::MockAppBuilder::new().build();
         assert!((entry.is_available)(&app), "Open documentation should always be available");
+    }
+
+    #[test]
+    fn all_palette_command_icons_are_supported() {
+        const KNOWN_MULTI: &[&str] = &["gear", "globe", "eye", "log", "warn", "bars", "run"];
+        for c in default_commands() {
+            let is_single = c.icon.chars().count() == 1;
+            assert!(
+                is_single || KNOWN_MULTI.contains(&c.icon),
+                "command {:?} uses unhandled multi-char icon {:?}",
+                c.title,
+                c.icon
+            );
+        }
     }
 }

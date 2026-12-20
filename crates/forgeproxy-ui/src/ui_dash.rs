@@ -37,17 +37,6 @@ pub(crate) struct FindingRow {
     pub finding: Finding,
 }
 
-fn sev_color(p: &Palette, s: Severity) -> Color32 {
-    match s {
-        Severity::Critical => p.critical,
-        Severity::High => p.high,
-        Severity::Medium => p.medium,
-        Severity::Low => p.low,
-        Severity::Info => p.info,
-        Severity::FalsePositive => p.disabled,
-    }
-}
-
 fn non_fp_finding_count(app: &App) -> usize {
     deduped_project_findings(app)
         .into_iter()
@@ -255,14 +244,14 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                                     ui.painter().rect_filled(
                                         egui::Rect::from_min_size(r.min, egui::vec2(w, r.height())),
                                         egui::CornerRadius::same(p.corner),
-                                        sev_color(p, s),
+                                        theme::sev_color(p, s),
                                     );
                                 }
                                 if hovered {
                                     ui.painter().rect_stroke(
                                         r,
                                         egui::CornerRadius::same(p.corner),
-                                        Stroke::new(1.0_f32, sev_color(p, s)),
+                                        Stroke::new(1.0_f32, theme::sev_color(p, s)),
                                         egui::StrokeKind::Inside,
                                     );
                                 }
@@ -619,7 +608,7 @@ fn task_card(app: &mut App, ui: &mut Ui, p: &Palette, i: usize) -> bool {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for (short, s) in [("C", Severity::Critical), ("H", Severity::High), ("M", Severity::Medium), ("L", Severity::Low), ("I", Severity::Info)] {
                             let n = t.findings.iter().filter(|f| f.severity == s).count();
-                            ui.label(RichText::new(format!("{short}:{n}")).size(theme::FONT_CAPTION).monospace().color(sev_color(p, s)))
+                            ui.label(RichText::new(format!("{short}:{n}")).size(theme::FONT_CAPTION).monospace().color(theme::sev_color(p, s)))
                                 .on_hover_text(format!("{}: {n}", s.label()));
                         }
                     });
@@ -886,10 +875,10 @@ fn scan_summary(ui: &mut Ui, p: &Palette, task: &Task, depth: usize, max_pages: 
                 ui.painter().rect_filled(r, egui::CornerRadius::same(p.corner), if hovered { p.hover } else { p.deep });
                 let w = r.width() * (n as f32 / max);
                 if w > 0.0 {
-                    ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(w, r.height())), egui::CornerRadius::same(p.corner), sev_color(p, s));
+                    ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(w, r.height())), egui::CornerRadius::same(p.corner), theme::sev_color(p, s));
                 }
                 if hovered {
-                    ui.painter().rect_stroke(r, egui::CornerRadius::same(p.corner), Stroke::new(1.0_f32, sev_color(p, s)), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(r, egui::CornerRadius::same(p.corner), Stroke::new(1.0_f32, theme::sev_color(p, s)), egui::StrokeKind::Inside);
                 }
                 ui.label(RichText::new(n.to_string()).monospace().color(p.text));
                 if bar_resp.clicked() || lbl.clicked() {
@@ -907,7 +896,7 @@ fn issue_row_cells(p: &Palette, f: &Finding, w: &[f32]) -> [(String, f32, Option
         (f.name.clone(), w[0], None),
         (f.point.clone(), w[1], None),
         (format!("{}{}", f.host, f.path), w[2], None),
-        (f.severity.label().into(), w[3], Some(sev_color(p, f.severity))),
+        (f.severity.label().into(), w[3], Some(theme::sev_color(p, f.severity))),
     ]
 }
 
@@ -917,7 +906,7 @@ fn finding_row_cells_7(p: &Palette, row: &FindingRow, w: &[f32]) -> [(String, f3
         (f.name.clone(), w[0], None),
         (format!("{}{}", f.host, f.path), w[1], None),
         (f.point.clone(), w[2], None),
-        (f.severity.label().into(), w[3], Some(sev_color(p, f.severity))),
+        (f.severity.label().into(), w[3], Some(theme::sev_color(p, f.severity))),
         (f.confidence.label().into(), w[4], None),
         (f.status.label().into(), w[5], None),
         (row.source_label.clone(), w[6], Some(p.disabled)),
@@ -1893,7 +1882,7 @@ fn finding_inspector(
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.label(bold(&f.name, theme::FONT_TITLE).color(p.strong));
                 ui.horizontal_wrapped(|ui| {
-                    theme::status_badge(ui, p, f.severity.label(), sev_color(p, f.severity));
+                    theme::status_badge(ui, p, f.severity.label(), theme::sev_color(p, f.severity));
                     ui.label(RichText::new(format!("Confidence: {}", f.confidence.label())).color(p.text));
                     ui.label(RichText::new(format!("Source: {}", row.source_label)).size(theme::FONT_CAPTION).color(p.disabled));
                 });

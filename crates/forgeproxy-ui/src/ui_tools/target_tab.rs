@@ -390,10 +390,11 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .show_rows(ui, theme::ROW_HEIGHT, defs.len(), |ui, range| {
                         for (i, (cwe, name, sev)) in defs.iter().enumerate().skip(range.start).take(range.len()) {
                             let sel = app.global.issue_sel == i;
+                            let sev_col = theme::sev_color(p, *sev);
                             let sev = sev.label();
                             let r = theme::table_row(ui, p, &[
                                 ((*name).into(), w[0], None),
-                                (sev.into(), w[1], Some(sev_color(p, sev))),
+                                (sev.into(), w[1], Some(sev_col)),
                                 (scan::cwe_label(*cwe), w[2], None),
                             ], sel, i % 2 == 1);
                             r.widget_info(|| {
@@ -408,13 +409,14 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 4 })).show_inside(ui, |ui| {
         let (cwe, name, sev) = defs[app.global.issue_sel.min(defs.len() - 1)];
+        let sev_col = theme::sev_color(p, sev);
         let sev = sev.label();
         let weakness = cwe_catalog::lookup(cwe);
         egui::ScrollArea::vertical().id_salt("issue_def_detail").auto_shrink([false, false]).show(ui, |ui| {
             ui.label(bold(name, theme::FONT_TITLE).color(p.strong));
             ui.add_space(8.0);
             ui.label(bold("Typical severity", theme::FONT_UI).color(p.strong));
-            ui.colored_label(sev_color(p, sev), sev);
+            ui.colored_label(sev_col, sev);
             ui.add_space(10.0);
             ui.label(bold("Weakness class", theme::FONT_UI).color(p.strong));
             match issue_defs::cwe_url(cwe) {

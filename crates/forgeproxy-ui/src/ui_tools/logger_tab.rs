@@ -477,11 +477,11 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     } else {
                         0
                     };
-                    theme::cell_text(ui, cells[2 + off], &e.method, method_color(p, &e.method));
+                    theme::cell_text(ui, cells[2 + off], &e.method, if selected { fg } else { method_color(p, &e.method) });
                     theme::cell_text(ui, cells[3 + off], &e.host, fg);
                     theme::cell_text(ui, cells[4 + off], &e.path, fg);
-                    theme::cell_text(ui, cells[5 + off], &e.graphql, p.badge_info);
-                    theme::cell_text(ui, cells[6 + off], &e.status, crate::ui_core::status_color(p, &e.status));
+                    theme::cell_text(ui, cells[5 + off], &e.graphql, if selected { fg } else { p.badge_info });
+                    theme::cell_text(ui, cells[6 + off], &e.status, if selected { fg } else { crate::ui_core::status_color(p, &e.status) });
                     theme::cell_text_right(ui, cells[7 + off], &e.length.to_string(), fg);
                     theme::cell_text(ui, cells[8 + off], &e.mime, fg);
                     let proto_short = e.protocol_short();

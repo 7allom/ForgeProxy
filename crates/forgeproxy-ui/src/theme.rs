@@ -268,6 +268,19 @@ pub fn palette(mode: ThemeMode) -> Palette {
     }
 }
 
+/// Canonical severity colour from [`Palette`], mapping every [`crate::scan::Severity`] variant
+/// including `Critical` to its own semantic token.
+pub fn sev_color(p: &Palette, s: crate::scan::Severity) -> Color32 {
+    match s {
+        crate::scan::Severity::Critical => p.critical,
+        crate::scan::Severity::High => p.high,
+        crate::scan::Severity::Medium => p.medium,
+        crate::scan::Severity::Low => p.low,
+        crate::scan::Severity::Info => p.info,
+        crate::scan::Severity::FalsePositive => p.disabled,
+    }
+}
+
 impl Palette {
     /// Theme-aware ANSI 16-color palette (indices 0..15) for the Automation console.
     pub fn ansi_color(&self, idx: u8) -> Color32 {
@@ -427,7 +440,7 @@ pub fn bold(text: impl Into<String>, size: f32) -> RichText {
 
 /// Bold font when `install_fonts` has registered the `"bold"` family, falling back to the
 /// proportional family in bare headless test contexts.
-pub(super) fn bold_font(ui: &Ui, size: f32) -> FontId {
+pub fn bold_font(ui: &Ui, size: f32) -> FontId {
     let has_bold = ui.fonts(|f| f.families().iter().any(|fam| *fam == FontFamily::Name("bold".into())));
     if has_bold {
         FontId::new(size, FontFamily::Name("bold".into()))

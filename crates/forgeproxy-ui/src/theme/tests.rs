@@ -590,6 +590,20 @@ mod tests {
     }
 
     #[test]
+    fn sev_color_maps_critical_distinct_from_info() {
+        use crate::scan::Severity;
+        for p in [&DARK_WORKSTATION, &LIGHT_WORKSTATION] {
+            assert_eq!(sev_color(p, Severity::Critical), p.critical);
+            assert_ne!(sev_color(p, Severity::Critical), p.info);
+            assert_eq!(sev_color(p, Severity::High), p.high);
+            assert_eq!(sev_color(p, Severity::Medium), p.medium);
+            assert_eq!(sev_color(p, Severity::Low), p.low);
+            assert_eq!(sev_color(p, Severity::Info), p.info);
+            assert_eq!(sev_color(p, Severity::FalsePositive), p.disabled);
+        }
+    }
+
+    #[test]
     fn bundled_logo_icon_decodes_cleanly() {
         let (rgba, w, h) = decode_logo_rgba().expect("assets/logo-icon.png should decode");
         assert_eq!((w, h), (64, 64));
