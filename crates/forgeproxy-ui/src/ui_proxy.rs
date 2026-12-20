@@ -806,13 +806,16 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut send_to_ws_replay: Option<(usize, String, String, String, bool, Option<bool>)> = None;
     let avail = ui.available_height();
     if let Some(m) = &selected {
+        let max_ws = (avail - 120.0).max(80.0);
+        let min_ws = 120.0_f32.min(max_ws);
         egui::TopBottomPanel::bottom("ws_detail")
             .resizable(true)
-            .default_height(260.0)
-            .min_height(120.0)
+            .default_height(260.0_f32.clamp(min_ws, max_ws))
+            .min_height(min_ws)
             // the table above always keeps a usable height, however far this is dragged
-            .max_height((avail - 120.0).max(120.0))
+            .max_height(max_ws)
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
+            .show_separator_line(true)
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -847,8 +850,10 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let h = (ui.available_height() - 4.0).max(60.0);
-                        let _ = crate::editor::message_view(ui, p, "ws_payload", &m.payload, h);
+                        let h = (ui.available_height() - 4.0).max(0.0);
+                        if h > 8.0 {
+                            let _ = crate::editor::message_view(ui, p, "ws_payload", &m.payload, h);
+                        }
                     });
             });
     }
@@ -1444,32 +1449,34 @@ pub fn filter_ribbon_with_trailing(
                 if pill(ui, p, "Scope only", f.only_in_scope).on_hover_text("Only requests inside Target > Scope").clicked() {
                     f.only_in_scope = !f.only_in_scope;
                 }
-                if pill(ui, p, "Highlighted", f.only_highlighted).on_hover_text("Only rows with a highlight colour").clicked() {
-                    f.only_highlighted = !f.only_highlighted;
-                }
-                if pill(ui, p, "Annotated", f.only_annotated).on_hover_text("Only rows with a comment or tag").clicked() {
-                    f.only_annotated = !f.only_annotated;
-                }
-                if pill(ui, p, "Hide static", f.hide_static_assets)
-                    .on_hover_text("Hide skipped static asset extensions and media/font MIME types")
-                    .clicked()
-                {
-                    f.hide_static_assets = !f.hide_static_assets;
-                }
-                if pill(ui, p, "Hide noise", f.hide_browser_noise)
-                    .on_hover_text("Hide background browser telemetry, update, and autofill traffic")
-                    .clicked()
-                {
-                    f.hide_browser_noise = !f.hide_browser_noise;
-                }
-                if pill(ui, p, "Hide failed", f.hide_no_response).on_hover_text("Hide requests with no HTTP response").clicked() {
-                    f.hide_no_response = !f.hide_no_response;
-                }
-                for (label, on) in [("2xx", &mut f.show_2xx), ("3xx", &mut f.show_3xx), ("4xx", &mut f.show_4xx), ("5xx", &mut f.show_5xx)] {
-                    if pill(ui, p, label, *on).on_hover_text(format!("Show {label} responses")).clicked() {
-                        *on = !*on;
-                    }
-                }
+                let active_more = usize::from(f.only_highlighted)
+                    + usize::from(f.only_annotated)
+                    + usize::from(f.hide_static_assets)
+                    + usize::from(f.hide_browser_noise)
+                    + usize::from(f.hide_no_response)
+                    + usize::from(!f.show_2xx || !f.show_3xx || !f.show_4xx || !f.show_5xx);
+                let filter_lbl = if active_more > 0 {
+                    format!("Filter ({active_more})")
+                } else {
+                    "Filter".to_string()
+                };
+                theme::menu_button(ui, p, "history_filter_pop", &filter_lbl, |ui| {
+                    ui.set_min_width(180.0);
+                    ui.checkbox(&mut f.only_highlighted, "Highlighted only");
+                    ui.checkbox(&mut f.only_annotated, "Annotated only");
+                    ui.separator();
+                    ui.checkbox(&mut f.hide_static_assets, "Hide static assets");
+                    ui.checkbox(&mut f.hide_browser_noise, "Hide browser noise");
+                    ui.checkbox(&mut f.hide_no_response, "Hide failed / no response");
+                    ui.separator();
+                    ui.label(RichText::new("Status classes").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut f.show_2xx, "2xx");
+                        ui.checkbox(&mut f.show_3xx, "3xx");
+                        ui.checkbox(&mut f.show_4xx, "4xx");
+                        ui.checkbox(&mut f.show_5xx, "5xx");
+                    });
+                }).on_hover_text("Additional visibility and status-class filters");
             });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -2306,8 +2313,9 @@ mod tests {
         assert!(!app.history_filter.sort_ascending);
         let ids: Vec<usize> = app.global.history.entries().iter().map(|e| e.id).collect();
         assert_eq!(ids, [1, 2, 3], "sorting the table never reorders the recorded history");
-        // pills: toggle Hide static off to reveal static asset, then hide 4xx
-        click(&ctx, &mut app, "Hide static");
+        // open Filter popover: toggle Hide static assets off to reveal static asset, then hide 4xx
+        click(&ctx, &mut app, "Filter (2)");
+        click(&ctx, &mut app, "Hide static assets");
         assert!(!app.history_filter.hide_static_assets);
         assert!(try_find(&frame(&ctx, &mut app, vec![]), "Showing 3 of 3 requests").is_some());
         click(&ctx, &mut app, "4xx");

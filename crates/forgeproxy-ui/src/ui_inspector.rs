@@ -436,8 +436,8 @@ fn inspector_panel_inner(
     let default_w = state.panel_width.clamp(min_w, max_w.max(min_w));
     let shown = egui::SidePanel::right(egui::Id::new(("inspector", id))).resizable(true)
         .default_width(default_w).width_range(min_w..=max_w.max(min_w))
-        .frame(egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(8)))
-        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::same(8)))
+        .show_separator_line(true)
         .show_inside(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(bold("Inspector", crate::theme::FONT_TITLE).color(p.strong));
@@ -678,7 +678,6 @@ impl Rows<'_> {
             .id_salt(("inspector_section", self.id, "Headers"))
             .default_open(true)
             .show(ui, |ui| {
-                self.group(ui, "Request");
                 if req_f.is_empty() {
                     ui.label(RichText::new("(Empty)").size(crate::theme::FONT_CAPTION).color(self.p.disabled));
                 }
@@ -686,7 +685,9 @@ impl Rows<'_> {
                     self.row(ui, "Header", k, v, &[]);
                 }
                 if !res_f.is_empty() {
-                    self.group(ui, "Response");
+                    ui.add_space(4.0);
+                    ui.separator();
+                    self.group(ui, "RESPONSE");
                     for (k, v) in res_f {
                         self.row(ui, "Response header", k, v, &[]);
                     }
@@ -815,11 +816,11 @@ fn auto_decoder(
             };
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::theme::plain_button(ui, p, "Clear", true).clicked() {
+                    if crate::theme::compact_button(ui, p, "Clear", true).clicked() {
                         crate::editor::clear_decoder_pick(ui.ctx());
                     }
                     let room = (ui.available_width() - 6.0).max(20.0);
-                    ui.allocate_ui_with_layout(egui::vec2(room, crate::theme::TOOLBAR_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(room, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(format!("From: {}", pick.source)).size(crate::theme::FONT_CAPTION).color(p.disabled)).truncate())
                             .on_hover_text(&pick.source);
                     });
@@ -831,43 +832,44 @@ fn auto_decoder(
                 ui.label(RichText::new("(Empty value)").size(crate::theme::FONT_CAPTION).color(p.disabled));
             }
             for (ci, card) in cards.iter().enumerate() {
-                egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .corner_radius(egui::CornerRadius::same(p.corner))
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(bold(card.title, crate::theme::FONT_UI).color(p.strong));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (cr, cs) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                                if cs.hovered() {
-                                    ui.painter().rect_filled(cr, egui::CornerRadius::same(p.corner), p.hover);
-                                }
-                                crate::theme::paint_copy_icon(ui.painter(), cr.center(), if cs.hovered() { p.strong } else { p.disabled });
-                                if cs.on_hover_text("Copy").clicked() {
-                                    ui.ctx().copy_text(card.text.clone());
-                                    crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, format!("Copied {}", card.title));
-                                }
-                                if crate::theme::compact_button(ui, p, "Decoder", true)
-                                    .on_hover_text("Open this value in the Decoder tab")
-                                    .clicked()
-                                {
-                                    *send_to_decoder = Some(card.text.clone());
-                                }
-                            });
+                if ci > 0 {
+                    ui.separator();
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(bold(card.title, crate::theme::FONT_CAPTION).color(p.strong));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (cr, cs) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            if cs.hovered() {
+                                ui.painter().rect_filled(cr, egui::CornerRadius::same(p.corner), p.hover);
+                            }
+                            crate::theme::paint_copy_icon(ui.painter(), cr.center(), if cs.hovered() { p.strong } else { p.disabled });
+                            if cs.on_hover_text("Copy").clicked() {
+                                ui.ctx().copy_text(card.text.clone());
+                                crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, format!("Copied {}", card.title));
+                            }
+                            if crate::theme::compact_button(ui, p, "Decoder", true)
+                                .on_hover_text("Open this value in the Decoder tab")
+                                .clicked()
+                            {
+                                *send_to_decoder = Some(card.text.clone());
+                            }
                         });
-                        let shown = crate::editor::capped(&card.text, CARD_SHOWN);
-                        let more = if shown.len() < card.text.len() { "\n…" } else { "" };
-                        egui::ScrollArea::vertical()
-                            .id_salt(("autodec_card", id, ci))
-                            .max_height(140.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.add(egui::Label::new(RichText::new(format!("{shown}{more}")).size(crate::theme::FONT_CAPTION).monospace().color(p.text)).wrap().selectable(true));
-                            });
                     });
+                    let shown = crate::editor::capped(&card.text, CARD_SHOWN);
+                    let more = if shown.len() < card.text.len() { "\n…" } else { "" };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{shown}{more}"))
+                                .size(crate::theme::FONT_CAPTION)
+                                .monospace()
+                                .color(p.text),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
                 ui.add_space(4.0);
             }
         });

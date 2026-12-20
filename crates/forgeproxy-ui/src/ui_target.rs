@@ -219,39 +219,63 @@ fn draw_node(
     } else {
         p.disabled
     };
-    let label = if depth == 0 {
-        bold(&node.name, theme::FONT_UI).color(col)
-    } else {
-        RichText::new(&node.name).size(theme::FONT_UI).color(col).monospace()
-    };
     let req_count = node_request_count(node);
     let badge = crate::target::node_issue_summary(&node.full_url, all_findings);
     let draw_row = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let resp = ui.selectable_label(is_sel, label.clone());
-            if depth > 0 && !node.children.is_empty() {
-                ui.label(RichText::new("/").size(theme::FONT_CAPTION).monospace().color(if is_sel { p.selection_text } else { p.disabled }));
-            }
-            if req_count > 0 {
-                ui.label(
-                    RichText::new(format!("({req_count})"))
-                        .size(theme::FONT_CAPTION)
-                        .monospace()
-                        .color(if is_sel { p.selection_text } else { p.disabled }),
-                )
-                .on_hover_text(format!("{req_count} recorded request(s) under this node"));
-            }
-            if let Some((cnt, sev)) = badge {
-                ui.label(RichText::new(format!("[{cnt}]")).size(theme::FONT_CAPTION).monospace().color(theme::sev_color(p, sev)))
-                    .on_hover_text(format!("{cnt} issue(s) under this branch (highest: {})", sev.label()));
+            let row_w = ui.available_width();
+            let count_txt = if req_count > 0 { format!("({req_count})") } else { String::new() };
+            let badge_txt = badge.map(|(cnt, _)| format!("[{cnt}]")).unwrap_or_default();
+            let right_w = if count_txt.is_empty() && badge_txt.is_empty() {
+                0.0
+            } else {
+                let f = egui::FontId::monospace(theme::FONT_CAPTION);
+                let cw = if count_txt.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(count_txt.clone(), f.clone(), p.disabled).size().x + 4.0 };
+                let bw = if badge_txt.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(badge_txt.clone(), f, p.disabled).size().x + 4.0 };
+                cw + bw + 4.0
+            };
+            let label_max_w = (row_w - right_w).max(24.0);
+            let display_text = if depth > 0 && !node.children.is_empty() {
+                format!("{}/", node.name)
+            } else {
+                node.name.clone()
+            };
+            let display_label = if depth == 0 {
+                bold(&display_text, theme::FONT_UI).color(col)
+            } else {
+                RichText::new(&display_text).size(theme::FONT_UI).color(col).monospace()
+            };
+            let resp = ui
+                .add_sized([label_max_w, 18.0], egui::Button::new(display_label).selected(is_sel).frame(is_sel).truncate())
+                .on_hover_text(&node.full_url);
+            if right_w > 0.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if let Some((cnt, sev)) = badge {
+                        ui.label(RichText::new(badge_txt).size(theme::FONT_CAPTION).monospace().color(theme::sev_color(p, sev)))
+                            .on_hover_text(format!("{cnt} issue(s) under this branch (highest: {})", sev.label()));
+                    }
+                    if req_count > 0 {
+                        ui.label(
+                            RichText::new(count_txt)
+                                .size(theme::FONT_CAPTION)
+                                .monospace()
+                                .color(if is_sel { p.selection_text } else { p.disabled }),
+                        )
+                        .on_hover_text(format!("{req_count} recorded request(s) under this node"));
+                    }
+                });
             }
             resp
         })
         .inner
     };
     if node.children.is_empty() {
-        let resp = draw_row(ui);
+        let resp = ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            draw_row(ui)
+        }).inner;
         if resp.clicked() {
             *pick = Some(node.full_url.clone());
         }
@@ -501,8 +525,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         .resizable(true)
         .default_width(280.0)
         .width_range(tree_narrowest..=tree_widest.max(tree_narrowest))
-        .frame(egui::Frame::new().fill(p.deep).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).corner_radius(egui::CornerRadius::same(p.corner)).inner_margin(egui::Margin::same(8)))
-        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(p.row_bg).inner_margin(egui::Margin::same(8)))
+        .show_separator_line(true)
         .show_inside(ui, |ui| {
             egui::ScrollArea::both().id_salt("site_map_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 if app.site_map.roots.is_empty() {
@@ -662,6 +686,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .default_height(260.0)
                 .height_range(detail_shortest..=detail_tallest.max(detail_shortest))
                 .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, left: 2, right: 2, bottom: 2 }))
+                .show_separator_line(true)
                 .show_inside(ui, |ui| {
                     // pinned header bar: URL, concise actions, and Inspector toggle
                     ui.horizontal(|ui| {
@@ -704,50 +729,45 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                     let (req_t, resp_t) = (e.request.text(), e.response.text());
                     crate::ui_inspector::inspector_panel(ui, p, &mut app.global.inspector, "sitemap", &e.id.to_string(), &req_t, Some(&resp_t));
                     let name = format!("{} #{}", actions::history_name(&e), e.id);
-                    // Bound the message columns inside a vertical ScrollArea so the TopBottomPanel
-                    // holds whatever height it was dragged to without content-driven drift.
-                    egui::ScrollArea::vertical()
-                        .id_salt("site_map_detail_scroll")
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                        let view_h = (ui.available_height() - 24.0).max(60.0);
-                        let w = ui.available_width().max(0.0);
-                        let (out_req, out_resp) = if w < 180.0 {
-                            theme::columns(ui, 2, |cols| {
-                                cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
-                                let req_v = editor::message_view_bytes(&mut cols[0], p, "sm_req", &req_t, e.request.bytes(), view_h);
-                                cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
-                                let resp_v = editor::message_view_bytes(&mut cols[1], p, "sm_resp", &resp_t, e.response.bytes(), view_h);
-                                (req_v, resp_v)
-                            })
-                        } else {
-                            let min_w = (w * 0.25).max(80.0).min(w);
-                            let max_w = (w * 0.75).max(min_w).min(w);
-                            let resp_v = egui::SidePanel::right(egui::Id::new("sm_resp_split"))
-                                .resizable(true)
-                                .default_width((w / 2.0).clamp(min_w, max_w))
-                                .width_range(min_w..=max_w)
-                                .frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() }))
-                                .show_inside(ui, |ui| {
-                                    ui.label(bold("Response", theme::FONT_UI).color(p.strong));
-                                    editor::message_view_bytes(ui, p, "sm_resp", &resp_t, e.response.bytes(), view_h)
-                                })
-                                .inner;
-                            let req_v = egui::CentralPanel::default()
-                                .frame(egui::Frame::new().inner_margin(egui::Margin { right: 6, ..Default::default() }))
-                                .show_inside(ui, |ui| {
-                                    ui.label(bold("Request", theme::FONT_UI).color(p.strong));
-                                    editor::message_view_bytes(ui, p, "sm_req", &req_t, e.request.bytes(), view_h)
-                                })
-                                .inner;
+                    let view_h = (ui.available_height() - 24.0).max(40.0);
+                    let w = ui.available_width().max(0.0);
+                    let (out_req, out_resp) = if w < 180.0 {
+                        theme::columns(ui, 2, |cols| {
+                            cols[0].label(bold("Request", theme::FONT_UI).color(p.strong));
+                            let req_v = editor::message_view_bytes(&mut cols[0], p, "sm_req", &req_t, e.request.bytes(), view_h);
+                            cols[1].label(bold("Response", theme::FONT_UI).color(p.strong));
+                            let resp_v = editor::message_view_bytes(&mut cols[1], p, "sm_resp", &resp_t, e.response.bytes(), view_h);
                             (req_v, resp_v)
-                        };
-                        let e_url = actions::entry_url(&e);
-                        let e_req = actions::raw_request(&e);
-                        crate::ui_tools::attach_view_context_menu(&out_req, &req_t, app, crate::state::Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
-                        crate::ui_tools::attach_view_context_menu(&out_resp, &resp_t, app, crate::state::Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
-                    });
+                        })
+                    } else {
+                        let min_w = (w * 0.25).max(80.0).min(w);
+                        let max_w = (w * 0.75).max(min_w).min(w);
+                        let resp_v = egui::SidePanel::right(egui::Id::new("sm_resp_split"))
+                            .resizable(true)
+                            .default_width((w / 2.0).clamp(min_w, max_w))
+                            .width_range(min_w..=max_w)
+                            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 6, ..Default::default() }))
+                            .show_separator_line(true)
+                            .show_inside(ui, |ui| {
+                                ui.label(bold("Response", theme::FONT_UI).color(p.strong));
+                                let vh = (ui.available_height() - 4.0).max(32.0);
+                                editor::message_view_bytes(ui, p, "sm_resp", &resp_t, e.response.bytes(), vh)
+                            })
+                            .inner;
+                        let req_v = egui::CentralPanel::default()
+                            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { right: 6, ..Default::default() }))
+                            .show_inside(ui, |ui| {
+                                ui.label(bold("Request", theme::FONT_UI).color(p.strong));
+                                let vh = (ui.available_height() - 4.0).max(32.0);
+                                editor::message_view_bytes(ui, p, "sm_req", &req_t, e.request.bytes(), vh)
+                            })
+                            .inner;
+                        (req_v, resp_v)
+                    };
+                    let e_url = actions::entry_url(&e);
+                    let e_req = actions::raw_request(&e);
+                    crate::ui_tools::attach_view_context_menu(&out_req, &req_t, app, crate::state::Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("{name} request"));
+                    crate::ui_tools::attach_view_context_menu(&out_resp, &resp_t, app, crate::state::Tab::Target, &e_url, &e_req, Some(&resp_t), &format!("{name} response"));
                 });
         }
 
