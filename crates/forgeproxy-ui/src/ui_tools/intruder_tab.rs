@@ -1177,15 +1177,15 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
                         row.context_menu(|ui| {
                             for (label, to) in traffic_context_menu_targets(Tab::Intruder) {
                                 if to == actions::SendTo::Comparer {
-                                    if ui.button("Send request to Comparer").clicked() {
+                                    if theme::context_menu_item(ui, p, "Send request to Comparer", None, true).clicked() {
                                         attack_pick = Some((id, actions::SendTo::ComparerRequest));
                                         ui.close_menu();
                                     }
-                                    if ui.button("Send response to Comparer").clicked() {
+                                    if theme::context_menu_item(ui, p, "Send response to Comparer", None, true).clicked() {
                                         attack_pick = Some((id, actions::SendTo::Comparer));
                                         ui.close_menu();
                                     }
-                                } else if ui.button(label).clicked() {
+                                } else if theme::context_menu_item(ui, p, label, None, true).clicked() {
                                     attack_pick = Some((id, to));
                                     ui.close_menu();
                                 }

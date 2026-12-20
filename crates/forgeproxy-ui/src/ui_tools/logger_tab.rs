@@ -559,6 +559,7 @@ pub fn show_traffic_context_menu(
     selection: Option<&str>,
     label: &str,
 ) {
+    let pal = theme::palette_for(ui);
     let sel = selection.filter(|s| !s.is_empty());
     let has_req = !request.trim().is_empty();
     let payload_text = sel.unwrap_or(if !active_text.is_empty() { active_text } else { request });
@@ -566,26 +567,26 @@ pub fn show_traffic_context_menu(
     for (btn_label, to) in traffic_context_menu_targets(source_tab) {
         match to {
             actions::SendTo::Repeater => {
-                if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
+                if theme::context_menu_item(ui, &pal, btn_label, None, has_req).clicked() {
                     let method = actions::request_method(request).unwrap_or_else(|| "GET".to_string());
                     actions::send_to_repeater(app, &method, url, request);
                     ui.close_menu();
                 }
             }
             actions::SendTo::Intruder => {
-                if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
+                if theme::context_menu_item(ui, &pal, btn_label, None, has_req).clicked() {
                     actions::send_to_intruder(app, url, request);
                     ui.close_menu();
                 }
             }
             actions::SendTo::Sequencer => {
-                if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
+                if theme::context_menu_item(ui, &pal, btn_label, None, has_req).clicked() {
                     actions::send_to_sequencer(app, url, request);
                     ui.close_menu();
                 }
             }
             actions::SendTo::Comparer => {
-                if ui.button(btn_label).clicked() {
+                if theme::context_menu_item(ui, &pal, btn_label, None, true).clicked() {
                     let item_label = match sel {
                         Some(s) => format!("{label} selection ({} bytes)", s.len()),
                         None => label.to_string(),
@@ -596,20 +597,19 @@ pub fn show_traffic_context_menu(
                 }
             }
             actions::SendTo::Decoder => {
-                if ui.button(btn_label).clicked() {
+                if theme::context_menu_item(ui, &pal, btn_label, None, true).clicked() {
                     actions::send_text_to_decoder(app, payload_text.to_string());
                     ui.close_menu();
                 }
             }
             actions::SendTo::Organizer => {
-                if ui.add_enabled(has_req, egui::Button::new(btn_label)).clicked() {
+                if theme::context_menu_item(ui, &pal, btn_label, None, has_req).clicked() {
                     actions::send_to_organizer(app, url, request, response.unwrap_or(""));
                     ui.close_menu();
                 }
             }
             actions::SendTo::Scanner => {
-                if ui
-                    .add_enabled(has_req, egui::Button::new(btn_label))
+                if theme::context_menu_item(ui, &pal, btn_label, None, has_req)
                     .on_hover_text("Actively audit this request as it is (method, headers, body) at the Settings > Scanner intensity")
                     .clicked()
                 {
@@ -622,23 +622,22 @@ pub fn show_traffic_context_menu(
     }
     ui.separator();
     if let Some(s) = sel {
-        if ui.button("Copy selection").clicked() {
+        if theme::context_menu_item(ui, &pal, "Copy selection", None, true).clicked() {
             ui.ctx().copy_text(s.to_string());
             ui.close_menu();
         }
     }
-    if !active_text.is_empty() && ui.button("Copy raw message").clicked() {
+    if !active_text.is_empty() && theme::context_menu_item(ui, &pal, "Copy raw message", None, true).clicked() {
         ui.ctx().copy_text(active_text.to_string());
         ui.close_menu();
     }
-    if has_req && ui.button("Copy as cURL").on_hover_text("Copy request as curl").clicked() {
+    if has_req && theme::context_menu_item(ui, &pal, "Copy as cURL", None, true).on_hover_text("Copy request as curl").clicked() {
         let full_url = actions::repeater_target(request, url);
         ui.ctx().copy_text(crate::export::to_curl(request, &actions::origin_of(&full_url)));
         ui.close_menu();
     }
     if (has_req || !url.is_empty())
-        && ui
-            .button("Open in Terminal")
+        && theme::context_menu_item(ui, &pal, "Open in Terminal", None, true)
             .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
             .clicked()
     {
@@ -697,13 +696,13 @@ pub fn external_tools_menu_pick_with_options(
     if tools.is_empty() {
         return None;
     }
+    let pal = theme::palette_for(ui);
     let shift = ui.input(|i| i.modifiers.shift);
     let mut pick = None;
     ui.separator();
     if tools.len() <= MENU_TOOLS_INLINE_MAX {
         for (i, name) in tools {
-            if ui
-                .button(name)
+            if theme::context_menu_item(ui, &pal, name, None, true)
                 .on_hover_text(format!("{MENU_TOOLS_HINT} (Shift+click for Quick-Launch)"))
                 .clicked()
             {
@@ -724,8 +723,7 @@ pub fn external_tools_menu_pick_with_options(
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for (i, name) in tools {
-                        if ui
-                            .button(name)
+                        if theme::context_menu_item(ui, &pal, name, None, true)
                             .on_hover_text(format!("{MENU_TOOLS_HINT} (Shift+click for Quick-Launch)"))
                             .clicked()
                         {
@@ -748,8 +746,7 @@ pub fn external_tools_menu_pick_with_options(
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for (i, name) in tools {
-                    if ui
-                        .button(name)
+                    if theme::context_menu_item(ui, &pal, name, None, true)
                         .on_hover_text("Open Quick-Launch to edit arguments before running")
                         .clicked()
                     {
@@ -847,6 +844,7 @@ fn message_context_menu(
     let range = out.state.cursor.char_range().map(|r| r.primary.index.min(r.secondary.index)..r.primary.index.max(r.secondary.index)).filter(|r| !r.is_empty());
     let mut picked = None;
     out.response.context_menu(|ui| {
+        let pal = theme::palette_for(ui);
         show_traffic_context_menu(ui, app, source_tab, url, request, response, raw_active, selection.as_deref(), label);
         if editable {
             ui.separator();
@@ -855,7 +853,7 @@ fn message_context_menu(
                 ui.menu_button("Convert selection", |ui| {
                     for convert in editor::Convert::ALL {
                         let can = sel.and_then(|s| convert.apply(s)).is_some();
-                        let b = ui.add_enabled(can, egui::Button::new(convert.label()));
+                        let b = theme::context_menu_item(ui, &pal, convert.label(), None, can);
                         if b.clicked() {
                             picked = range.clone().map(|range| editor::Conversion { convert, range });
                             ui.close_menu();
@@ -868,9 +866,7 @@ fn message_context_menu(
         }
         ui.separator();
         let keys = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::FindInMessage);
-        let find = ui.button("Find in message…");
-        let find = match keys { Some(k) => find.on_hover_text(k), None => find };
-        if find.clicked() {
+        if theme::context_menu_item(ui, &pal, "Find in message…", keys.as_deref(), true).clicked() {
             editor::request_find(ui.ctx(), out.response.id);
             ui.close_menu();
         }

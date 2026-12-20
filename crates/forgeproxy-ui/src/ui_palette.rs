@@ -337,13 +337,9 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                                     run = None;
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let (xr, xs) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
-                                    if xs.hovered() {
-                                        ui.painter().rect_filled(xr, egui::CornerRadius::same(p.corner), p.hover);
+                                    if crate::theme::close_button_sized(ui, p, 18.0, "Close (Esc)").clicked() {
+                                        close = true;
                                     }
-                                    let xcol = if xs.hovered() { p.strong } else { p.disabled };
-                                    ui.painter().text(xr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(crate::theme::FONT_TITLE), xcol);
-                                    if xs.on_hover_text("Close (Esc)").clicked() { close = true; }
                                 });
                             },
                         );

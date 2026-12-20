@@ -317,13 +317,12 @@ fn intercept(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.spacing_mut().interact_size.y = theme::TOOLBAR_H;
                 ui.spacing_mut().button_padding.y = 3.0;
                 let on = app.global.proxy.intercept.load(Ordering::SeqCst);
-                let (txt, col, tc) = if on { ("Intercept on", p.accent, p.accent_text) } else { ("Intercept off", p.header, p.text) };
-                let toggle = egui::Button::new(if on { bold(txt, theme::FONT_UI).color(tc) } else { RichText::new(txt).size(theme::FONT_UI).color(tc) })
-                    .fill(col)
-                    .stroke(if on { egui::Stroke::NONE } else { egui::Stroke::new(1.0_f32, p.border_subtle) })
-                    .corner_radius(egui::CornerRadius::same(p.corner))
-                    .min_size(egui::vec2(0.0, theme::TOOLBAR_H));
-                if ui.add(toggle).clicked() {
+                let clicked = if on {
+                    theme::primary_button(ui, p, "Intercept on").clicked()
+                } else {
+                    theme::plain_button(ui, p, "Intercept off", true).clicked()
+                };
+                if clicked {
                     toggle_intercept(app);
                 }
                 if theme::plain_button(ui, p, "Forward", held_count > 0).clicked() { forward(app); }
@@ -937,12 +936,12 @@ fn websockets(app: &mut App, ui: &mut Ui, p: &Palette) {
                         clicked = Some(m.id);
                     }
                     row.context_menu(|ui| {
-                        if ui.button("Send to WebSocket Replay").clicked() {
+                        if theme::context_menu_item(ui, p, "Send to WebSocket Replay", None, true).clicked() {
                             let is_bin = matches!(m.opcode, crate::websocket::Opcode::Binary | crate::websocket::Opcode::Reserved(_));
                             send_to_ws_replay = Some((m.entry_id, m.host.clone(), m.path.clone(), m.payload.clone(), is_bin, m.tls));
                             ui.close_menu();
                         }
-                        if ui.button("Copy payload").clicked() {
+                        if theme::context_menu_item(ui, p, "Copy payload", None, true).clicked() {
                             ui.ctx().copy_text(m.payload.clone());
                             ui.close_menu();
                         }
@@ -1416,7 +1415,7 @@ pub fn filter_ribbon_with_trailing(
                             r.on_hover_text("Invalid regular expression");
                         }
                         if !f.search_term.is_empty()
-                            && ui.add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false)).on_hover_text("Clear search").clicked()
+                            && theme::close_button_sized(ui, p, 18.0, "Clear search").clicked()
                         {
                             f.search_term.clear();
                         }
@@ -1527,10 +1526,7 @@ pub fn expression_field(ui: &mut Ui, p: &Palette, expression: &mut String, salt:
             }
         }
         if !expression.is_empty()
-            && ui
-                .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
-                .on_hover_text("Clear expression")
-                .clicked()
+            && theme::close_button_sized(ui, p, 18.0, "Clear expression").clicked()
         {
             expression.clear();
         }
@@ -1699,30 +1695,29 @@ pub fn scope_menu_pick_for(
         pick = Some(RowAction::Highlight(hl));
     }
     ui.separator();
-    if ui.button("Add to scope").clicked() { pick = Some(RowAction::AddToScope); }
-    if ui.add_enabled(in_scope, egui::Button::new("Remove from scope")).on_disabled_hover_text("Already out of scope").clicked() {
+    if theme::context_menu_item(ui, &pal, "Add to scope", None, true).clicked() { pick = Some(RowAction::AddToScope); }
+    if theme::context_menu_item(ui, &pal, "Remove from scope", None, in_scope).on_disabled_hover_text("Already out of scope").clicked() {
         pick = Some(RowAction::RemoveFromScope);
     }
     ui.separator();
     for (label, to) in crate::ui_tools::traffic_context_menu_targets(source_tab) {
         if to == SendTo::Comparer {
-            if ui.button("Send request to Comparer").clicked() { pick = Some(RowAction::Send(SendTo::ComparerRequest)); }
-            if ui.button("Send response to Comparer").clicked() { pick = Some(RowAction::Send(SendTo::Comparer)); }
-        } else if ui.button(label).clicked() {
+            if theme::context_menu_item(ui, &pal, "Send request to Comparer", None, true).clicked() { pick = Some(RowAction::Send(SendTo::ComparerRequest)); }
+            if theme::context_menu_item(ui, &pal, "Send response to Comparer", None, true).clicked() { pick = Some(RowAction::Send(SendTo::Comparer)); }
+        } else if theme::context_menu_item(ui, &pal, label, None, true).clicked() {
             pick = Some(RowAction::Send(to));
         }
     }
     ui.separator();
     // the row's messages are read from the store only while its menu is open
     let full = app.global.history.load(e.id);
-    if ui.add_enabled(full.is_some(), egui::Button::new("Copy as cURL")).on_hover_text("Copy the request as a curl command").clicked() {
+    if theme::context_menu_item(ui, &pal, "Copy as cURL", None, full.is_some()).on_hover_text("Copy the request as a curl command").clicked() {
         if let Some(full) = &full {
             ui.ctx().copy_text(crate::actions::entry_as_curl(full));
         }
         ui.close_menu();
     }
-    if ui
-        .add_enabled(full.is_some(), egui::Button::new("Open in Terminal"))
+    if theme::context_menu_item(ui, &pal, "Open in Terminal", None, full.is_some())
         .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
         .clicked()
     {
@@ -1736,8 +1731,7 @@ pub fn scope_menu_pick_for(
         }
         ui.close_menu();
     }
-    if ui
-        .add_enabled(full.is_some(), egui::Button::new("Add manual finding…"))
+    if theme::context_menu_item(ui, &pal, "Add manual finding…", None, full.is_some())
         .on_hover_text("Record a manual finding pre-filled from this exchange")
         .clicked()
     {

@@ -215,11 +215,11 @@ fn collections_sidebar(app: &mut App, ui: &mut Ui, p: &Palette) {
                         // the inbox is where everything arrives: it is not ours to rename or delete
                         if c.id != organizer::INBOX {
                             row.context_menu(|ui| {
-                                if ui.button("Rename collection").clicked() {
+                                if theme::context_menu_item(ui, p, "Rename collection", None, true).clicked() {
                                     app.org_renaming = Some((c.id, c.name.clone()));
                                     ui.close_menu();
                                 }
-                                if ui.button("Delete collection").on_hover_text("Items return to the inbox").clicked() {
+                                if theme::context_menu_item(ui, p, "Delete collection", None, true).on_hover_text("Items return to the inbox").clicked() {
                                     if let Some(moved) = organizer::delete_collection(&mut app.project.organizer, &mut app.project.org_collections, c.id) {
                                         app.org_message = match moved {
                                             0 => format!("Deleted \u{201c}{}\u{201d}.", c.name),
@@ -269,9 +269,7 @@ fn header_and_filters(app: &mut App, ui: &mut Ui, p: &Palette, showing: usize, h
         let search_w = ui.available_width().min(240.0).max(120.0);
         ui.add(egui::TextEdit::singleline(&mut app.org_view.search).desired_width(search_w).hint_text("Filter address or notes..."));
         if !app.org_view.search.is_empty()
-            && ui.add(egui::Button::new(RichText::new("×").size(theme::FONT_UI).color(p.disabled)).frame(false))
-                .on_hover_text("Clear search")
-                .clicked()
+            && theme::close_button_sized(ui, p, 18.0, "Clear search").clicked()
         {
             app.org_view.search.clear();
         }
@@ -491,7 +489,7 @@ fn table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], action: &mut O
                     });
                     move_to_menu(ui, &collections, item_collection, id, action);
                     ui.separator();
-                    if ui.button("Remove from Organizer").clicked() {
+                    if theme::context_menu_item(ui, p, "Remove from Organizer", None, true).clicked() {
                         *action = Some(RowAction::Remove(id));
                         ui.close_menu();
                     }

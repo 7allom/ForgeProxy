@@ -87,40 +87,39 @@ fn node_menu(ui: &mut Ui, p: &Palette, node: &SiteMapNode, tools: &[(usize, Stri
     ui.set_max_width(320.0);
     ui.add(egui::Label::new(RichText::new(&node.full_url).monospace().size(theme::FONT_CAPTION).color(p.disabled)).truncate());
     ui.separator();
-    if ui.button("Scan this branch").clicked() {
+    if theme::context_menu_item(ui, p, "Scan this branch", None, true).clicked() {
         pick = Some(NodeAction::ScanBranch(node.full_url.clone()));
     }
-    if ui.button("Discover content under branch…").clicked() {
+    if theme::context_menu_item(ui, p, "Discover content under branch…", None, true).clicked() {
         pick = Some(NodeAction::DiscoverBranch(node.full_url.clone()));
     }
     ui.separator();
     if let Some(id) = first_id(node) {
-        if ui.button("Add host to scope").clicked() {
+        if theme::context_menu_item(ui, p, "Add host to scope", None, true).clicked() {
             pick = Some(NodeAction::AddHostToScope(id));
         }
         ui.separator();
         for (label, to) in crate::ui_tools::traffic_context_menu_targets(crate::state::Tab::Target) {
             if to == actions::SendTo::Comparer {
-                if ui.button("Send request to Comparer").clicked() {
+                if theme::context_menu_item(ui, p, "Send request to Comparer", None, true).clicked() {
                     pick = Some(NodeAction::Send(id, actions::SendTo::ComparerRequest));
                 }
-                if ui.button("Send response to Comparer").clicked() {
+                if theme::context_menu_item(ui, p, "Send response to Comparer", None, true).clicked() {
                     pick = Some(NodeAction::Send(id, actions::SendTo::Comparer));
                 }
-            } else if ui.button(label).clicked() {
+            } else if theme::context_menu_item(ui, p, label, None, true).clicked() {
                 pick = Some(NodeAction::Send(id, to));
             }
         }
         ui.separator();
     }
-    if ui.button("Copy URL").clicked() {
+    if theme::context_menu_item(ui, p, "Copy URL", None, true).clicked() {
         pick = Some(NodeAction::CopyUrl(node.full_url.clone()));
     }
     let mut branch_ids = Vec::new();
     collect_branch_ids(node, &mut branch_ids);
     if !branch_ids.is_empty() {
-        if ui
-            .button("Open in Terminal")
+        if theme::context_menu_item(ui, p, "Open in Terminal", None, true)
             .on_hover_text("Open an interactive terminal with branch $URLS and $HOSTS exported")
             .clicked()
         {
@@ -225,23 +224,11 @@ fn draw_node(
     } else {
         RichText::new(&node.name).size(theme::FONT_UI).color(col).monospace()
     };
-    let kind_cue = if depth == 0 {
-        Some(("HOST", p.badge_info))
-    } else if !node.children.is_empty() {
-        Some(("/", p.disabled))
-    } else {
-        None
-    };
     let req_count = node_request_count(node);
     let badge = crate::target::node_issue_summary(&node.full_url, all_findings);
     let draw_row = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if let Some((cue, cue_col)) = kind_cue {
-                if depth == 0 {
-                    ui.label(RichText::new(cue).size(theme::FONT_CAPTION).monospace().color(if is_sel { p.selection_text } else { cue_col }));
-                }
-            }
             let resp = ui.selectable_label(is_sel, label.clone());
             if depth > 0 && !node.children.is_empty() {
                 ui.label(RichText::new("/").size(theme::FONT_CAPTION).monospace().color(if is_sel { p.selection_text } else { p.disabled }));
@@ -335,10 +322,7 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.add(egui::TextEdit::singleline(buf).id_salt(salt).hint_text(hint).desired_width(search_w))
                             .on_hover_text(tip);
                         if !buf.is_empty()
-                            && ui
-                                .add(egui::Button::new(RichText::new("×").size(theme::FONT_TITLE).color(p.disabled)).frame(false))
-                                .on_hover_text("Clear search")
-                                .clicked()
+                            && theme::close_button_sized(ui, p, 18.0, "Clear search").clicked()
                         {
                             buf.clear();
                         }
@@ -884,22 +868,22 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 menu = Some(NodeAction::Highlight(e.id, hl));
                             }
                             ui.separator();
-                            if ui.button("Add host to scope").clicked() {
+                            if theme::context_menu_item(ui, p, "Add host to scope", None, true).clicked() {
                                 menu = Some(NodeAction::AddHostToScope(e.id));
                                 ui.close_menu();
                             }
                             ui.separator();
                             for (label, to) in crate::ui_tools::traffic_context_menu_targets(crate::state::Tab::Target) {
                                 if to == actions::SendTo::Comparer {
-                                    if ui.button("Send request to Comparer").clicked() {
+                                    if theme::context_menu_item(ui, p, "Send request to Comparer", None, true).clicked() {
                                         menu = Some(NodeAction::Send(e.id, actions::SendTo::ComparerRequest));
                                         ui.close_menu();
                                     }
-                                    if ui.button("Send response to Comparer").clicked() {
+                                    if theme::context_menu_item(ui, p, "Send response to Comparer", None, true).clicked() {
                                         menu = Some(NodeAction::Send(e.id, actions::SendTo::Comparer));
                                         ui.close_menu();
                                     }
-                                } else if ui.button(label).clicked() {
+                                } else if theme::context_menu_item(ui, p, label, None, true).clicked() {
                                     menu = Some(NodeAction::Send(e.id, to));
                                     ui.close_menu();
                                 }
@@ -907,14 +891,13 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                             ui.separator();
                             // the row's messages are read from the store only while its menu is open
                             let full = app.global.history.load(e.id);
-                            if ui.add_enabled(full.is_some(), egui::Button::new("Copy as cURL")).clicked() {
+                            if theme::context_menu_item(ui, p, "Copy as cURL", None, full.is_some()).clicked() {
                                 if let Some(full) = &full {
                                     ui.ctx().copy_text(actions::entry_as_curl(full));
                                 }
                                 ui.close_menu();
                             }
-                            if ui
-                                .add_enabled(full.is_some(), egui::Button::new("Open in Terminal"))
+                            if theme::context_menu_item(ui, p, "Open in Terminal", None, full.is_some())
                                 .on_hover_text("Open an interactive terminal with $URL, $HOST, $REQ, $RES, $PROXY, and $CA_CERT exported")
                                 .clicked()
                             {
@@ -928,12 +911,11 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 }
                                 ui.close_menu();
                             }
-                            if ui.button("Copy URL").clicked() {
+                            if theme::context_menu_item(ui, p, "Copy URL", None, true).clicked() {
                                 ui.ctx().copy_text(actions::entry_url(e));
                                 ui.close_menu();
                             }
-                            if ui
-                                .add_enabled(full.is_some(), egui::Button::new("Add manual finding…"))
+                            if theme::context_menu_item(ui, p, "Add manual finding…", None, full.is_some())
                                 .on_hover_text("Record a manual finding pre-filled from this exchange")
                                 .clicked()
                             {

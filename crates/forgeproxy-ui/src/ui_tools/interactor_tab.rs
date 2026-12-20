@@ -573,27 +573,27 @@ fn interactor_table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], act
                 }
                 let has_req = !hit_req.trim().is_empty();
                 row.context_menu(|ui| {
-                    if ui.button("Copy payload").clicked() {
+                    if theme::context_menu_item(ui, p, "Copy payload", None, true).clicked() {
                         ui.ctx().copy_text(hit_payload.clone());
                         ui.close_menu();
                     }
-                    if ui.add_enabled(has_req, egui::Button::new("Copy raw request")).clicked() {
+                    if theme::context_menu_item(ui, p, "Copy raw request", None, has_req).clicked() {
                         ui.ctx().copy_text(hit_req.clone());
                         ui.close_menu();
                     }
                     ui.separator();
                     // the tools that work on a request need one: a lookup carries none
-                    if ui.add_enabled(has_req, egui::Button::new("Send to Repeater")).clicked() {
+                    if theme::context_menu_item(ui, p, "Send to Repeater", None, has_req).clicked() {
                         *action = Some(InteractorRowAction::Repeater(hit_id));
                         ui.close_menu();
                     }
-                    if ui.add_enabled(has_req, egui::Button::new("Send to Organizer")).clicked() {
+                    if theme::context_menu_item(ui, p, "Send to Organizer", None, has_req).clicked() {
                         *action = Some(InteractorRowAction::Organizer(hit_id));
                         ui.close_menu();
                     }
                     // the Decoder takes the transcript when there is one and the payload
                     // otherwise, so it is worth offering either way
-                    if ui.button("Send to Decoder").clicked() {
+                    if theme::context_menu_item(ui, p, "Send to Decoder", None, true).clicked() {
                         *action = Some(InteractorRowAction::Decoder(hit_id));
                         ui.close_menu();
                     }
@@ -601,7 +601,7 @@ fn interactor_table(app: &mut App, ui: &mut Ui, p: &Palette, rows: &[usize], act
                     // stands for with whatever transcript came with it
                     append_external_tools_menu(ui, app, &hit_url, &hit_req, &hit_resp);
                     ui.separator();
-                    if ui.button("Remove").clicked() {
+                    if theme::context_menu_item(ui, p, "Remove", None, true).clicked() {
                         *action = Some(InteractorRowAction::Remove(hit_id));
                         ui.close_menu();
                     }

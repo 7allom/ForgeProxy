@@ -268,6 +268,24 @@ pub fn palette(mode: ThemeMode) -> Palette {
     }
 }
 
+/// Resolve the active [`Palette`] from `ui.visuals().dark_mode`.
+pub fn palette_for(ui: &Ui) -> Palette {
+    palette(if ui.visuals().dark_mode {
+        ThemeMode::DarkWorkstation
+    } else {
+        ThemeMode::LightWorkstation
+    })
+}
+
+/// Theme-aware border tint for highlight-colored tab accents (darkened in Light mode for contrast).
+pub fn highlight_border(p: &Palette, raw: Color32) -> Color32 {
+    if text_on(p.panel) == DARK_WORKSTATION.bg_input {
+        blend(raw, p.strong, 0.35)
+    } else {
+        raw
+    }
+}
+
 /// Canonical severity colour from [`Palette`], mapping every [`crate::scan::Severity`] variant
 /// including `Critical` to its own semantic token.
 pub fn sev_color(p: &Palette, s: crate::scan::Severity) -> Color32 {
@@ -505,6 +523,54 @@ pub fn action_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool, min_s
 /// Secondary button ("Add", "Edit", "Cancel"): regular weight so primary actions stand apart.
 pub fn plain_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
     secondary_button(ui, p, label, FONT_UI, enabled, egui::vec2(0.0, CONTROL_H))
+}
+
+/// Destructive action button ("Delete"): filled in `p.error` with high-contrast text.
+pub fn danger_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui::Response {
+    let id = ui.next_auto_id();
+    let fill = if !enabled {
+        p.header
+    } else {
+        match ui.ctx().read_response(id) {
+            Some(r) if r.is_pointer_button_down_on() => blend(p.error, p.strong, 0.2),
+            Some(r) if r.hovered() => blend(p.error, p.strong, 0.1),
+            _ => p.error,
+        }
+    };
+    let stroke = if enabled { Stroke::NONE } else { Stroke::new(1.0_f32, p.border_subtle) };
+    let text = if enabled {
+        bold(label, FONT_UI).color(text_on(p.error))
+    } else {
+        RichText::new(label).size(FONT_UI).color(p.text)
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(text)
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(egui::CornerRadius::same(p.corner))
+            .min_size(egui::vec2(72.0, CONTROL_H)),
+    )
+}
+
+/// Painted vector close/clear (`×`) button at standard [`TOOLBAR_H`] size.
+pub fn close_button(ui: &mut Ui, p: &Palette, tooltip: &str) -> egui::Response {
+    close_button_sized(ui, p, TOOLBAR_H, tooltip)
+}
+
+/// Painted vector close/clear (`×`) button at a custom square `size`.
+pub fn close_button_sized(ui: &mut Ui, p: &Palette, size: f32, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), p.hover);
+    }
+    let c = rect.center();
+    let arm = (size * 0.22).clamp(3.0, 5.0);
+    let stroke = Stroke::new(1.3_f32, if resp.hovered() { p.strong } else { p.disabled });
+    ui.painter().line_segment([c + egui::vec2(-arm, -arm), c + egui::vec2(arm, arm)], stroke);
+    ui.painter().line_segment([c + egui::vec2(-arm, arm), c + egui::vec2(arm, -arm)], stroke);
+    resp.on_hover_text(tooltip)
 }
 
 /// Compact inline button for dense list rows and tight tool strips (18px tall, themed stroke/fill).
@@ -1925,6 +1991,11 @@ pub fn render_toasts(ctx: &egui::Context, p: &Palette, pending: &mut Vec<(Notice
 
 /// A full-width menu item with an optional right-aligned dimmed shortcut hint.
 pub fn menu_item(ui: &mut Ui, p: &Palette, label: &str, shortcut: Option<&str>) -> egui::Response {
+    context_menu_item(ui, p, label, shortcut, true)
+}
+
+/// A full-width menu item supporting an `enabled` state and optional right-aligned shortcut hint.
+pub fn context_menu_item(ui: &mut Ui, p: &Palette, label: &str, shortcut: Option<&str>, enabled: bool) -> egui::Response {
     let sc_galley = shortcut.map(|s| ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(FONT_CAPTION), p.disabled));
     let right_pad = sc_galley.as_ref().map(|g| g.size().x + 16.0).unwrap_or(8.0);
     let label_measure = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_UI), p.text);
@@ -1932,15 +2003,16 @@ pub fn menu_item(ui: &mut Ui, p: &Palette, label: &str, shortcut: Option<&str>) 
     // Size against `min_rect().width()` (initialized by `bar_popup` to 220px) rather than
     // `available_width()`, which is the full screen width inside an unconstrained `egui::Area`.
     let w = ui.min_rect().width().max(needed_w).max(160.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, CONTROL_H), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    if resp.hovered() || resp.has_focus() {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, CONTROL_H), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled && (resp.hovered() || resp.has_focus()) {
         ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), p.hover);
     }
-    if resp.has_focus() {
+    if enabled && resp.has_focus() {
         ui.painter().rect_stroke(rect, egui::CornerRadius::same(p.corner), Stroke::new(1.0_f32, p.border_focus), egui::StrokeKind::Inside);
     }
-    let fg = if resp.hovered() || resp.has_focus() { p.strong } else { p.text };
+    let fg = if !enabled { p.disabled } else if resp.hovered() || resp.has_focus() { p.strong } else { p.text };
     let mid = rect.center().y;
     let clip = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 8.0, rect.top()),
@@ -1951,6 +2023,53 @@ pub fn menu_item(ui: &mut Ui, p: &Palette, label: &str, shortcut: Option<&str>) 
         let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_UI), fg);
         ui.painter().with_clip_rect(clip).galley(
             egui::Align2::LEFT_CENTER.anchor_size(egui::pos2(rect.left() + 8.0, mid), galley.size()).min,
+            galley,
+            fg,
+        );
+    }
+    if let Some(sc) = sc_galley {
+        ui.painter().galley(
+            egui::Align2::RIGHT_CENTER.anchor_size(egui::pos2(rect.right() - 8.0, mid), sc.size()).min,
+            sc,
+            p.disabled,
+        );
+    }
+    resp
+}
+
+/// A full-width menu item with a painted vector checkmark on the left when `checked`.
+pub fn menu_check_item(ui: &mut Ui, p: &Palette, label: &str, checked: bool, shortcut: Option<&str>) -> egui::Response {
+    let sc_galley = shortcut.map(|s| ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(FONT_CAPTION), p.disabled));
+    let right_pad = sc_galley.as_ref().map(|g| g.size().x + 16.0).unwrap_or(8.0);
+    let left_pad = 24.0;
+    let label_measure = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_UI), p.text);
+    let needed_w = left_pad + label_measure.size().x + right_pad;
+    let w = ui.min_rect().width().max(needed_w).max(160.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, CONTROL_H), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, checked, label));
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(p.corner), p.hover);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, egui::CornerRadius::same(p.corner), Stroke::new(1.0_f32, p.border_focus), egui::StrokeKind::Inside);
+    }
+    let fg = if resp.hovered() || resp.has_focus() { p.strong } else { p.text };
+    let mid = rect.center().y;
+    if checked {
+        let c = egui::pos2(rect.left() + 12.0, mid);
+        let s = Stroke::new(1.5_f32, p.accent);
+        ui.painter().line_segment([c + egui::vec2(-3.5, 0.0), c + egui::vec2(-1.0, 2.5)], s);
+        ui.painter().line_segment([c + egui::vec2(-1.0, 2.5), c + egui::vec2(3.5, -2.5)], s);
+    }
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + left_pad, rect.top()),
+        egui::pos2((rect.right() - right_pad).max(rect.left() + left_pad), rect.bottom()),
+    )
+    .intersect(ui.clip_rect());
+    if clip.is_positive() {
+        let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(FONT_UI), fg);
+        ui.painter().with_clip_rect(clip).galley(
+            egui::Align2::LEFT_CENTER.anchor_size(egui::pos2(rect.left() + left_pad, mid), galley.size()).min,
             galley,
             fg,
         );

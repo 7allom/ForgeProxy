@@ -74,9 +74,13 @@ pub fn view_items(app: &mut App, ui: &mut Ui) {
     let p = &theme::palette(look);
     let chord = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::ToggleInspector)
         .unwrap_or_else(|| crate::hotkeys::command_chord("Shift+N"));
-    let label = format!("Inspector panel   {chord}");
-    ui.checkbox(&mut app.global.inspector.show_inspector, label)
-        .on_hover_text("The request/response Inspector in Repeater, Intercept and HTTP history");
+    if theme::menu_check_item(ui, p, "Inspector panel", app.global.inspector.show_inspector, Some(&chord))
+        .on_hover_text("The request/response Inspector in Repeater, Intercept and HTTP history")
+        .clicked()
+    {
+        app.global.inspector.show_inspector = !app.global.inspector.show_inspector;
+        close(ui);
+    }
     let current = app.eff().theme;
     let other = if current == ThemeMode::DarkWorkstation { "Light theme" } else { "Dark theme" };
     if theme::menu_item(ui, p, other, None).clicked() {
@@ -92,13 +96,12 @@ pub fn help_items(app: &mut App, ui: &mut Ui, p: &theme::Palette) {
         crate::actions::open_docs(app);
         close(ui);
     }
-    let settings_sc = crate::hotkeys::label_for(&app.global.settings.hotkeys, crate::hotkeys::Action::OpenSettings);
-    if theme::menu_item(ui, p, "Keyboard shortcuts", settings_sc.as_deref()).clicked() {
+    if theme::menu_item(ui, p, "Keyboard shortcuts", None).clicked() {
         app.global.show_settings = true;
         app.global.settings_page = crate::state::SettingsPage::Hotkeys;
         close(ui);
     }
-    ui.add_space(2.0);
+    ui.separator();
     ui.label(egui::RichText::new(about_line()).size(theme::FONT_CAPTION).color(p.disabled));
 }
 
