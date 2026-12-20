@@ -37,7 +37,6 @@ pub fn capture_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
             app.global.settings.max_body_kib
         );
         theme::status_badge(ui, p, badge, col).on_hover_text(&limits);
-        theme::icon_help(ui, p).on_hover_text(limits);
     });
 }
 
@@ -96,40 +95,42 @@ fn run_export(fmt: ExportFormat, rows: &[std::sync::Arc<crate::http::EntryRow>],
     })
 }
 
-/// The HTTP history "Export" dropdown: HAR or CSV, of the filtered rows or of everything.
+/// The HTTP history "Export" menu: HAR or CSV, of the filtered rows or of everything.
 fn export_dropdown(ui: &mut Ui, filtered: &[std::sync::Arc<crate::http::EntryRow>], history: &crate::store::History) {
-    egui::ComboBox::from_id_salt("history_export")
-        .selected_text("Export")
-        .width(86.0)
-        .show_ui(ui, |ui| {
-            let options = [
-                ("HAR — filtered rows...", ExportFormat::Har, false),
-                ("HAR — all requests...", ExportFormat::Har, true),
-                ("CSV — filtered rows...", ExportFormat::Csv, false),
-                ("CSV — all requests...", ExportFormat::Csv, true),
-            ];
-            for (label, fmt, use_all) in options {
-                if ui.selectable_label(false, label).clicked() {
-                    // only the rows are copied (no bodies), and only when everything was asked for
-                    let all_rows: Vec<std::sync::Arc<crate::http::EntryRow>>;
-                    let src: &[std::sync::Arc<crate::http::EntryRow>] = if use_all {
-                        all_rows = history.rows().iter().cloned().collect();
-                        &all_rows
+    let p = if ui.visuals().dark_mode {
+        &theme::DARK_WORKSTATION
+    } else {
+        &theme::LIGHT_WORKSTATION
+    };
+    theme::menu_button(ui, p, "history_export", "Export", |ui| {
+        let options = [
+            ("HAR — filtered rows…", ExportFormat::Har, false),
+            ("HAR — all requests…", ExportFormat::Har, true),
+            ("CSV — filtered rows…", ExportFormat::Csv, false),
+            ("CSV — all requests…", ExportFormat::Csv, true),
+        ];
+        for (label, fmt, use_all) in options {
+            if theme::menu_item(ui, p, label, None).clicked() {
+                // only the rows are copied (no bodies), and only when everything was asked for
+                let all_rows: Vec<std::sync::Arc<crate::http::EntryRow>>;
+                let src: &[std::sync::Arc<crate::http::EntryRow>] = if use_all {
+                    all_rows = history.rows().iter().cloned().collect();
+                    &all_rows
+                } else {
+                    filtered
+                };
+                if let Some(m) = run_export(fmt, src, history) {
+                    let kind = if m.starts_with("Couldn't") {
+                        theme::NoticeKind::Error
                     } else {
-                        filtered
+                        theme::NoticeKind::Success
                     };
-                    if let Some(m) = run_export(fmt, src, history) {
-                        let kind = if m.starts_with("Couldn't") {
-                            theme::NoticeKind::Error
-                        } else {
-                            theme::NoticeKind::Success
-                        };
-                        theme::push_toast(ui.ctx(), kind, m);
-                    }
-                    ui.close_menu();
+                    theme::push_toast(ui.ctx(), kind, m);
                 }
+                theme::close_bar_popup(ui);
             }
-        });
+        }
+    });
 }
 
 /// What the filtered, sorted traffic table was last built from. While none of it changes the
