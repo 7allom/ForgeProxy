@@ -506,7 +506,7 @@ pub fn segmented_labeled(ui: &mut Ui, p: &Palette, items: &[(&str, &str)], sel: 
     let inner_w = (track_w - 4.0).max(0.0);
     let sum_w: f32 = widths.iter().sum();
     let scale = if sum_w > inner_w && sum_w > 0.0 { inner_w / sum_w } else { 1.0 };
-    let (track, _) = ui.allocate_exact_size(egui::vec2(track_w, H + 4.0), egui::Sense::hover());
+    let (track, track_resp) = ui.allocate_exact_size(egui::vec2(track_w, H + 4.0), egui::Sense::hover());
     ui.painter().rect_filled(track, egui::CornerRadius::same(CORNER), p.bg_input);
     ui.painter().rect_stroke(
         track,
@@ -514,13 +514,14 @@ pub fn segmented_labeled(ui: &mut Ui, p: &Palette, items: &[(&str, &str)], sel: 
         Stroke::new(1.0_f32, p.border_subtle),
         egui::StrokeKind::Inside,
     );
+    let base_id = track_resp.id;
     let mut x = track.left() + 2.0;
     for (i, (label, a11y_label)) in items.iter().enumerate() {
         let is_sel = *sel as usize == i;
         let seg_w = widths[i] * scale;
         let seg = egui::Rect::from_min_size(egui::pos2(x, track.top() + 2.0), egui::vec2(seg_w, H));
         x += seg_w;
-        let resp = ui.interact(seg, ui.id().with(("segment", i, *label)), egui::Sense::click());
+        let resp = ui.interact(seg, base_id.with(("segment", i, *label)), egui::Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_sel, *a11y_label));
         if is_sel {
             ui.painter().rect_filled(seg.shrink(1.0), egui::CornerRadius::same(CORNER), p.header);
