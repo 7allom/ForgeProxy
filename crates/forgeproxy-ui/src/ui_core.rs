@@ -590,10 +590,11 @@ fn drawer(app: &mut App, ctx: &egui::Context, p: &Palette) {
         return;
     }
     let mut close = false;
+    let max_drawer_h = (ctx.screen_rect().height() * 0.65).max(350.0);
     egui::TopBottomPanel::bottom("drawer")
         .resizable(true)
         .default_height(180.0)
-        .height_range(120.0..=350.0)
+        .height_range(120.0..=max_drawer_h)
         .frame(egui::Frame::new().fill(p.panel).stroke(egui::Stroke::new(1.0_f32, p.border_subtle)).inner_margin(egui::Margin::symmetric(10, 4)))
         .show(ctx, |ui| {
             ui.set_min_height(ui.max_rect().height());
