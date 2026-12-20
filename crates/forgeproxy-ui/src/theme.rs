@@ -181,25 +181,25 @@ pub const DARK_WORKSTATION: Palette = Palette {
 /// accents that preserve crisp separation and WCAG AA contrast.
 pub const LIGHT_WORKSTATION: Palette = Palette {
     corner: CORNER,
-    // Neutral gray chrome; `header` is slightly darker than `panel` so controls stand out
-    // against pure white reading wells.
-    deep: c(0xE1E3E8),
-    panel: c(0xECEEF2),
-    header: c(0xE4E6EC),
-    hover: c(0xD7DBE3),
+    // Neutral gray chrome; `header` is crisp white so controls, cards, and table headers read
+    // as raised surfaces above the canvas alongside pure white reading wells.
+    deep: c(0xE9ECF1),
+    panel: c(0xF2F3F6),
+    header: c(0xFFFFFF),
+    hover: c(0xE4E8F0),
     banner: c(0xE2E9F7),
-    selection: c(0xDCE6FA),
+    selection: c(0xCFE0FC),
     selection_text: c(0x0F1E3D),
-    selection_soft: c(0xE4ECFC),
+    selection_soft: c(0xDCE8FC),
     // Pure white for reading wells: fields, editors, and table rows.
     bg_input: c(0xFFFFFF),
     row_bg: c(0xFFFFFF),
     row_stripe: c(0xF6F7FA),
-    border_subtle: c(0xC5C9D3),
+    border_subtle: c(0xD0D4DD),
     border_focus: c(0x2558D4),
     text: c(0x1E2028),
     strong: c(0x0F1117),
-    disabled: c(0x5E6472),
+    disabled: c(0x545A68),
     link: c(0x2558D4),
     // Cobalt primary action with high-contrast white text across resting, hover, and press.
     accent: c(0x2558D4),
@@ -347,10 +347,10 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     v.extreme_bg_color = p.bg_input;
     // the stripe on every other table row, a hair away from the surface under it
     v.faint_bg_color = p.row_stripe;
-    v.override_text_color = Some(p.text);
+    v.override_text_color = None;
     v.hyperlink_color = p.link;
     v.selection.bg_fill = p.selection_soft;
-    v.selection.stroke = Stroke::new(1.0_f32, p.text);
+    v.selection.stroke = Stroke::new(1.0_f32, p.border_focus);
     v.window_stroke = Stroke::new(1.0_f32, p.border_subtle);
     let corner = egui::CornerRadius::same(p.corner);
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
@@ -365,11 +365,15 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     v.widgets.active.weak_bg_fill = p.selection_soft;
     v.widgets.active.bg_fill = p.selection_soft;
     v.widgets.open.weak_bg_fill = p.header;
-    // every control carries the same 1px frame, which brightens on hover and again for focus
+    // every control carries the same 1px frame, which steps up on hover and again for focus
+    let border_hover = blend(p.border_subtle, p.text, 0.25);
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, border_hover);
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.border_focus);
     v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
+    v.widgets.hovered.expansion = 0.0;
+    v.widgets.active.expansion = 0.0;
+    v.widgets.open.expansion = 0.0;
     // a menu, a dropdown list or a tooltip floats over the work: a soft shadow is what says so
     let shade = if mode.is_dark() { Color32::from_black_alpha(96) } else { Color32::from_black_alpha(28) };
     v.popup_shadow = egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: shade };
@@ -381,6 +385,16 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
     v.window_corner_radius = corner;
     style.spacing.item_spacing = egui::vec2(8.0, 5.0);
     style.spacing.button_padding = egui::vec2(10.0, 3.0);
+    // compact floating scrollbars with clear handle contrast in both themes
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 6.0,
+        handle_min_length: 24.0,
+        floating_width: 3.0,
+        foreground_color: true,
+        ..egui::style::ScrollStyle::floating()
+    };
+    style.interaction.resize_grab_radius_side = 5.0;
+    style.interaction.resize_grab_radius_corner = 8.0;
     // one height for every button, field and dropdown, so a toolbar row lines up
     style.spacing.interact_size.y = CONTROL_H;
     style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(FONT_UI));

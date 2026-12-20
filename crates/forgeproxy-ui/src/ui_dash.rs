@@ -83,7 +83,7 @@ fn status_card(
 ) -> bool {
     let mut clicked = false;
     let resp = egui::Frame::new()
-        .fill(p.deep)
+        .fill(p.header)
         .stroke(Stroke::new(1.0_f32, p.border_subtle))
         .corner_radius(egui::CornerRadius::same(p.corner))
         .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
