@@ -1064,4 +1064,46 @@ mod tests {
         assert_eq!(bin, format!("interactsh-server -domain oast.corp.test -token {tok}"));
         assert!(docker.contains("projectdiscovery/interactsh-server") && docker.contains(&tok));
     }
+
+    #[test]
+    fn relay_opts_respects_configured_verify_tls() {
+        let mut o = opts();
+        o.net.verify_tls = false;
+        assert!(!relay_opts(&o).net.verify_tls, "relay_opts must allow self-signed LAN relays when verify_tls is false");
+
+        o.net.verify_tls = true;
+        assert!(relay_opts(&o).net.verify_tls, "relay_opts must keep verify_tls enabled when configured");
+    }
+
+    #[test]
+    fn session_payloads_are_bounded_and_preserved_across_merge() {
+        let mut old_session = OastSession::begin("relay.test");
+        for i in 0..(MAX_SESSION_PAYLOADS + 10) {
+            old_session.new_payload(&format!("label-{i}"), true);
+        }
+        assert_eq!(
+            old_session.payloads.len(),
+            MAX_SESSION_PAYLOADS,
+            "payloads must be capped at MAX_SESSION_PAYLOADS"
+        );
+        assert_eq!(
+            old_session.payloads.first().unwrap().custom_data,
+            "label-10",
+            "oldest payloads should be evicted first"
+        );
+        assert_eq!(
+            old_session.payloads.last().unwrap().custom_data,
+            format!("label-{}", MAX_SESSION_PAYLOADS + 9)
+        );
+
+        let mut new_session = OastSession::begin("relay.test");
+        new_session.new_payload("fresh", true);
+        new_session.merge_payloads(&old_session);
+        assert_eq!(new_session.payloads.len(), MAX_SESSION_PAYLOADS);
+        assert_eq!(new_session.payloads.last().unwrap().custom_data, "fresh");
+        assert!(
+            new_session.payloads.iter().any(|p| p.custom_data == "label-11"),
+            "prior payload correlations should survive merge"
+        );
+    }
 }

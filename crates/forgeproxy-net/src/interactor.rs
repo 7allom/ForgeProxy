@@ -416,12 +416,10 @@ pub fn parse_poll_response(body: &str, default_payload: &str) -> Result<Vec<Inte
         .collect())
 }
 
-/// Build hardened transport options for Interactor relay traffic: always verify TLS
-/// certificates so an on-path attacker cannot MITM registration or steal the bearer token.
+/// Build transport options for Interactor relay traffic, respecting the configured
+/// TLS verification setting so self-signed internal/LAN relays work when opted out.
 fn relay_opts(opts: &crate::http::SendOptions) -> crate::http::SendOptions {
-    let mut o = opts.clone();
-    o.net.verify_tls = true;
-    o
+    opts.clone()
 }
 
 /// Poll the Interactor server for a single payload using `ureq`.
@@ -510,6 +508,9 @@ const KEY_BITS: usize = 2048;
 /// as the session it belongs to.
 const CORRELATION_LEN: usize = 20;
 const NONCE_LEN: usize = 13;
+
+/// Maximum number of generated payload correlation records retained per [`OastSession`].
+pub const MAX_SESSION_PAYLOADS: usize = 4_096;
 
 /// AES-256 in counter mode, as the relay encrypts each interaction.
 type InteractionCipher = ctr::Ctr128BE<aes::Aes256>;
@@ -707,7 +708,37 @@ impl OastSession {
             (true, false) => unique_id.clone(),
         };
         self.payloads.push(GeneratedPayload { unique_id, payload: payload.clone(), custom_data });
+        self.trim_payloads();
         payload
+    }
+
+    /// Preserve payload-to-label correlation mappings from a previous (e.g. expired) session
+    /// without duplicating entries and keeping the total bounded to [`MAX_SESSION_PAYLOADS`].
+    pub fn merge_payloads(&mut self, previous: &OastSession) {
+        if previous.payloads.is_empty() {
+            return;
+        }
+        let mut seen: std::collections::HashSet<String> =
+            self.payloads.iter().map(|p| p.unique_id.to_ascii_lowercase()).collect();
+        let mut merged: Vec<GeneratedPayload> = Vec::with_capacity(
+            (previous.payloads.len() + self.payloads.len()).min(MAX_SESSION_PAYLOADS),
+        );
+        for p in &previous.payloads {
+            let key = p.unique_id.to_ascii_lowercase();
+            if seen.insert(key) {
+                merged.push(p.clone());
+            }
+        }
+        merged.append(&mut self.payloads);
+        self.payloads = merged;
+        self.trim_payloads();
+    }
+
+    fn trim_payloads(&mut self) {
+        if self.payloads.len() > MAX_SESSION_PAYLOADS {
+            let excess = self.payloads.len() - MAX_SESSION_PAYLOADS;
+            self.payloads.drain(..excess);
+        }
     }
 
     /// What this session called the payload an interaction came in on.
@@ -1129,9 +1160,10 @@ pub fn run_poll(
         Ok(hits) => Ok(PollRun { session: Some(session), hits, note }),
         Err(PollError::Failed(m)) => Err(m),
         Err(PollError::Expired) => {
-            // registered again, under a new correlation id: payloads handed out under the
-            // old one are no longer collected, which is what expiry means
-            let (next, _) = register_first_available(None, server, token, opts)?;
+            // Re-register under a new correlation id while preserving prior payload-to-label
+            // correlation mappings so already-collected interactions keep their labels.
+            let (mut next, _) = register_first_available(None, server, token, opts)?;
+            next.merge_payloads(&session);
             let hits = poll_session(&next, token, opts).map_err(|e| match e {
                 PollError::Failed(m) => m,
                 PollError::Expired => "The server would not keep a session.".to_string(),
