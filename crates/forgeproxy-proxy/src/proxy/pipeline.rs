@@ -193,17 +193,22 @@ pub(super) fn run_exchange(
     } else {
         let before_len = body_text.len();
         let (h, b, script_msgs) = match &text_body {
-            Some(_) => crate::script::run_request_hooks(
-                &cfg.scripts,
-                &req_url_for_scope,
-                in_scope,
-                &method,
-                &path,
-                &headers_text,
-                &body_text,
-            ),
+            Some(_) => {
+                let res = crate::script::run_request_hooks_full(
+                    &cfg.scripts,
+                    &req_url_for_scope,
+                    in_scope,
+                    &method,
+                    &path,
+                    &headers_text,
+                    &body_text,
+                );
+                method = res.method;
+                path = res.path;
+                (res.headers, res.body, res.messages)
+            }
             None => {
-                let (h, _, m) = crate::script::run_request_hooks(
+                let res = crate::script::run_request_hooks_full(
                     &cfg.scripts,
                     &req_url_for_scope,
                     in_scope,
@@ -212,7 +217,9 @@ pub(super) fn run_exchange(
                     &headers_text,
                     "",
                 );
-                (h, body_text, m)
+                method = res.method;
+                path = res.path;
+                (res.headers, body_text, res.messages)
             }
         };
         for msg in script_msgs {
@@ -339,7 +346,7 @@ pub(super) fn run_exchange(
 
     let has_resp_scripts = has_active_traffic_hook(&cfg.scripts, in_scope);
     let sent_at = std::time::Instant::now();
-    let (mut status, resp_head, resp_body, mut mime, mut remainder, resp_latin1): (
+    let (status, resp_head, resp_body, mut mime, mut remainder, resp_latin1): (
         String,
         String,
         Vec<u8>,
@@ -413,6 +420,7 @@ pub(super) fn run_exchange(
         Err(resp_body)
     };
     let mut resp_body_mutated_by_script = false;
+    let mut mutated_status: Option<String> = None;
     let (rest2, mut resp_body) = match text_or_bytes {
         Ok(text) => {
             let (h, b, warns) = rewrite::apply_collecting(&rules_now, false, rest_resp, &text);
@@ -423,7 +431,7 @@ pub(super) fn run_exchange(
                 (h, b)
             } else {
                 let before_len = b.len();
-                let (sh_h, sh_b, script_msgs) = crate::script::run_response_hooks(
+                let res = crate::script::run_response_hooks_full(
                     &cfg.scripts,
                     &req_url_for_scope,
                     in_scope,
@@ -431,13 +439,16 @@ pub(super) fn run_exchange(
                     &h,
                     &b,
                 );
-                for msg in script_msgs {
+                if res.status != first_resp {
+                    mutated_status = Some(res.status);
+                }
+                for msg in res.messages {
                     log(&sh.events, msg);
                 }
-                if sh_b.len() != before_len {
+                if res.body.len() != before_len {
                     resp_body_mutated_by_script = true;
                 }
-                (sh_h, sh_b)
+                (res.headers, res.body)
             };
             (h, b.into_bytes())
         }
@@ -449,7 +460,7 @@ pub(super) fn run_exchange(
             let h = if cfg.scripts.is_empty() {
                 h
             } else {
-                let (sh_h, _, script_msgs) = crate::script::run_response_hooks(
+                let res = crate::script::run_response_hooks_full(
                     &cfg.scripts,
                     &req_url_for_scope,
                     in_scope,
@@ -457,13 +468,29 @@ pub(super) fn run_exchange(
                     &h,
                     "",
                 );
-                for msg in script_msgs {
+                if res.status != first_resp {
+                    mutated_status = Some(res.status);
+                }
+                for msg in res.messages {
                     log(&sh.events, msg);
                 }
-                sh_h
+                res.headers
             };
             (h, resp_body)
         }
+    };
+
+    let (first_resp, mut status) = if let Some(new_st) = mutated_status {
+        let new_first = if new_st.len() >= 5 && new_st[..5].eq_ignore_ascii_case("HTTP/") {
+            new_st
+        } else {
+            let prefix = first_resp.split_whitespace().next().unwrap_or(proto.version_label());
+            format!("{prefix} {new_st}")
+        };
+        let (st, _) = describe_head(&new_first);
+        (new_first, st)
+    } else {
+        (first_resp.to_string(), status)
     };
 
     let mut kept_resp: Vec<String> = rest2

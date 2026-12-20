@@ -10,10 +10,12 @@ use crate::findings::{Confidence, Finding, Severity, NO_CWE};
 use md5::Md5;
 use rhai::{Dynamic, Engine, Map, Scope, AST};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Hard execution limits applied to every sandboxed Rhai engine instance.
 pub const MAX_OPERATIONS: u64 = 50_000;
@@ -23,6 +25,8 @@ pub const MAX_CALL_LEVELS: usize = 16;
 pub const MAX_STRING_SIZE: usize = 256 * 1024;
 pub const MAX_ARRAY_SIZE: usize = 4_096;
 pub const MAX_MAP_SIZE: usize = 512;
+/// Hard wall-clock deadline for a single script invocation (active network I/O is excluded).
+pub const MAX_EXEC_TIME: Duration = Duration::from_millis(500);
 /// Maximum outbound requests one active-check script may issue per target invocation.
 pub const MAX_ACTIVE_REQUESTS: usize = 16;
 /// Maximum findings a single script invocation may emit before dropping additional reports.
@@ -31,6 +35,8 @@ const MAX_SCRIPT_FINDINGS: usize = 32;
 const MAX_LOG_LINES: usize = 64;
 /// Maximum compiled ASTs cached in RAM.
 const AST_CACHE_CAP: usize = 256;
+/// Maximum cached `generate(count)` input-generator outputs kept in RAM.
+const GENERATOR_CACHE_CAP: usize = 8;
 
 /// Where a script plugs into ForgeProxy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -653,7 +659,26 @@ pub struct ScriptTestOutcome {
     pub preview_items: Vec<String>,
 }
 
-// --- AST cache ------------------------------------------------------------------------------
+/// Result of running [`run_request_hooks_full`] across enabled `TrafficHook` scripts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookRequestResult {
+    pub method: String,
+    pub path: String,
+    pub headers: String,
+    pub body: String,
+    pub messages: Vec<String>,
+}
+
+/// Result of running [`run_response_hooks_full`] across enabled `TrafficHook` scripts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookResponseResult {
+    pub status: String,
+    pub headers: String,
+    pub body: String,
+    pub messages: Vec<String>,
+}
+
+// --- AST & generator caches -----------------------------------------------------------------
 
 fn source_hash(source: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -661,16 +686,18 @@ fn source_hash(source: &str) -> u64 {
     hasher.finish()
 }
 
-fn ast_cache() -> &'static Mutex<HashMap<(u64, u64), Arc<AST>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), Arc<AST>>>> = OnceLock::new();
+fn ast_cache() -> &'static Mutex<HashMap<(u64, u64), (String, Arc<AST>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), (String, Arc<AST>)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn compiled_ast(engine: &Engine, script: &UserScript) -> Result<Arc<AST>, String> {
     let key = (script.id, source_hash(&script.source));
     if let Ok(guard) = ast_cache().lock() {
-        if let Some(ast) = guard.get(&key) {
-            return Ok(Arc::clone(ast));
+        if let Some((cached_src, ast)) = guard.get(&key) {
+            if cached_src == &script.source {
+                return Ok(Arc::clone(ast));
+            }
         }
     }
     let ast = engine.compile(&script.source).map_err(|e| format!("Compile error: {e}"))?;
@@ -679,14 +706,140 @@ fn compiled_ast(engine: &Engine, script: &UserScript) -> Result<Arc<AST>, String
         if guard.len() >= AST_CACHE_CAP {
             guard.clear();
         }
-        guard.insert(key, Arc::clone(&arc));
+        guard.insert(key, (script.source.clone(), Arc::clone(&arc)));
     }
     Ok(arc)
 }
 
-// --- Sandboxed engine & helper functions ----------------------------------------------------
+struct CachedGenerator {
+    key: (u64, u64, usize),
+    source: String,
+    items: Arc<Vec<String>>,
+}
 
-fn build_base_engine(logs: Arc<Mutex<Vec<String>>>) -> Engine {
+fn generator_cache() -> &'static Mutex<Vec<CachedGenerator>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedGenerator>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+// --- Pooled sandboxed engine & per-call execution context -----------------------------------
+
+type SendRequestFn =
+    dyn Fn(&str, &str, Vec<(String, String)>, &str) -> Result<ActiveResponse, String> + Send + Sync;
+type ScopeCheckFn = dyn Fn(&str) -> bool + Send + Sync;
+
+#[derive(Clone, Default)]
+struct ExecContext {
+    logs: Option<Arc<Mutex<Vec<String>>>>,
+    findings: Option<Arc<Mutex<Vec<Finding>>>>,
+    cap_warned: Option<Arc<AtomicBool>>,
+    host: String,
+    path: String,
+    allow_report: bool,
+    allow_net: bool,
+    sent_count: Option<Arc<Mutex<usize>>>,
+    in_scope_cb: Option<Arc<ScopeCheckFn>>,
+    send_cb: Option<Arc<SendRequestFn>>,
+    deadline: Option<Instant>,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl ExecContext {
+    fn with_deadline(mut self, timeout: Duration) -> Self {
+        self.deadline = Some(Instant::now() + timeout);
+        self
+    }
+
+    fn cancel_reason(&self) -> Option<&'static str> {
+        if self.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Some("Cancelled: execution stopped");
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Some("Script timed out (wall-clock deadline exceeded)");
+        }
+        None
+    }
+}
+
+thread_local! {
+    static EXEC_CTX: RefCell<Option<ExecContext>> = const { RefCell::new(None) };
+    static POOLED_ENGINE: Engine = build_pooled_engine();
+}
+
+struct ExecGuard {
+    prev: Option<ExecContext>,
+}
+
+impl ExecGuard {
+    fn enter(ctx: ExecContext) -> Self {
+        let prev = EXEC_CTX.with(|slot| slot.borrow_mut().replace(ctx));
+        Self { prev }
+    }
+}
+
+impl Drop for ExecGuard {
+    fn drop(&mut self) {
+        EXEC_CTX.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+fn with_pooled_engine<R>(f: impl FnOnce(&Engine) -> R) -> R {
+    POOLED_ENGINE.with(f)
+}
+
+fn check_cancelled() -> Result<(), Box<rhai::EvalAltResult>> {
+    let reason = EXEC_CTX.with(|slot| slot.borrow().as_ref().and_then(ExecContext::cancel_reason));
+    match reason {
+        Some(msg) => Err(Box::new(rhai::EvalAltResult::ErrorTerminated(
+            Dynamic::from(msg),
+            rhai::Position::NONE,
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn push_ctx_log(msg: &str) {
+    let logs = EXEC_CTX.with(|slot| slot.borrow().as_ref().and_then(|c| c.logs.clone()));
+    if let Some(logs) = logs {
+        push_log(&logs, msg);
+    }
+}
+
+fn emit_ctx_finding(mut finding: Finding, use_ctx_host_path: bool) {
+    let snapshot = EXEC_CTX.with(|slot| {
+        slot.borrow().as_ref().and_then(|c| {
+            if !c.allow_report {
+                return None;
+            }
+            Some((
+                c.findings.clone()?,
+                c.logs.clone()?,
+                c.cap_warned.clone()?,
+                c.host.clone(),
+                c.path.clone(),
+            ))
+        })
+    });
+    let Some((findings, logs, cap_warned, host, path)) = snapshot else {
+        return;
+    };
+    if use_ctx_host_path {
+        finding.host = host;
+        finding.path = path;
+    } else {
+        if finding.host.is_empty() {
+            finding.host = host;
+        }
+        if finding.path.is_empty() {
+            finding.path = path;
+        }
+    }
+    push_script_finding(&findings, &logs, &cap_warned, finding);
+}
+
+fn build_pooled_engine() -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(MAX_OPERATIONS);
     engine.set_max_expr_depths(MAX_EXPR_DEPTH, MAX_FUNCTION_EXPR_DEPTH);
@@ -695,36 +848,56 @@ fn build_base_engine(logs: Arc<Mutex<Vec<String>>>) -> Engine {
     engine.set_max_array_size(MAX_ARRAY_SIZE);
     engine.set_max_map_size(MAX_MAP_SIZE);
 
-    // Route print/debug to the captured log buffer instead of stdout.
-    let log_print = Arc::clone(&logs);
-    engine.on_print(move |text| push_log(&log_print, text));
-    let log_debug = Arc::clone(&logs);
-    engine.on_debug(move |text, _, _| push_log(&log_debug, text));
-    let log_fn = Arc::clone(&logs);
-    engine.register_fn("log", move |msg: &str| push_log(&log_fn, msg));
+    engine.on_progress(|_| {
+        EXEC_CTX.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .and_then(ExecContext::cancel_reason)
+                .map(Dynamic::from)
+        })
+    });
+
+    // Route print/debug/log to the active thread-local log buffer instead of stdout.
+    engine.on_print(|text| push_ctx_log(text));
+    engine.on_debug(|text, _, _| push_ctx_log(text));
+    engine.register_fn("log", |msg: &str| push_ctx_log(msg));
 
     // Encoding & hashing helpers.
-    engine.register_fn("url_encode", |s: &str| crate::codec::url_encode(s, false));
-    engine.register_fn("url_decode", |s: &str| crate::codec::url_decode(s));
-    engine.register_fn("base64_encode", |s: &str| {
-        crate::codec::base64_encode(s.as_bytes(), false, true)
+    engine.register_fn("url_encode", |s: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        Ok(crate::codec::url_encode(s, false))
     });
-    engine.register_fn("base64_decode", |s: &str| {
-        String::from_utf8_lossy(&crate::codec::base64_decode(s.trim())).into_owned()
+    engine.register_fn("url_decode", |s: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        Ok(crate::codec::url_decode(s))
     });
-    engine.register_fn("hex_encode", |s: &str| crate::codec::hex_encode(s.as_bytes()));
-    engine.register_fn("hex_decode", |s: &str| {
-        String::from_utf8_lossy(&crate::codec::hex_decode(s.trim())).into_owned()
+    engine.register_fn("base64_encode", |s: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        Ok(crate::codec::base64_encode(s.as_bytes(), false, true))
     });
-    engine.register_fn("sha256", |s: &str| {
+    engine.register_fn("base64_decode", |s: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        Ok(String::from_utf8_lossy(&crate::codec::base64_decode(s.trim())).into_owned())
+    });
+    engine.register_fn("hex_encode", |s: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        Ok(crate::codec::hex_encode(s.as_bytes()))
+    });
+    engine.register_fn("hex_decode", |s: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        Ok(String::from_utf8_lossy(&crate::codec::hex_decode(s.trim())).into_owned())
+    });
+    engine.register_fn("sha256", |s: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
         let mut h = Sha256::new();
         h.update(s.as_bytes());
-        crate::codec::hex_encode(&h.finalize())
+        Ok(crate::codec::hex_encode(&h.finalize()))
     });
-    engine.register_fn("md5", |s: &str| {
+    engine.register_fn("md5", |s: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
         let mut h = Md5::new();
         h.update(s.as_bytes());
-        crate::codec::hex_encode(&h.finalize())
+        Ok(crate::codec::hex_encode(&h.finalize()))
     });
 
     // Header & text manipulation helpers.
@@ -733,13 +906,193 @@ fn build_base_engine(logs: Arc<Mutex<Vec<String>>>) -> Engine {
         header_set(headers, name, value)
     });
     engine.register_fn("header_remove", |headers: &str, name: &str| header_remove(headers, name));
-    engine.register_fn("regex_match", |pattern: &str, text: &str| {
-        crate::regex_cache::get(pattern).is_some_and(|re| re.is_match(text))
+    engine.register_fn("regex_match", |pattern: &str, text: &str| -> Result<bool, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        let matched = crate::regex_cache::get(pattern).is_some_and(|re| re.is_match(text));
+        check_cancelled()?;
+        Ok(matched)
     });
-    engine.register_fn("json_parse", |text: &str| -> Dynamic {
-        serde_json::from_str::<serde_json::Value>(text)
+    engine.register_fn("json_parse", |text: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        Ok(serde_json::from_str::<serde_json::Value>(text)
             .map(json_to_dynamic)
-            .unwrap_or(Dynamic::UNIT)
+            .unwrap_or(Dynamic::UNIT))
+    });
+
+    // Reporting helpers (gated by active thread-local ExecContext).
+    engine.register_fn("report", |name: &str, severity: &str, confidence: &str, detail: &str| {
+        if name.trim().is_empty() {
+            return;
+        }
+        let sev = Severity::from_name(severity);
+        emit_ctx_finding(
+            Finding {
+                cwe: NO_CWE,
+                name: name.trim().to_string(),
+                severity: sev,
+                original_severity: Some(sev),
+                confidence: Confidence::from_name(confidence),
+                detail: detail.to_string(),
+                ..Default::default()
+            },
+            true,
+        );
+    });
+    engine.register_fn(
+        "report_cwe",
+        |cwe: i64, name: &str, severity: &str, confidence: &str, detail: &str| {
+            if name.trim().is_empty() {
+                return;
+            }
+            let sev = Severity::from_name(severity);
+            emit_ctx_finding(
+                Finding {
+                    cwe: u32::try_from(cwe.max(0)).unwrap_or(NO_CWE),
+                    name: name.trim().to_string(),
+                    severity: sev,
+                    original_severity: Some(sev),
+                    confidence: Confidence::from_name(confidence),
+                    detail: detail.to_string(),
+                    ..Default::default()
+                },
+                true,
+            );
+        },
+    );
+    engine.register_fn("report_finding", |map: Map| {
+        let Some(name) = map_str(&map, "name").or_else(|| map_str(&map, "title")) else {
+            return;
+        };
+        let sev = map_str(&map, "severity")
+            .map(|s| Severity::from_name(&s))
+            .unwrap_or(Severity::Info);
+        let conf = map_str(&map, "confidence")
+            .map(|c| Confidence::from_name(&c))
+            .unwrap_or(Confidence::Firm);
+        let cwe = map.get("cwe").map(parse_cwe_dynamic).unwrap_or(NO_CWE);
+        let detail = map_str(&map, "detail")
+            .or_else(|| map_str(&map, "description"))
+            .unwrap_or_default();
+        emit_ctx_finding(
+            Finding {
+                cwe,
+                name,
+                severity: sev,
+                original_severity: Some(sev),
+                confidence: conf,
+                scheme: map_str(&map, "scheme")
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default(),
+                host: map_str(&map, "host").unwrap_or_default(),
+                method: map_str(&map, "method")
+                    .map(|m| m.to_ascii_uppercase())
+                    .unwrap_or_default(),
+                path: map_str(&map, "path").unwrap_or_default(),
+                detail,
+                remediation: map_str(&map, "remediation").unwrap_or_default(),
+                request: map
+                    .get("request")
+                    .and_then(|v| v.clone().into_string().ok())
+                    .unwrap_or_default(),
+                response: map
+                    .get("response")
+                    .and_then(|v| v.clone().into_string().ok())
+                    .unwrap_or_default(),
+                point: map_str(&map, "point").unwrap_or_default(),
+                payload: map_str(&map, "payload").unwrap_or_default(),
+                ..Default::default()
+            },
+            false,
+        );
+    });
+
+    // Active-check outbound request helper (gated by active thread-local ExecContext).
+    engine.register_fn("send_request", |method: &str, url: &str, headers_text: &str, body: &str| -> Map {
+        let mut out = Map::new();
+        out.insert("ok".into(), Dynamic::from(false));
+        out.insert("status".into(), Dynamic::from(0_i64));
+        out.insert("headers".into(), Dynamic::from(String::new()));
+        out.insert("body".into(), Dynamic::from(String::new()));
+
+        let snapshot = EXEC_CTX.with(|slot| {
+            slot.borrow().as_ref().map(|c| {
+                (
+                    c.cancel_reason(),
+                    c.allow_net,
+                    c.in_scope_cb.clone(),
+                    c.send_cb.clone(),
+                    c.sent_count.clone(),
+                )
+            })
+        });
+        let Some((cancel, allow_net, in_scope_cb, send_cb, sent_count)) = snapshot else {
+            out.insert("error".into(), Dynamic::from("Permission denied: network_send is unavailable".to_string()));
+            return out;
+        };
+        if let Some(reason) = cancel {
+            out.insert("error".into(), Dynamic::from(reason.to_string()));
+            return out;
+        }
+        if !allow_net {
+            out.insert("error".into(), Dynamic::from("Permission denied: network_send is disabled".to_string()));
+            return out;
+        }
+        let (Some(in_scope_cb), Some(send_cb), Some(sent_count)) = (in_scope_cb, send_cb, sent_count) else {
+            out.insert("error".into(), Dynamic::from("Permission denied: network_send is unavailable".to_string()));
+            return out;
+        };
+        if !in_scope_cb(url) {
+            out.insert("error".into(), Dynamic::from("Blocked: target URL is out of scope".to_string()));
+            return out;
+        }
+        {
+            let mut count = sent_count.lock().unwrap_or_else(|e| e.into_inner());
+            if *count >= MAX_ACTIVE_REQUESTS {
+                out.insert(
+                    "error".into(),
+                    Dynamic::from(format!("Request limit reached ({MAX_ACTIVE_REQUESTS})")),
+                );
+                return out;
+            }
+            *count += 1;
+        }
+
+        let parsed_headers: Vec<(String, String)> = headers_text
+            .lines()
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                let k = strip_crlf(k).trim().to_string();
+                if k.is_empty() {
+                    return None;
+                }
+                Some((k, strip_crlf(v).trim().to_string()))
+            })
+            .collect();
+
+        // Pause the script VM wall-clock deadline while awaiting external network I/O.
+        let saved_deadline = EXEC_CTX.with(|slot| {
+            slot.borrow_mut().as_mut().and_then(|c| c.deadline.take())
+        });
+        let result = send_cb(method.trim(), url.trim(), parsed_headers, body);
+        EXEC_CTX.with(|slot| {
+            if let Some(c) = slot.borrow_mut().as_mut() {
+                c.deadline = saved_deadline.map(|_| Instant::now() + MAX_EXEC_TIME);
+            }
+        });
+
+        match result {
+            Ok(resp) => {
+                out.insert("ok".into(), Dynamic::from(true));
+                out.insert("status".into(), Dynamic::from(resp.status as i64));
+                out.insert("headers".into(), Dynamic::from(resp.headers));
+                out.insert("body".into(), Dynamic::from(resp.body));
+                out.insert("error".into(), Dynamic::from(String::new()));
+            }
+            Err(err) => {
+                out.insert("error".into(), Dynamic::from(err));
+            }
+        }
+        out
     });
 
     engine
@@ -750,6 +1103,18 @@ fn push_log(logs: &Arc<Mutex<Vec<String>>>, msg: &str) {
     if guard.len() < MAX_LOG_LINES {
         guard.push(msg.chars().take(512).collect());
     }
+}
+
+fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
 }
 
 fn json_to_dynamic(v: serde_json::Value) -> Dynamic {
@@ -767,7 +1132,7 @@ fn json_to_dynamic(v: serde_json::Value) -> Dynamic {
                 Dynamic::UNIT
             }
         }
-        serde_json::Value::String(s) => Dynamic::from(s),
+        serde_json::Value::String(s) => Dynamic::from(truncate_utf8(s, MAX_STRING_SIZE)),
         serde_json::Value::Array(arr) => {
             let items: Vec<Dynamic> = arr.into_iter().take(MAX_ARRAY_SIZE).map(json_to_dynamic).collect();
             Dynamic::from(items)
@@ -775,7 +1140,7 @@ fn json_to_dynamic(v: serde_json::Value) -> Dynamic {
         serde_json::Value::Object(obj) => {
             let mut map = Map::new();
             for (k, val) in obj.into_iter().take(MAX_MAP_SIZE) {
-                map.insert(k.into(), json_to_dynamic(val));
+                map.insert(truncate_utf8(k, MAX_STRING_SIZE).into(), json_to_dynamic(val));
             }
             Dynamic::from(map)
         }
@@ -872,8 +1237,101 @@ fn ast_has_fn(ast: &AST, name: &str, arity: usize) -> bool {
 
 /// Verify that `source` parses and compiles cleanly under the sandboxed engine.
 pub fn compile_check(source: &str) -> Result<(), String> {
-    let engine = build_base_engine(Arc::new(Mutex::new(Vec::new())));
-    engine.compile(source).map(|_| ()).map_err(|e| e.to_string())
+    with_pooled_engine(|engine| engine.compile(source).map(|_| ()).map_err(|e| e.to_string()))
+}
+
+/// Run all enabled `TrafficHook` scripts that grant `modify_traffic` on an outgoing HTTP request.
+/// Honors mutations to `method`, `path`, `headers`, and `body`.
+pub fn run_request_hooks_full(
+    scripts: &[UserScript],
+    url: &str,
+    in_scope: bool,
+    method: &str,
+    path: &str,
+    headers_text: &str,
+    body_text: &str,
+) -> HookRequestResult {
+    let mut cur_method = method.to_string();
+    let mut cur_path = path.to_string();
+    let mut cur_headers = headers_text.to_string();
+    let mut cur_body = body_text.to_string();
+    let mut messages = Vec::new();
+
+    with_pooled_engine(|engine| {
+        for script in scripts {
+            if !script.enabled || script.kind != ScriptKind::TrafficHook {
+                continue;
+            }
+            if script.in_scope_only && !in_scope {
+                continue;
+            }
+            if !script.permissions.read_traffic || !script.permissions.modify_traffic {
+                continue;
+            }
+            let ast = match compiled_ast(engine, script) {
+                Ok(a) => a,
+                Err(e) => {
+                    messages.push(format!("Script '{}': {e}", script.name));
+                    continue;
+                }
+            };
+            if !ast_has_fn(&ast, "on_request", 1) {
+                continue;
+            }
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let _guard = ExecGuard::enter(
+                ExecContext {
+                    logs: Some(Arc::clone(&logs)),
+                    ..Default::default()
+                }
+                .with_deadline(MAX_EXEC_TIME),
+            );
+            let mut req_map = Map::new();
+            req_map.insert("url".into(), Dynamic::from(url.to_string()));
+            req_map.insert("method".into(), Dynamic::from(cur_method.clone()));
+            req_map.insert("path".into(), Dynamic::from(cur_path.clone()));
+            req_map.insert("headers".into(), Dynamic::from(cur_headers.clone()));
+            req_map.insert("body".into(), Dynamic::from(cur_body.clone()));
+
+            let mut scope = Scope::new();
+            match engine.call_fn::<Dynamic>(&mut scope, &ast, "on_request", (req_map,)) {
+                Ok(val) => {
+                    if let Some(map) = val.try_cast::<Map>() {
+                        if let Some(m) = map.get("method").and_then(|v| v.clone().into_string().ok()) {
+                            let clean = m.trim();
+                            if !clean.is_empty() && !clean.chars().any(|c| c.is_whitespace() || c == '\0') {
+                                cur_method = clean.to_string();
+                            }
+                        }
+                        if let Some(p) = map.get("path").and_then(|v| v.clone().into_string().ok()) {
+                            let clean = p.trim();
+                            if !clean.is_empty() && !clean.chars().any(|c| c.is_whitespace() || c == '\0') {
+                                cur_path = clean.to_string();
+                            }
+                        }
+                        if let Some(h) = map.get("headers").and_then(|v| v.clone().into_string().ok()) {
+                            cur_headers = sanitize_headers_block(&h);
+                        }
+                        if let Some(b) = map.get("body").and_then(|v| v.clone().into_string().ok()) {
+                            cur_body = b;
+                        }
+                    }
+                }
+                Err(e) => messages.push(format!("Script '{}' on_request error: {e}", script.name)),
+            }
+            for line in logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                messages.push(format!("Script '{}': {line}", script.name));
+            }
+        }
+    });
+
+    HookRequestResult {
+        method: cur_method,
+        path: cur_path,
+        headers: cur_headers,
+        body: cur_body,
+        messages,
+    }
 }
 
 /// Run all enabled `TrafficHook` scripts that grant `modify_traffic` on an outgoing HTTP request.
@@ -887,59 +1345,92 @@ pub fn run_request_hooks(
     headers_text: &str,
     body_text: &str,
 ) -> (String, String, Vec<String>) {
+    let res = run_request_hooks_full(scripts, url, in_scope, method, path, headers_text, body_text);
+    (res.headers, res.body, res.messages)
+}
+
+/// Run all enabled `TrafficHook` scripts that grant `modify_traffic` on an incoming HTTP response.
+/// Honors mutations to `status`, `headers`, and `body`.
+pub fn run_response_hooks_full(
+    scripts: &[UserScript],
+    url: &str,
+    in_scope: bool,
+    status: &str,
+    headers_text: &str,
+    body_text: &str,
+) -> HookResponseResult {
+    let mut cur_status = status.to_string();
     let mut cur_headers = headers_text.to_string();
     let mut cur_body = body_text.to_string();
     let mut messages = Vec::new();
 
-    for script in scripts {
-        if !script.enabled || script.kind != ScriptKind::TrafficHook {
-            continue;
-        }
-        if script.in_scope_only && !in_scope {
-            continue;
-        }
-        if !script.permissions.read_traffic || !script.permissions.modify_traffic {
-            continue;
-        }
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let engine = build_base_engine(Arc::clone(&logs));
-        let ast = match compiled_ast(&engine, script) {
-            Ok(a) => a,
-            Err(e) => {
-                messages.push(format!("Script '{}': {e}", script.name));
+    with_pooled_engine(|engine| {
+        for script in scripts {
+            if !script.enabled || script.kind != ScriptKind::TrafficHook {
                 continue;
             }
-        };
-        if !ast_has_fn(&ast, "on_request", 1) {
-            continue;
-        }
-        let mut req_map = Map::new();
-        req_map.insert("url".into(), Dynamic::from(url.to_string()));
-        req_map.insert("method".into(), Dynamic::from(method.to_string()));
-        req_map.insert("path".into(), Dynamic::from(path.to_string()));
-        req_map.insert("headers".into(), Dynamic::from(cur_headers.clone()));
-        req_map.insert("body".into(), Dynamic::from(cur_body.clone()));
+            if script.in_scope_only && !in_scope {
+                continue;
+            }
+            if !script.permissions.read_traffic || !script.permissions.modify_traffic {
+                continue;
+            }
+            let ast = match compiled_ast(engine, script) {
+                Ok(a) => a,
+                Err(e) => {
+                    messages.push(format!("Script '{}': {e}", script.name));
+                    continue;
+                }
+            };
+            if !ast_has_fn(&ast, "on_response", 1) {
+                continue;
+            }
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let _guard = ExecGuard::enter(
+                ExecContext {
+                    logs: Some(Arc::clone(&logs)),
+                    ..Default::default()
+                }
+                .with_deadline(MAX_EXEC_TIME),
+            );
+            let mut resp_map = Map::new();
+            resp_map.insert("url".into(), Dynamic::from(url.to_string()));
+            resp_map.insert("status".into(), Dynamic::from(cur_status.clone()));
+            resp_map.insert("headers".into(), Dynamic::from(cur_headers.clone()));
+            resp_map.insert("body".into(), Dynamic::from(cur_body.clone()));
 
-        let mut scope = Scope::new();
-        match engine.call_fn::<Dynamic>(&mut scope, &ast, "on_request", (req_map,)) {
-            Ok(val) => {
-                if let Some(map) = val.try_cast::<Map>() {
-                    if let Some(h) = map.get("headers").and_then(|v| v.clone().into_string().ok()) {
-                        cur_headers = sanitize_headers_block(&h);
-                    }
-                    if let Some(b) = map.get("body").and_then(|v| v.clone().into_string().ok()) {
-                        cur_body = b;
+            let mut scope = Scope::new();
+            match engine.call_fn::<Dynamic>(&mut scope, &ast, "on_response", (resp_map,)) {
+                Ok(val) => {
+                    if let Some(map) = val.try_cast::<Map>() {
+                        if let Some(s) = map.get("status").and_then(|v| v.clone().into_string().ok()) {
+                            let clean = strip_crlf(&s).trim().to_string();
+                            if !clean.is_empty() {
+                                cur_status = clean;
+                            }
+                        }
+                        if let Some(h) = map.get("headers").and_then(|v| v.clone().into_string().ok()) {
+                            cur_headers = sanitize_headers_block(&h);
+                        }
+                        if let Some(b) = map.get("body").and_then(|v| v.clone().into_string().ok()) {
+                            cur_body = b;
+                        }
                     }
                 }
+                Err(e) => messages.push(format!("Script '{}' on_response error: {e}", script.name)),
             }
-            Err(e) => messages.push(format!("Script '{}' on_request error: {e}", script.name)),
+            for line in logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                messages.push(format!("Script '{}': {line}", script.name));
+            }
         }
-        for line in logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            messages.push(format!("Script '{}': {line}", script.name));
-        }
-    }
+    });
 
-    (cur_headers, cur_body, messages)
+    HookResponseResult {
+        status: cur_status,
+        headers: cur_headers,
+        body: cur_body,
+        messages,
+    }
 }
 
 /// Run all enabled `TrafficHook` scripts that grant `modify_traffic` on an incoming HTTP response.
@@ -952,58 +1443,8 @@ pub fn run_response_hooks(
     headers_text: &str,
     body_text: &str,
 ) -> (String, String, Vec<String>) {
-    let mut cur_headers = headers_text.to_string();
-    let mut cur_body = body_text.to_string();
-    let mut messages = Vec::new();
-
-    for script in scripts {
-        if !script.enabled || script.kind != ScriptKind::TrafficHook {
-            continue;
-        }
-        if script.in_scope_only && !in_scope {
-            continue;
-        }
-        if !script.permissions.read_traffic || !script.permissions.modify_traffic {
-            continue;
-        }
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let engine = build_base_engine(Arc::clone(&logs));
-        let ast = match compiled_ast(&engine, script) {
-            Ok(a) => a,
-            Err(e) => {
-                messages.push(format!("Script '{}': {e}", script.name));
-                continue;
-            }
-        };
-        if !ast_has_fn(&ast, "on_response", 1) {
-            continue;
-        }
-        let mut resp_map = Map::new();
-        resp_map.insert("url".into(), Dynamic::from(url.to_string()));
-        resp_map.insert("status".into(), Dynamic::from(status.to_string()));
-        resp_map.insert("headers".into(), Dynamic::from(cur_headers.clone()));
-        resp_map.insert("body".into(), Dynamic::from(cur_body.clone()));
-
-        let mut scope = Scope::new();
-        match engine.call_fn::<Dynamic>(&mut scope, &ast, "on_response", (resp_map,)) {
-            Ok(val) => {
-                if let Some(map) = val.try_cast::<Map>() {
-                    if let Some(h) = map.get("headers").and_then(|v| v.clone().into_string().ok()) {
-                        cur_headers = sanitize_headers_block(&h);
-                    }
-                    if let Some(b) = map.get("body").and_then(|v| v.clone().into_string().ok()) {
-                        cur_body = b;
-                    }
-                }
-            }
-            Err(e) => messages.push(format!("Script '{}' on_response error: {e}", script.name)),
-        }
-        for line in logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            messages.push(format!("Script '{}': {line}", script.name));
-        }
-    }
-
-    (cur_headers, cur_body, messages)
+    let res = run_response_hooks_full(scripts, url, in_scope, status, headers_text, body_text);
+    (res.headers, res.body, res.messages)
 }
 
 fn push_script_finding(
@@ -1053,123 +1494,6 @@ fn map_str(map: &Map, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn register_report_fns(
-    engine: &mut Engine,
-    findings: Arc<Mutex<Vec<Finding>>>,
-    logs: Arc<Mutex<Vec<String>>>,
-    host: String,
-    path: String,
-    allow_report: bool,
-) {
-    let cap_warned = Arc::new(AtomicBool::new(false));
-    let f1 = Arc::clone(&findings);
-    let l1 = Arc::clone(&logs);
-    let cw1 = Arc::clone(&cap_warned);
-    let h1 = host.clone();
-    let p1 = path.clone();
-    engine.register_fn("report", move |name: &str, severity: &str, confidence: &str, detail: &str| {
-        if !allow_report || name.trim().is_empty() {
-            return;
-        }
-        let sev = Severity::from_name(severity);
-        push_script_finding(
-            &f1,
-            &l1,
-            &cw1,
-            Finding {
-                cwe: NO_CWE,
-                name: name.trim().to_string(),
-                severity: sev,
-                original_severity: Some(sev),
-                confidence: Confidence::from_name(confidence),
-                host: h1.clone(),
-                path: p1.clone(),
-                detail: detail.to_string(),
-                ..Default::default()
-            },
-        );
-    });
-
-    let f2 = Arc::clone(&findings);
-    let l2 = Arc::clone(&logs);
-    let cw2 = Arc::clone(&cap_warned);
-    let h2 = host.clone();
-    let p2 = path.clone();
-    engine.register_fn(
-        "report_cwe",
-        move |cwe: i64, name: &str, severity: &str, confidence: &str, detail: &str| {
-            if !allow_report || name.trim().is_empty() {
-                return;
-            }
-            let sev = Severity::from_name(severity);
-            push_script_finding(
-                &f2,
-                &l2,
-                &cw2,
-                Finding {
-                    cwe: u32::try_from(cwe.max(0)).unwrap_or(NO_CWE),
-                    name: name.trim().to_string(),
-                    severity: sev,
-                    original_severity: Some(sev),
-                    confidence: Confidence::from_name(confidence),
-                    host: h2.clone(),
-                    path: p2.clone(),
-                    detail: detail.to_string(),
-                    ..Default::default()
-                },
-            );
-        },
-    );
-
-    engine.register_fn("report_finding", move |map: Map| {
-        if !allow_report {
-            return;
-        }
-        let Some(name) = map_str(&map, "name").or_else(|| map_str(&map, "title")) else {
-            return;
-        };
-        let sev = map_str(&map, "severity")
-            .map(|s| Severity::from_name(&s))
-            .unwrap_or(Severity::Info);
-        let conf = map_str(&map, "confidence")
-            .map(|c| Confidence::from_name(&c))
-            .unwrap_or(Confidence::Firm);
-        let cwe = map.get("cwe").map(parse_cwe_dynamic).unwrap_or(NO_CWE);
-        let detail = map_str(&map, "detail")
-            .or_else(|| map_str(&map, "description"))
-            .unwrap_or_default();
-        let finding = Finding {
-            cwe,
-            name,
-            severity: sev,
-            original_severity: Some(sev),
-            confidence: conf,
-            scheme: map_str(&map, "scheme")
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default(),
-            host: map_str(&map, "host").unwrap_or_else(|| host.clone()),
-            method: map_str(&map, "method")
-                .map(|m| m.to_ascii_uppercase())
-                .unwrap_or_default(),
-            path: map_str(&map, "path").unwrap_or_else(|| path.clone()),
-            detail,
-            remediation: map_str(&map, "remediation").unwrap_or_default(),
-            request: map
-                .get("request")
-                .and_then(|v| v.clone().into_string().ok())
-                .unwrap_or_default(),
-            response: map
-                .get("response")
-                .and_then(|v| v.clone().into_string().ok())
-                .unwrap_or_default(),
-            point: map_str(&map, "point").unwrap_or_default(),
-            payload: map_str(&map, "payload").unwrap_or_default(),
-            ..Default::default()
-        };
-        push_script_finding(&findings, &logs, &cap_warned, finding);
-    });
-}
-
 /// Run all enabled `PassiveCheck` scripts with `report_findings` permission against one HTTP response.
 pub fn run_passive_checks(
     scripts: &[UserScript],
@@ -1190,56 +1514,62 @@ pub fn run_passive_checks(
     let url = format!("{scheme}://{host}{path}");
     let headers_joined = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
 
-    for script in scripts {
-        if !script.enabled || script.kind != ScriptKind::PassiveCheck {
-            continue;
-        }
-        if script.in_scope_only && !in_scope {
-            continue;
-        }
-        if !script.permissions.read_traffic || !script.permissions.report_findings {
-            continue;
-        }
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let findings = Arc::new(Mutex::new(Vec::new()));
-        let mut engine = build_base_engine(Arc::clone(&logs));
-        register_report_fns(
-            &mut engine,
-            Arc::clone(&findings),
-            Arc::clone(&logs),
-            host.to_string(),
-            path.to_string(),
-            true,
-        );
-
-        let ast = match compiled_ast(&engine, script) {
-            Ok(a) => a,
-            Err(e) => {
-                messages.push(format!("Passive script '{}': {e}", script.name));
+    with_pooled_engine(|engine| {
+        for script in scripts {
+            if !script.enabled || script.kind != ScriptKind::PassiveCheck {
                 continue;
             }
-        };
-        if !ast_has_fn(&ast, "check_passive", 1) {
-            continue;
-        }
+            if script.in_scope_only && !in_scope {
+                continue;
+            }
+            if !script.permissions.read_traffic || !script.permissions.report_findings {
+                continue;
+            }
+            let ast = match compiled_ast(engine, script) {
+                Ok(a) => a,
+                Err(e) => {
+                    messages.push(format!("Passive script '{}': {e}", script.name));
+                    continue;
+                }
+            };
+            if !ast_has_fn(&ast, "check_passive", 1) {
+                continue;
+            }
 
-        let mut exchange = Map::new();
-        exchange.insert("host".into(), Dynamic::from(host.to_string()));
-        exchange.insert("path".into(), Dynamic::from(path.to_string()));
-        exchange.insert("url".into(), Dynamic::from(url.clone()));
-        exchange.insert("secure".into(), Dynamic::from(secure));
-        exchange.insert("headers".into(), Dynamic::from(headers_joined.clone()));
-        exchange.insert("body".into(), Dynamic::from(body.to_string()));
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let findings = Arc::new(Mutex::new(Vec::new()));
+            let cap_warned = Arc::new(AtomicBool::new(false));
+            let _guard = ExecGuard::enter(
+                ExecContext {
+                    logs: Some(Arc::clone(&logs)),
+                    findings: Some(Arc::clone(&findings)),
+                    cap_warned: Some(cap_warned),
+                    host: host.to_string(),
+                    path: path.to_string(),
+                    allow_report: true,
+                    ..Default::default()
+                }
+                .with_deadline(MAX_EXEC_TIME),
+            );
 
-        let mut scope = Scope::new();
-        if let Err(e) = engine.call_fn::<Dynamic>(&mut scope, &ast, "check_passive", (exchange,)) {
-            messages.push(format!("Passive script '{}' error: {e}", script.name));
+            let mut exchange = Map::new();
+            exchange.insert("host".into(), Dynamic::from(host.to_string()));
+            exchange.insert("path".into(), Dynamic::from(path.to_string()));
+            exchange.insert("url".into(), Dynamic::from(url.clone()));
+            exchange.insert("secure".into(), Dynamic::from(secure));
+            exchange.insert("headers".into(), Dynamic::from(headers_joined.clone()));
+            exchange.insert("body".into(), Dynamic::from(body.to_string()));
+
+            let mut scope = Scope::new();
+            if let Err(e) = engine.call_fn::<Dynamic>(&mut scope, &ast, "check_passive", (exchange,)) {
+                messages.push(format!("Passive script '{}' error: {e}", script.name));
+            }
+            all_findings.extend(findings.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
+            for line in logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                messages.push(format!("Passive script '{}': {line}", script.name));
+            }
         }
-        all_findings.extend(findings.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
-        for line in logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            messages.push(format!("Passive script '{}': {line}", script.name));
-        }
-    }
+    });
 
     (all_findings, messages)
 }
@@ -1262,7 +1592,7 @@ where
     S: Fn(&str) -> bool + Send + Sync + 'static,
     F: Fn(&str, &str, Vec<(String, String)>, &str) -> Result<ActiveResponse, String> + Send + Sync + 'static,
 {
-    let never_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let never_stop = Arc::new(AtomicBool::new(false));
     run_active_checks_with_stop(scripts, base_url, host, path, never_stop, in_scope_fn, send_fn)
 }
 
@@ -1273,7 +1603,7 @@ pub fn run_active_checks_with_stop<F, S>(
     base_url: &str,
     host: &str,
     path: &str,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     in_scope_fn: S,
     send_fn: F,
 ) -> (Vec<Finding>, Vec<String>)
@@ -1281,139 +1611,79 @@ where
     S: Fn(&str) -> bool + Send + Sync + 'static,
     F: Fn(&str, &str, Vec<(String, String)>, &str) -> Result<ActiveResponse, String> + Send + Sync + 'static,
 {
-    use std::sync::atomic::Ordering;
     let mut all_findings = Vec::new();
     let mut messages = Vec::new();
     if scripts.is_empty() || stop.load(Ordering::Relaxed) {
         return (all_findings, messages);
     }
 
-    let in_scope_arc: Arc<S> = Arc::new(in_scope_fn);
-    let send_arc: Arc<F> = Arc::new(send_fn);
+    let in_scope_arc: Arc<ScopeCheckFn> = Arc::new(in_scope_fn);
+    let send_arc: Arc<SendRequestFn> = Arc::new(send_fn);
     let base_in_scope = in_scope_arc(base_url);
 
-    for script in scripts {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if !script.enabled || script.kind != ScriptKind::ActiveCheck {
-            continue;
-        }
-        if script.in_scope_only && !base_in_scope {
-            continue;
-        }
-        if !script.permissions.read_traffic || !script.permissions.report_findings {
-            continue;
-        }
-
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let findings = Arc::new(Mutex::new(Vec::new()));
-        let mut engine = build_base_engine(Arc::clone(&logs));
-        let stop_progress = Arc::clone(&stop);
-        engine.on_progress(move |_| {
-            if stop_progress.load(Ordering::Relaxed) {
-                Some(Dynamic::from("Cancelled: scan stopped"))
-            } else {
-                None
+    with_pooled_engine(|engine| {
+        for script in scripts {
+            if stop.load(Ordering::Relaxed) {
+                break;
             }
-        });
-        register_report_fns(
-            &mut engine,
-            Arc::clone(&findings),
-            Arc::clone(&logs),
-            host.to_string(),
-            path.to_string(),
-            true,
-        );
-
-        let allow_net = script.permissions.network_send;
-        let sent_count = Arc::new(Mutex::new(0usize));
-        let in_scope_cb = Arc::clone(&in_scope_arc);
-        let send_cb = Arc::clone(&send_arc);
-        let stop_cb = Arc::clone(&stop);
-        engine.register_fn("send_request", move |method: &str, url: &str, headers_text: &str, body: &str| -> Map {
-            let mut out = Map::new();
-            out.insert("ok".into(), Dynamic::from(false));
-            out.insert("status".into(), Dynamic::from(0_i64));
-            out.insert("headers".into(), Dynamic::from(String::new()));
-            out.insert("body".into(), Dynamic::from(String::new()));
-
-            if stop_cb.load(Ordering::Relaxed) {
-                out.insert("error".into(), Dynamic::from("Cancelled: scan stopped".to_string()));
-                return out;
-            }
-            if !allow_net {
-                out.insert("error".into(), Dynamic::from("Permission denied: network_send is disabled".to_string()));
-                return out;
-            }
-            if !in_scope_cb(url) {
-                out.insert("error".into(), Dynamic::from("Blocked: target URL is out of scope".to_string()));
-                return out;
-            }
-            {
-                let mut count = sent_count.lock().unwrap_or_else(|e| e.into_inner());
-                if *count >= MAX_ACTIVE_REQUESTS {
-                    out.insert(
-                        "error".into(),
-                        Dynamic::from(format!("Request limit reached ({MAX_ACTIVE_REQUESTS})")),
-                    );
-                    return out;
-                }
-                *count += 1;
-            }
-
-            let parsed_headers: Vec<(String, String)> = headers_text
-                .lines()
-                .filter_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    let k = strip_crlf(k).trim().to_string();
-                    if k.is_empty() {
-                        return None;
-                    }
-                    Some((k, strip_crlf(v).trim().to_string()))
-                })
-                .collect();
-
-            match send_cb(method.trim(), url.trim(), parsed_headers, body) {
-                Ok(resp) => {
-                    out.insert("ok".into(), Dynamic::from(true));
-                    out.insert("status".into(), Dynamic::from(resp.status as i64));
-                    out.insert("headers".into(), Dynamic::from(resp.headers));
-                    out.insert("body".into(), Dynamic::from(resp.body));
-                    out.insert("error".into(), Dynamic::from(String::new()));
-                }
-                Err(err) => {
-                    out.insert("error".into(), Dynamic::from(err));
-                }
-            }
-            out
-        });
-
-        let ast = match compiled_ast(&engine, script) {
-            Ok(a) => a,
-            Err(e) => {
-                messages.push(format!("Active script '{}': {e}", script.name));
+            if !script.enabled || script.kind != ScriptKind::ActiveCheck {
                 continue;
             }
-        };
-        if !ast_has_fn(&ast, "check_active", 1) {
-            continue;
-        }
+            if script.in_scope_only && !base_in_scope {
+                continue;
+            }
+            if !script.permissions.read_traffic || !script.permissions.report_findings {
+                continue;
+            }
 
-        let mut target = Map::new();
-        target.insert("url".into(), Dynamic::from(base_url.to_string()));
-        target.insert("host".into(), Dynamic::from(host.to_string()));
-        target.insert("path".into(), Dynamic::from(path.to_string()));
+            let ast = match compiled_ast(engine, script) {
+                Ok(a) => a,
+                Err(e) => {
+                    messages.push(format!("Active script '{}': {e}", script.name));
+                    continue;
+                }
+            };
+            if !ast_has_fn(&ast, "check_active", 1) {
+                continue;
+            }
 
-        let mut scope = Scope::new();
-        if let Err(e) = engine.call_fn::<Dynamic>(&mut scope, &ast, "check_active", (target,)) {
-            messages.push(format!("Active script '{}' error: {e}", script.name));
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let findings = Arc::new(Mutex::new(Vec::new()));
+            let cap_warned = Arc::new(AtomicBool::new(false));
+            let sent_count = Arc::new(Mutex::new(0usize));
+            let _guard = ExecGuard::enter(
+                ExecContext {
+                    logs: Some(Arc::clone(&logs)),
+                    findings: Some(Arc::clone(&findings)),
+                    cap_warned: Some(cap_warned),
+                    host: host.to_string(),
+                    path: path.to_string(),
+                    allow_report: true,
+                    allow_net: script.permissions.network_send,
+                    sent_count: Some(sent_count),
+                    in_scope_cb: Some(Arc::clone(&in_scope_arc)),
+                    send_cb: Some(Arc::clone(&send_arc)),
+                    stop: Some(Arc::clone(&stop)),
+                    ..Default::default()
+                }
+                .with_deadline(MAX_EXEC_TIME),
+            );
+
+            let mut target = Map::new();
+            target.insert("url".into(), Dynamic::from(base_url.to_string()));
+            target.insert("host".into(), Dynamic::from(host.to_string()));
+            target.insert("path".into(), Dynamic::from(path.to_string()));
+
+            let mut scope = Scope::new();
+            if let Err(e) = engine.call_fn::<Dynamic>(&mut scope, &ast, "check_active", (target,)) {
+                messages.push(format!("Active script '{}' error: {e}", script.name));
+            }
+            all_findings.extend(findings.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
+            for line in logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                messages.push(format!("Active script '{}': {line}", script.name));
+            }
         }
-        all_findings.extend(findings.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
-        for line in logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            messages.push(format!("Active script '{}': {line}", script.name));
-        }
-    }
+    });
 
     (all_findings, messages)
 }
@@ -1423,55 +1693,136 @@ pub fn has_active_traffic_filters(scripts: &[UserScript]) -> bool {
     scripts.iter().any(|s| s.enabled && s.kind == ScriptKind::TrafficFilter && s.permissions.read_traffic)
 }
 
+struct CompiledTrafficFilter {
+    id: u64,
+    name: String,
+    in_scope_only: bool,
+    ast: Arc<AST>,
+}
+
+/// Pre-compiled set of active `TrafficFilter` scripts for evaluating many rows with a single
+/// pooled Rhai engine and collecting deduplicated compile/runtime diagnostics.
+pub struct CompiledTrafficFilters {
+    entries: Vec<CompiledTrafficFilter>,
+    compile_errors: Vec<String>,
+    runtime_errors: RefCell<Vec<String>>,
+    errored_ids: RefCell<HashSet<u64>>,
+}
+
+impl CompiledTrafficFilters {
+    /// Compile all enabled `TrafficFilter` scripts once, capturing any compile errors.
+    pub fn compile(scripts: &[UserScript]) -> Self {
+        let mut entries = Vec::new();
+        let mut compile_errors = Vec::new();
+        with_pooled_engine(|engine| {
+            for script in scripts {
+                if !script.enabled || script.kind != ScriptKind::TrafficFilter || !script.permissions.read_traffic {
+                    continue;
+                }
+                match compiled_ast(engine, script) {
+                    Ok(ast) => {
+                        if ast_has_fn(&ast, "matches", 1) {
+                            entries.push(CompiledTrafficFilter {
+                                id: script.id,
+                                name: script.name.clone(),
+                                in_scope_only: script.in_scope_only,
+                                ast,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        compile_errors.push(format!("Filter script '{}': {e}", script.name));
+                    }
+                }
+            }
+        });
+        Self {
+            entries,
+            compile_errors,
+            runtime_errors: RefCell::new(Vec::new()),
+            errored_ids: RefCell::new(HashSet::new()),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Evaluate all compiled filter scripts against `row`, recording the first runtime error
+    /// per script instead of swallowing it.
+    pub fn matches(&self, row: &EntryRow, in_scope: bool) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        let mut row_map = Map::new();
+        row_map.insert("id".into(), Dynamic::from(row.id as i64));
+        row_map.insert("method".into(), Dynamic::from(row.method.clone()));
+        row_map.insert("host".into(), Dynamic::from(row.host.clone()));
+        row_map.insert("path".into(), Dynamic::from(row.path.clone()));
+        row_map.insert("url".into(), Dynamic::from(row.url.clone()));
+        row_map.insert("status".into(), Dynamic::from(row.status.clone()));
+        row_map.insert("status_code".into(), Dynamic::from(row.status_code().unwrap_or(0) as i64));
+        row_map.insert("length".into(), Dynamic::from(row.length as i64));
+        row_map.insert("mime".into(), Dynamic::from(row.mime.clone()));
+        row_map.insert("protocol".into(), Dynamic::from(row.protocol.clone()));
+        row_map.insert("tool".into(), Dynamic::from(row.tool.clone()));
+        row_map.insert("comment".into(), Dynamic::from(row.comment.clone()));
+        row_map.insert("note".into(), Dynamic::from(row.comment.clone()));
+        row_map.insert("in_scope".into(), Dynamic::from(in_scope));
+
+        with_pooled_engine(|engine| {
+            let _guard = ExecGuard::enter(ExecContext::default().with_deadline(MAX_EXEC_TIME));
+            for entry in &self.entries {
+                if entry.in_scope_only && !in_scope {
+                    return false;
+                }
+                let mut scope = Scope::new();
+                match engine.call_fn::<bool>(&mut scope, &entry.ast, "matches", (row_map.clone(),)) {
+                    Ok(true) => {}
+                    Ok(false) => return false,
+                    Err(e) => {
+                        if self.errored_ids.borrow_mut().insert(entry.id) {
+                            self.runtime_errors
+                                .borrow_mut()
+                                .push(format!("Filter script '{}' error: {e}", entry.name));
+                        }
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+    }
+
+    /// Return all compile errors and deduplicated runtime errors collected during evaluation.
+    pub fn errors(&self) -> Vec<String> {
+        let mut out = self.compile_errors.clone();
+        out.extend(self.runtime_errors.borrow().iter().cloned());
+        out
+    }
+}
+
 /// Evaluate all enabled `TrafficFilter` scripts against a history row.
 /// Returns `true` when no filter scripts are active or every active filter script returns `true`.
 pub fn run_traffic_filters(scripts: &[UserScript], row: &EntryRow, in_scope: bool) -> bool {
-    let active: Vec<&UserScript> = scripts
-        .iter()
-        .filter(|s| s.enabled && s.kind == ScriptKind::TrafficFilter && s.permissions.read_traffic)
-        .collect();
-    if active.is_empty() {
-        return true;
-    }
+    let filters = CompiledTrafficFilters::compile(scripts);
+    filters.matches(row, in_scope)
+}
 
-    let mut row_map = Map::new();
-    row_map.insert("id".into(), Dynamic::from(row.id as i64));
-    row_map.insert("method".into(), Dynamic::from(row.method.clone()));
-    row_map.insert("host".into(), Dynamic::from(row.host.clone()));
-    row_map.insert("path".into(), Dynamic::from(row.path.clone()));
-    row_map.insert("url".into(), Dynamic::from(row.url.clone()));
-    row_map.insert("status".into(), Dynamic::from(row.status.clone()));
-    row_map.insert("status_code".into(), Dynamic::from(row.status_code().unwrap_or(0) as i64));
-    row_map.insert("length".into(), Dynamic::from(row.length as i64));
-    row_map.insert("mime".into(), Dynamic::from(row.mime.clone()));
-    row_map.insert("protocol".into(), Dynamic::from(row.protocol.clone()));
-    row_map.insert("tool".into(), Dynamic::from(row.tool.clone()));
-    row_map.insert("comment".into(), Dynamic::from(row.comment.clone()));
-    row_map.insert("note".into(), Dynamic::from(row.comment.clone()));
-    row_map.insert("in_scope".into(), Dynamic::from(in_scope));
-
-    for script in active {
-        if script.in_scope_only && !in_scope {
-            return false;
-        }
-        let engine = build_base_engine(Arc::new(Mutex::new(Vec::new())));
-        let Ok(ast) = compiled_ast(&engine, script) else {
-            continue;
-        };
-        if !ast_has_fn(&ast, "matches", 1) {
-            continue;
-        }
-        let mut scope = Scope::new();
-        match engine.call_fn::<bool>(&mut scope, &ast, "matches", (row_map.clone(),)) {
-            Ok(true) => {}
-            Ok(false) => return false,
-            Err(_) => return false,
-        }
-    }
-    true
+/// Same as [`run_traffic_filters`], also returning any compile or runtime error messages.
+pub fn run_traffic_filters_collecting(
+    scripts: &[UserScript],
+    row: &EntryRow,
+    in_scope: bool,
+) -> (bool, Vec<String>) {
+    let filters = CompiledTrafficFilters::compile(scripts);
+    let matched = filters.matches(row, in_scope);
+    (matched, filters.errors())
 }
 
 /// Lazily evaluate index `index` of an `InputGenerator` script (for Intruder input iteration sets).
+/// Scripts that define `generate(count)` are cached per `(script, count)` so iterating `0..count`
+/// executes `generate(count)` once instead of `O(count²)` times.
 pub fn run_input_generator_item(
     script: &UserScript,
     index: usize,
@@ -1483,26 +1834,47 @@ pub fn run_input_generator_item(
     if index >= count {
         return Ok(None);
     }
-    let engine = build_base_engine(Arc::new(Mutex::new(Vec::new())));
-    let ast = compiled_ast(&engine, script)?;
-    let mut scope = Scope::new();
-    if ast_has_fn(&ast, "item_at", 1) {
-        let val = engine
-            .call_fn::<Dynamic>(&mut scope, &ast, "item_at", (index as i64,))
-            .map_err(|e| format!("item_at({index}) error: {e}"))?;
-        if val.is_unit() {
-            return Ok(None);
+    with_pooled_engine(|engine| {
+        let ast = compiled_ast(engine, script)?;
+        if ast_has_fn(&ast, "item_at", 1) {
+            let _guard = ExecGuard::enter(ExecContext::default().with_deadline(MAX_EXEC_TIME));
+            let mut scope = Scope::new();
+            let val = engine
+                .call_fn::<Dynamic>(&mut scope, &ast, "item_at", (index as i64,))
+                .map_err(|e| format!("item_at({index}) error: {e}"))?;
+            if val.is_unit() {
+                return Ok(None);
+            }
+            return Ok(Some(val.to_string()));
         }
-        return Ok(Some(val.to_string()));
-    }
-    if ast_has_fn(&ast, "generate", 1) {
-        let bounded = count.min(MAX_ARRAY_SIZE) as i64;
-        let arr = engine
-            .call_fn::<rhai::Array>(&mut scope, &ast, "generate", (bounded,))
-            .map_err(|e| format!("generate({bounded}) error: {e}"))?;
-        return Ok(arr.get(index).map(|v| v.to_string()));
-    }
-    Err("Input generator must define `fn item_at(index)` or `fn generate(count)`".into())
+        if ast_has_fn(&ast, "generate", 1) {
+            let bounded = count.min(MAX_ARRAY_SIZE);
+            let cache_key = (script.id, source_hash(&script.source), bounded);
+            if let Ok(guard) = generator_cache().lock() {
+                if let Some(hit) = guard.iter().find(|c| c.key == cache_key && c.source == script.source) {
+                    return Ok(hit.items.get(index).cloned());
+                }
+            }
+            let _guard = ExecGuard::enter(ExecContext::default().with_deadline(MAX_EXEC_TIME));
+            let mut scope = Scope::new();
+            let arr = engine
+                .call_fn::<rhai::Array>(&mut scope, &ast, "generate", (bounded as i64,))
+                .map_err(|e| format!("generate({bounded}) error: {e}"))?;
+            let items: Arc<Vec<String>> = Arc::new(arr.into_iter().map(|v| v.to_string()).collect());
+            if let Ok(mut guard) = generator_cache().lock() {
+                if guard.len() >= GENERATOR_CACHE_CAP {
+                    guard.remove(0);
+                }
+                guard.push(CachedGenerator {
+                    key: cache_key,
+                    source: script.source.clone(),
+                    items: Arc::clone(&items),
+                });
+            }
+            return Ok(items.get(index).cloned());
+        }
+        Err("Input generator must define `fn item_at(index)` or `fn generate(count)`".into())
+    })
 }
 
 /// Preview the first `preview_count` items generated by an `InputGenerator` script.
@@ -1626,8 +1998,7 @@ pub fn detect_script_kind(source: &str) -> Option<ScriptKind> {
         }
     }
 
-    let engine = build_base_engine(Arc::new(Mutex::new(Vec::new())));
-    if let Ok(ast) = engine.compile(source) {
+    if let Ok(ast) = with_pooled_engine(|engine| engine.compile(source)) {
         if ast_has_fn(&ast, "on_request", 1) || ast_has_fn(&ast, "on_response", 1) {
             return Some(ScriptKind::TrafficHook);
         }
@@ -2520,5 +2891,134 @@ mod tests {
             .filter(|m| m.contains("Finding limit reached (32)"))
             .collect();
         assert_eq!(cap_msgs.len(), 1, "expected exactly one cap warning: {msgs:?}");
+    }
+
+    #[test]
+    fn request_and_response_hooks_honor_method_path_and_status_mutations() {
+        let mut hook = UserScript::template(910, ScriptKind::TrafficHook);
+        hook.enabled = true;
+        hook.in_scope_only = false;
+        hook.source = r#"
+            fn on_request(req) {
+                req.method = "POST\r\nInjected";
+                req.path = "/v2/items";
+                req
+            }
+            fn on_response(resp) {
+                resp.status = "418 Teapot\r\n";
+                resp
+            }
+        "#
+        .into();
+
+        // Whitespace/CRLF-containing method is rejected; clean path and status are honored.
+        let req_res = run_request_hooks_full(
+            &[hook.clone()],
+            "https://api.test/v1/items",
+            true,
+            "GET",
+            "/v1/items",
+            "Host: api.test",
+            "",
+        );
+        assert_eq!(req_res.method, "GET", "invalid method with CRLF must be ignored");
+        assert_eq!(req_res.path, "/v2/items");
+
+        hook.source = r#"
+            fn on_request(req) {
+                req.method = "PUT";
+                req.path = "/v2/items?a=1";
+                req
+            }
+            fn on_response(resp) {
+                resp.status = "201 Created";
+                resp
+            }
+        "#
+        .into();
+        let req_res2 = run_request_hooks_full(
+            &[hook.clone()],
+            "https://api.test/v1/items",
+            true,
+            "GET",
+            "/v1/items",
+            "Host: api.test",
+            "",
+        );
+        assert_eq!(req_res2.method, "PUT");
+        assert_eq!(req_res2.path, "/v2/items?a=1");
+
+        let resp_res = run_response_hooks_full(
+            &[hook],
+            "https://api.test/v2/items",
+            true,
+            "HTTP/1.1 200 OK",
+            "Content-Type: text/plain",
+            "ok",
+        );
+        assert_eq!(resp_res.status, "201 Created");
+    }
+
+    #[test]
+    fn compiled_traffic_filters_surface_and_deduplicate_errors() {
+        let mut bad_compile = UserScript::template(920, ScriptKind::TrafficFilter);
+        bad_compile.enabled = true;
+        bad_compile.name = "BadCompile".into();
+        bad_compile.source = "fn matches(row) { let = ; }".into();
+
+        let mut bad_runtime = UserScript::template(921, ScriptKind::TrafficFilter);
+        bad_runtime.enabled = true;
+        bad_runtime.in_scope_only = false;
+        bad_runtime.name = "BadRuntime".into();
+        bad_runtime.source = "fn matches(row) { throw \"boom\"; }".into();
+
+        let row = EntryRow {
+            id: 1,
+            path: "/a".into(),
+            ..Default::default()
+        };
+        let compiled = CompiledTrafficFilters::compile(&[bad_compile, bad_runtime]);
+        assert!(!compiled.matches(&row, true));
+        assert!(!compiled.matches(&row, true));
+        let errs = compiled.errors();
+        assert_eq!(errs.len(), 2, "expected 1 compile + 1 deduplicated runtime error: {errs:?}");
+        assert!(errs.iter().any(|e| e.contains("BadCompile")));
+        assert!(errs.iter().any(|e| e.contains("BadRuntime") && e.contains("boom")));
+    }
+
+    #[test]
+    fn input_generator_caches_generate_fn_across_indices() {
+        let mut s = UserScript::template(930, ScriptKind::InputGenerator);
+        s.enabled = true;
+        s.source = r#"
+            fn generate(count) {
+                let out = [];
+                for i in 0..count {
+                    out.push("g-" + i);
+                }
+                out
+            }
+        "#
+        .into();
+
+        let items = run_input_generator_preview(&s, 5).unwrap();
+        assert_eq!(items, vec!["g-0", "g-1", "g-2", "g-3", "g-4"]);
+        assert_eq!(run_input_generator_item(&s, 3, 5).unwrap(), Some("g-3".into()));
+        let key = (s.id, source_hash(&s.source), 5);
+        let cached = generator_cache().lock().unwrap();
+        assert!(
+            cached.iter().any(|c| c.key == key && c.items.len() == 5),
+            "generate(count) output must be cached across index lookups"
+        );
+    }
+
+    #[test]
+    fn json_to_dynamic_enforces_max_string_size() {
+        let big = "a".repeat(MAX_STRING_SIZE + 512);
+        let val = serde_json::json!({ "big": big });
+        let dyn_val = json_to_dynamic(val);
+        let map = dyn_val.try_cast::<Map>().unwrap();
+        let s = map.get("big").unwrap().clone().into_string().unwrap();
+        assert_eq!(s.len(), MAX_STRING_SIZE);
     }
 }
