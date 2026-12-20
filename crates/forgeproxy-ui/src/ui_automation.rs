@@ -2021,20 +2021,14 @@ fn run_history(
         egui::ScrollArea::vertical().id_salt((id_salt_prefix, "automation_runs_scroll")).auto_shrink([false, false]).show(ui, |ui| {
             for (k, run) in rows.iter().enumerate() {
                 let open = selected == Some(run.id);
-                let muted = if open { None } else { Some(p.disabled) };
-                let row = theme::table_row(
-                    ui,
-                    p,
-                    &[
-                        (run.status_text(), w[0], Some(run_status_colour(run.status, p))),
-                        (run.label.clone(), w[1], None),
-                        (run.target_url.clone(), w[2], muted),
-                        (run.elapsed_text(), w[3], muted),
-                        (run.imported_count.to_string(), w[4], muted),
-                    ],
-                    open,
-                    k % 2 == 1,
-                );
+                let fg = if open { p.selection_text } else { p.text };
+                let muted = if open { p.selection_text } else { p.disabled };
+                let (row, cells) = theme::table_row_cells(ui, p, (id_salt_prefix, "run_row", run.id), w, theme::ROW_HEIGHT, open, k % 2 == 1, None);
+                theme::cell_text(ui, cells[0], &run.status_text(), if open { p.selection_text } else { run_status_colour(run.status, p) });
+                theme::cell_text(ui, cells[1], &run.label, fg);
+                theme::cell_text(ui, cells[2], &run.target_url, muted);
+                theme::cell_text_right(ui, cells[3], &run.elapsed_text(), muted);
+                theme::cell_text_right(ui, cells[4], &run.imported_count.to_string(), muted);
                 let label = format!("Run {} {}", run.label, run.status.label());
                 row.widget_info(|| {
                     egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, label.clone())

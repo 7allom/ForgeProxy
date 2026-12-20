@@ -162,7 +162,7 @@ pub const DARK_WORKSTATION: Palette = Palette {
     ed_lozenge: c(0x363A48),
     st_new: c(0xCADAF0),
     st_progress: c(0x7E8AF0),
-    st_postponed: c(0x648EF6),
+    st_postponed: c(0xE0B84C),
     st_done: c(0x7DC164),
     st_ignored: c(0xEE95A1),
     diff_add: c(0x1E4B32),
@@ -194,7 +194,7 @@ pub const LIGHT_WORKSTATION: Palette = Palette {
     // Pure white for reading wells: fields, editors, and table rows.
     bg_input: c(0xFFFFFF),
     row_bg: c(0xFFFFFF),
-    row_stripe: c(0xF6F7FA),
+    row_stripe: c(0xF3F5F9),
     border_subtle: c(0xD0D4DD),
     border_focus: c(0x2558D4),
     text: c(0x1E2028),
@@ -448,7 +448,7 @@ pub const FONT_CAPTION: f32 = 11.0;
 /// Dense table text and UI controls: the size most of the app is written in.
 pub const FONT_UI: f32 = 12.5;
 /// Message bodies, hex, and any figure meant to line up under another.
-pub const FONT_CODE: f32 = 13.0;
+pub const FONT_CODE: f32 = 12.5;
 /// Section titles.
 pub const FONT_TITLE: f32 = 14.0;
 
@@ -1096,9 +1096,10 @@ pub fn table_row_cells(
     (resp, cells)
 }
 
-/// How much of a highlight colour is mixed into the row that carries it: about an alpha of
-/// 31 in 255, were it painted as a translucent wash.
+/// How much of a highlight colour is mixed into the row that carries it.
 const ROW_TINT: f32 = 0.12;
+/// Light surfaces need a gentler wash so the 3px left accent bar carries the highlight cleanly.
+const ROW_TINT_LIGHT: f32 = 0.08;
 
 /// A row's background with a wash of its highlight colour mixed into it.
 ///
@@ -1111,7 +1112,8 @@ const ROW_TINT: f32 = 0.12;
 /// translucent rectangle over the row: a translucent paint comes out as many times heavier as
 /// the row happens to be painted, and a row is painted more than once per frame.
 pub fn row_tint(base: Color32, highlight: Color32) -> Color32 {
-    blend(base, highlight, ROW_TINT)
+    let amount = if base.r() > 180 { ROW_TINT_LIGHT } else { ROW_TINT };
+    blend(base, highlight, amount)
 }
 
 /// `over` mixed into `under` by `amount` of its strength, as an opaque colour.
@@ -1162,6 +1164,34 @@ pub fn cell_text(ui: &Ui, cell: egui::Rect, text: &str, color: Color32) {
     );
 }
 
+/// Draw one tabular/numeric cell left-aligned in monospace so digits line up vertically.
+pub fn cell_text_mono(ui: &Ui, cell: egui::Rect, text: &str, color: Color32) {
+    let max_w = (cell.width() - 6.0).max(0.0);
+    if max_w <= 2.0 {
+        return;
+    }
+    let clip = cell.intersect(ui.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat { font_id: FontId::monospace(12.0), color, ..Default::default() },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+    };
+    let galley = ui.painter().layout_job(job);
+    ui.painter().with_clip_rect(clip).galley(
+        egui::pos2(cell.left(), cell.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+}
+
 /// Draw one numeric/tabular cell right-aligned in monospace so digits line up vertically.
 pub fn cell_text_right(ui: &Ui, cell: egui::Rect, text: &str, color: Color32) {
     let clip = cell.intersect(ui.clip_rect());
@@ -1170,7 +1200,7 @@ pub fn cell_text_right(ui: &Ui, cell: egui::Rect, text: &str, color: Color32) {
             egui::pos2((cell.right() - 4.0).max(cell.left()), cell.center().y),
             egui::Align2::RIGHT_CENTER,
             text,
-            FontId::monospace(FONT_CAPTION + 0.5),
+            FontId::monospace(12.0),
             color,
         );
     }

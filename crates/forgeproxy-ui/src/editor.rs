@@ -388,6 +388,43 @@ enum Buffer<'a> {
     View(&'a str),
 }
 
+/// Compact `CONTROL_H` action bar (`Find`, `Wrap`, `Copy`) for editable request panes so
+/// they share the same header height and line-1 alignment as [`message_view`].
+pub fn editor_action_bar(ui: &mut Ui, p: &Palette, id: &str, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.set_min_height(crate::theme::CONTROL_H);
+        let mut st: FindState = ui.ctx().data(|d| d.get_temp(find_state_id(id))).unwrap_or_default();
+        if crate::theme::pill(ui, p, "Find", st.open)
+            .on_hover_text("Find in request")
+            .clicked()
+        {
+            st.open = !st.open;
+            if st.open {
+                st.focus_field = true;
+                st.reveal = true;
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(find_state_id(id), st));
+        }
+        let wrap = wrap_enabled(ui.ctx(), id);
+        if crate::theme::pill(ui, p, "Wrap", wrap)
+            .on_hover_text("Toggle soft line wrapping")
+            .clicked()
+        {
+            set_wrap_enabled(ui.ctx(), id, !wrap);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if crate::theme::compact_button(ui, p, "Copy", !text.is_empty())
+                .on_hover_text("Copy raw request")
+                .clicked()
+            {
+                ui.ctx().copy_text(text.to_owned());
+                crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied request");
+            }
+        });
+    });
+}
+
 /// Editable (or read-only) message with a line-number gutter. Returns the TextEdit output.
 /// A message over `DISPLAY_LIMIT` is shown cut short and read-only, with a note and a
 /// button to show (and edit) all of it.

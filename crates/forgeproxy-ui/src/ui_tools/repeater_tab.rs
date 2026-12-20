@@ -276,8 +276,10 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     };
     let draw_request_pane = |app: &mut App, ui: &mut Ui| {
         header(ui, "Request", "", &[]);
+        let req_id = format!("rep_req:{tab_id}");
+        editor::editor_action_bar(ui, p, &req_id, &app.repeater_tabs[i].request);
         let h = (ui.available_height() - 2.0).max(40.0);
-        let out = editor::message_editor(ui, p, &format!("rep_req:{tab_id}"), &mut app.repeater_tabs[i].request, true, false, h);
+        let out = editor::message_editor(ui, p, &req_id, &mut app.repeater_tabs[i].request, true, false, h);
         if app.repeater_tabs.get(i).is_some_and(|t| t.id == tab_id) {
             if app.repeater_tabs[i].request != req_after_bar {
                 app.repeater_tabs[i].raw_body = None;

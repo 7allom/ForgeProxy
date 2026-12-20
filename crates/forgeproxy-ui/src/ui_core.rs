@@ -659,8 +659,10 @@ fn event_log(app: &mut App, ui: &mut Ui, p: &Palette) {
             for (k, e) in events.iter().enumerate() {
                 let i = first + k;
                 let level_col = match e.level { crate::proxy::Level::Error => p.high, crate::proxy::Level::Warning => p.medium, crate::proxy::Level::Info => p.text };
-                let cells = [(e.time.clone(), w[0], Some(p.disabled)), (e.level.label().to_string(), w[1], Some(level_col)), (e.message.clone(), w[2], None)];
-                let _ = theme::table_row(ui, p, &cells, false, i % 2 == 1);
+                let (_, cells) = theme::table_row_cells(ui, p, ("evt_row", i), w, theme::ROW_HEIGHT, false, i % 2 == 1, None);
+                theme::cell_text_mono(ui, cells[0], &e.time, p.disabled);
+                theme::cell_text(ui, cells[1], e.level.label(), level_col);
+                theme::cell_text(ui, cells[2], &e.message, p.text);
             }
         });
     });
@@ -1097,13 +1099,14 @@ pub fn status_color(p: &Palette, status: &str) -> Color32 {
 /// for a method they do not know either -- readable, and plainly not one of the named ones.
 pub fn protocol_color(p: &Palette, protocol: &str) -> Color32 {
     match crate::interactor::normalize_protocol(protocol).as_str() {
-        // a name lookup is the one almost every payload fires first
-        "DNS" => p.get,
-        "HTTP" | "HTTPS" => p.post,
+        // distinct per-protocol hues in both Dark and Light modes
+        "DNS" => p.success,
+        "HTTP" => p.low,
+        "HTTPS" => p.jwt_payload,
         "SMTP" | "SMTPS" => p.medium,
         "LDAP" => p.link,
         "FTP" | "FTPS" => p.info,
-        "SMB" => p.low,
+        "SMB" => p.other_method,
         _ => p.other_method,
     }
 }
