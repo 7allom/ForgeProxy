@@ -1389,12 +1389,8 @@ mod chrome_tests {
             for page in [
                 SettingsPage::Proxy,
                 SettingsPage::Scanner,
-                SettingsPage::Intruder,
-                SettingsPage::Repeater,
-                SettingsPage::Sequencer,
-                SettingsPage::Interactor,
-                SettingsPage::NetworkConnections,
-                SettingsPage::NetworkTls,
+                SettingsPage::Tools,
+                SettingsPage::Network,
                 SettingsPage::Display,
                 SettingsPage::Authentication,
                 SettingsPage::Hotkeys,
@@ -2228,7 +2224,7 @@ mod kittest_ui_tests {
             // Scroll the Theme card into view on short/narrow viewports before clicking it
             harness.state_mut().global.settings_focus = Some("Theme");
             harness.run();
-            let dark_radio = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Dark Workstation");
+            let dark_radio = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Dark Workstation");
             let dark_r = rect_from_node(&dark_radio).unwrap();
             assert!(
                 sw.contains(dark_r.center()),
@@ -2282,7 +2278,7 @@ mod kittest_ui_tests {
             // 8. Organizer inline collection creation
             harness.state_mut().global.tab = Tab::Organizer;
             harness.run();
-            harness.get_by_role_and_label(egui::accesskit::Role::Button, "+ New collection").simulate_click();
+            harness.get_by_role_and_label(egui::accesskit::Role::Button, "+ New").simulate_click();
             harness.run();
             assert!(harness.state().org_new_collection.is_some(), "{vp_name}: inline collection editor opened");
             let add_r = rect_from_node(&harness.get_by_role_and_label(egui::accesskit::Role::Button, "Add")).unwrap();
@@ -2372,21 +2368,27 @@ mod kittest_ui_tests {
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let count_rect = rect_from_node(&harness.get_by_label("Showing 1 of 1 requests"))
                 .unwrap_or_else(|| panic!("{size:?}: count label missing"));
-            let combos: Vec<egui::Rect> = harness
+            let mut controls: Vec<egui::Rect> = harness
                 .query_all_by_role(egui::accesskit::Role::ComboBox)
                 .filter_map(|n| rect_from_node(&n))
                 .collect();
-            assert!(combos.len() >= 2, "{size:?}: expected Tool and Export dropdowns, found {}", combos.len());
+            if let Some(export_rect) = harness
+                .query_by_role_and_label(egui::accesskit::Role::Button, "Export")
+                .and_then(|n| rect_from_node(&n))
+            {
+                controls.push(export_rect);
+            }
+            assert!(controls.len() >= 2, "{size:?}: expected Tool ComboBox and Export menu button, found {}", controls.len());
             assert!(viewport.contains_rect(count_rect), "{size:?}: count label {count_rect:?} clipped outside viewport");
             assert!(
                 count_rect.height() <= 24.0,
                 "{size:?}: count label {count_rect:?} wrapped/crushed vertically instead of staying single-line"
             );
-            for combo_rect in combos {
-                assert!(viewport.contains_rect(combo_rect), "{size:?}: dropdown {combo_rect:?} clipped outside viewport");
+            for ctrl_rect in controls {
+                assert!(viewport.contains_rect(ctrl_rect), "{size:?}: control {ctrl_rect:?} clipped outside viewport");
                 assert!(
-                    !count_rect.intersects(combo_rect),
-                    "{size:?}: count label {count_rect:?} overlaps dropdown {combo_rect:?}"
+                    !count_rect.intersects(ctrl_rect),
+                    "{size:?}: count label {count_rect:?} overlaps control {ctrl_rect:?}"
                 );
             }
         }
@@ -2566,6 +2568,15 @@ mod kittest_ui_tests {
                 });
                 app.global.automation_sel = crate::ui_automation::AutomationSel::Program(0);
             }),
+            ("Decoder", Tab::Decoder, |app| {
+                app.dec_view = 0;
+            }),
+            ("Comparer", Tab::Comparer, |_app| {}),
+            ("Organizer", Tab::Organizer, |_app| {}),
+            ("Sequencer", Tab::Sequencer, |app| {
+                app.seq_sub = 0;
+            }),
+            ("Interactor", Tab::Interactor, |_app| {}),
         ];
 
         let mut failures = Vec::new();
