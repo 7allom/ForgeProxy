@@ -31,7 +31,6 @@ fn has_held(a: &App) -> bool { !a.global.proxy.held.lock().unwrap_or_else(|e| e.
 /// Settings deep links: the page to open and the card to scroll to.
 pub const SETTINGS_LINKS: &[(SettingsPage, &str)] = &[
     (SettingsPage::Proxy, "Proxy listeners"),
-    (SettingsPage::Proxy, "HTTP match and replace rules"),
     (SettingsPage::Display, "Display scaling"),
     (SettingsPage::Hotkeys, "Keyboard shortcuts"),
 ];
@@ -105,9 +104,8 @@ pub fn default_commands() -> Vec<PaletteCommand> {
             |a| { a.int_template = a.int_template.replace('§', ""); a.global.tab = Tab::Intruder; },
             |a| !a.int_running && a.int_template.contains('§')),
         cmd("Proxy listener", "Settings > Proxy", None, None, "gear", |a| settings(a, 0), always),
-        cmd("Match and replace rules", "Settings > Proxy", None, None, "gear", |a| settings(a, 1), always),
-        cmd("Display & scaling", "Settings > Display", None, None, "gear", |a| settings(a, 2), always),
-        cmd("Hotkeys", "Settings > Hotkeys", None, None, "gear", |a| settings(a, 3), always),
+        cmd("Display & scaling", "Settings > Display", None, None, "gear", |a| settings(a, 1), always),
+        cmd("Hotkeys", "Settings > Hotkeys", None, None, "gear", |a| settings(a, 2), always),
         cmd("Compare last two items", "Comparer", None, None, "⇄",
             |a| {
                 let n = a.comparer_items.len();

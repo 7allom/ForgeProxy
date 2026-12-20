@@ -290,13 +290,9 @@ pub enum DrawerTab {
 pub enum SettingsPage {
     Proxy,
     Scanner,
-    Intruder,
-    Repeater,
-    Sequencer,
+    Tools,
+    Network,
     Authentication,
-    NetworkConnections,
-    NetworkTls,
-    Interactor,
     Display,
     Hotkeys,
 }

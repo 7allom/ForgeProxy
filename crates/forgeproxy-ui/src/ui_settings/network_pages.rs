@@ -311,7 +311,9 @@ pub(super) fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.label(RichText::new("No per-host routing rules — all traffic uses the default route above.").size(theme::FONT_CAPTION).color(p.disabled));
                     });
                 }
-                for (i, r) in up.rules.iter().enumerate() {
+                for (i, r) in up.rules.iter_mut().enumerate() {
+                    let is_sel = sel == Some(i);
+                    let fg = if is_sel { p.selection_text } else { p.text };
                     let kind = match r.proxy_type {
                         UpstreamProxyType::Direct => "Direct",
                         UpstreamProxyType::HttpConnect => "HTTP",
@@ -326,13 +328,14 @@ pub(super) fn upstream_proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
                     } else {
                         format!("{}@{}", r.username, crate::upstream::authority(r.host.trim(), r.port))
                     };
-                    let cells = [
-                        (if r.enabled { "Yes" } else { "" }.to_string(), w[0], None),
-                        (r.destination.clone(), w[1], None),
-                        (kind.to_string(), w[2], None),
-                        (target, w[3], None),
-                    ];
-                    if theme::table_row(ui, p, &cells, sel == Some(i), i % 2 == 1).clicked() {
+                    let (row, cells) = theme::table_row_cells(ui, p, ("up_rule_row", i), w, theme::WIDGET_ROW_HEIGHT, is_sel, i % 2 == 1, None);
+                    let mut cb_ui = ui.new_child(egui::UiBuilder::new().id_salt(("up_rule_cb", i)).max_rect(cells[0]));
+                    cb_ui.spacing_mut().interact_size.y = 18.0;
+                    let cb_resp = cb_ui.centered_and_justified(|ui| ui.checkbox(&mut r.enabled, "")).inner;
+                    theme::cell_text(ui, cells[1], &r.destination, fg);
+                    theme::cell_text(ui, cells[2], kind, fg);
+                    theme::cell_text(ui, cells[3], &target, fg);
+                    if !cb_resp.clicked() && row.clicked() {
                         sel = Some(i);
                     }
                 }
