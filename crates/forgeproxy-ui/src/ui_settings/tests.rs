@@ -377,4 +377,83 @@ mod tests {
             "clicking Remove deletes the selected additional listener"
         );
     }
+
+    #[test]
+    fn all_settings_pages_have_unique_widget_ids() {
+        use crate::test_utils::MockAppBuilder;
+        use std::collections::HashSet;
+
+        let (ctx, mut app) = MockAppBuilder::new().build_with_ctx();
+        ctx.enable_accesskit();
+        app.global.show_settings = true;
+
+        for page_info in PAGES {
+            app.global.settings_page = page_info.page;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+                ..Default::default()
+            };
+            // Run two frames so layout and caches settle.
+            let _ = ctx.run(input.clone(), |ctx| crate::ui_core::frame(&mut app, ctx));
+            let out = ctx.run(input, |ctx| crate::ui_core::frame(&mut app, ctx));
+            let update = out.platform_output.accesskit_update.expect("accesskit update");
+
+            let mut seen = HashSet::new();
+            for (id, _) in &update.nodes {
+                assert!(
+                    seen.insert(*id),
+                    "duplicate AccessKit/widget id {id:?} on Settings page {:?}",
+                    page_info.page
+                );
+            }
+
+            if page_info.page == SettingsPage::Network {
+                let user_ids: HashSet<_> = update
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("User"))
+                    .map(|(id, _)| *id)
+                    .collect();
+                let project_ids: HashSet<_> = update
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some("Project"))
+                    .map(|(id, _)| *id)
+                    .collect();
+                assert_eq!(user_ids.len(), 3, "Network page should have 3 distinct User toggle segments");
+                assert_eq!(project_ids.len(), 3, "Network page should have 3 distinct Project toggle segments");
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_segmented_controls_in_same_container_have_distinct_ids() {
+        use std::collections::HashSet;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let p = theme::DARK_WORKSTATION;
+        let mut a = 0u8;
+        let mut b = 1u8;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 200.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                theme::segmented(ui, &p, &["User", "Project"], &mut a);
+                theme::segmented(ui, &p, &["User", "Project"], &mut b);
+            });
+        });
+        let update = out.platform_output.accesskit_update.expect("accesskit update");
+        let ids: Vec<_> = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
+            .map(|(id, _)| *id)
+            .collect();
+        let unique: HashSet<_> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), 4, "expected 4 segment buttons across two controls");
+        assert_eq!(unique.len(), 4, "all segment buttons must have distinct widget IDs");
+    }
 }

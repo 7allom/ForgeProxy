@@ -1861,6 +1861,7 @@ impl WrappingBar {
         let child_max = egui::pos2(child_min.x + self.max_w.max(2000.0), self.top + CONTROL_H);
         let mut child = ui.new_child(
             egui::UiBuilder::new()
+                .id_salt((self.cache_id, "wrap_item", idx))
                 .max_rect(egui::Rect::from_min_max(child_min, child_max))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );

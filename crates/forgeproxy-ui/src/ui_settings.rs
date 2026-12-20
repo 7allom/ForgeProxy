@@ -372,19 +372,22 @@ fn toggle_badge(ui: &mut Ui, p: &Palette, project: &mut bool) {
 /// The shared card frame: bold title, a header control drawn on the right, the description
 /// line, and the padded body.
 fn card_shell<R>(ui: &mut Ui, p: &Palette, title: &str, description: &str, header: impl FnOnce(&mut Ui), add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label(bold(title, theme::FONT_TITLE).color(p.strong));
-        header(ui);
-    });
-    if !description.is_empty() {
-        ui.add_space(1.0);
-        ui.add(egui::Label::new(RichText::new(description).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
-    }
-    ui.add_space(5.0);
-    let r = add_contents(ui);
-    ui.add_space(6.0);
-    r
+    ui.push_id(title, |ui| {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(bold(title, theme::FONT_TITLE).color(p.strong));
+            header(ui);
+        });
+        if !description.is_empty() {
+            ui.add_space(1.0);
+            ui.add(egui::Label::new(RichText::new(description).size(theme::FONT_CAPTION).color(p.disabled)).wrap());
+        }
+        ui.add_space(5.0);
+        let r = add_contents(ui);
+        ui.add_space(6.0);
+        r
+    })
+    .inner
 }
 
 /// One settings card with a fixed badge label (or none). Used by the Target > Scope view.
