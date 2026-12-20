@@ -21,7 +21,14 @@ pub fn capture_toolbar(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
         let mib = |n: u64| n >> 20;
         let kept = app.global.settings.max_entries;
-        let (badge, col) = if paused { ("Capture paused", p.warning) } else { ("Capturing", p.success) };
+        let proxy_running = app.global.proxy.running.load(std::sync::atomic::Ordering::Relaxed);
+        let (badge, col) = if paused {
+            ("Capture paused", p.warning)
+        } else if proxy_running {
+            ("Capturing", p.success)
+        } else {
+            ("Armed (listener off)", p.warning)
+        };
         let limits = format!(
             "Controls recording across all tools (Proxy, Repeater, Intruder, Scanner, Sequencer). Keeps up to {kept} requests ({}). Proxy bodies up to {} MiB ({} MiB buffered); tools read up to {} KiB.",
             if app.global.settings.pause_when_full { "pauses when full" } else { "rolling buffer" },
@@ -292,12 +299,15 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     let avail = ui.available_height();
     if let Some(e) = selected {
         let view_tag = "hist";
+        let max_detail = (avail - 120.0).max(80.0);
+        let min_detail = 140.0_f32.min(max_detail);
         egui::TopBottomPanel::bottom(egui::Id::new("traffic_detail"))
             .resizable(true)
-            .default_height(300.0)
-            .min_height(140.0)
-            .max_height((avail - 120.0).max(140.0))
+            .default_height(300.0_f32.clamp(min_detail, max_detail))
+            .min_height(min_detail)
+            .max_height(max_detail)
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
+            .show_separator_line(true)
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -324,18 +334,23 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                             }
                             if theme::plain_button(ui, p, "Repeater", true).on_hover_text("Send to Repeater").clicked() { actions::send_to(app, &e, actions::SendTo::Repeater); }
                             if theme::plain_button(ui, p, "Intruder", true).on_hover_text("Send to Intruder").clicked() { actions::send_to(app, &e, actions::SendTo::Intruder); }
-                            theme::menu_button(ui, p, "tv_send_to", "Send to", |ui| {
-                                if ui.button("Sequencer").clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); theme::close_bar_popup(ui); }
-                                if ui.button("Comparer (request)").clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); theme::close_bar_popup(ui); }
-                                if ui.button("Comparer (response)").clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); theme::close_bar_popup(ui); }
-                                if ui.button("Decoder").clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); theme::close_bar_popup(ui); }
-                                if ui.button("Organizer").clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); theme::close_bar_popup(ui); }
+                            theme::menu_button(ui, p, "tv_send_to", "Actions", |ui| {
+                                if theme::context_menu_item(ui, p, "Send to Sequencer", None, true).clicked() { actions::send_to(app, &e, actions::SendTo::Sequencer); theme::close_bar_popup(ui); }
+                                if theme::context_menu_item(ui, p, "Send to Comparer (request)", None, true).clicked() { actions::send_to(app, &e, actions::SendTo::ComparerRequest); theme::close_bar_popup(ui); }
+                                if theme::context_menu_item(ui, p, "Send to Comparer (response)", None, true).clicked() { actions::send_to(app, &e, actions::SendTo::Comparer); theme::close_bar_popup(ui); }
+                                if theme::context_menu_item(ui, p, "Send to Decoder", None, true).clicked() { actions::send_to(app, &e, actions::SendTo::Decoder); theme::close_bar_popup(ui); }
+                                if theme::context_menu_item(ui, p, "Send to Organizer", None, true).clicked() { actions::send_to(app, &e, actions::SendTo::Organizer); theme::close_bar_popup(ui); }
+                                ui.separator();
+                                if theme::context_menu_item(ui, p, "Copy as cURL", None, true).clicked() {
+                                    ui.ctx().copy_text(actions::entry_as_curl(&e));
+                                    theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
+                                    theme::close_bar_popup(ui);
+                                }
+                                if theme::context_menu_item(ui, p, "Add host to scope", None, true).clicked() {
+                                    actions::send_to(app, &e, actions::SendTo::Scope);
+                                    theme::close_bar_popup(ui);
+                                }
                             });
-                            if theme::plain_button(ui, p, "Copy cURL", true).on_hover_text("Copy request as curl").clicked() {
-                                ui.ctx().copy_text(actions::entry_as_curl(&e));
-                                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied as cURL");
-                            }
-                            if theme::plain_button(ui, p, "Add to scope", true).on_hover_text("Add host to Target > Scope").clicked() { actions::send_to(app, &e, actions::SendTo::Scope); }
                             if ui.available_width() > 60.0 {
                                 let url = actions::entry_url(&e);
                                 ui.add(
@@ -516,14 +531,14 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// HTTP history columns (All tools): includes the `Tool` column at index 2.
 pub(super) const HISTORY_COLS: [(f32, f32); 12] = [
-    (46.0, 0.0), (68.0, 0.0), (66.0, 0.0), (60.0, 0.0), (136.0, 0.15),
-    (124.0, 0.50), (92.0, 0.0), (170.0, 0.0), (60.0, 0.0), (150.0, 0.15), (46.0, 0.0), (90.0, 0.20),
+    (44.0, 0.0), (62.0, 0.0), (60.0, 0.0), (54.0, 0.0), (124.0, 0.14),
+    (136.0, 0.42), (96.0, 0.14), (164.0, 0.0), (58.0, 0.0), (138.0, 0.08), (44.0, 0.0), (86.0, 0.22),
 ];
 
 /// HTTP history columns (single tool selected): omits the redundant `Tool` column.
 const HISTORY_COLS_NO_TOOL: [(f32, f32); 11] = [
-    (46.0, 0.0), (68.0, 0.0), (60.0, 0.0), (136.0, 0.15),
-    (124.0, 0.50), (92.0, 0.0), (170.0, 0.0), (60.0, 0.0), (150.0, 0.15), (46.0, 0.0), (90.0, 0.20),
+    (44.0, 0.0), (62.0, 0.0), (54.0, 0.0), (124.0, 0.14),
+    (136.0, 0.42), (96.0, 0.14), (164.0, 0.0), (58.0, 0.0), (138.0, 0.08), (44.0, 0.0), (86.0, 0.22),
 ];
 
 
