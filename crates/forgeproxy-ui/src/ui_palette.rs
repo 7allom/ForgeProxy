@@ -357,8 +357,14 @@ pub fn show(app: &mut App, ctx: &egui::Context, p: &Palette) {
                         return;
                     }
                     let max_list_h = (screen.bottom() - top - 64.0).clamp(ROW_H * 3.0, ROW_H * MAX_ROWS as f32);
+                    let list_h = (commands.len() as f32 * ROW_H).min(max_list_h);
                     let query_words: Vec<String> = app.global.palette_query.split_whitespace().map(|w| w.to_lowercase()).collect();
-                    egui::ScrollArea::vertical().max_height(max_list_h).max_width(width).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(list_h)
+                        .max_height(list_h)
+                        .max_width(width)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                         ui.set_min_width(width);
                         ui.set_max_width(width);
                         for (i, c) in commands.iter().enumerate() {
@@ -652,5 +658,38 @@ mod tests {
         for (q, w) in widths {
             assert!((w - base_w).abs() <= 1.0, "palette width drifted for query {q:?}: {w:.1} vs {base_w:.1}");
         }
+    }
+
+    #[test]
+    fn command_palette_height_expands_when_deleting_query_chars() {
+        let (ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        app.global.show_palette = true;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+        let p = app.p();
+        let run_query = |ctx: &egui::Context, app: &mut App, q: &str| -> f32 {
+            app.global.palette_query = q.to_string();
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    show(app, ctx, &p);
+                });
+            }
+            egui::AreaState::load(ctx, egui::Id::new("command_palette"))
+                .expect("palette area rendered")
+                .rect()
+                .height()
+        };
+
+        let initial_h = run_query(&ctx, &mut app, "");
+        let narrow_h = run_query(&ctx, &mut app, "save");
+        assert!(narrow_h < initial_h, "narrowed query should shrink height: {narrow_h:.1} vs {initial_h:.1}");
+
+        let expanded_h = run_query(&ctx, &mut app, "proxy");
+        assert!(expanded_h > narrow_h, "deleting chars to broaden matches should expand height: {expanded_h:.1} vs {narrow_h:.1}");
+
+        let restored_h = run_query(&ctx, &mut app, "");
+        assert!(
+            (restored_h - initial_h).abs() <= 1.0,
+            "clearing query should restore full height: {restored_h:.1} vs {initial_h:.1}"
+        );
     }
 }
