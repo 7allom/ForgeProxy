@@ -257,6 +257,19 @@ pub fn paint_search(painter: &egui::Painter, centre: egui::Pos2, rad: f32, col: 
     painter.line_segment([centre + egui::vec2(rad * 0.25, rad * 0.25), centre + egui::vec2(rad, rad)], s);
 }
 
+/// A browser window, for the command bar's Open browser action.
+pub fn paint_browser_icon(painter: &egui::Painter, centre: egui::Pos2, rad: f32, col: Color32) {
+    let s = Stroke::new(1.3_f32, col);
+    let c0 = centre.round();
+    let rect = egui::Rect::from_center_size(c0, egui::vec2(rad * 2.0, rad * 1.65));
+    painter.rect_stroke(rect, egui::CornerRadius::same(2), s, egui::StrokeKind::Middle);
+    let bar_y = rect.top() + (rect.height() * 0.34).round();
+    painter.line_segment([egui::pos2(rect.left(), bar_y), egui::pos2(rect.right(), bar_y)], s);
+    let dot_y = (rect.top() + bar_y) * 0.5;
+    painter.circle_filled(egui::pos2(rect.left() + 3.0, dot_y), 0.9, col);
+    painter.circle_filled(egui::pos2(rect.left() + 5.8, dot_y), 0.9, col);
+}
+
 /// The three dots of an overflow menu.
 pub fn paint_overflow(painter: &egui::Painter, centre: egui::Pos2, col: Color32) {
     for dx in [-4.5_f32, 0.0, 4.5] {
@@ -429,14 +442,12 @@ pub fn rail_caption(ui: &mut Ui, p: &Palette, text: &str) {
 }
 
 /// The control at the foot of the rail that collapses it to icons or opens it out again: the
-/// full width of the rail, under one hairline, with its chevrons and (when there is room) its
-/// word on the footer's centreline.
+/// full width of the rail, with its chevrons and (when there is room) its word on the
+/// footer's centreline.
 pub fn rail_footer_button(ui: &mut Ui, p: &Palette, collapsed: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), RAIL_FOOTER_H), egui::Sense::click());
     let hint = if collapsed { "Expand the rail" } else { "Collapse the rail to icons" };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint));
-    let y = rect.top() + 0.5;
-    ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(1.0_f32, p.border_subtle));
     let body = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 4.0), rect.max - egui::vec2(4.0, 3.0));
     if resp.hovered() {
         ui.painter().rect_filled(body, egui::CornerRadius::same(CORNER), p.hover);
@@ -472,15 +483,22 @@ pub fn rail_rule(ui: &mut Ui, p: &Palette) {
 /// *tool*, so choosing a *view within* one had to look like something else or the two levels
 /// would read as the same control at two sizes.
 pub fn segmented(ui: &mut Ui, p: &Palette, labels: &[&str], sel: &mut u8) {
-    if labels.is_empty() {
+    let items: Vec<(&str, &str)> = labels.iter().map(|&l| (l, l)).collect();
+    segmented_labeled(ui, p, &items, sel);
+}
+
+/// Like [`segmented`], with separate `(visible_label, accessible_label)` pairs so compact
+/// labels preserve full screen-reader / kittest names.
+pub fn segmented_labeled(ui: &mut Ui, p: &Palette, items: &[(&str, &str)], sel: &mut u8) {
+    if items.is_empty() {
         return;
     }
     const PAD: f32 = 13.0;
     // the track is the control's whole height; each segment is inset 2px inside it
     const H: f32 = TOOLBAR_H - 4.0;
-    let widths: Vec<f32> = labels
+    let widths: Vec<f32> = items
         .iter()
-        .map(|l| ui.painter().layout_no_wrap((*l).to_string(), FontId::proportional(FONT_UI), p.text).size().x + PAD * 2.0)
+        .map(|(l, _)| ui.painter().layout_no_wrap((*l).to_string(), FontId::proportional(FONT_UI), p.text).size().x + PAD * 2.0)
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
     let avail = ui.available_width().max(0.0);
@@ -497,19 +515,19 @@ pub fn segmented(ui: &mut Ui, p: &Palette, labels: &[&str], sel: &mut u8) {
         egui::StrokeKind::Inside,
     );
     let mut x = track.left() + 2.0;
-    for (i, label) in labels.iter().enumerate() {
+    for (i, (label, a11y_label)) in items.iter().enumerate() {
         let is_sel = *sel as usize == i;
         let seg_w = widths[i] * scale;
         let seg = egui::Rect::from_min_size(egui::pos2(x, track.top() + 2.0), egui::vec2(seg_w, H));
         x += seg_w;
         let resp = ui.interact(seg, ui.id().with(("segment", i, *label)), egui::Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_sel, *label));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_sel, *a11y_label));
         if is_sel {
             ui.painter().rect_filled(seg.shrink(1.0), egui::CornerRadius::same(CORNER), p.header);
             ui.painter().rect_stroke(
                 seg.shrink(1.0),
                 egui::CornerRadius::same(CORNER),
-                Stroke::new(1.0_f32, p.accent),
+                Stroke::new(1.0_f32, p.border_subtle),
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() {

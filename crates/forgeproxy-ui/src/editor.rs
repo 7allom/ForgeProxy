@@ -519,56 +519,13 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
             .into_iter()
             .filter(|m| *m != MessageViewMode::GraphQl || has_graphql)
             .collect();
-        const PAD: f32 = 10.0;
-        const SEG_H: f32 = crate::theme::TOOLBAR_H - 4.0;
-        let widths: Vec<f32> = modes
-            .iter()
-            .map(|m| {
-                ui.painter()
-                    .layout_no_wrap(m.label().to_string(), FontId::proportional(crate::theme::FONT_CAPTION), p.text)
-                    .size()
-                    .x
-                    + PAD * 2.0
-            })
-            .collect();
-        let total: f32 = widths.iter().sum::<f32>() + 4.0;
-        let (track, _) = ui.allocate_exact_size(egui::vec2(total.min(ui.available_width()), crate::theme::TOOLBAR_H), egui::Sense::hover());
-        ui.painter().rect_filled(track, egui::CornerRadius::same(p.corner), p.bg_input);
-        ui.painter().rect_stroke(
-            track,
-            egui::CornerRadius::same(p.corner),
-            egui::Stroke::new(1.0_f32, p.border_subtle),
-            egui::StrokeKind::Inside,
-        );
-        let mut x = track.left() + 2.0;
-        for (i, m) in modes.iter().enumerate() {
-            let is_sel = mode == *m;
-            let seg = egui::Rect::from_min_size(egui::pos2(x, track.top() + 2.0), egui::vec2(widths[i], SEG_H));
-            x += widths[i];
-            let resp = ui.interact(seg, ui.id().with((id, "mode_seg", i)), egui::Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_sel, m.label()));
-            if is_sel {
-                ui.painter().rect_filled(seg.shrink(0.5), egui::CornerRadius::same(p.corner), p.header);
-                ui.painter().rect_stroke(
-                    seg.shrink(0.5),
-                    egui::CornerRadius::same(p.corner),
-                    egui::Stroke::new(1.0_f32, p.accent),
-                    egui::StrokeKind::Inside,
-                );
-            } else if resp.hovered() {
-                ui.painter().rect_filled(seg.shrink(0.5), egui::CornerRadius::same(p.corner), p.hover);
-            }
-            let ink = if is_sel { p.strong } else { p.text };
-            let galley = ui.painter().layout_no_wrap(m.label().to_string(), FontId::proportional(crate::theme::FONT_CAPTION), ink);
-            ui.painter().galley(egui::Align2::CENTER_CENTER.anchor_size(seg.center(), galley.size()).min, galley, ink);
-            let tip = match m {
-                MessageViewMode::Raw => "The message as received",
-                MessageViewMode::Pretty => "JSON re-indented and coloured; XML and HTML tags indented",
-                MessageViewMode::Hex => "Every byte, 16 per row, with an ASCII column",
-                MessageViewMode::GraphQl => "GraphQL operation document and variables",
-            };
-            if resp.on_hover_text(tip).clicked() {
-                chosen = *m;
+        let labels: Vec<&str> = modes.iter().map(|m| m.label()).collect();
+        let cur_idx = modes.iter().position(|&m| m == mode).unwrap_or(0) as u8;
+        let mut sel_idx = cur_idx;
+        crate::theme::segmented(ui, p, &labels, &mut sel_idx);
+        if sel_idx != cur_idx {
+            if let Some(&m) = modes.get(sel_idx as usize) {
+                chosen = m;
                 picked = true;
             }
         }
@@ -576,13 +533,69 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
             return;
         }
         let room = ui.available_width();
+        let show_copy = room >= 54.0;
+        let show_wrap = mode != MessageViewMode::Hex && room >= 110.0;
+        let show_find = room >= 158.0;
+        let show_stats = room >= 250.0;
+        let any_hidden = !show_copy || !show_find || (mode != MessageViewMode::Hex && !show_wrap);
+        let (_, body) = crate::actions::split_head_body(text);
+        let is_request = looks_like_request(text);
+        let copy_id = ui.id().with(("msg_copy", id));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if room >= 54.0 {
-                let copy_id = ui.id().with(("msg_copy", id));
+            if any_hidden {
+                crate::theme::menu_button_aligned(
+                    ui,
+                    p,
+                    (id, "msg_overflow"),
+                    "…",
+                    crate::theme::PopupEdge::Right,
+                    |ui| {
+                        if !show_find && crate::theme::menu_item(ui, p, "Find in message", None).clicked() {
+                            let mut st: FindState = ui.ctx().data(|d| d.get_temp(find_state_id(id))).unwrap_or_default();
+                            st.open = true;
+                            st.focus_field = true;
+                            st.reveal = true;
+                            ui.ctx().data_mut(|d| d.insert_temp(find_state_id(id), st));
+                            crate::theme::close_bar_popup(ui);
+                        }
+                        if mode != MessageViewMode::Hex && !show_wrap {
+                            let mut wrapped = wrap_enabled(ui.ctx(), id);
+                            let wrap_lbl = if wrapped { "Disable word wrap" } else { "Enable word wrap" };
+                            if crate::theme::menu_item(ui, p, wrap_lbl, None).clicked() {
+                                wrapped = !wrapped;
+                                set_wrap_enabled(ui.ctx(), id, wrapped);
+                                crate::theme::close_bar_popup(ui);
+                            }
+                        }
+                        if !show_copy {
+                            if crate::theme::menu_item(ui, p, "Copy message", None).clicked() {
+                                ui.ctx().copy_text(text.to_string());
+                                crate::theme::mark_copied(ui.ctx(), copy_id);
+                                crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied message");
+                                crate::theme::close_bar_popup(ui);
+                            }
+                            if !body.is_empty() && crate::theme::menu_item(ui, p, "Copy body", None).clicked() {
+                                ui.ctx().copy_text(body.to_string());
+                                crate::theme::mark_copied(ui.ctx(), copy_id);
+                                crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied body");
+                                crate::theme::close_bar_popup(ui);
+                            }
+                            if is_request && crate::theme::menu_item(ui, p, "Copy as cURL", None).clicked() {
+                                let origin = infer_origin_from_raw(text);
+                                let curl = crate::export::to_curl(text, &origin);
+                                ui.ctx().copy_text(curl);
+                                crate::theme::mark_copied(ui.ctx(), copy_id);
+                                crate::theme::push_toast(ui.ctx(), crate::theme::NoticeKind::Success, "Copied as cURL");
+                                crate::theme::close_bar_popup(ui);
+                            }
+                        }
+                    },
+                )
+                .on_hover_text("More message actions");
+            }
+            if show_copy {
                 let copied = crate::theme::copy_feedback_active(ui.ctx(), copy_id);
                 let label = if copied { "Copied" } else { "Copy" };
-                let (_, body) = crate::actions::split_head_body(text);
-                let is_request = looks_like_request(text);
                 crate::theme::menu_button_aligned(
                     ui,
                     p,
@@ -614,7 +627,7 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
                 )
                 .on_hover_text("Copy message, body, or cURL");
             }
-            if mode != MessageViewMode::Hex && room >= 110.0 {
+            if show_wrap {
                 let mut wrapped = wrap_enabled(ui.ctx(), id);
                 if crate::theme::pill(ui, p, "Wrap", wrapped)
                     .on_hover_text("Toggle soft line wrapping for this pane")
@@ -624,7 +637,7 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
                     set_wrap_enabled(ui.ctx(), id, wrapped);
                 }
             }
-            if room >= 158.0 {
+            if show_find {
                 let find_open = ui
                     .ctx()
                     .data(|d| d.get_temp::<FindState>(find_state_id(id)))
@@ -643,7 +656,7 @@ fn mode_switch(ui: &mut Ui, p: &Palette, id: &str, text: &str) -> MessageViewMod
                 }
             }
             // hide byte/line figure on narrow split panes so it never collides with the mode switch
-            if room >= 250.0 {
+            if show_stats {
                 let lines = fast_line_count(text);
                 ui.label(
                     egui::RichText::new(format!("{} B · {lines} ln", text.len()))
@@ -1168,95 +1181,107 @@ fn find_bar(
 ) -> (FindState, Option<ReplaceAction>) {
     st.current = st.current.min(total.saturating_sub(1));
     let mut replace_action = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut st.query)
-                .id_salt((pane, "find_field"))
-                .hint_text("Find in message")
-                .desired_width(ui.available_width().min(200.0).max(90.0)),
-        );
-        if std::mem::take(&mut st.focus_field) {
-            field.request_focus();
-        }
-        if field.changed() {
-            st.current = 0;
-            st.reveal = true;
-        }
-        if crate::theme::pill(ui, p, "Aa", st.case_sensitive)
-            .on_hover_text("Match case")
-            .clicked()
-        {
-            st.case_sensitive = !st.case_sensitive;
-            st.current = 0;
-            st.reveal = true;
-        }
-        if crate::theme::pill(ui, p, ".*", st.use_regex)
-            .on_hover_text("Use regular expression")
-            .clicked()
-        {
-            st.use_regex = !st.use_regex;
-            st.current = 0;
-            st.reveal = true;
-        }
-        let (enter, shift, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
-        let mut typing = field.has_focus() || field.lost_focus();
-        let (count, is_err) = if let Some(err) = regex_err {
-            (err.to_string(), true)
-        } else {
-            let s = match total {
-                0 if st.query.is_empty() => String::new(),
-                0 => "No matches".to_string(),
-                n if n >= MAX_MATCHES => format!("{} of {MAX_MATCHES}+", st.current + 1),
-                n => format!("{} of {n}", st.current + 1),
-            };
-            (s, total == 0 && !st.query.is_empty())
-        };
-        ui.label(
-            egui::RichText::new(count)
-                .size(crate::theme::FONT_CAPTION)
-                .color(if is_err { p.error } else { p.disabled }),
-        );
-        let prev = crate::theme::plain_button(ui, p, "Prev", total > 0).on_hover_text("Previous match (Shift+Enter)").clicked();
-        let next = crate::theme::plain_button(ui, p, "Next", total > 0).on_hover_text("Next match (Enter)").clicked();
-        if total > 0 && (next || (typing && enter && !shift)) {
-            st.current = (st.current + 1) % total;
-            st.reveal = true;
-            field.request_focus();
-        } else if total > 0 && (prev || (typing && enter && shift)) {
-            st.current = (st.current + total - 1) % total;
-            st.reveal = true;
-            field.request_focus();
-        }
-        if editable {
-            let rep_field = ui.add(
-                egui::TextEdit::singleline(&mut st.replace)
-                    .id_salt((pane, "replace_field"))
-                    .hint_text("Replace with...")
-                    .desired_width(130.0),
-            );
-            typing |= rep_field.has_focus() || rep_field.lost_focus();
-            if crate::theme::plain_button(ui, p, "Replace", total > 0)
-                .on_hover_text("Replace current match")
-                .clicked()
-            {
-                replace_action = Some(ReplaceAction::One);
-            }
-            if crate::theme::plain_button(ui, p, "All", total > 0)
-                .on_hover_text("Replace all matches")
-                .clicked()
-            {
-                replace_action = Some(ReplaceAction::All);
-            }
-        }
-        let close = ui
-            .add(egui::Button::new(egui::RichText::new("×").size(crate::theme::FONT_TITLE).color(p.disabled)).frame(false))
-            .on_hover_text("Close (Esc)")
-            .clicked();
-        if close || (typing && escape) {
-            st.open = false;
-        }
-    });
+    let bar_resp = egui::Frame::new()
+        .fill(p.panel)
+        .inner_margin(egui::Margin::symmetric(4, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut st.query)
+                        .id_salt((pane, "find_field"))
+                        .hint_text("Find in message")
+                        .desired_width(ui.available_width().min(200.0).max(90.0)),
+                );
+                if std::mem::take(&mut st.focus_field) {
+                    field.request_focus();
+                }
+                if field.changed() {
+                    st.current = 0;
+                    st.reveal = true;
+                }
+                if crate::theme::pill(ui, p, "Aa", st.case_sensitive)
+                    .on_hover_text("Match case")
+                    .clicked()
+                {
+                    st.case_sensitive = !st.case_sensitive;
+                    st.current = 0;
+                    st.reveal = true;
+                }
+                if crate::theme::pill(ui, p, ".*", st.use_regex)
+                    .on_hover_text("Use regular expression")
+                    .clicked()
+                {
+                    st.use_regex = !st.use_regex;
+                    st.current = 0;
+                    st.reveal = true;
+                }
+                let (enter, shift, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
+                let mut typing = field.has_focus() || field.lost_focus();
+                let (count, is_err) = if let Some(err) = regex_err {
+                    (err.to_string(), true)
+                } else {
+                    let s = match total {
+                        0 if st.query.is_empty() => String::new(),
+                        0 => "No matches".to_string(),
+                        n if n >= MAX_MATCHES => format!("{} of {MAX_MATCHES}+", st.current + 1),
+                        n => format!("{} of {n}", st.current + 1),
+                    };
+                    (s, total == 0 && !st.query.is_empty())
+                };
+                ui.label(
+                    egui::RichText::new(count)
+                        .size(crate::theme::FONT_CAPTION)
+                        .color(if is_err { p.error } else { p.disabled }),
+                );
+                let prev = crate::theme::plain_button(ui, p, "Prev", total > 0).on_hover_text("Previous match (Shift+Enter)").clicked();
+                let next = crate::theme::plain_button(ui, p, "Next", total > 0).on_hover_text("Next match (Enter)").clicked();
+                if total > 0 && (next || (typing && enter && !shift)) {
+                    st.current = (st.current + 1) % total;
+                    st.reveal = true;
+                    field.request_focus();
+                } else if total > 0 && (prev || (typing && enter && shift)) {
+                    st.current = (st.current + total - 1) % total;
+                    st.reveal = true;
+                    field.request_focus();
+                }
+                if editable {
+                    let rep_field = ui.add(
+                        egui::TextEdit::singleline(&mut st.replace)
+                            .id_salt((pane, "replace_field"))
+                            .hint_text("Replace with...")
+                            .desired_width(130.0),
+                    );
+                    typing |= rep_field.has_focus() || rep_field.lost_focus();
+                    if crate::theme::plain_button(ui, p, "Replace", total > 0)
+                        .on_hover_text("Replace current match")
+                        .clicked()
+                    {
+                        replace_action = Some(ReplaceAction::One);
+                    }
+                    if crate::theme::plain_button(ui, p, "All", total > 0)
+                        .on_hover_text("Replace all matches")
+                        .clicked()
+                    {
+                        replace_action = Some(ReplaceAction::All);
+                    }
+                }
+                let close = ui
+                    .add(egui::Button::new(egui::RichText::new("×").size(crate::theme::FONT_TITLE).color(p.disabled)).frame(false))
+                    .on_hover_text("Close (Esc)")
+                    .clicked();
+                if close || (typing && escape) {
+                    st.open = false;
+                }
+            });
+        })
+        .response;
+    let br = bar_resp.rect;
+    ui.painter().line_segment(
+        [egui::pos2(br.left(), br.bottom() - 0.5), egui::pos2(br.right(), br.bottom() - 0.5)],
+        egui::Stroke::new(1.0_f32, p.border_subtle),
+    );
     st.current = st.current.min(total.saturating_sub(1));
     (st, replace_action)
 }

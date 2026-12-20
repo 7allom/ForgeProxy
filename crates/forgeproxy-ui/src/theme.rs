@@ -594,14 +594,30 @@ pub fn side_button(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> egui
 
 /// Text tabs with an accent underline under the selected one (main and sub tabs).
 pub fn underline_tabs<T: Copy + PartialEq>(ui: &mut Ui, p: &Palette, items: &[(T, &str)], selected: &mut T, height: f32) {
-    for (value, label) in items {
+    if items.is_empty() {
+        return;
+    }
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_string(), FontId::proportional(FONT_UI), p.text)
+                .size()
+                .x
+                + 22.0
+        })
+        .collect();
+    let total: f32 = widths.iter().sum();
+    let avail = ui.available_width().max(0.0);
+    let scale = if total > avail && total > 0.0 && avail > 0.0 { avail / total } else { 1.0 };
+    for (i, (value, label)) in items.iter().enumerate() {
         let is_sel = *selected == *value;
         let galley = ui.painter().layout_no_wrap(
-            label.to_string(),
+            (*label).to_string(),
             FontId::proportional(FONT_UI),
             if is_sel { p.strong } else { p.text },
         );
-        let w = galley.size().x + 22.0;
+        let w = widths[i] * scale;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, height), egui::Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, is_sel, *label));
         // the tab being read is a surface of its own; one not being read lifts only under the
@@ -612,8 +628,11 @@ pub fn underline_tabs<T: Copy + PartialEq>(ui: &mut Ui, p: &Palette, items: &[(T
             let pill = rect.shrink2(egui::vec2(2.0, 4.0));
             ui.painter().rect_filled(pill, egui::CornerRadius::same(p.corner), p.hover);
         }
-        let pos = egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(pos, galley, p.text);
+        let pos = egui::Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+        let clip = rect.shrink2(egui::vec2(2.0, 0.0)).intersect(ui.clip_rect());
+        if clip.is_positive() {
+            ui.painter().with_clip_rect(clip).galley(pos, galley, p.text);
+        }
         if is_sel {
             let r = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom());
             ui.painter().rect_filled(r, 0.0, p.accent);

@@ -169,7 +169,7 @@ fn command_bar(app: &mut App, ctx: &egui::Context, p: &Palette, mode: RailMode) 
                         app.global.show_settings = true;
                     }
                     let (b, bs) = icon(ui, "Open browser");
-                    theme::paint_globe(ui.painter(), b.center(), 7.5, p.text);
+                    theme::paint_browser_icon(ui.painter(), b.center(), 7.0, p.text);
                     if bs.on_hover_text("Open browser").clicked() {
                         crate::ui_proxy::open_browser(app);
                     }
@@ -194,9 +194,15 @@ fn search_chip(app: &mut App, ui: &mut Ui, p: &Palette) {
     let width = PAD_L + ICON_W + GAP + keys.size().x + PAD_R;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, theme::TOOLBAR_H), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Search or run a command"));
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(theme::CORNER), p.hover);
-    }
+    let fill = if resp.hovered() { p.hover } else { p.bg_input };
+    let border = if resp.hovered() { p.border_focus } else { p.border_subtle };
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(theme::CORNER), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(theme::CORNER),
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
     let mid = rect.center().y;
     let ink = if resp.hovered() { p.strong } else { p.text };
     theme::paint_search(ui.painter(), egui::pos2(rect.left() + PAD_L + ICON_W / 2.0 - 1.0, mid), 5.0, ink);
@@ -510,7 +516,6 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                 if theme::status_segment(ui, p, &badge, colour).on_hover_text(hint).clicked() {
                     app.global.tab = Tab::Proxy;
                 }
-                theme::chrome_divider(ui, p);
 
                 let mem = memory_text();
                 let mem_w = mem
@@ -518,19 +523,28 @@ fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     .map(|m| ui.painter().layout_no_wrap(m.clone(), FontId::monospace(theme::FONT_CAPTION), p.disabled).size().x + 12.0)
                     .unwrap_or(0.0);
 
+                let show_path = app.project_path.as_ref().is_some_and(|_| ui.available_width() > mem_w + 70.0);
+                let msg_room = (ui.available_width() - mem_w - 18.0).max(0.0);
+                let show_msg = !app.global.project_msg.is_empty() && msg_room > 40.0;
+                if show_path || show_msg {
+                    theme::chrome_divider(ui, p);
+                }
+
                 // when a saved project file is open, show its full path on disk (the top bar chip
                 // already displays "Temporary project" or the short filename)
-                if let Some(path) = &app.project_path {
-                    if ui.available_width() > mem_w + 60.0 {
+                if show_path {
+                    if let Some(path) = &app.project_path {
                         ui.label(RichText::new(ellipsize_left(path, 44)).size(theme::FONT_CAPTION).color(p.disabled))
                             .on_hover_text(path);
                     }
                 }
 
-                if !app.global.project_msg.is_empty() {
+                if show_msg {
                     let room = (ui.available_width() - mem_w - 18.0).max(0.0);
                     if room > 40.0 {
-                        theme::chrome_divider(ui, p);
+                        if show_path {
+                            theme::chrome_divider(ui, p);
+                        }
                         let msg_col = if theme::infer_notice_kind(&app.global.project_msg) == theme::NoticeKind::Error {
                             p.error
                         } else {
@@ -1044,7 +1058,19 @@ fn submit_project_dialog(app: &mut App, d: ProjectDialog) {
 /// different control from the rail: the rail chooses the tool, this chooses the view inside
 /// it, and when both were an accent underline the two levels read as one.
 pub fn sub_tabs(ui: &mut Ui, p: &Palette, labels: &[&str], sel: &mut u8) {
-    ui.horizontal(|ui| theme::segmented(ui, p, labels, sel));
+    let items: Vec<(u8, &str)> = labels.iter().enumerate().map(|(i, &l)| (i as u8, l)).collect();
+    let row_top = ui.cursor().top();
+    let row_left = ui.max_rect().left();
+    let row_right = ui.max_rect().right().max(row_left + ui.available_width());
+    let y = row_top + theme::TOOLBAR_H - 0.5;
+    ui.painter().line_segment(
+        [egui::pos2(row_left, y), egui::pos2(row_right, y)],
+        egui::Stroke::new(1.0_f32, p.border_subtle),
+    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        theme::underline_tabs(ui, p, &items, sel, theme::TOOLBAR_H);
+    });
 }
 
 pub fn method_color(p: &Palette, m: &str) -> Color32 {
