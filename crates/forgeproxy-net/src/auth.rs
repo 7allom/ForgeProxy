@@ -232,6 +232,10 @@ pub fn validate_platform_auth(rule: &PlatformAuthRule) -> Option<&'static str> {
     None
 }
 
+fn has_header_ctrl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
 /// Preemptive `(header_name, header_value)` pair for schemes that need no server challenge
 /// (Basic, Bearer, and ApiKey). Returns `None` for Digest and NTLM, which answer `401` challenges.
 pub fn preemptive_header_entry(rule: &PlatformAuthRule) -> Option<(String, String)> {
@@ -248,7 +252,7 @@ pub fn preemptive_header_entry(rule: &PlatformAuthRule) -> Option<(String, Strin
         }
         AuthScheme::Bearer => {
             let tok = rule.token.trim();
-            if tok.is_empty() {
+            if tok.is_empty() || has_header_ctrl(tok) {
                 return None;
             }
             let bare = tok.strip_prefix("Bearer ").or_else(|| tok.strip_prefix("bearer ")).unwrap_or(tok);
@@ -256,7 +260,7 @@ pub fn preemptive_header_entry(rule: &PlatformAuthRule) -> Option<(String, Strin
         }
         AuthScheme::ApiKey => {
             let tok = rule.token.trim();
-            if tok.is_empty() {
+            if tok.is_empty() || has_header_ctrl(tok) {
                 return None;
             }
             Some((api_key_header_name(rule).to_string(), tok.to_string()))
@@ -377,7 +381,11 @@ pub fn digest_authorization(
         digest_hash(&algo, &format!("{ha1}:{nonce}:{ha2}"))?
     };
 
-    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let quote = |s: &str| {
+        s.replace(['\r', '\n', '\0'], "")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
     let mut out = format!(
         "Digest username=\"{}\", realm=\"{}\", nonce=\"{}\", uri=\"{}\", algorithm={}, response=\"{}\"",
         quote(username),
@@ -708,6 +716,9 @@ pub fn validate_client_cert(rule: &ClientCertRule) -> Result<String, String> {
 /// Insert or replace a header in a raw CRLF wire HTTP request (`wire`).
 /// If `only_if_absent` is true and the request already carries `name`, returns `None`.
 pub fn set_wire_header(wire: &[u8], name: &str, value: &str, only_if_absent: bool) -> Option<Vec<u8>> {
+    if name.trim().is_empty() || name.contains(':') || has_header_ctrl(name) || has_header_ctrl(value) {
+        return None;
+    }
     let split = wire.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&wire[..split]).ok()?;
     let body = &wire[split + 4..];
@@ -852,5 +863,44 @@ mod tests {
         assert!(digest_is_stale(r#"Digest realm="r", nonce="n", stale=true"#));
         assert!(!digest_is_stale(r#"Digest realm="r", nonce="n""#));
         assert_eq!(ntlm_workstation(&api), "FORGEPROXY");
+    }
+
+    #[test]
+    fn auth_headers_reject_or_strip_crlf_injection() {
+        let crlf_bearer = PlatformAuthRule {
+            host: "api.test".into(),
+            scheme: AuthScheme::Bearer,
+            token: "tok\r\nX-Injected: yes".into(),
+            ..Default::default()
+        };
+        assert_eq!(preemptive_header_entry(&crlf_bearer), None);
+
+        let crlf_api = PlatformAuthRule {
+            host: "api.test".into(),
+            scheme: AuthScheme::ApiKey,
+            header_name: "X-Key".into(),
+            token: "val\nX-Injected: yes".into(),
+            ..Default::default()
+        };
+        assert_eq!(preemptive_header_entry(&crlf_api), None);
+
+        let digest = digest_authorization(
+            "Digest realm=\"r\r\nX-Bad: 1\", nonce=\"n\n2\", opaque=\"o\r\n3\", qop=\"auth\"",
+            "GET",
+            "/path\r\nX-Uri: 1",
+            "user\r\n",
+            "pass",
+            "cnonce\n",
+            1,
+        )
+        .expect("digest header");
+        assert!(!digest.contains(['\r', '\n', '\0']), "digest header contained CRLF: {digest:?}");
+
+        let wire = b"GET / HTTP/1.1\r\nHost: api.test\r\n\r\n";
+        assert_eq!(set_wire_header(wire, "X-Test", "ok\r\nX-Evil: 1", false), None);
+        assert_eq!(set_wire_header(wire, "X-Test\r\n", "ok", false), None);
+        assert_eq!(set_wire_header(wire, "X:Bad", "ok", false), None);
+        let ok = set_wire_header(wire, "X-Test", "ok", false).expect("clean header");
+        assert!(String::from_utf8_lossy(&ok).contains("X-Test: ok\r\n\r\n"));
     }
 }

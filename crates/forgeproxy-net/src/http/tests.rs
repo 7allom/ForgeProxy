@@ -1387,4 +1387,54 @@ mod client_tests {
         assert_eq!(parts.headers, vec![("X-Test".into(), "yes".into())]);
         assert_eq!(parts.body, vec![0x00, 0xfe, 0xff, 0x0d, 0x0a, 0x89]);
     }
+
+    #[test]
+    fn space_url_does_not_bypass_upstream_or_tls_options() {
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = srv.local_addr().unwrap().port();
+        srv.set_nonblocking(true).unwrap();
+
+        let agent = ureq::AgentBuilder::new().build();
+        let direct = send_with_limit(
+            &agent,
+            "GET",
+            &format!("http://127.0.0.1:{target_port}/a b"),
+            &[],
+            "",
+            true,
+            1024,
+        );
+        assert!(direct.error.is_some(), "send_with_limit must fail closed on space URLs");
+        assert!(
+            srv.accept().is_err(),
+            "send_with_limit must not connect directly on space URLs"
+        );
+
+        let mut opts = SendOptions::default();
+        opts.timeout = Duration::from_secs(2);
+        opts.net.upstream = crate::upstream::UpstreamProxyConfig {
+            rules: vec![crate::upstream::UpstreamRule {
+                enabled: true,
+                destination: "*".into(),
+                proxy_type: crate::upstream::UpstreamProxyType::HttpConnect,
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let pool = HostAgentPool::new(false, opts);
+        let pooled = pool.send_without_auth(
+            "GET",
+            &format!("http://127.0.0.1:{target_port}/a b"),
+            &[],
+            "",
+            true,
+        );
+        assert!(pooled.error.is_some(), "pooled send with unreachable upstream must fail");
+        assert!(
+            srv.accept().is_err(),
+            "HostAgentPool::send_without_auth must not bypass upstream proxy on space URLs"
+        );
+    }
 }

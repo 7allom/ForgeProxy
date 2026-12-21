@@ -1723,6 +1723,57 @@ mod tool_json_tests {
         assert!(!q_pct.contains("%20") || q_pct.contains("^%"), "cmd_quote must escape %: {q_pct}");
         let q_bs = super::terminal::cmd_quote(r#"C:\dir with space\"#);
         assert!(q_bs.ends_with(r#"\\""#), "cmd_quote must double trailing backslash before closing quote: {q_bs}");
+        let q_inj = super::terminal::cmd_quote(r#"https://x.test/"&calc&"end"#);
+        assert!(!q_inj.contains(r#"\""#), "cmd_quote must not emit backslash-escaped quote for cmd.exe: {q_inj}");
+        assert_eq!(
+            q_inj.bytes().filter(|&b| b == b'"').count() % 2,
+            0,
+            "cmd_quote must keep quote count balanced for cmd.exe: {q_inj}"
+        );
+        // Verify `&calc&` stays inside double-quoted state in cmd.exe.
+        let mut in_quotes = false;
+        let mut found_amp = false;
+        for ch in q_inj.chars() {
+            if ch == '"' {
+                in_quotes = !in_quotes;
+            } else if ch == '&' {
+                found_amp = true;
+                assert!(in_quotes, "& must stay inside cmd.exe quotes: {q_inj}");
+            }
+        }
+        assert!(found_amp, "expected & in quoted payload: {q_inj}");
+        let cmd_wrap = super::terminal::build_cmd_wrapper_command(
+            "echo",
+            &[r#"a"&calc&"b"#.to_string()],
+            None,
+            &[],
+            &[("FORGEPROXY_URL", "https://x.test/?p=%PATH%".to_string())],
+        );
+        assert!(
+            cmd_wrap.contains("^%PATH^%"),
+            "cmd wrapper env_vars must escape %: {cmd_wrap}"
+        );
+        let cmd_inter = super::terminal::build_interactive_cmd_command(
+            "https://x.test/a(1)^%PATH%&calc",
+            &[("FORGEPROXY_URL", "https://x.test/?p=%PATH%".to_string())],
+            &[],
+        );
+        assert!(
+            cmd_inter.contains("^%PATH^%"),
+            "interactive cmd wrapper env_vars must escape %: {cmd_inter}"
+        );
+        assert!(
+            !cmd_inter.contains("Target: https://x.test/a(1)"),
+            "interactive cmd echo must sanitize parentheses: {cmd_inter}"
+        );
+        assert!(
+            !cmd_inter.contains("echo [ForgeProxy] Target: https://x.test/a 1 ^%PATH%"),
+            "interactive cmd echo must sanitize ^ and %: {cmd_inter}"
+        );
+        assert!(
+            !cmd_inter.contains("&calc"),
+            "interactive cmd echo must sanitize &: {cmd_inter}"
+        );
 
         // powershell_single_quote escapes Unicode smart single quotes too
         let ps_q = super::terminal::powershell_single_quote("it\u{2019}s");

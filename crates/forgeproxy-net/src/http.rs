@@ -811,6 +811,23 @@ impl HostAgentPool {
         body: &str,
         unpack: bool,
     ) -> SendResult {
+        if url.trim().contains(' ') {
+            let mut opts = self.opts.clone();
+            opts.net.platform_auth.clear();
+            return send_raw_bytes(
+                method,
+                url,
+                headers,
+                body.as_bytes(),
+                RawSendConfig {
+                    follow_redirects: false,
+                    unpack,
+                    preserve_content_length: false,
+                    cancel: None,
+                },
+                &opts,
+            );
+        }
         match self.agent_for_url(url) {
             Ok(a) => send_with_limit(&a, method, url, headers, body, unpack, self.opts.max_body),
             Err(e) => SendResult::transport_error(&format!("Request not sent: {e}")),
@@ -1081,19 +1098,8 @@ fn send_with_limit_untimed_bytes(
         return SendResult::transport_error("Request line contains invalid whitespace or control characters");
     }
     if url.contains(' ') {
-        let opts = SendOptions { max_body, ..Default::default() };
-        return send_raw_untimed_bytes(
-            method,
-            url,
-            headers,
-            body,
-            RawSendConfig {
-                follow_redirects: false,
-                unpack,
-                preserve_content_length: false,
-                cancel: None,
-            },
-            &opts,
+        return SendResult::transport_error(
+            "Request URL contains literal spaces; use send_with_bytes or HostAgentPool::send_without_auth to preserve upstream and TLS options",
         );
     }
     let mut req = agent.request(method, url);
