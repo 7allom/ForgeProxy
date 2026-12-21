@@ -49,7 +49,7 @@ pub fn extract(response: &str, location: u8, name: &str) -> Option<String> {
 
 /// Where a token is taken from each response. The string is the cookie name, the header name,
 /// or a regular expression (its first capture group, else the whole match).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TokenLocation {
     Cookie(String),
     Header(String),
@@ -80,7 +80,7 @@ pub fn extract_token(location: &TokenLocation, response: &str) -> Option<String>
 }
 
 /// Token encoding format used when pre-processing tokens for randomness analysis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum TokenFormat {
     #[default]
     Auto,
@@ -124,7 +124,7 @@ pub fn tokens_from_text(text: &str) -> Vec<String> {
 /// Structured randomness statistics over a set of captured tokens: lengths, Shannon entropy
 /// (overall and per character position) and the FIPS monobit ratio. The detailed FIPS
 /// bit-level report is [`analyse`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SequencerAnalysis {
     pub sample_count: usize,
     pub min_len: usize,

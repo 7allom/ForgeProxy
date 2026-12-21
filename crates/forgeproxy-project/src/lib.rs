@@ -8,7 +8,7 @@ pub(crate) use forgeproxy_proxy::proxy;
 pub(crate) use forgeproxy_scanner::{checks, scan, session};
 pub(crate) use forgeproxy_script::{rewrite, script};
 pub(crate) use forgeproxy_store::store;
-pub(crate) use forgeproxy_tools::{intruder, organizer, repeater};
+pub(crate) use forgeproxy_tools::{comparer, discovery, intruder, organizer, repeater, sequencer};
 
 pub mod project;
 pub mod settings;

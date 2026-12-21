@@ -14,7 +14,7 @@
 //! Bytes: the two buffers are compared offset by offset (shown as 16-byte hex dump rows); a
 //! byte differs when the other item has a different byte, or none, at that offset.
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ComparerItem {
     pub id: usize,
     /// e.g. "Proxy history #3 (Response)", "Repeater request" or "Selection (142 bytes)".
