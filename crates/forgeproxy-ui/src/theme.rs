@@ -358,8 +358,8 @@ pub fn install_fonts(ctx: &egui::Context) {
         "noto-mono".into(),
         Arc::new(FontData::from_static(include_bytes!("../../../assets/fonts/NotoSansMono-Regular.ttf"))),
     );
-    fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "noto".into());
-    fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "noto-mono".into());
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "noto".into());
+    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "noto-mono".into());
     fonts.families.insert(FontFamily::Name("bold".into()), vec!["noto-bold".into(), "noto".into()]);
     ctx.set_fonts(fonts);
 }

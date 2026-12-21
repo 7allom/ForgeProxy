@@ -391,7 +391,7 @@ fn mark_json_body(b: &str) -> String {
                 i = ws_start;
             }
         } else {
-            let ch = b[i..].chars().next().unwrap();
+            let Some(ch) = b[i..].chars().next() else { break };
             out.push(ch);
             i += ch.len_utf8();
         }

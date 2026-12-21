@@ -9,9 +9,7 @@ on:
       - 'tools/update_cwe.py'
       - 'assets/cwe/**'
       - 'crates/forgeproxy-core/src/findings.rs'
-      - 'src/scan.rs'
-      - 'src/checks/**'
-      - 'src/issue_defs.rs'
+      - 'crates/forgeproxy-scanner/src/**'
       - '.github/workflows/cwe-check.yml'
   workflow_dispatch:
   schedule:

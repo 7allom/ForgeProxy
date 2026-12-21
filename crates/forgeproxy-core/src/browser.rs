@@ -251,11 +251,15 @@ pub fn chromium_args_with(
         return args;
     }
     // the `--` terminator and address stay last: extra flags go in front of them
-    let url_arg = args.pop().expect("the address is always the last argument");
-    let sep_arg = args.pop().expect("option terminator precedes the address");
+    if args.len() >= 2 {
+        if let (Some(url_arg), Some(sep_arg)) = (args.pop(), args.pop()) {
+            args.extend(extra);
+            args.push(sep_arg);
+            args.push(url_arg);
+            return args;
+        }
+    }
     args.extend(extra);
-    args.push(sep_arg);
-    args.push(url_arg);
     args
 }
 

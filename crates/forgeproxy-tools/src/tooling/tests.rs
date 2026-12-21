@@ -367,7 +367,7 @@ mod tests {
 
         // and nothing holding it is left behind in the temporary directory
         let leftovers: Vec<std::path::PathBuf> =
-            std::fs::read_dir(std::env::temp_dir().join("forgeproxy-tools"))
+            std::fs::read_dir(crate::paths::data_dir().join("tmp"))
                 .map(|rd| {
                     rd.flatten()
                         .map(|e| e.path())
