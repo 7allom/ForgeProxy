@@ -970,16 +970,116 @@ impl CookieJar {
     }
 }
 
+/// Opt-in configuration for passively syncing cookies and auth/CSRF tokens from live Proxy traffic.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProxySyncConfig {
+    /// Master toggle (opt-in, defaults to `false`).
+    pub enabled: bool,
+    /// Optional explicit host pattern (e.g. `api.example.com`, `*.example.com`, or `[::1]:8443`).
+    /// When empty, syncing is restricted to the project's `TargetScope` (if it has an enabled
+    /// include rule; an empty scope syncs nothing so unrelated browsing cannot clobber the jar).
+    pub host_pattern: String,
+    /// Ingest response `Set-Cookie` headers into `SessionManager::cookie_jar`.
+    pub sync_cookies: bool,
+    /// When non-empty, capture `Authorization: Bearer <token>` from in-scope requests/responses
+    /// into this `SessionManager::vars` key.
+    pub bearer_var: String,
+    /// Optional custom/CSRF header name to watch on in-scope requests/responses (e.g. `X-CSRF-Token`).
+    pub token_header: String,
+    /// When `token_header` and `token_var` are non-empty, store the observed header value in this
+    /// `SessionManager::vars` key.
+    pub token_var: String,
+}
+
+impl Default for ProxySyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host_pattern: String::new(),
+            sync_cookies: true,
+            bearer_var: String::new(),
+            token_header: String::new(),
+            token_var: String::new(),
+        }
+    }
+}
+
+impl ProxySyncConfig {
+    /// True when passive Proxy sync is enabled and `url` matches either the explicit
+    /// `host_pattern` or a non-empty `TargetScope`.
+    pub fn matches_target(&self, url: &str, scope: &crate::scope::TargetScope) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let pat = self.host_pattern.trim();
+        if !pat.is_empty() {
+            let (host_port, _) = crate::http::split_url(url);
+            let (raw_host, port_opt) = crate::http::split_host_port(&host_port);
+            let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+            if host.is_empty() {
+                return false;
+            }
+            let default_port = if url.trim().to_ascii_lowercase().starts_with("https://") { 443 } else { 80 };
+            let port = port_opt.and_then(|p| p.parse::<u16>().ok()).unwrap_or(default_port);
+            let target = crate::upstream::authority(host, port);
+            return crate::upstream::host_matches_pattern(&target, pat);
+        }
+        // TargetScope::is_in_scope returns true when no include rules exist; require an explicit
+        // enabled include rule so an empty scope never ingests unrelated browsing traffic.
+        let has_active_include = scope
+            .include
+            .iter()
+            .any(|r| r.enabled && (!r.prefix.trim().is_empty() || (scope.advanced && r.has_parts())));
+        if !has_active_include {
+            return false;
+        }
+        scope.is_in_scope(url)
+    }
+}
+
+/// Summary returned by [`SessionManager::sync_from_proxy_exchange`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxySyncUpdate {
+    pub cookies_changed: bool,
+    pub vars_updated: usize,
+}
+
+fn extract_header_value(raw_headers: &str, name: &str) -> Option<String> {
+    let mut found = None;
+    for line in raw_headers.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        if k.trim().eq_ignore_ascii_case(name) {
+            let val = v.trim();
+            if !val.is_empty() {
+                found = Some(val.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn extract_bearer_token(raw_headers: &str) -> Option<String> {
+    let auth = extract_header_value(raw_headers, "authorization")?;
+    let (scheme, token) = auth.split_once(char::is_whitespace)?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let tok = token.trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
 /// All session state persisted with a project: cookie jar, recorded login macros, session rules,
-/// secondary user identities, and extracted macro variables.
+/// secondary user identities, extracted macro variables, and opt-in Proxy sync settings.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
 pub struct SessionManager {
     pub cookie_jar: CookieJar,
     pub macros: Vec<LoginMacro>,
     pub rules: Vec<SessionRule>,
     pub identities: Vec<UserIdentity>,
     pub vars: HashMap<String, String>,
+    pub proxy_sync: ProxySyncConfig,
     /// Monotonic refresh counter so concurrent workers that observe expiry for the same stale
     /// session do not trigger duplicate login macro runs.
     #[serde(skip)]
@@ -997,6 +1097,7 @@ impl PartialEq for SessionManager {
             && self.rules == other.rules
             && self.identities == other.identities
             && self.vars == other.vars
+            && self.proxy_sync == other.proxy_sync
     }
 }
 
@@ -1017,6 +1118,55 @@ impl SessionManager {
     /// True when at least one secondary or anonymous [`UserIdentity`] is enabled.
     pub fn has_enabled_identities(&self) -> bool {
         self.identities.iter().any(|id| id.enabled)
+    }
+
+    /// Passively ingest `Set-Cookie` headers and configured Bearer/CSRF/custom header tokens from
+    /// a completed proxied exchange. Returns zero changes when disabled or outside scope.
+    pub fn sync_from_proxy_exchange(
+        &mut self,
+        url: &str,
+        request_headers: &str,
+        response_headers: &str,
+        scope: &crate::scope::TargetScope,
+    ) -> ProxySyncUpdate {
+        if !self.proxy_sync.matches_target(url, scope) {
+            return ProxySyncUpdate::default();
+        }
+        let mut update = ProxySyncUpdate::default();
+        if self.proxy_sync.sync_cookies && !response_headers.is_empty() {
+            let before = self.cookie_jar.entries.clone();
+            self.cookie_jar.ingest_set_cookie(url, response_headers);
+            if self.cookie_jar.entries != before {
+                update.cookies_changed = true;
+            }
+        }
+        let bearer_var = self.proxy_sync.bearer_var.trim().to_string();
+        if !bearer_var.is_empty() {
+            let token = extract_bearer_token(response_headers)
+                .or_else(|| extract_bearer_token(request_headers));
+            if let Some(tok) = token {
+                if self.vars.get(&bearer_var).map(String::as_str) != Some(tok.as_str()) {
+                    self.vars.insert(bearer_var, tok);
+                    update.vars_updated += 1;
+                }
+            }
+        }
+        let token_hdr = self.proxy_sync.token_header.trim().to_string();
+        let token_var = self.proxy_sync.token_var.trim().to_string();
+        if !token_hdr.is_empty() && !token_var.is_empty() {
+            let val = extract_header_value(response_headers, &token_hdr)
+                .or_else(|| extract_header_value(request_headers, &token_hdr));
+            if let Some(v) = val {
+                if self.vars.get(&token_var).map(String::as_str) != Some(v.as_str()) {
+                    self.vars.insert(token_var, v);
+                    update.vars_updated += 1;
+                }
+            }
+        }
+        if update.cookies_changed || update.vars_updated > 0 {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        update
     }
 
     /// Apply matching rules' cookie jar and injected header templates to `headers`. Returns the
@@ -2102,5 +2252,78 @@ mod tests {
             replayed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-tenant")).unwrap().1,
             "tenant-b"
         );
+    }
+
+    #[test]
+    fn proxy_sync_respects_enabled_toggle_scope_and_updates_cookies_and_vars() {
+        let mut scope = crate::scope::TargetScope::default();
+        let mut mgr = SessionManager::default();
+        assert!(!mgr.proxy_sync.enabled, "proxy sync must be opt-in and default to false");
+
+        let req_hdrs = "GET /api/me HTTP/1.1\r\nHost: app.example.com\r\nAuthorization: Bearer req_jwt_1\r\nX-CSRF-Token: csrf_req_1\r\n";
+        let resp_hdrs = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=s123; Path=/; Secure; HttpOnly\r\n";
+
+        // 1. Disabled toggle is a no-op even when host matches scope.
+        scope.add("https://app.example.com/");
+        let upd = mgr.sync_from_proxy_exchange("https://app.example.com/api/me", req_hdrs, resp_hdrs, &scope);
+        assert_eq!(upd, ProxySyncUpdate::default());
+        assert!(mgr.cookie_jar.entries.is_empty());
+        assert!(mgr.vars.is_empty());
+
+        // 2. Enabled with empty TargetScope and empty host_pattern is a no-op (avoids clobbering jar).
+        mgr.proxy_sync.enabled = true;
+        mgr.proxy_sync.bearer_var = "access_token".into();
+        mgr.proxy_sync.token_header = "X-CSRF-Token".into();
+        mgr.proxy_sync.token_var = "csrf_token".into();
+        let empty_scope = crate::scope::TargetScope::default();
+        let upd = mgr.sync_from_proxy_exchange("https://unrelated.test/", req_hdrs, resp_hdrs, &empty_scope);
+        assert_eq!(upd, ProxySyncUpdate::default());
+        assert!(mgr.cookie_jar.entries.is_empty());
+        assert!(mgr.vars.is_empty());
+
+        // 3. Out-of-scope host ignored when using TargetScope.
+        let upd = mgr.sync_from_proxy_exchange("https://other.example.net/login", req_hdrs, resp_hdrs, &scope);
+        assert_eq!(upd, ProxySyncUpdate::default());
+        assert!(mgr.cookie_jar.entries.is_empty());
+
+        // 4. In-scope host updates cookie jar, Bearer var, and CSRF var.
+        let upd = mgr.sync_from_proxy_exchange("https://app.example.com/api/me", req_hdrs, resp_hdrs, &scope);
+        assert!(upd.cookies_changed);
+        assert_eq!(upd.vars_updated, 2);
+        assert_eq!(mgr.cookie_jar.entries.len(), 1);
+        assert_eq!(mgr.cookie_jar.entries[0].name, "sid");
+        assert_eq!(mgr.cookie_jar.entries[0].value, "s123");
+        assert!(mgr.cookie_jar.entries[0].http_only);
+        assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("req_jwt_1"));
+        assert_eq!(mgr.vars.get("csrf_token").map(String::as_str), Some("csrf_req_1"));
+
+        // 5. Response Authorization/CSRF headers override request headers (token rotation).
+        let rot_resp = "HTTP/1.1 200 OK\r\nAuthorization: Bearer resp_jwt_2\r\nX-CSRF-Token: csrf_resp_2\r\n";
+        let upd = mgr.sync_from_proxy_exchange("https://app.example.com/api/refresh", req_hdrs, rot_resp, &scope);
+        assert!(!upd.cookies_changed);
+        assert_eq!(upd.vars_updated, 2);
+        assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("resp_jwt_2"));
+        assert_eq!(mgr.vars.get("csrf_token").map(String::as_str), Some("csrf_resp_2"));
+
+        // 6. Explicit host_pattern handles IPv6 with port and ignores non-matching hosts.
+        mgr.proxy_sync.host_pattern = "[::1]:8443".into();
+        let upd_miss = mgr.sync_from_proxy_exchange("https://app.example.com/api/me", "", "HTTP/1.1 200 OK\r\nSet-Cookie: other=1\r\n", &scope);
+        assert_eq!(upd_miss, ProxySyncUpdate::default());
+        let upd_v6 = mgr.sync_from_proxy_exchange("https://[::1]:8443/api/me", "", "HTTP/1.1 200 OK\r\nSet-Cookie: v6sid=ok; Path=/\r\n", &empty_scope);
+        assert!(upd_v6.cookies_changed);
+        assert!(mgr.cookie_jar.entries.iter().any(|c| c.domain == "::1" && c.name == "v6sid" && c.value == "ok"));
+
+        // 7. Disabling sync_cookies skips Set-Cookie while still updating vars.
+        mgr.proxy_sync.sync_cookies = false;
+        let upd_no_cookie = mgr.sync_from_proxy_exchange(
+            "https://[::1]:8443/api/me",
+            "GET /api/me HTTP/1.1\r\nAuthorization: Bearer v6_jwt\r\n",
+            "HTTP/1.1 200 OK\r\nSet-Cookie: ignored=yes\r\n",
+            &empty_scope,
+        );
+        assert!(!upd_no_cookie.cookies_changed);
+        assert_eq!(upd_no_cookie.vars_updated, 1);
+        assert!(!mgr.cookie_jar.entries.iter().any(|c| c.name == "ignored"));
+        assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("v6_jwt"));
     }
 }

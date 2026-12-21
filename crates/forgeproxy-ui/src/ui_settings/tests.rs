@@ -598,4 +598,52 @@ mod tests {
         assert_eq!(mgr.identities[0].cookie_header, "sid=bob_sid");
         assert!(mgr.identities[0].headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer bob_jwt"));
     }
+
+    #[test]
+    fn settings_authentication_proxy_sync_controls_and_indicator() {
+        let (ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
+        ctx.enable_accesskit();
+        app.global.show_settings = true;
+        app.global.settings_page = SettingsPage::Authentication;
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            ..Default::default()
+        };
+
+        let labels_for = |app: &mut crate::state::App| -> Vec<String> {
+            let _ = ctx.run(input.clone(), |ctx| crate::ui_core::frame(app, ctx));
+            let out = ctx.run(input.clone(), |ctx| crate::ui_core::frame(app, ctx));
+            out.platform_output
+                .accesskit_update
+                .expect("accesskit update")
+                .nodes
+                .into_iter()
+                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .collect()
+        };
+
+        // 1. Default state: toggle visible, indicator hidden, detail controls collapsed.
+        let labels = labels_for(&mut app);
+        assert!(
+            labels.iter().any(|l| l.contains("Sync session from live Proxy traffic")),
+            "expected Proxy sync toggle in Session handling"
+        );
+        assert!(
+            !labels.iter().any(|l| l.contains("Proxy sync active")),
+            "indicator must not appear when disabled"
+        );
+
+        // 2. Enabled without scope or host pattern shows waiting indicator.
+        app.session.lock().unwrap().proxy_sync.enabled = true;
+        let labels = labels_for(&mut app);
+        assert!(labels.iter().any(|l| l.contains("Needs scope or host")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("Ingest response Set-Cookie into Cookie jar")));
+
+        // 3. Enabled with explicit host pattern shows active indicator.
+        app.session.lock().unwrap().proxy_sync.host_pattern = "app.example.com".into();
+        let labels = labels_for(&mut app);
+        assert!(labels.iter().any(|l| l.contains("Proxy sync active")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("Host pattern")), "{labels:?}");
+    }
 }

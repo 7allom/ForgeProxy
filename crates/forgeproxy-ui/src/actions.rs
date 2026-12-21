@@ -1293,6 +1293,63 @@ pub fn sync_site_map(app: &mut App) {
     );
 }
 
+/// Passively sync cookies and configured Bearer/CSRF/custom vars from newly completed Proxy
+/// exchanges into the project's `SessionManager` when `proxy_sync.enabled` is turned on.
+/// Always advances `proxy_sync_cursor` so enabling the toggle later never replays stale history.
+pub fn sync_proxy_session(app: &mut App) {
+    let sync_cfg = {
+        let mgr = app.project.session.lock().unwrap_or_else(|e| e.into_inner());
+        mgr.proxy_sync.clone()
+    };
+    let scope = app.project.target_scope.clone();
+    let cursor = &mut app.project.proxy_sync_cursor;
+    let pending: Vec<(usize, String)> = {
+        let hist = app.global.history.rows();
+        let last_id = hist.back().map(|e| e.id).unwrap_or(0);
+        if !sync_cfg.enabled || last_id < *cursor {
+            *cursor = last_id;
+            return;
+        }
+        if last_id == *cursor {
+            return;
+        }
+        let start = hist.partition_point(|e| e.id <= *cursor);
+        let matches: Vec<(usize, String)> = hist
+            .range(start..)
+            .filter(|e| e.tool == "Proxy")
+            .filter_map(|e| {
+                let url = crate::http::entry_url(e);
+                sync_cfg.matches_target(&url, &scope).then_some((e.id, url))
+            })
+            .collect();
+        *cursor = last_id;
+        matches
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let loaded: Vec<(String, String, String)> = pending
+        .into_iter()
+        .filter_map(|(id, url)| {
+            let entry = app.global.history.load(id)?;
+            let (req_head, _) = http::split_head_body_bytes(entry.request.bytes());
+            let (resp_head, _) = http::split_head_body_bytes(entry.response.bytes());
+            Some((
+                url,
+                String::from_utf8_lossy(req_head).into_owned(),
+                String::from_utf8_lossy(resp_head).into_owned(),
+            ))
+        })
+        .collect();
+    if loaded.is_empty() {
+        return;
+    }
+    let mut mgr = app.project.session.lock().unwrap_or_else(|e| e.into_inner());
+    for (url, req_head, resp_head) in loaded {
+        let _ = mgr.sync_from_proxy_exchange(&url, &req_head, &resp_head, &scope);
+    }
+}
+
 /// A recorded entry as a runnable `curl` command (for "Copy as cURL").
 pub fn entry_as_curl(e: &HttpEntry) -> String {
     crate::export::to_curl(&raw_request(e), &origin_of(&entry_url(e)))
