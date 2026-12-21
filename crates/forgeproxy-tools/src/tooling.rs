@@ -1439,6 +1439,7 @@ fn execute(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_process_group(&mut cmd);
     if tool.findings_format.is_enabled() {
         cmd.env_remove("FORCE_COLOR")
             .env_remove("CLICOLOR_FORCE");
@@ -1454,6 +1455,8 @@ fn execute(
         Ok(child) => child,
         Err(e) => return failed(format_spawn_error(&tool.display_name(), &program, &e)),
     };
+    #[cfg(windows)]
+    let mut job_guard = win_job::JobGuard::attach(&child);
 
     // written on a thread of its own: a program that does not read its input while filling
     // its output pipe would otherwise have both sides waiting on each other
@@ -1498,6 +1501,12 @@ fn execute(
             stopped = Some(RunStatus::TimedOut);
         }
         if stopped.is_some() {
+            #[cfg(windows)]
+            if let Some(job) = job_guard.as_mut() {
+                job.terminate();
+            }
+            #[cfg(unix)]
+            kill_process_group(child.id());
             let _ = child.kill();
             // reaped so the program does not stay about as a zombie
             let _ = child.wait();
@@ -1518,8 +1527,6 @@ fn execute(
     let stdout = out_kept.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
     if let Some(status) = stopped {
-        // what is stopped is the program this started; anything it started itself is its
-        // own business, and is left to finish or to be stopped by whatever started it
         let note = match status {
             RunStatus::Cancelled => format!("{}: stopped at your request.", tool.display_name()),
             _ => format!(
@@ -1562,6 +1569,151 @@ fn execute(
             exit_code: None,
             stdout,
         },
+    }
+}
+
+fn configure_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: `pid` is the positive process-group leader created via `CommandExt::process_group(0)`,
+        // so `-pid` targets only this spawned tool's process group.
+        unsafe {
+            let _ = kill(-(pid as i32), SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type Handle = *mut c_void;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+
+    pub(super) struct JobGuard(Handle);
+
+    // SAFETY: Win32 job object handles are kernel handles safe to move across threads.
+    unsafe impl Send for JobGuard {}
+
+    impl JobGuard {
+        pub(super) fn attach(child: &Child) -> Option<Self> {
+            // SAFETY: Creating an unnamed job object with null security attributes is valid.
+            let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `job` is a valid handle and `info` matches `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+            let ok_set = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok_set == 0 {
+                // SAFETY: `job` is a valid handle returned by `CreateJobObjectW`.
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            let proc_handle = child.as_raw_handle();
+            // SAFETY: Both `job` and `proc_handle` are valid kernel handles for the live child.
+            let ok_assign = unsafe { AssignProcessToJobObject(job, proc_handle) };
+            if ok_assign == 0 {
+                // SAFETY: `job` is a valid handle returned by `CreateJobObjectW`.
+                unsafe { CloseHandle(job) };
+                return None;
+            }
+            Some(Self(job))
+        }
+
+        pub(super) fn terminate(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid job handle owned by this guard.
+                unsafe {
+                    TerminateJobObject(self.0, 1);
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            self.terminate();
+        }
     }
 }
 

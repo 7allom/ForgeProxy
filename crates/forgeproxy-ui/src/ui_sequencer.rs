@@ -169,7 +169,8 @@ fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
     let (mut kind, mut text) = match &app.seq_location {
         TokenLocation::Cookie(s) => (0u8, s.clone()),
         TokenLocation::Header(s) => (1u8, s.clone()),
-        TokenLocation::Regex(s) => (2u8, s.clone()),
+        TokenLocation::FormField(s) => (2u8, s.clone()),
+        TokenLocation::Regex(s) => (3u8, s.clone()),
     };
     let running = app.seq_running;
     let prev_format = app.seq_format;
@@ -178,10 +179,12 @@ fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.add_enabled_ui(!running, |ui| {
                 ui.radio_value(&mut kind, 0, "Cookie");
                 ui.radio_value(&mut kind, 1, "Header");
-                ui.radio_value(&mut kind, 2, "Regex");
+                ui.radio_value(&mut kind, 2, "Form field");
+                ui.radio_value(&mut kind, 3, "Regex");
                 let hint = match kind {
                     0 => "cookie name (blank = first Set-Cookie)",
                     1 => "header name (e.g. X-Token)",
+                    2 => "field name (HTML input or JSON key)",
                     _ => "regex with one capture group",
                 };
                 let w = ui.available_width().clamp(150.0, 260.0);
@@ -219,6 +222,7 @@ fn capture(app: &mut App, ui: &mut Ui, p: &Palette) {
     app.seq_location = match kind {
         0 => TokenLocation::Cookie(text),
         1 => TokenLocation::Header(text),
+        2 => TokenLocation::FormField(text),
         _ => TokenLocation::Regex(text),
     };
     if app.seq_format != prev_format && !app.seq_samples.is_empty() {

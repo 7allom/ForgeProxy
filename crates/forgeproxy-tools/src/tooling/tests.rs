@@ -2576,4 +2576,57 @@ not-json-banner-line
             }
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_external_tool_kills_grandchild_process_group() {
+        let dir = std::env::temp_dir().join(format!("fp-pgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+
+        let mut tool = ExternalTool::default();
+        tool.name = "pgroup-test".into();
+        tool.command = "/bin/sh".into();
+        tool.args = format!(
+            "-c 'sleep 30 & echo $! > \"{}\" ; wait'",
+            pid_file.display()
+        );
+        tool.timeout_secs = 30;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let pid_file_bg = pid_file.clone();
+        let killer = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if pid_file_bg.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+
+        let outcome = execute(&tool, &ToolContext::default(), None, 0, &cancel);
+        let _ = killer.join();
+        assert_eq!(outcome.status, RunStatus::Cancelled);
+
+        let pid_str = std::fs::read_to_string(&pid_file).expect("grandchild pid written");
+        let pid: i32 = pid_str.trim().parse().expect("valid pid");
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let mut alive = true;
+        for _ in 0..40 {
+            // SAFETY: signal 0 only checks process existence without delivering a signal.
+            let rc = unsafe { kill(pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!alive, "grandchild pid {pid} should be terminated with process group");
+    }
 }

@@ -1316,7 +1316,15 @@ fn run_interactive_sign_in(
             }
             if config.record_steps {
                 for ev in &events {
-                    if ev.method == "Page.frameNavigated" {
+                    if ev.method == "Runtime.bindingCalled" {
+                        if ev.params.get("name").and_then(Value::as_str) == Some(LOGIN_RECORDER_BINDING) {
+                            if let Some(payload) = ev.params.get("payload").and_then(Value::as_str) {
+                                if let Ok(parsed) = serde_json::from_str::<Value>(payload) {
+                                    ingest_recorded_event(&parsed, &mut recorded_steps);
+                                }
+                            }
+                        }
+                    } else if ev.method == "Page.frameNavigated" {
                         let is_top = ev
                             .params
                             .get("frame")
@@ -1583,12 +1591,25 @@ pub fn is_secret_placeholder(value: &str) -> bool {
         || (trimmed.starts_with("{{secret:") && trimmed.ends_with("}}"))
 }
 
+const LOGIN_RECORDER_BINDING: &str = "__fpRecordEvent";
+
 /// Minimal JS event recorder injected via `Page.addScriptToEvaluateOnNewDocument` when
 /// "Record login steps" is enabled during interactive browser sign-in.
 pub const LOGIN_RECORDER_JS: &str = r#"(() => {
   if (window.__fpRecInstalled) return;
   window.__fpRecInstalled = true;
   window.__fpRec = window.__fpRec || [];
+
+  const emit = (ev) => {
+    const fn = window.__fpRecordEvent;
+    if (typeof fn === 'function') {
+      try {
+        fn(JSON.stringify(ev));
+        return;
+      } catch (_) {}
+    }
+    window.__fpRec.push(ev);
+  };
 
   const isUuidLike = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(s) || /[0-9a-f]{12,}/i.test(s);
   const esc = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/["\\]/g, '\\$&');
@@ -1652,7 +1673,7 @@ pub const LOGIN_RECORDER_JS: &str = r#"(() => {
     if (!sel) return;
     const isSecret = type === 'password';
     const isTotp = !isSecret && looksTotp(el);
-    window.__fpRec.push({
+    emit({
       kind: 'fill',
       selector: sel,
       value: isSecret ? '{{secret:password}}' : (isTotp ? '{{totp}}' : String(el.value ?? '')),
@@ -1670,12 +1691,29 @@ pub const LOGIN_RECORDER_JS: &str = r#"(() => {
     if (!el) return;
     const sel = stableSelector(el);
     if (!sel) return;
-    window.__fpRec.push({ kind: 'click', selector: sel });
+    emit({ kind: 'click', selector: sel });
+  }, true);
+  document.addEventListener('submit', (e) => {
+    const form = e.target;
+    if (!form || !form.querySelector) return;
+    const active = document.activeElement;
+    if (active && form.contains(active)) pushFill(active);
+    const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+    if (submitBtn) {
+      const sel = stableSelector(submitBtn);
+      if (sel) emit({ kind: 'click', selector: sel });
+    }
   }, true);
 })();"#;
 
 fn install_login_recorder(client: &CdpClient, stop: &AtomicBool) {
     let _ = client.call_with_stop("Page.enable", json!({}), stop);
+    let _ = client.call_with_stop("Runtime.enable", json!({}), stop);
+    let _ = client.call_with_stop(
+        "Runtime.addBinding",
+        json!({ "name": LOGIN_RECORDER_BINDING }),
+        stop,
+    );
     let _ = client.call_with_stop(
         "Page.addScriptToEvaluateOnNewDocument",
         json!({ "source": LOGIN_RECORDER_JS }),
@@ -1824,6 +1862,36 @@ fn replay_browser_login_pausable(
         .map_err(|e| e.to_string())
 }
 
+const SPA_SELECTOR_WAIT: Duration = Duration::from_secs(5);
+
+fn eval_bool_with_spa_wait(
+    client: &CdpClient,
+    expr: &str,
+    timeout: Duration,
+    pause: Option<&Arc<AtomicBool>>,
+    stop: &AtomicBool,
+) -> Result<bool, BrowserReplayError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        crate::scan::wait_if_paused(pause, stop);
+        if stop.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let ok = client
+            .eval_value_with_stop(expr, stop)
+            .map_err(BrowserReplayError::Failed)?
+            .as_bool()
+            .unwrap_or(false);
+        if ok {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Play back recorded browser login steps with Option B runtime secret + RFC 6238 TOTP expansion
 /// and typed [`BrowserReplayError`] signaling when interactive sign-in is required.
 pub fn replay_browser_login_with_secrets(
@@ -1863,11 +1931,7 @@ pub fn replay_browser_login_with_secrets(
                         return true;\
                     }})()"
                 );
-                let ok = client
-                    .eval_value_with_stop(&expr, stop)
-                    .map_err(BrowserReplayError::Failed)?
-                    .as_bool()
-                    .unwrap_or(false);
+                let ok = eval_bool_with_spa_wait(client, &expr, SPA_SELECTOR_WAIT, pause, stop)?;
                 if !ok {
                     if let Some(challenge) = detect_interactive_challenge(client, stop) {
                         return Err(BrowserReplayError::InteractiveRequired(challenge));
@@ -1887,11 +1951,7 @@ pub fn replay_browser_login_with_secrets(
                         return true;\
                     }})()"
                 );
-                let ok = client
-                    .eval_value_with_stop(&expr, stop)
-                    .map_err(BrowserReplayError::Failed)?
-                    .as_bool()
-                    .unwrap_or(false);
+                let ok = eval_bool_with_spa_wait(client, &expr, SPA_SELECTOR_WAIT, pause, stop)?;
                 if !ok {
                     if let Some(challenge) = detect_interactive_challenge(client, stop) {
                         return Err(BrowserReplayError::InteractiveRequired(challenge));
@@ -3544,5 +3604,98 @@ mod tests {
             }
             other => panic!("expected InteractiveRequired, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn login_recorder_uses_binding_and_hooks_submit() {
+        assert!(LOGIN_RECORDER_JS.contains(LOGIN_RECORDER_BINDING));
+        assert!(LOGIN_RECORDER_JS.contains("addEventListener('submit'"));
+    }
+
+    #[test]
+    fn eval_bool_with_spa_wait_retries_until_selector_appears() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim())
+                })
+                .unwrap();
+            let accept = crate::websocket::accept_key(key);
+            let hs = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(hs.as_bytes()).unwrap();
+            let mut eval_count = 0usize;
+            loop {
+                let mut hdr = [0u8; 2];
+                if stream.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let opcode = hdr[0] & 0x0f;
+                if opcode == 0x8 {
+                    break;
+                }
+                let masked = hdr[1] & 0x80 != 0;
+                let mut len = (hdr[1] & 0x7f) as usize;
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    if stream.read_exact(&mut ext).is_err() {
+                        break;
+                    }
+                    len = u16::from_be_bytes(ext) as usize;
+                }
+                let mut mask = [0u8; 4];
+                if masked && stream.read_exact(&mut mask).is_err() {
+                    break;
+                }
+                let mut payload = vec![0u8; len];
+                if stream.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if masked {
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= mask[i % 4];
+                    }
+                }
+                let msg: Value = serde_json::from_slice(&payload).unwrap();
+                let id = msg["id"].as_u64().unwrap();
+                eval_count += 1;
+                let ok = eval_count >= 3;
+                let body = json!({ "id": id, "result": { "result": { "value": ok } } }).to_string();
+                let b = body.as_bytes();
+                let mut frame = Vec::with_capacity(4 + b.len());
+                frame.push(0x81);
+                if b.len() < 126 {
+                    frame.push(b.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(b);
+                if stream.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let ws_url = format!("ws://{addr}/devtools/page/spa");
+        let stop = AtomicBool::new(false);
+        let client = CdpClient::connect_with_stop(&ws_url, Duration::from_secs(3), &stop).unwrap();
+        let found = eval_bool_with_spa_wait(&client, "true", Duration::from_secs(2), None, &stop)
+            .expect("spa wait succeeds");
+        client.close();
+        let _ = srv.join();
+        assert!(found, "expected selector wait to retry until third poll returns true");
     }
 }

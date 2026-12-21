@@ -260,7 +260,11 @@ where
     }
 
     let extensions = Arc::new(if cfg.extensions.is_empty() { vec![String::new()] } else { cfg.extensions.clone() });
-    let pool = ResourcePool::new(pool_opts);
+    let mut effective_pool_opts = pool_opts;
+    if cfg.delay_ms > 0 {
+        effective_pool_opts.delay_ms = effective_pool_opts.delay_ms.max(cfg.delay_ms);
+    }
+    let pool = ResourcePool::new(effective_pool_opts);
     let max_requests = cfg.max_requests.max(1);
     let sent_total = Arc::new(AtomicUsize::new(0));
     let on_hit = Arc::new(on_hit);
@@ -268,10 +272,13 @@ where
     let hits_all = Arc::new(Mutex::new(Vec::<DiscoveryHit>::new()));
 
     let mut visited_dirs: HashSet<String> = HashSet::new();
-    let mut visited_urls: HashSet<String> = HashSet::new();
+    let visited_urls = Arc::new(Mutex::new(HashSet::<String>::new()));
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     visited_dirs.insert(root_dir.clone());
     queue.push_back((root_dir, 0));
+
+    let has_extensionless = extensions.iter().any(|e| e.is_empty());
+    let has_with_ext = extensions.iter().any(|e| !e.is_empty());
 
     while let Some((dir_url, depth)) = queue.pop_front() {
         if stop.load(Ordering::SeqCst) || sent_total.load(Ordering::SeqCst) >= max_requests {
@@ -281,9 +288,7 @@ where
             continue;
         }
 
-        // Probe one random nonexistent path in `dir_url` to build this directory's soft-404 baseline
-        let probe_url = format!("{dir_url}/{}.txt", crate::insertion::nonce());
-        let baseline = {
+        let probe_baseline = |probe_url: String| -> Soft404Baseline {
             let mut hdrs = cfg.extra_headers.clone();
             if let Some(s) = &session {
                 let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
@@ -293,8 +298,24 @@ where
             }
             let r = pool.send(&stop, || http::send("GET", &probe_url, &hdrs, "", false, true, send_opts));
             sent_total.fetch_add(1, Ordering::SeqCst);
-            Arc::new(Soft404Baseline::from_response(&r))
+            Soft404Baseline::from_response(&r)
         };
+        // Probe extensionless and/or dotted random paths so SPA route fallbacks (200 index.html
+        // for extensionless routes, 404 for static .txt) don't flood results with false positives.
+        let bare_baseline = if has_extensionless {
+            Some(Arc::new(probe_baseline(format!("{dir_url}/{}", crate::insertion::nonce()))))
+        } else {
+            None
+        };
+        let ext_baseline = if has_with_ext && !stop.load(Ordering::SeqCst) && sent_total.load(Ordering::SeqCst) < max_requests {
+            Some(Arc::new(probe_baseline(format!("{dir_url}/{}.txt", crate::insertion::nonce()))))
+        } else {
+            None
+        };
+        let fallback_baseline = bare_baseline
+            .clone()
+            .or_else(|| ext_baseline.clone())
+            .unwrap_or_else(|| Arc::new(Soft404Baseline::default()));
 
         if stop.load(Ordering::SeqCst) || sent_total.load(Ordering::SeqCst) >= max_requests {
             break;
@@ -303,7 +324,6 @@ where
         let per_dir_total = candidates.len().saturating_mul(extensions.len());
         let next_idx = Arc::new(AtomicUsize::new(0));
         let discovered_dirs = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_in_dir = Arc::new(Mutex::new(HashSet::<String>::new()));
         let workers = cfg.concurrency.max(1).min(per_dir_total.max(1));
         let mut handles = Vec::with_capacity(workers);
 
@@ -311,7 +331,9 @@ where
             let dir_url = dir_url.clone();
             let candidates = candidates.clone();
             let extensions = extensions.clone();
-            let baseline = baseline.clone();
+            let bare_baseline = bare_baseline.clone();
+            let ext_baseline = ext_baseline.clone();
+            let fallback_baseline = fallback_baseline.clone();
             let next_idx = next_idx.clone();
             let sent_total = sent_total.clone();
             let stop = stop.clone();
@@ -325,7 +347,7 @@ where
             let on_progress = on_progress.clone();
             let hits_all = hits_all.clone();
             let discovered_dirs = discovered_dirs.clone();
-            let seen_in_dir = seen_in_dir.clone();
+            let visited_urls = visited_urls.clone();
             let max_depth = cfg.max_depth;
             let extra_headers = cfg.extra_headers.clone();
 
@@ -352,7 +374,7 @@ where
                     };
                     let url = format!("{dir_url}/{seg}");
                     {
-                        let mut seen = seen_in_dir.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut seen = visited_urls.lock().unwrap_or_else(|e| e.into_inner());
                         if !seen.insert(url.clone()) {
                             continue;
                         }
@@ -403,6 +425,12 @@ where
                         break;
                     }
                     on_progress(current, max_requests, url.clone());
+                    let seg_last = seg.rsplit('/').next().unwrap_or(&seg);
+                    let baseline = if seg_last.contains('.') {
+                        ext_baseline.as_deref().unwrap_or(&fallback_baseline)
+                    } else {
+                        bare_baseline.as_deref().unwrap_or(&fallback_baseline)
+                    };
                     if r.error.is_some() || baseline.is_missing(&r) {
                         continue;
                     }
@@ -448,9 +476,6 @@ where
         }
         for h in handles {
             let _ = h.join();
-        }
-        for u in seen_in_dir.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            visited_urls.insert(u.clone());
         }
         let mut next_dirs = discovered_dirs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         next_dirs.sort();
@@ -597,5 +622,82 @@ mod tests {
             rec.history.rows().iter().all(|r| r.site_map_eligible == Some(true)),
             "recorded discovery hits must be explicitly tagged site_map_eligible = Some(true)"
         );
+    }
+
+    #[test]
+    fn discovery_filters_spa_extensionless_soft_404_when_txt_returns_404() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = stop_srv.clone();
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                        let (status, body) = if path == "/api/health" {
+                            ("200 OK", "{\"healthy\":true}")
+                        } else if path.ends_with(".txt") || path.ends_with(".json") {
+                            ("404 Not Found", "not found")
+                        } else {
+                            ("200 OK", "<html><body>SPA index fallback</body></html>")
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                        let _ = sock.flush();
+                        let _ = sock.shutdown(std::net::Shutdown::Write);
+                        let mut drain = [0u8; 64];
+                        let _ = sock.read(&mut drain);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = DiscoveryConfig {
+            base_url: format!("http://127.0.0.1:{port}"),
+            source: InputSource::List,
+            list: "api/health\nmissing-route\nanother-missing".into(),
+            include_site_map_names: false,
+            extensions: vec![String::new(), ".json".into()],
+            max_depth: 0,
+            max_requests: 50,
+            concurrency: 2,
+            delay_ms: 0,
+            respect_scope: false,
+            extra_headers: Vec::new(),
+            scripts: Vec::new(),
+        };
+        let hits = run_discovery(
+            &cfg,
+            Vec::new(),
+            &TargetScope::default(),
+            PoolSettings { concurrency: 2, delay_ms: 0, retries: 0, back_off: false, max_backoff_secs: 0 },
+            &SendOptions::default(),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |_, _, _| {},
+        )
+        .unwrap();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+
+        let urls: Vec<String> = hits.iter().map(|h| h.url.clone()).collect();
+        assert_eq!(urls, vec![format!("http://127.0.0.1:{port}/api/health")]);
     }
 }
