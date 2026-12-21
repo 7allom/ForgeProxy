@@ -53,6 +53,7 @@ pub fn extract(response: &str, location: u8, name: &str) -> Option<String> {
 pub enum TokenLocation {
     Cookie(String),
     Header(String),
+    FormField(String),
     Regex(String),
 }
 
@@ -62,11 +63,12 @@ impl Default for TokenLocation {
     }
 }
 
-/// Pull a token from a response by the chosen location. Cookie and Regex reuse [`extract`];
-/// Header reads a `Name: value` line from the response head.
+/// Pull a token from a response by the chosen location. Cookie, FormField, and Regex reuse
+/// [`extract`]; Header reads a `Name: value` line from the response head.
 pub fn extract_token(location: &TokenLocation, response: &str) -> Option<String> {
     match location {
         TokenLocation::Cookie(name) => extract(response, 0, name),
+        TokenLocation::FormField(name) => extract(response, 1, name),
         TokenLocation::Regex(pattern) => extract(response, 2, pattern),
         TokenLocation::Header(name) => {
             let name = name.trim();
@@ -235,7 +237,14 @@ pub fn decode_tokens_with_format(tokens: &[String], format: TokenFormat) -> (Tok
             (TokenFormat::Base64, Some(per_tok))
         }
         TokenFormat::Auto => {
-            if toks.iter().all(|t| t.len() % 2 == 0 && t.bytes().all(|b| b.is_ascii_hexdigit())) {
+            let has_hex_alpha = toks
+                .iter()
+                .any(|t| t.bytes().any(|b| b.is_ascii_hexdigit() && !b.is_ascii_digit()));
+            if has_hex_alpha
+                && toks
+                    .iter()
+                    .all(|t| t.len() % 2 == 0 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
                 return decode_tokens_with_format(tokens, TokenFormat::Hex);
             }
             let has_b64_markers = toks.iter().any(|t| {
@@ -616,15 +625,24 @@ pub fn analyse_with_format(raw: &[String], format: TokenFormat) -> String {
 /// per-position character tests, since every low-order digit is used evenly, and still give an
 /// attacker every token issued to someone else.
 pub fn sequence_warning(tokens: &[String]) -> Option<String> {
+    // Select radix once for the whole sample so hex counters don't flip between base 10 and 16.
+    let use_hex = tokens
+        .iter()
+        .map(|t| t.trim())
+        .any(|t| t.bytes().any(|b| b.is_ascii_hexdigit() && !b.is_ascii_digit()));
     let numbers: Vec<u128> = tokens
         .iter()
         .filter_map(|t| {
             let t = t.trim();
             // small enough that every difference between two of them fits an i128
-            if t.len() <= 36 && t.bytes().all(|b| b.is_ascii_digit()) {
+            if use_hex {
+                if t.len() <= 30 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    u128::from_str_radix(t, 16).ok()
+                } else {
+                    None
+                }
+            } else if t.len() <= 36 && t.bytes().all(|b| b.is_ascii_digit()) {
                 t.parse().ok()
-            } else if t.len() <= 30 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
-                u128::from_str_radix(t, 16).ok()
             } else {
                 None
             }
@@ -1043,12 +1061,13 @@ mod tests {
 
         // Token extraction matrix (Cookie, Header, Form/JSON field, Regex)
         let resp = "HTTP/1.1 200 OK\nSet-Cookie: sid=abc123; Path=/\nX-Token: hdr-value\n\n<input name=\"csrf\" value=\"tok9\"> body tok=zzz9";
-        let extract_cases: [(&str, Option<String>, Option<&str>); 7] = [
+        let extract_cases: [(&str, Option<String>, Option<&str>); 8] = [
             ("extract location 0 (Set-Cookie)", extract(resp, 0, "sid"), Some("abc123")),
             ("extract location 1 (HTML input field)", extract(resp, 1, "csrf"), Some("tok9")),
             ("extract location 2 (Regex capture)", extract(resp, 2, r#"value="(\w+)""#), Some("tok9")),
             ("TokenLocation::Cookie", extract_token(&TokenLocation::Cookie("sid".into()), resp), Some("abc123")),
             ("TokenLocation::Header", extract_token(&TokenLocation::Header("X-Token".into()), resp), Some("hdr-value")),
+            ("TokenLocation::FormField", extract_token(&TokenLocation::FormField("csrf".into()), resp), Some("tok9")),
             ("TokenLocation::Regex", extract_token(&TokenLocation::Regex(r"tok=(\w+)".into()), resp), Some("zzz9")),
             ("TokenLocation::Header ignores missing and status line", extract_token(&TokenLocation::Header("HTTP/1.1".into()), resp), None),
         ];
@@ -1314,6 +1333,32 @@ mod tests {
             })
             .collect();
         assert!(sequence_warning(&random).is_none());
+
+        // Incrementing hex counter crosses between all-digit and lettered tokens.
+        let hex_counter: Vec<String> = (0x00001000u64..0x00001080u64)
+            .map(|v| format!("{v:08x}"))
+            .collect();
+        assert!(
+            sequence_warning(&hex_counter).is_some(),
+            "hex counter should be detected as a sequence"
+        );
+    }
+
+    #[test]
+    fn auto_format_keeps_even_length_decimal_tokens_as_ascii() {
+        let dec_tokens: Vec<String> = (0..120u64)
+            .map(|i| format!("{:08}", (i * 7919) % 100_000_000))
+            .collect();
+        let (resolved, decoded) = decode_tokens_with_format(&dec_tokens, TokenFormat::Auto);
+        assert_eq!(resolved, TokenFormat::Ascii);
+        assert!(decoded.is_none());
+
+        let hex_tokens: Vec<String> = (0..120u64)
+            .map(|i| format!("{:08x}", 0x1000a000 + i * 7919))
+            .collect();
+        let (resolved_hex, decoded_hex) = decode_tokens_with_format(&hex_tokens, TokenFormat::Auto);
+        assert_eq!(resolved_hex, TokenFormat::Hex);
+        assert!(decoded_hex.is_some());
     }
 
     #[test]

@@ -563,6 +563,47 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
             if let Some(m) = mgr.macros.get_mut(macro_idx) {
                 if let Some(steps) = m.browser_steps_mut() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.menu_button("Add step", |ui| {
+                            use crate::cdp::BrowserLoginStep;
+                            if ui.button("Navigate").clicked() {
+                                steps.push(BrowserLoginStep::Navigate { url: String::new() });
+                                ui.close_menu();
+                            }
+                            if ui.button("Fill").clicked() {
+                                steps.push(BrowserLoginStep::Fill {
+                                    selector: String::new(),
+                                    value: String::new(),
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button("Click").clicked() {
+                                steps.push(BrowserLoginStep::Click {
+                                    selector: String::new(),
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button("Wait for selector").clicked() {
+                                steps.push(BrowserLoginStep::WaitForSelector {
+                                    selector: String::new(),
+                                    timeout_ms: 5_000,
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button("Wait for URL").clicked() {
+                                steps.push(BrowserLoginStep::WaitForUrl {
+                                    pattern: String::new(),
+                                    timeout_ms: 5_000,
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button("Wait (ms)").clicked() {
+                                steps.push(BrowserLoginStep::WaitMs { ms: 500 });
+                                ui.close_menu();
+                            }
+                        });
+                    });
                     let mut rem_step = None;
                     for (si, step) in steps.iter_mut().enumerate() {
                         ui.add_space(4.0);
