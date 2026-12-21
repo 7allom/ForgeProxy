@@ -47,7 +47,11 @@ pub(super) fn scanner_form_login(app: &mut App, ui: &mut Ui, p: &Palette) {
         let url_ready = has_full_login_url || !app.scan_login_test_url.trim().is_empty();
         let can_test = !app.scan_login_test_running && creds_ready && url_ready;
         if theme::plain_button(ui, p, if app.scan_login_test_running { "Testing..." } else { "Test login" }, can_test).clicked() {
-            let url = app.scan_login_test_url.clone();
+            let url = if has_full_login_url {
+                app.scan_login_url.trim().to_string()
+            } else {
+                app.scan_login_test_url.clone()
+            };
             crate::actions::test_scanner_login(app, url);
         }
     });
@@ -533,7 +537,7 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
             if !referenced_secrets.is_empty() {
                 ui.add_space(4.0);
-                ui.label(bold("Runtime secrets (Option B — memory only)", theme::FONT_CAPTION).color(p.strong));
+                ui.label(bold("Runtime secrets (memory only)", theme::FONT_CAPTION).color(p.strong));
                 egui::Grid::new(("browser_macro_secrets", macro_idx)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
                     for key in &referenced_secrets {
                         let label = if key == "totp" {

@@ -592,6 +592,22 @@ pub fn build_browser_launch_args(
     args
 }
 
+fn resolve_launch_start_url<'a>(
+    mode: &'a CdpLaunchMode,
+    explicit_start_url: Option<&'a str>,
+) -> Option<&'a str> {
+    explicit_start_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| match mode {
+            CdpLaunchMode::Headless => None,
+            CdpLaunchMode::Visible { start_url } => {
+                let s = start_url.trim();
+                if s.is_empty() { None } else { Some(s) }
+            }
+        })
+}
+
 /// Managed Chromium process with automatic process-tree teardown and temp profile cleanup.
 pub struct CdpBrowser {
     child: Child,
@@ -625,13 +641,13 @@ impl CdpBrowser {
         timeout: Duration,
         stop: Option<&AtomicBool>,
     ) -> Result<Self, String> {
-        let _ = start_url;
-        Self::launch_with_mode(
+        Self::launch_with_mode_and_start_url(
             CdpLaunchMode::Headless,
             browser_override,
             extra_args,
             upstream,
             verify_tls,
+            start_url,
             timeout,
             stop,
         )
@@ -648,6 +664,29 @@ impl CdpBrowser {
         timeout: Duration,
         stop: Option<&AtomicBool>,
     ) -> Result<Self, String> {
+        Self::launch_with_mode_and_start_url(
+            mode,
+            browser_override,
+            extra_args,
+            upstream,
+            verify_tls,
+            None,
+            timeout,
+            stop,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_with_mode_and_start_url(
+        mode: CdpLaunchMode,
+        browser_override: Option<&str>,
+        extra_args: &str,
+        upstream: &crate::upstream::UpstreamProxyConfig,
+        verify_tls: bool,
+        explicit_start_url: Option<&str>,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Err("Browser launch cancelled".into());
         }
@@ -657,13 +696,7 @@ impl CdpBrowser {
                 .to_string()
         })?;
 
-        let start_url_ref = match &mode {
-            CdpLaunchMode::Headless => None,
-            CdpLaunchMode::Visible { start_url } => {
-                let s = start_url.trim();
-                if s.is_empty() { None } else { Some(s) }
-            }
-        };
+        let start_url_ref = resolve_launch_start_url(&mode, explicit_start_url);
         let extra_tokens = crate::tokenize::tokenize(extra_args);
         let net_args = browser_network_args(upstream, verify_tls, start_url_ref, &extra_tokens)?;
         let mut combined_extra = net_args;
@@ -985,7 +1018,9 @@ pub fn extract_all_cookie_entries(
                 }
             }
             let value = c.get("value").and_then(Value::as_str).unwrap_or("").to_string();
-            let domain = c.get("domain").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let domain = crate::session::normalize_cookie_domain(
+                c.get("domain").and_then(Value::as_str).unwrap_or(""),
+            );
             let path = c
                 .get("path")
                 .and_then(Value::as_str)
@@ -2917,6 +2952,23 @@ mod tests {
     }
 
     #[test]
+    fn resolve_launch_start_url_preserves_headless_start_url() {
+        assert_eq!(
+            resolve_launch_start_url(&CdpLaunchMode::Headless, Some(" https://app.test/ ")),
+            Some("https://app.test/")
+        );
+        assert_eq!(resolve_launch_start_url(&CdpLaunchMode::Headless, Some("   ")), None);
+        assert_eq!(resolve_launch_start_url(&CdpLaunchMode::Headless, None), None);
+        assert_eq!(
+            resolve_launch_start_url(
+                &CdpLaunchMode::Visible { start_url: "https://login.test/".into() },
+                None
+            ),
+            Some("https://login.test/")
+        );
+    }
+
+    #[test]
     fn cdp_client_call_with_stop_aborts_promptly() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3247,8 +3299,11 @@ mod tests {
         let cookies = extract_all_cookie_entries(&client, &stop).unwrap();
         assert_eq!(cookies.len(), 2, "expired cookie must be skipped");
         assert_eq!(cookies[0].name, "sid");
-        assert_eq!(cookies[0].domain, ".app.example.com");
+        assert_eq!(cookies[0].domain, "app.example.com");
         assert!(cookies[0].http_only && cookies[0].secure);
+        let jar = crate::session::CookieJar { entries: cookies.clone() };
+        assert_eq!(jar.cookie_header_for("https://app.example.com/"), Some("sid=sess_live".into()));
+        assert_eq!(jar.cookie_header_for("https://sub.app.example.com/"), Some("sid=sess_live".into()));
         assert_eq!(cookies[1].name, "sso");
         assert_eq!(cookies[1].path, "/oauth");
         assert!(!cookies[1].http_only && cookies[1].secure);

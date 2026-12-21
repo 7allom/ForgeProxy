@@ -389,8 +389,8 @@ fn strip_auth_headers(hv: &mut Vec<(String, String)>) {
 }
 
 fn apply_identity_headers(hv: &mut Vec<(String, String)>, id: &crate::session::UserIdentity) {
+    strip_auth_headers(hv);
     if id.is_anonymous() {
-        strip_auth_headers(hv);
         return;
     }
     for (k, v) in &id.headers {
@@ -1175,6 +1175,32 @@ mod tests {
 
         assert!(listener.accept().is_err(), "missing/disabled identity must not send over the wire");
         assert_eq!(rec.history.len(), 0, "missing/disabled identity error must not be recorded");
+    }
+
+    #[test]
+    fn apply_identity_headers_strips_primary_auth_before_partial_named_identity() {
+        let mut hv = vec![
+            ("Host".into(), "api.example.com".into()),
+            ("Authorization".into(), "Bearer primary".into()),
+            ("Cookie".into(), "sid=primary".into()),
+            ("X-API-Key".into(), "primary-key".into()),
+            ("X-Trace".into(), "keep".into()),
+        ];
+        let bob = crate::session::UserIdentity {
+            name: "bob".into(),
+            enabled: true,
+            cookie_header: "sid=bob".into(),
+            ..Default::default()
+        };
+        apply_identity_headers(&mut hv, &bob);
+        assert_eq!(
+            hv,
+            vec![
+                ("Host".into(), "api.example.com".into()),
+                ("X-Trace".into(), "keep".into()),
+                ("Cookie".into(), "sid=bob".into()),
+            ]
+        );
     }
 }
 

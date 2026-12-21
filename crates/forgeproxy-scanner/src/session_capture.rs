@@ -190,17 +190,20 @@ pub fn extract_session_from_request(
 
 fn upsert_cookie_entries(jar: &mut CookieJar, entries: &[CookieEntry]) {
     for entry in entries {
-        if entry.name.trim().is_empty() || entry.domain.trim().is_empty() {
+        let domain = crate::session::normalize_cookie_domain(&entry.domain);
+        if entry.name.trim().is_empty() || domain.is_empty() {
             continue;
         }
-        if let Some(existing) = jar
-            .entries
-            .iter_mut()
-            .find(|c| c.name == entry.name && c.domain == entry.domain && c.path == entry.path)
-        {
-            *existing = entry.clone();
+        let mut normalized = entry.clone();
+        normalized.domain = domain;
+        if let Some(existing) = jar.entries.iter_mut().find(|c| {
+            c.name == normalized.name
+                && crate::session::normalize_cookie_domain(&c.domain) == normalized.domain
+                && c.path == normalized.path
+        }) {
+            *existing = normalized;
         } else {
-            jar.entries.push(entry.clone());
+            jar.entries.push(normalized);
         }
     }
 }
@@ -236,6 +239,10 @@ pub fn apply_captured_to_session(
             if let Some(tok) = &artifacts.bearer_token {
                 mgr.vars.insert("access_token".into(), tok.clone());
                 inject_headers.push(("Authorization".into(), "Bearer {{access_token}}".into()));
+            } else if let Some((user, pass)) = &artifacts.basic_auth {
+                let encoded = crate::codec::base64_encode(format!("{user}:{pass}").as_bytes(), false, true);
+                mgr.vars.insert("basic_auth".into(), encoded);
+                inject_headers.push(("Authorization".into(), "Basic {{basic_auth}}".into()));
             }
             for (hname, hval) in &artifacts.api_key_headers {
                 let var = sanitize_var_key(hname);
@@ -287,6 +294,9 @@ pub fn apply_captured_to_session(
             let mut headers: Vec<(String, String)> = Vec::new();
             if let Some(tok) = &artifacts.bearer_token {
                 headers.push(("Authorization".into(), format!("Bearer {tok}")));
+            } else if let Some((user, pass)) = &artifacts.basic_auth {
+                let encoded = crate::codec::base64_encode(format!("{user}:{pass}").as_bytes(), false, true);
+                headers.push(("Authorization".into(), format!("Basic {encoded}")));
             }
             for (hname, hval) in &artifacts.api_key_headers {
                 if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(hname)) {
@@ -1120,5 +1130,61 @@ mod tests {
         mgr.run_macro_by_name("OAuthRT", &opts).unwrap();
         assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("at_1"));
         assert_eq!(mgr.vars.get("refresh_token").map(String::as_str), Some("rt_rotated_2"));
+    }
+
+    #[test]
+    fn apply_captured_to_session_persists_basic_auth_and_normalizes_cookie_domain() {
+        let artifacts = CapturedSessionArtifacts {
+            host: "app.example.com".into(),
+            scheme_is_https: true,
+            path: "/api".into(),
+            cookies: vec![CookieEntry {
+                name: "sid".into(),
+                value: "s1".into(),
+                domain: ".App.Example.COM".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+            }],
+            bearer_token: None,
+            basic_auth: Some(("alice".into(), "secret".into())),
+            api_key_headers: Vec::new(),
+        };
+        let expected_b64 = crate::codec::base64_encode(b"alice:secret", false, true);
+
+        let mut mgr = SessionManager::default();
+        apply_captured_to_session(
+            &mut mgr,
+            SessionCaptureTarget::SessionRuleAndVars {
+                rule_name: "BasicRule".into(),
+                host_pattern: "app.example.com".into(),
+            },
+            &artifacts,
+        );
+        assert_eq!(mgr.cookie_jar.entries[0].domain, "app.example.com");
+        assert_eq!(mgr.vars.get("basic_auth").map(String::as_str), Some(expected_b64.as_str()));
+        assert!(
+            mgr.rules[0]
+                .inject_headers
+                .iter()
+                .any(|(k, v)| k == "Authorization" && v == "Basic {{basic_auth}}")
+        );
+
+        apply_captured_to_session(
+            &mut mgr,
+            SessionCaptureTarget::UserIdentity {
+                existing_idx: None,
+                name: "Alice".into(),
+                role: "user".into(),
+            },
+            &artifacts,
+        );
+        let expected_hdr = format!("Basic {expected_b64}");
+        assert!(
+            mgr.identities[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Authorization" && v == &expected_hdr)
+        );
     }
 }
