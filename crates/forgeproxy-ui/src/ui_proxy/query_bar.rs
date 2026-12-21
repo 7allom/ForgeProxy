@@ -1,6 +1,5 @@
 //! Unified FTS5-backed search bar widget: token-tinting `LayoutJob`, inline error badge,
-//! context-aware autocomplete popup, multi-select Presets dropdown with Save/Rename/Delete,
-//! and 3-column `?` cheat-sheet popover.
+//! context-aware autocomplete popup, and multi-select Presets dropdown with Save/Rename/Delete.
 
 use crate::presets::{self, FilterPreset, PresetScope};
 use crate::query::{lexer, CompiledQuery, QueryError};
@@ -11,7 +10,7 @@ use egui::{text::LayoutJob, Color32, FontId, RichText, Stroke, TextFormat, Ui};
 
 const AUTOCOMPLETE_MAX: usize = 8;
 
-/// Keys offered in autocomplete and the `?` cheat-sheet.
+/// Keys offered in inline autocomplete.
 pub const KEY_HELP: &[(&str, &str)] = &[
     ("host:", "Host substring, :=exact, ^, $, /re/"),
     ("path:", "Path substring, :=exact, ^, $, /re/"),
@@ -31,17 +30,6 @@ pub const KEY_HELP: &[(&str, &str)] = &[
     ("source:", "Tool name (Proxy, Repeater…)"),
     ("id: / row:", "Entry ID, range, comparison"),
     ("preset:", "Expand saved/built-in preset"),
-];
-
-const EXAMPLES: &[(&str, &str)] = &[
-    ("Hide static assets", "preset:no-static"),
-    ("API errors", "host:api status:>=400"),
-    ("Auth & cookies", "has:auth OR has:cookie"),
-    ("Slow POST/PUT", "method:POST,PUT time:>500ms"),
-    ("Header match", "res.header:set-cookie=httponly"),
-    ("JSON path match", "json:user.role=admin"),
-    ("Regex on response", r#"res:/"error"\s*:/"#),
-    ("Missing HSTS on 2xx", "status:2xx -header:strict-transport-security"),
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -66,7 +54,7 @@ struct HostMimeCache {
 }
 
 /// Draw the unified query bar (TextEdit with token tinting, clear button, error badge,
-/// inline autocomplete), Presets multi-select dropdown, and `?` cheat-sheet popover.
+/// inline autocomplete) and Presets multi-select dropdown.
 pub fn unified_query_bar(
     app: &mut App,
     ui: &mut Ui,
@@ -100,7 +88,7 @@ pub fn unified_query_bar(
         ui.spacing_mut().item_spacing.x = 3.0;
         let edit = egui::TextEdit::singleline(query)
             .id(edit_id)
-            .hint_text("Filter traffic… e.g. preset:no-static status:>=400 jwt")
+            .hint_text("Filter traffic... (host:, status:, /regex/)")
             .desired_width(desired_width)
             .font(FontId::monospace(theme::FONT_CODE))
             .layouter(&mut layouter);
@@ -240,9 +228,6 @@ pub fn unified_query_bar(
             salt,
             &mut qb,
         );
-
-        // 3-column `?` cheat-sheet popover.
-        cheat_sheet_popover(app, ui, p, query, salt);
     });
 
     ui.ctx().data_mut(|d| d.insert_temp(state_id, qb));
@@ -510,97 +495,6 @@ fn draw_preset_row(
             });
         }
     });
-}
-
-fn cheat_sheet_popover(app: &App, ui: &mut Ui, p: &Palette, query: &mut String, salt: &str) {
-    let mut insert_example: Option<String> = None;
-    let mut toggle_preset: Option<(String, bool)> = None;
-    let resolved = presets::resolve_all(
-        &app.project.filter_presets,
-        &app.global.settings.filter_presets,
-    );
-
-    theme::menu_button(ui, p, (salt, "help_popover"), "?", |ui| {
-        ui.set_min_width(640.0);
-        ui.columns(3, |cols| {
-            // Column 1: Keys
-            cols[0].label(RichText::new("Keys").strong().size(theme::FONT_UI).color(p.accent));
-            cols[0].separator();
-            for (k, desc) in KEY_HELP {
-                cols[0].horizontal(|ui| {
-                    ui.label(
-                        RichText::new(*k)
-                            .font(FontId::monospace(theme::FONT_CAPTION))
-                            .color(p.ed_header_name),
-                    );
-                    ui.label(RichText::new(*desc).size(theme::FONT_CAPTION).color(p.text));
-                });
-            }
-
-            // Column 2: Examples
-            cols[1].label(RichText::new("Examples").strong().size(theme::FONT_UI).color(p.accent));
-            cols[1].separator();
-            for (label, ex) in EXAMPLES {
-                if cols[1]
-                    .selectable_label(
-                        false,
-                        RichText::new(*ex)
-                            .font(FontId::monospace(theme::FONT_CAPTION))
-                            .color(p.ed_param_value),
-                    )
-                    .on_hover_text(*label)
-                    .clicked()
-                {
-                    insert_example = Some((*ex).to_string());
-                }
-            }
-
-            // Column 3: Saved Presets
-            cols[2].label(RichText::new("Saved Presets").strong().size(theme::FONT_UI).color(p.accent));
-            cols[2].separator();
-            for r in &resolved {
-                let mut active = has_preset_token(query, &r.preset.name);
-                let tier_tag = match r.tier {
-                    presets::PresetTier::Project => "P",
-                    presets::PresetTier::Global => "G",
-                    presets::PresetTier::Builtin => "B",
-                };
-                if cols[2]
-                    .checkbox(
-                        &mut active,
-                        RichText::new(format!("[{tier_tag}] {}", r.preset.name))
-                            .size(theme::FONT_CAPTION)
-                            .color(p.badge_info),
-                    )
-                    .on_hover_text(&r.preset.query)
-                    .changed()
-                {
-                    toggle_preset = Some((r.preset.name.clone(), active));
-                }
-            }
-        });
-        ui.separator();
-        ui.label(
-            RichText::new(
-                "Bare-word FTS5 queries scan the 16 KiB header / 64 KiB text-body prefix; \
-                 /regex/ and json: scan full captured raw bodies (including > 64 KiB and unindexed rows).",
-            )
-            .size(theme::FONT_CAPTION)
-            .color(p.disabled),
-        );
-    })
-    .on_hover_text("Search query cheat-sheet");
-
-    if let Some(ex) = insert_example {
-        *query = ex;
-    }
-    if let Some((name, checked)) = toggle_preset {
-        if checked {
-            append_preset_token(query, &name);
-        } else {
-            remove_preset_token(query, &name);
-        }
-    }
 }
 
 /// Returns whether `preset:<name>` (or `p:<name>`) is present as a standalone token in `query`.
