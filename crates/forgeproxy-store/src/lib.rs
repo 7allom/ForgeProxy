@@ -7,7 +7,9 @@ pub(crate) use forgeproxy_net::http;
 
 pub mod export;
 pub mod filter;
+pub mod fts;
 pub mod history;
+pub mod query;
 pub mod store;
 pub mod target;
 

@@ -248,7 +248,8 @@ const CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// - v2: adds indexed metadata columns (`host`, `method`, `status`, `tool`, `time`, `mime`) on `entries`.
 /// - v3: adds SQLite-backed `intruder_results` table + indexes for bounded-RAM batch request runs.
 /// - v4: offloads `repeater_history` and `organizer_payloads` out of monolithic `meta` JSON.
-pub const SCHEMA_VERSION: u32 = 4;
+/// - v5: adds `path`, `status_code`, `length`, `elapsed_ms`, `flags` columns and `entries_fts` FTS5 index.
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Maximum historical exchanges stored per Repeater tab in SQLite.
 pub const MAX_REPEATER_HISTORY_PER_TAB: usize = 50;
@@ -280,7 +281,12 @@ const BASE_SCHEMA: &str = "
         status TEXT NOT NULL DEFAULT '',
         tool TEXT NOT NULL DEFAULT '',
         time INTEGER NOT NULL DEFAULT 0,
-        mime TEXT NOT NULL DEFAULT ''
+        mime TEXT NOT NULL DEFAULT '',
+        path TEXT NOT NULL DEFAULT '',
+        status_code INTEGER,
+        length INTEGER NOT NULL DEFAULT 0,
+        elapsed_ms INTEGER NOT NULL DEFAULT 0,
+        flags INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS websocket_messages (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tool_runs (
@@ -721,10 +727,34 @@ fn run_writer(
     }
 }
 
+struct BackfillHandle {
+    cancel: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackfillHandle {
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BackfillHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct Inner {
     /// Declared FIRST so `WriterHandle::drop` flushes all pending ops and joins the writer
     /// thread before `db` closes and cleans up its lock or temporary database file.
     writer: WriterHandle,
+    /// Active background FTS5 backfill worker (cancelled and joined on open/reset/clear/drop).
+    backfill: Mutex<Option<BackfillHandle>>,
+    /// `(done, total)` progress while chunked FTS5 backfill is running.
+    backfill_progress: Arc<Mutex<Option<(usize, usize)>>>,
     /// In strictly monotonic id order for recorded entries; `VecDeque` gives `O(1)` eviction.
     rows: Mutex<VecDeque<Arc<EntryRow>>>,
     db: Arc<Mutex<Db>>,
@@ -937,6 +967,7 @@ impl Db {
                     let mut st = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
                     for id in ids {
                         st.execute(params![*id as i64])?;
+                        crate::fts::delete_fts(&tx, *id as i64)?;
                     }
                 }
                 tx.commit()
@@ -1025,6 +1056,7 @@ impl Db {
                             let mut st = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
                             for id in ids {
                                 st.execute(params![*id as i64])?;
+                                crate::fts::delete_fts(&tx, *id as i64)?;
                             }
                         }
                         WriteOp::UpdateRow(row) => update_row_conn(&tx, row)?,
@@ -1100,10 +1132,13 @@ fn side_files(path: &Path) -> [PathBuf; 3] {
 
 fn insert_entry(conn: &Connection, e: &HttpEntry) -> rusqlite::Result<()> {
     let row = serde_json::to_string(&e.row).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    let doc = crate::fts::extract_doc(e);
+    let status_code = e.row.status_code().map(i64::from);
     conn.prepare_cached(
         "INSERT OR REPLACE INTO entries \
-         (id, row, request, response, host, method, status, tool, time, mime) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         (id, row, request, response, host, method, status, tool, time, mime, \
+          path, status_code, length, elapsed_ms, flags) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?
     .execute(params![
         e.id as i64,
@@ -1116,7 +1151,13 @@ fn insert_entry(conn: &Connection, e: &HttpEntry) -> rusqlite::Result<()> {
         &e.row.tool,
         e.row.time as i64,
         &e.row.mime,
+        &e.row.path,
+        status_code,
+        e.row.length as i64,
+        e.row.elapsed_ms as i64,
+        doc.flags,
     ])?;
+    crate::fts::upsert_fts(conn, e.id as i64, &doc)?;
     Ok(())
 }
 
@@ -1167,8 +1208,13 @@ fn read_intruder_result_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredInt
 
 fn update_row_conn(conn: &Connection, row: &EntryRow) -> rusqlite::Result<()> {
     let json = serde_json::to_string(row).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    let status_code = row.status_code().map(i64::from);
+    let row_flags = crate::fts::compute_row_flags(row);
+    let meta_text = crate::fts::build_meta_text(row);
     conn.prepare_cached(
-        "UPDATE entries SET row = ?1, host = ?2, method = ?3, status = ?4, tool = ?5, time = ?6, mime = ?7 WHERE id = ?8",
+        "UPDATE entries SET row = ?1, host = ?2, method = ?3, status = ?4, tool = ?5, time = ?6, mime = ?7, \
+         path = ?8, status_code = ?9, length = ?10, elapsed_ms = ?11, \
+         flags = (flags & ?12) | ?13 WHERE id = ?14",
     )?
     .execute(params![
         json,
@@ -1178,8 +1224,15 @@ fn update_row_conn(conn: &Connection, row: &EntryRow) -> rusqlite::Result<()> {
         &row.tool,
         row.time as i64,
         &row.mime,
+        &row.path,
+        status_code,
+        row.length as i64,
+        row.elapsed_ms as i64,
+        crate::fts::MESSAGE_FLAG_MASK,
+        row_flags,
         row.id as i64,
     ])?;
+    crate::fts::update_fts_meta(conn, row.id as i64, &meta_text)?;
     Ok(())
 }
 
@@ -1250,6 +1303,7 @@ fn migrate_to_v2(conn: &Connection, current_version: u32) -> Result<(), String> 
     if current_version < 4 {
         migrate_to_v4(conn)?;
     }
+    crate::fts::ensure_v5_schema(conn)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -1357,6 +1411,11 @@ fn migrate_to_v4(conn: &Connection) -> Result<(), String> {
 /// first, since it will hold captured traffic (cookies, tokens); SQLite's journal files take
 /// the same permissions.
 fn open_db(path: &Path) -> Result<Connection, String> {
+    let (conn, _) = open_db_with_backfill(path)?;
+    Ok(conn)
+}
+
+fn open_db_with_backfill(path: &Path) -> Result<(Connection, bool), String> {
     if !path.exists() {
         crate::paths::write_private(path, b"").map_err(|e| e.to_string())?;
     }
@@ -1377,8 +1436,10 @@ fn open_db(path: &Path) -> Result<Connection, String> {
         migrate_to_v2(&conn, current_version)?;
     } else {
         conn.execute_batch(INDEX_SCHEMA).map_err(|e| e.to_string())?;
+        crate::fts::ensure_v5_schema(&conn)?;
     }
-    Ok(conn)
+    let needs_backfill = crate::fts::init_backfill(&conn)?;
+    Ok((conn, needs_backfill))
 }
 
 /// Open an existing project database read-only with a busy timeout so concurrent writes do not
@@ -1470,6 +1531,8 @@ impl Store {
         let writer = WriterHandle::spawn(db.clone(), pending.clone());
         Store(Arc::new(Inner {
             writer,
+            backfill: Mutex::new(None),
+            backfill_progress: Arc::new(Mutex::new(None)),
             rows: Mutex::new(VecDeque::new()),
             db,
             cache: Mutex::new(Cache::default()),
@@ -1480,6 +1543,85 @@ impl Store {
             intruder_revision: AtomicU64::new(0),
             on_change: std::sync::RwLock::new(None),
         }))
+    }
+
+    fn stop_backfill(&self) {
+        if let Some(mut handle) = self.0.backfill.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.stop();
+        }
+        *self.0.backfill_progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn start_backfill(&self) {
+        let (cursor, total, done) = {
+            let db = self.db();
+            let Some(conn) = &db.conn else {
+                return;
+            };
+            let Some(cursor) = crate::fts::backfill_cursor(conn) else {
+                return;
+            };
+            let total: usize = conn
+                .query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                .max(0) as usize;
+            let done: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM entries WHERE id <= ?1",
+                    params![cursor as i64],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize;
+            (cursor, total, done)
+        };
+        *self.0.backfill_progress.lock().unwrap_or_else(|e| e.into_inner()) = Some((done, total));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = cancel.clone();
+        let store = self.clone();
+        let thread = std::thread::Builder::new()
+            .name("forgeproxy-fts-backfill".into())
+            .spawn(move || {
+                let mut cur = cursor;
+                let mut completed = done;
+                loop {
+                    if thread_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let outcome = {
+                        let db = store.db();
+                        let Some(conn) = &db.conn else {
+                            break;
+                        };
+                        crate::fts::backfill_chunk(conn, cur, crate::fts::FTS_BACKFILL_CHUNK_SIZE)
+                    };
+                    match outcome {
+                        Ok(out) => {
+                            cur = out.last_id;
+                            completed = (completed + out.processed).min(total.max(completed + out.processed));
+                            if out.finished {
+                                *store.0.backfill_progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                store.bump_revision();
+                                break;
+                            }
+                            *store.0.backfill_progress.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((completed, total));
+                        }
+                        Err(_) => {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+            .ok();
+        *self.0.backfill.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(BackfillHandle { cancel, thread });
+    }
+
+    /// Return `(indexed, total)` while chunked FTS5 backfill is in progress, or `None` when idle.
+    pub fn fts_backfill_progress(&self) -> Option<(usize, usize)> {
+        *self.0.backfill_progress.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A store for a temporary project: a new database in the app's data folder, deleted when
@@ -1538,6 +1680,7 @@ impl Store {
 
     /// Start over on a new, empty temporary database (a new temporary project).
     pub fn reset_temporary(&self) {
+        self.stop_backfill();
         let mut rows = self.rows();
         self.flush();
         let mut db = self.db();
@@ -1729,6 +1872,7 @@ impl Store {
     /// Empty the store (the database stays where it is).
     #[cfg(any(test, feature = "test-support"))]
     pub fn clear(&self) {
+        self.stop_backfill();
         let mut rows = self.rows();
         let ids: Vec<usize> = rows.iter().map(|r| r.id).collect();
         rows.clear();
@@ -1741,6 +1885,9 @@ impl Store {
             if let Err(e) = conn.execute("DELETE FROM entries", []) {
                 clear_err = Some(format!("Couldn't clear the project database: {e}"));
             }
+            let _ = crate::fts::clear_fts(conn);
+            let _ = crate::fts::set_meta(conn, crate::fts::FTS_BACKFILL_DONE_KEY, "1");
+            let _ = crate::fts::delete_meta(conn, crate::fts::FTS_BACKFILL_CURSOR_KEY);
             let _ = conn.execute("DELETE FROM intruder_results", []);
         }
         if let Some(err) = clear_err {
@@ -1901,10 +2048,141 @@ impl Store {
         hits
     }
 
+    /// Execute a compiled [`crate::query::CompiledQuery`] using the 3-tier strategy:
+    /// - Tier 0: in-memory `EntryRow` fast path when row-only (zero SQLite I/O).
+    /// - Tier 1: parameterized SQL + FTS5 candidate query on a dedicated read-only connection.
+    /// - Tier 2: exact post-filter on candidate rows only (regex past 64 KiB, delimiter tokens,
+    ///   header key=value line checks, and mid-backfill tail entries).
+    pub fn query_entries(&self, query: &crate::query::CompiledQuery) -> Vec<usize> {
+        let never = AtomicBool::new(false);
+        self.query_entries_cancellable(query, &never)
+    }
+
+    /// [`Store::query_entries`], aborting early and returning an empty list when `cancel` flips `true`.
+    pub fn query_entries_cancellable(
+        &self,
+        query: &crate::query::CompiledQuery,
+        cancel: &AtomicBool,
+    ) -> Vec<usize> {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+
+        // Tier 0: in-memory fast path for row-only queries.
+        if query.is_row_only() {
+            let rows = self.rows();
+            let mut out = Vec::new();
+            for row in rows.iter() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                if query.matches_row(row) {
+                    out.push(row.id);
+                }
+            }
+            return out;
+        }
+
+        self.flush();
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+
+        let (path, fallback) = {
+            let db = self.db();
+            let fb: Vec<(usize, Message, Message)> = db
+                .fallback
+                .iter()
+                .map(|(id, (req, resp))| (*id, req.clone(), resp.clone()))
+                .collect();
+            (db.path.clone(), fb)
+        };
+
+        let mut hits = Vec::new();
+        if !fallback.is_empty() {
+            for (id, request, response) in fallback {
+                if cancel.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                let Some(row) = self.row(id) else {
+                    continue;
+                };
+                let entry = HttpEntry {
+                    row: (*row).clone(),
+                    request,
+                    response,
+                };
+                if query.matches_entry(&entry) {
+                    hits.push(id);
+                }
+            }
+        }
+
+        if let Some(conn) = path.and_then(|p| open_readonly(&p).ok()) {
+            let cursor = crate::fts::backfill_cursor(&conn);
+            let plan = query.to_sql_plan(cursor);
+            let sql_res = if !plan.needs_post_filter {
+                (|| -> rusqlite::Result<Vec<usize>> {
+                    let mut st = conn.prepare(&format!(
+                        "SELECT id FROM entries WHERE {} ORDER BY id",
+                        plan.where_sql
+                    ))?;
+                    let mut rows = st.query(rusqlite::params_from_iter(plan.params.iter()))?;
+                    let mut out = Vec::new();
+                    while let Some(r) = rows.next()? {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(Vec::new());
+                        }
+                        out.push(r.get::<_, i64>(0)? as usize);
+                    }
+                    Ok(out)
+                })()
+            } else {
+                (|| -> rusqlite::Result<Vec<usize>> {
+                    let mut st = conn.prepare(&format!(
+                        "SELECT id, row, request, response FROM entries WHERE {} ORDER BY id",
+                        plan.where_sql
+                    ))?;
+                    let mut rows = st.query(rusqlite::params_from_iter(plan.params.iter()))?;
+                    let mut out = Vec::new();
+                    while let Some(r) = rows.next()? {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(Vec::new());
+                        }
+                        let id = r.get::<_, i64>(0)? as usize;
+                        let row_json = r.get_ref(1)?.as_str()?;
+                        let row: EntryRow = match serde_json::from_str(row_json) {
+                            Ok(parsed) => parsed,
+                            Err(_) => continue,
+                        };
+                        let request = Message::from(r.get_ref(2)?.as_blob()?);
+                        let response = Message::from(r.get_ref(3)?.as_blob()?);
+                        let entry = HttpEntry { row, request, response };
+                        if query.matches_entry(&entry) {
+                            out.push(id);
+                        }
+                    }
+                    Ok(out)
+                })()
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            if let Ok(sql_hits) = sql_res {
+                hits.extend(sql_hits);
+            }
+        }
+
+        hits.sort_unstable();
+        hits.dedup();
+        hits
+    }
+
     /// Point the store at the project file `path` (format 2): its rows are read into memory,
     /// its bodies stay on disk. What the store held before is let go of (deleted, when it was
     /// a temporary project's). Nothing changes when the file cannot be opened.
     pub fn open(&self, path: &Path) -> Result<(), String> {
+        self.stop_backfill();
         let mut kept = self.rows();
         self.flush();
         let mut db = self.db();
@@ -1914,7 +2192,8 @@ impl Store {
         } else {
             Some(ProjectLock::acquire(path)?)
         };
-        let conn = open_db(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
+        let (conn, needs_backfill) =
+            open_db_with_backfill(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
         let rows = load_rows(&conn).map_err(|e| format!("Couldn't read the traffic in {}: {e}", path.display()))?;
         let kept_lock = if already_open { db.lock.take() } else { None };
         db.close();
@@ -1928,6 +2207,9 @@ impl Store {
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
         self.0.epoch.fetch_add(1, Ordering::Release);
         self.0.intruder_revision.fetch_add(1, Ordering::Release);
+        if needs_backfill {
+            self.start_backfill();
+        }
         self.bump_revision();
         Ok(())
     }
