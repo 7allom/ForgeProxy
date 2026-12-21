@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -530,16 +530,81 @@ pub fn browser_network_args(
     Ok(out)
 }
 
-/// Managed headless Chromium process with automatic process-tree teardown and temp profile cleanup.
-pub struct HeadlessBrowser {
+/// Launch mode for [`CdpBrowser`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CdpLaunchMode {
+    /// Headless Chromium for automated crawls and replay.
+    Headless,
+    /// Visible isolated Chromium window for interactive user sign-in (SSO / MFA / WebAuthn).
+    Visible { start_url: String },
+}
+
+/// Build the Chromium CLI argument list for the given [`CdpLaunchMode`], profile directory,
+/// loopback remote-debugging port, sandbox toggle, and extra flags.
+pub fn build_browser_launch_args(
+    mode: &CdpLaunchMode,
+    profile_dir: &std::path::Path,
+    port: u16,
+    no_sandbox: bool,
+    extra_tokens: &[String],
+) -> Vec<String> {
+    let mut args = match mode {
+        CdpLaunchMode::Headless => vec![
+            "--headless=new".to_string(),
+            "--disable-gpu".to_string(),
+            "--disable-dev-shm-usage".to_string(),
+            "--disable-software-rasterizer".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--disable-background-networking".to_string(),
+            "--disable-sync".to_string(),
+            "--disable-extensions".to_string(),
+            "--mute-audio".to_string(),
+        ],
+        CdpLaunchMode::Visible { .. } => vec![
+            "--new-window".to_string(),
+            "--window-size=1100,800".to_string(),
+            "--disable-dev-shm-usage".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--disable-sync".to_string(),
+            "--disable-extensions".to_string(),
+            "--disable-features=Translate,OptimizationHints".to_string(),
+        ],
+    };
+    args.push("--remote-debugging-address=127.0.0.1".to_string());
+    args.push(format!("--remote-debugging-port={port}"));
+    args.push("--remote-allow-origins=*".to_string());
+    args.push(format!("--user-data-dir={}", profile_dir.display()));
+    if no_sandbox {
+        args.push("--no-sandbox".to_string());
+    }
+    args.extend(extra_tokens.iter().cloned());
+    let target_url = match mode {
+        CdpLaunchMode::Headless => "about:blank",
+        CdpLaunchMode::Visible { start_url } => {
+            let trimmed = start_url.trim();
+            if trimmed.is_empty() { "about:blank" } else { trimmed }
+        }
+    };
+    args.push(target_url.to_string());
+    args
+}
+
+/// Managed Chromium process with automatic process-tree teardown and temp profile cleanup.
+pub struct CdpBrowser {
     child: Child,
     #[cfg(windows)]
     job: Option<win_job::JobGuard>,
     profile_dir: PathBuf,
     pub ws_url: String,
+    port: u16,
 }
 
-impl HeadlessBrowser {
+/// Backward-compatible alias for headless CDP browser launches.
+pub type HeadlessBrowser = CdpBrowser;
+
+impl CdpBrowser {
     /// Launch headless Chromium on an ephemeral loopback remote-debugging port.
     ///
     /// Retries once with `--no-sandbox` if the browser exits prematurely (for example,
@@ -559,6 +624,29 @@ impl HeadlessBrowser {
         timeout: Duration,
         stop: Option<&AtomicBool>,
     ) -> Result<Self, String> {
+        let _ = start_url;
+        Self::launch_with_mode(
+            CdpLaunchMode::Headless,
+            browser_override,
+            extra_args,
+            upstream,
+            verify_tls,
+            timeout,
+            stop,
+        )
+    }
+
+    /// Launch Chromium in [`CdpLaunchMode::Headless`] or [`CdpLaunchMode::Visible`] mode with
+    /// upstream proxy, TLS verification, and cancellation support.
+    pub fn launch_with_mode(
+        mode: CdpLaunchMode,
+        browser_override: Option<&str>,
+        extra_args: &str,
+        upstream: &crate::upstream::UpstreamProxyConfig,
+        verify_tls: bool,
+        timeout: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Err("Browser launch cancelled".into());
         }
@@ -568,15 +656,22 @@ impl HeadlessBrowser {
                 .to_string()
         })?;
 
+        let start_url_ref = match &mode {
+            CdpLaunchMode::Headless => None,
+            CdpLaunchMode::Visible { start_url } => {
+                let s = start_url.trim();
+                if s.is_empty() { None } else { Some(s) }
+            }
+        };
         let extra_tokens = crate::tokenize::tokenize(extra_args);
-        let net_args = browser_network_args(upstream, verify_tls, start_url, &extra_tokens)?;
+        let net_args = browser_network_args(upstream, verify_tls, start_url_ref, &extra_tokens)?;
         let mut combined_extra = net_args;
         combined_extra.extend(extra_tokens);
         let has_no_sandbox = combined_extra.iter().any(|a| a == "--no-sandbox");
-        match Self::launch_with_flags(&bin, &combined_extra, false, timeout, stop) {
+        match Self::launch_with_flags(&bin, &mode, &combined_extra, false, timeout, stop) {
             Ok(me) => Ok(me),
             Err(first_err) if !has_no_sandbox && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) => {
-                Self::launch_with_flags(&bin, &combined_extra, true, timeout, stop)
+                Self::launch_with_flags(&bin, &mode, &combined_extra, true, timeout, stop)
                     .map_err(|retry_err| format!("{first_err}; retry with --no-sandbox failed: {retry_err}"))
             }
             Err(err) => Err(err),
@@ -585,6 +680,7 @@ impl HeadlessBrowser {
 
     fn launch_with_flags(
         bin: &std::path::Path,
+        mode: &CdpLaunchMode,
         extra_tokens: &[String],
         no_sandbox: bool,
         timeout: Duration,
@@ -611,34 +707,18 @@ impl HeadlessBrowser {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
 
-        let mut args = vec![
-            "--headless=new".to_string(),
-            "--disable-gpu".to_string(),
-            "--disable-dev-shm-usage".to_string(),
-            "--disable-software-rasterizer".to_string(),
-            "--no-first-run".to_string(),
-            "--no-default-browser-check".to_string(),
-            "--disable-background-networking".to_string(),
-            "--disable-sync".to_string(),
-            "--disable-extensions".to_string(),
-            "--mute-audio".to_string(),
-            "--remote-debugging-address=127.0.0.1".to_string(),
-            format!("--remote-debugging-port={port}"),
-            "--remote-allow-origins=*".to_string(),
-            format!("--user-data-dir={}", profile_dir.display()),
-        ];
-        if no_sandbox {
-            args.push("--no-sandbox".to_string());
-        }
-        args.extend(extra_tokens.iter().cloned());
-        args.push("about:blank".to_string());
+        let args = build_browser_launch_args(mode, &profile_dir, port, no_sandbox, extra_tokens);
 
         let mut cmd = Command::new(bin);
         cmd.args(&args).stdout(Stdio::null()).stderr(stderr_stdio);
         configure_browser_process_group(&mut cmd);
+        let label = match mode {
+            CdpLaunchMode::Headless => "headless Chromium",
+            CdpLaunchMode::Visible { .. } => "Chromium",
+        };
         let child = cmd
             .spawn()
-            .map_err(|e| format!("Could not launch headless Chromium ({}): {e}", bin.display()))?;
+            .map_err(|e| format!("Could not launch {label} ({}): {e}", bin.display()))?;
         #[cfg(windows)]
         let job = win_job::JobGuard::attach(&child);
 
@@ -648,6 +728,7 @@ impl HeadlessBrowser {
             job,
             profile_dir,
             ws_url: String::new(),
+            port,
         };
         match discover_page_ws_url(&mut me.child, port, &stderr_path, !no_sandbox, timeout, stop) {
             Ok(ws) => {
@@ -682,7 +763,7 @@ fn read_stderr_tail(path: &std::path::Path) -> String {
     }
 }
 
-impl Drop for HeadlessBrowser {
+impl Drop for CdpBrowser {
     fn drop(&mut self) {
         #[cfg(unix)]
         kill_process_group(self.child.id());
@@ -785,6 +866,435 @@ fn inject_cookies_with_stop(client: &CdpClient, url: &str, cookies: &[(String, S
             }),
             stop,
         );
+    }
+}
+
+/// Auth-like header names recorded by the live interactive sign-in observer.
+pub const INTERACTIVE_AUTH_HEADERS: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+];
+
+/// One auth-like token discovered in `localStorage` or `sessionStorage`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedStorageToken {
+    /// `"localStorage"` or `"sessionStorage"`.
+    pub storage: String,
+    pub key: String,
+    pub value: String,
+    pub is_jwt: bool,
+}
+
+/// Result of an interactive "Sign in with Browser" capture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InteractiveAuthCapture {
+    pub cookies: Vec<crate::session::CookieEntry>,
+    pub storage_tokens: Vec<CapturedStorageToken>,
+    /// Most recent observed auth headers per origin: `(origin, header_name, header_value)`.
+    pub observed_headers: Vec<(String, String, String)>,
+}
+
+impl InteractiveAuthCapture {
+    /// True when no cookies, storage tokens, or auth headers were captured.
+    pub fn is_empty(&self) -> bool {
+        self.cookies.is_empty() && self.storage_tokens.is_empty() && self.observed_headers.is_empty()
+    }
+
+    /// Convert selected cookies and headers into [`crate::session_capture::CapturedSessionArtifacts`]
+    /// so applying to `SessionManager` / `Overrides.platform_auth` / `UserIdentity` reuses the
+    /// shared PR 1 helpers.
+    pub fn to_session_artifacts(
+        &self,
+        target_host: &str,
+        scheme_is_https: bool,
+        cookies: Vec<crate::session::CookieEntry>,
+        selected_headers: &[(String, String)],
+    ) -> crate::session_capture::CapturedSessionArtifacts {
+        let mut bearer_token: Option<String> = None;
+        let mut api_key_headers: Vec<(String, String)> = Vec::new();
+        for (name, value) in selected_headers {
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty() || value.is_empty() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("authorization") {
+                let low = value.to_ascii_lowercase();
+                if let Some(rest) = value.get(7..).filter(|_| low.starts_with("bearer ")) {
+                    let tok = rest.trim();
+                    if !tok.is_empty() {
+                        bearer_token = Some(tok.to_string());
+                        continue;
+                    }
+                }
+            }
+            if !api_key_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                api_key_headers.push((name.to_string(), value.to_string()));
+            }
+        }
+        crate::session_capture::CapturedSessionArtifacts {
+            host: target_host.trim().to_ascii_lowercase(),
+            scheme_is_https,
+            path: "/".into(),
+            cookies,
+            bearer_token,
+            basic_auth: None,
+            api_key_headers,
+        }
+    }
+}
+
+/// Extract all non-expired browser cookies across all domains/origins via `Network.getAllCookies`
+/// (falling back to `Storage.getCookies`), preserving `domain`, `path`, `secure`, and `http_only`.
+pub fn extract_all_cookie_entries(
+    client: &CdpClient,
+    stop: &AtomicBool,
+) -> Result<Vec<crate::session::CookieEntry>, String> {
+    if stop.load(Ordering::Relaxed) {
+        return Err("Cookie extraction cancelled".into());
+    }
+    let res = match client.call_with_stop("Network.getAllCookies", json!({}), stop) {
+        Ok(v) => v,
+        Err(_) => client.call_with_stop("Storage.getCookies", json!({}), stop)?,
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let mut out = Vec::new();
+    if let Some(arr) = res.get("cookies").and_then(Value::as_array) {
+        for c in arr {
+            let name = c.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            // Session cookies report `expires: -1` (or omitted/0); skip only past finite expiries.
+            if let Some(exp) = c.get("expires").and_then(Value::as_f64) {
+                if exp > 0.0 && exp < now_secs {
+                    continue;
+                }
+            }
+            let value = c.get("value").and_then(Value::as_str).unwrap_or("").to_string();
+            let domain = c.get("domain").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let path = c
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+                .unwrap_or("/")
+                .to_string();
+            let secure = c.get("secure").and_then(Value::as_bool).unwrap_or(false);
+            let http_only = c.get("httpOnly").and_then(Value::as_bool).unwrap_or(false);
+            out.push(crate::session::CookieEntry {
+                name: name.to_string(),
+                value,
+                domain,
+                path,
+                secure,
+                http_only,
+            });
+        }
+    }
+    Ok(out)
+}
+
+const WEB_STORAGE_TOKEN_JS: &str = r#"(function(){
+  const re = /token|auth|jwt|session|access|id_token|csrf/i;
+  const out = [];
+  const check = (storeName, store) => {
+    if (!store) return;
+    for (let i = 0; i < store.length && out.length < 32; i++) {
+      const k = store.key(i);
+      if (!k) continue;
+      const v = store.getItem(k);
+      if (!v || v.length > 8192) continue;
+      const parts = v.split('.');
+      const isJwt = parts.length === 3 && v.startsWith('eyJ') && parts.every(p => p.length > 0 && /^[A-Za-z0-9_-]+$/.test(p));
+      if (isJwt || (re.test(k) && v.length >= 8)) {
+        out.push({ storage: storeName, key: k, value: v, is_jwt: isJwt });
+      }
+    }
+  };
+  try { check('localStorage', window.localStorage); } catch (_) {}
+  try { check('sessionStorage', window.sessionStorage); } catch (_) {}
+  return out;
+})()"#;
+
+/// Extract auth-like tokens and JWTs from `localStorage` and `sessionStorage` on the active page.
+pub fn extract_web_storage_tokens(client: &CdpClient, stop: &AtomicBool) -> Vec<CapturedStorageToken> {
+    if stop.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let Ok(val) = client.eval_value_with_stop(WEB_STORAGE_TOKEN_JS, stop) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(32) {
+        let storage = item.get("storage").and_then(Value::as_str).unwrap_or("").to_string();
+        let key = item.get("key").and_then(Value::as_str).unwrap_or("").to_string();
+        let value = item.get("value").and_then(Value::as_str).unwrap_or("").to_string();
+        let is_jwt = item.get("is_jwt").and_then(Value::as_bool).unwrap_or(false)
+            || crate::codec::is_jwt(&value);
+        if !key.is_empty() && !value.is_empty() {
+            out.push(CapturedStorageToken {
+                storage,
+                key,
+                value,
+                is_jwt,
+            });
+        }
+    }
+    out
+}
+
+fn origin_string_of_url(url: &str) -> String {
+    match crate::scan::origin_of_url(url) {
+        Some((scheme, host, port)) => {
+            let default_port = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+            if default_port || port == 0 {
+                format!("{scheme}://{host}")
+            } else {
+                format!("{scheme}://{host}:{port}")
+            }
+        }
+        None => String::new(),
+    }
+}
+
+/// Inspect drained `Network.requestWillBeSent` events and record the latest
+/// [`INTERACTIVE_AUTH_HEADERS`] per origin into `observed`.
+/// Returns the number of entries inserted or updated.
+pub fn observe_auth_headers_from_events(
+    events: &[CdpEvent],
+    observed: &mut Vec<(String, String, String)>,
+) -> usize {
+    let mut touched = 0usize;
+    for ev in events {
+        if ev.method != "Network.requestWillBeSent" {
+            continue;
+        }
+        let Some(req) = ev.params.get("request") else {
+            continue;
+        };
+        let Some(url) = req.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        let origin = origin_string_of_url(url);
+        if origin.is_empty() {
+            continue;
+        }
+        let Some(headers) = req.get("headers").and_then(Value::as_object) else {
+            continue;
+        };
+        for (k, v) in headers {
+            let low = k.trim().to_ascii_lowercase();
+            if !INTERACTIVE_AUTH_HEADERS.iter().any(|h| *h == low) {
+                continue;
+            }
+            let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(existing) = observed
+                .iter_mut()
+                .find(|(o, hk, _)| o == &origin && hk.eq_ignore_ascii_case(k.trim()))
+            {
+                if existing.2 != val {
+                    existing.2 = val.to_string();
+                    touched += 1;
+                }
+            } else {
+                observed.push((origin.clone(), k.trim().to_string(), val.to_string()));
+                touched += 1;
+            }
+        }
+    }
+    touched
+}
+
+/// Configuration for launching an interactive visible browser sign-in session.
+#[derive(Clone, Debug)]
+pub struct InteractiveSignInConfig {
+    pub start_url: String,
+    pub browser_override: Option<String>,
+    pub extra_args: String,
+    pub upstream: crate::upstream::UpstreamProxyConfig,
+    pub verify_tls: bool,
+    pub launch_timeout: Duration,
+}
+
+impl Default for InteractiveSignInConfig {
+    fn default() -> Self {
+        Self {
+            start_url: String::new(),
+            browser_override: None,
+            extra_args: String::new(),
+            upstream: crate::upstream::UpstreamProxyConfig::default(),
+            verify_tls: true,
+            launch_timeout: Duration::from_secs(20),
+        }
+    }
+}
+
+/// Handle to a running interactive "Sign in with Browser" worker thread.
+///
+/// Dropping this handle cancels the session and tears down the spawned Chromium process
+/// and its temporary profile directory.
+pub struct InteractiveSignInHandle {
+    capture_requested: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    observed_header_count: Arc<AtomicUsize>,
+}
+
+impl InteractiveSignInHandle {
+    /// Launch a visible Chromium window on a background thread and invoke `on_done` once
+    /// the user captures cookies/tokens, cancels, closes the window, or launch fails.
+    pub fn spawn<F>(config: InteractiveSignInConfig, on_done: F) -> Self
+    where
+        F: FnOnce(Result<InteractiveAuthCapture, String>) + Send + 'static,
+    {
+        let capture_requested = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let observed_header_count = Arc::new(AtomicUsize::new(0));
+
+        let cap_flag = capture_requested.clone();
+        let cancel_flag = cancel.clone();
+        let active_flag = active.clone();
+        let header_count = observed_header_count.clone();
+
+        std::thread::spawn(move || {
+            let result = run_interactive_sign_in(config, &cap_flag, &cancel_flag, &header_count);
+            active_flag.store(false, Ordering::SeqCst);
+            on_done(result);
+        });
+
+        Self {
+            capture_requested,
+            cancel,
+            active,
+            observed_header_count,
+        }
+    }
+
+    /// Ask the worker thread to extract cookies, storage tokens, and observed headers, then close Chromium.
+    pub fn request_capture(&self) {
+        self.capture_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Cancel the session and tear down Chromium without applying captured data.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// True while the background thread is still launching or running the browser session.
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    /// Number of unique `(origin, header)` auth headers observed so far.
+    pub fn observed_headers(&self) -> usize {
+        self.observed_header_count.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for InteractiveSignInHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+fn find_active_page_ws_url(port: u16) -> Option<String> {
+    let list_url = format!("http://127.0.0.1:{port}/json/list");
+    let mut opts = crate::http::SendOptions::default();
+    opts.timeout = Duration::from_secs(2);
+    opts.net.upstream = Default::default();
+    let agent = crate::http::agent_for_host(false, &opts, "127.0.0.1").ok()?;
+    let resp = crate::http::call_ureq(|| agent.get(&list_url).call()).ok()?.ok()?;
+    let raw = crate::http::read_body(move || resp.into_reader(), 1024 * 1024).ok()?;
+    let targets = serde_json::from_slice::<Vec<Value>>(&raw).ok()?;
+    targets.into_iter().find_map(|t| {
+        let kind = t.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "page" {
+            t.get("webSocketDebuggerUrl").and_then(Value::as_str).map(str::to_string)
+        } else {
+            None
+        }
+    })
+}
+
+fn run_interactive_sign_in(
+    config: InteractiveSignInConfig,
+    capture_requested: &AtomicBool,
+    cancel: &AtomicBool,
+    observed_header_count: &AtomicUsize,
+) -> Result<InteractiveAuthCapture, String> {
+    let mut browser = CdpBrowser::launch_with_mode(
+        CdpLaunchMode::Visible {
+            start_url: config.start_url.clone(),
+        },
+        config.browser_override.as_deref(),
+        &config.extra_args,
+        &config.upstream,
+        config.verify_tls,
+        config.launch_timeout,
+        Some(cancel),
+    )?;
+    let client = CdpClient::connect_with_stop(&browser.ws_url, Duration::from_secs(10), cancel)?;
+    let _ = client.call_with_stop("Network.enable", json!({}), cancel);
+
+    let mut observed_headers: Vec<(String, String, String)> = Vec::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            client.close();
+            drop(browser);
+            return Err("Browser sign-in cancelled".into());
+        }
+        let events = client.drain_events();
+        if !events.is_empty() && observe_auth_headers_from_events(&events, &mut observed_headers) > 0 {
+            observed_header_count.store(observed_headers.len(), Ordering::Relaxed);
+        }
+        if capture_requested.load(Ordering::Relaxed) {
+            let never_stop = AtomicBool::new(false);
+            let cookies = extract_all_cookie_entries(&client, &never_stop)?;
+            let mut storage_tokens = extract_web_storage_tokens(&client, &never_stop);
+            if let Some(active_ws) = find_active_page_ws_url(browser.port) {
+                if active_ws != browser.ws_url {
+                    if let Ok(active_client) =
+                        CdpClient::connect_with_stop(&active_ws, Duration::from_secs(5), &never_stop)
+                    {
+                        let extra = extract_web_storage_tokens(&active_client, &never_stop);
+                        for tok in extra {
+                            if !storage_tokens
+                                .iter()
+                                .any(|t| t.storage == tok.storage && t.key == tok.key && t.value == tok.value)
+                            {
+                                storage_tokens.push(tok);
+                            }
+                        }
+                        active_client.close();
+                    }
+                }
+            }
+            client.close();
+            drop(browser);
+            return Ok(InteractiveAuthCapture {
+                cookies,
+                storage_tokens,
+                observed_headers,
+            });
+        }
+        if let Ok(Some(_status)) = browser.child.try_wait() {
+            client.close();
+            drop(browser);
+            return Err("Browser window closed before capture.".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -2131,5 +2641,184 @@ mod tests {
         let _ = child.wait();
         remove_dir_with_retries(&dir);
         assert!(!dir.exists(), "temp profile directory should be removed after teardown");
+    }
+
+    #[test]
+    fn launch_mode_visible_vs_headless_args_and_tls_gating() {
+        let profile = std::path::Path::new("/tmp/fp-test-profile");
+        let headless = build_browser_launch_args(&CdpLaunchMode::Headless, profile, 9222, false, &[]);
+        assert!(headless.iter().any(|a| a == "--headless=new"));
+        assert!(headless.iter().any(|a| a == "--disable-gpu"));
+        assert!(headless.iter().any(|a| a == "--disable-software-rasterizer"));
+        assert!(headless.iter().any(|a| a == "--mute-audio"));
+        assert!(headless.iter().any(|a| a == "--remote-debugging-address=127.0.0.1"));
+        assert!(headless.iter().any(|a| a == "--remote-debugging-port=9222"));
+        assert!(headless.iter().any(|a| a.starts_with("--user-data-dir=")));
+        assert_eq!(headless.last().map(String::as_str), Some("about:blank"));
+
+        let visible = build_browser_launch_args(
+            &CdpLaunchMode::Visible {
+                start_url: "https://app.example.com/login".into(),
+            },
+            profile,
+            9333,
+            true,
+            &[],
+        );
+        assert!(!visible.iter().any(|a| a == "--headless=new"));
+        assert!(!visible.iter().any(|a| a == "--disable-gpu"));
+        assert!(!visible.iter().any(|a| a == "--disable-software-rasterizer"));
+        assert!(!visible.iter().any(|a| a == "--mute-audio"));
+        assert!(visible.iter().any(|a| a == "--new-window"));
+        assert!(visible.iter().any(|a| a == "--no-sandbox"));
+        assert!(visible.iter().any(|a| a == "--remote-debugging-address=127.0.0.1"));
+        assert!(visible.iter().any(|a| a == "--remote-debugging-port=9333"));
+        assert!(visible.iter().any(|a| a.starts_with("--user-data-dir=")));
+        assert_eq!(visible.last().map(String::as_str), Some("https://app.example.com/login"));
+
+        // verify_tls gating: Visible default (true) must NOT emit --ignore-certificate-errors.
+        let upstream = crate::upstream::UpstreamProxyConfig::default();
+        let strict = browser_network_args(&upstream, true, Some("https://sso.example.com"), &[]).unwrap();
+        assert!(!strict.iter().any(|a| a == "--ignore-certificate-errors"));
+        let insecure = browser_network_args(&upstream, false, Some("https://sso.example.com"), &[]).unwrap();
+        assert!(insecure.iter().any(|a| a == "--ignore-certificate-errors"));
+    }
+
+    #[test]
+    fn mock_cdp_interactive_cookies_storage_and_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSIsImV4cCI6MTkwMDAwMDAwMH0.sig_part";
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&tmp[..n]);
+            }
+            let req_s = String::from_utf8_lossy(&req);
+            let key = req_s
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                })
+                .unwrap();
+            let handshake = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                accept_key(&key)
+            );
+            sock.write_all(handshake.as_bytes()).unwrap();
+
+            let mut buf = Vec::new();
+            loop {
+                match sock.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+                while let Ok(Some((frame, used))) = next_frame(&buf) {
+                    buf.drain(..used);
+                    if frame.opcode == Opcode::Close {
+                        let _ = sock.write_all(&encode(Opcode::Close, &[], None));
+                        return;
+                    }
+                    if frame.opcode != Opcode::Text {
+                        continue;
+                    }
+                    let msg: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let reply = match method {
+                        "Network.getAllCookies" => json!({
+                            "id": id,
+                            "result": {
+                                "cookies": [
+                                    { "name": "sid", "value": "sess_live", "domain": ".app.example.com", "path": "/", "secure": true, "httpOnly": true, "expires": -1 },
+                                    { "name": "sso", "value": "idp_tok", "domain": "idp.example.org", "path": "/oauth", "secure": true, "httpOnly": false, "expires": 4102444800.0 },
+                                    { "name": "old", "value": "expired", "domain": "app.example.com", "path": "/", "secure": false, "httpOnly": false, "expires": 1.0 }
+                                ]
+                            }
+                        }),
+                        "Runtime.evaluate" => json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": [
+                                        { "storage": "localStorage", "key": "id_token", "value": jwt, "is_jwt": true },
+                                        { "storage": "sessionStorage", "key": "app_auth", "value": "tok_987654321", "is_jwt": false }
+                                    ]
+                                }
+                            }
+                        }),
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    let s = reply.to_string();
+                    let _ = sock.write_all(&encode(Opcode::Text, s.as_bytes(), None));
+                }
+            }
+        });
+
+        let client = CdpClient::connect(&format!("ws://127.0.0.1:{port}/devtools/page/1"), Duration::from_secs(5)).unwrap();
+        let stop = AtomicBool::new(false);
+        let cookies = extract_all_cookie_entries(&client, &stop).unwrap();
+        assert_eq!(cookies.len(), 2, "expired cookie must be skipped");
+        assert_eq!(cookies[0].name, "sid");
+        assert_eq!(cookies[0].domain, ".app.example.com");
+        assert!(cookies[0].http_only && cookies[0].secure);
+        assert_eq!(cookies[1].name, "sso");
+        assert_eq!(cookies[1].path, "/oauth");
+        assert!(!cookies[1].http_only && cookies[1].secure);
+
+        let tokens = extract_web_storage_tokens(&client, &stop);
+        assert_eq!(tokens.len(), 2);
+        assert!(tokens[0].is_jwt);
+        assert_eq!(tokens[0].storage, "localStorage");
+        assert_eq!(tokens[1].key, "app_auth");
+
+        client.close();
+        let _ = srv.join();
+
+        // Live header observer captures all 5 configured auth headers per origin and ignores noise.
+        let events = vec![
+            CdpEvent {
+                method: "Network.requestWillBeSent".into(),
+                params: json!({
+                    "request": {
+                        "url": "https://api.example.com/v1/me",
+                        "headers": {
+                            "Authorization": "Bearer abc.def.ghi",
+                            "X-API-Key": "k_1",
+                            "Api-Key": "k_2",
+                            "X-Auth-Token": "at_3",
+                            "X-Access-Token": "act_4",
+                            "Accept": "application/json"
+                        }
+                    }
+                }),
+            },
+            CdpEvent {
+                method: "Network.requestWillBeSent".into(),
+                params: json!({
+                    "request": {
+                        "url": "https://other.example.org/data",
+                        "headers": {
+                            "Authorization": "Bearer other_tok"
+                        }
+                    }
+                }),
+            },
+        ];
+        let mut observed = Vec::new();
+        let touched = observe_auth_headers_from_events(&events, &mut observed);
+        assert_eq!(touched, 6);
+        assert_eq!(observed.len(), 6);
+        assert!(observed.iter().any(|(o, k, v)| o == "https://api.example.com" && k == "X-API-Key" && v == "k_1"));
+        assert!(observed.iter().any(|(o, k, v)| o == "https://other.example.org" && k == "Authorization" && v == "Bearer other_tok"));
     }
 }

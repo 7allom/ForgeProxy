@@ -12,7 +12,7 @@ pub(crate) use forgeproxy_net::{
 };
 pub(crate) use forgeproxy_project::{project, settings};
 pub(crate) use forgeproxy_proxy::proxy;
-pub(crate) use forgeproxy_scanner::{checks, scan, session};
+pub(crate) use forgeproxy_scanner::{cdp, checks, scan, session};
 pub(crate) use forgeproxy_script::{rewrite, script};
 pub(crate) use forgeproxy_store::{export, filter, history, store, target};
 pub(crate) use forgeproxy_tools::{

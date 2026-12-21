@@ -62,13 +62,17 @@ pub(super) fn scanner_form_login(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// Project-scoped cookie jar and automatic session-handling rules.
 pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut rerun_macro: Option<crate::session::LoginMacro> = None;
+    let mut open_browser_signin = false;
     {
         let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
         let macro_names: Vec<String> = mgr.macros.iter().map(|m| m.name.clone()).collect();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(bold(format!("Cookie jar ({} cookies)", mgr.cookie_jar.entries.len()), theme::FONT_UI).color(p.strong));
         if theme::plain_button(ui, p, "Clear jar", !mgr.cookie_jar.entries.is_empty()).clicked() {
             mgr.cookie_jar.clear();
+        }
+        if theme::plain_button(ui, p, "Sign in with Browser...", app.project.browser_signin_handle.is_none()).clicked() {
+            open_browser_signin = true;
         }
     });
     if !mgr.cookie_jar.entries.is_empty() {
@@ -308,6 +312,10 @@ pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     if let Some(m) = rerun_macro {
         crate::actions::test_login_macro(app, m);
+    }
+    if open_browser_signin {
+        let url = crate::ui_auth_modals::suggested_signin_url(app);
+        app.project.browser_signin_modal = Some(crate::ui_auth_modals::BrowserSignInDraft::for_session(url));
     }
 }
 
@@ -556,6 +564,8 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// Secondary user and anonymous identities for multi-user access-control comparison.
 pub(super) fn user_identities(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let mut open_signin_for: Option<(usize, String)> = None;
+    {
     let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
     let macro_names: Vec<String> = mgr.macros.iter().map(|m| m.name.clone()).collect();
     let sel_id = egui::Id::new("user_identity_sel");
@@ -644,7 +654,12 @@ pub(super) fn user_identities(app: &mut App, ui: &mut Ui, p: &Palette) {
                 });
             ui.end_row();
             theme::grid_label(ui, p, "Cookie:");
-            ui.add(egui::TextEdit::singleline(&mut id.cookie_header).desired_width(240.0).hint_text("sid=user_b"));
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut id.cookie_header).desired_width(240.0).hint_text("sid=user_b"));
+                if theme::plain_button(ui, p, "Sign in with Browser...", app.project.browser_signin_handle.is_none()).clicked() {
+                    open_signin_for = Some((idx, id.name.clone()));
+                }
+            });
             ui.end_row();
             theme::grid_label(ui, p, "Headers:");
             ui.vertical(|ui| {
@@ -679,6 +694,11 @@ pub(super) fn user_identities(app: &mut App, ui: &mut Ui, p: &Palette) {
             d.remove_temp::<usize>(sel_id);
         }
     });
+    }
+    if let Some((idx, name)) = open_signin_for {
+        let url = crate::ui_auth_modals::suggested_signin_url(app);
+        app.project.browser_signin_modal = Some(crate::ui_auth_modals::BrowserSignInDraft::for_identity(url, idx, name));
+    }
 }
 
 /// Settings > Authentication > Platform authentication: per-host Basic/Bearer/Digest/NTLM/API Key.
