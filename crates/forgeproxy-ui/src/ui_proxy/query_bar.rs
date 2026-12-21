@@ -48,6 +48,8 @@ const EXAMPLES: &[(&str, &str)] = &[
 struct QueryBarUiState {
     ac_selected: usize,
     ac_dismissed_for: Option<String>,
+    ac_was_open: bool,
+    ac_rect: Option<egui::Rect>,
     save_name: String,
     save_desc: String,
     save_scope_global: bool,
@@ -131,20 +133,36 @@ pub fn unified_query_bar(
             ui.ctx(),
         );
         let dismissed = qb.ac_dismissed_for.as_deref() == Some(query.as_str());
-        let show_ac = resp.has_focus() && !candidates.is_empty() && !dismissed;
+        // Keep the popup alive while the pointer is pressing/releasing inside it, since clicking
+        // the popup removes focus from the TextEdit on pointer-down before `clicked()` fires.
+        let pointer_in_ac = qb.ac_rect.is_some_and(|r| {
+            ui.ctx().input(|i| {
+                i.pointer
+                    .interact_pos()
+                    .or(i.pointer.hover_pos())
+                    .is_some_and(|pos| r.contains(pos))
+            })
+        });
+        let show_ac = (resp.has_focus() || (qb.ac_was_open && pointer_in_ac))
+            && !candidates.is_empty()
+            && !dismissed;
 
         if show_ac {
             if qb.ac_selected >= candidates.len() {
                 qb.ac_selected = 0;
             }
-            let (move_down, move_up, accept, dismiss) = ui.input(|i| {
-                (
-                    i.key_pressed(egui::Key::ArrowDown),
-                    i.key_pressed(egui::Key::ArrowUp),
-                    i.key_pressed(egui::Key::Tab) || i.key_pressed(egui::Key::Enter),
-                    i.key_pressed(egui::Key::Escape),
-                )
-            });
+            let (move_down, move_up, accept, dismiss) = if resp.has_focus() {
+                ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::Tab) || i.key_pressed(egui::Key::Enter),
+                        i.key_pressed(egui::Key::Escape),
+                    )
+                })
+            } else {
+                (false, false, false, false)
+            };
             if move_down {
                 qb.ac_selected = (qb.ac_selected + 1) % candidates.len();
             }
@@ -153,6 +171,8 @@ pub fn unified_query_bar(
             }
             if dismiss {
                 qb.ac_dismissed_for = Some(query.clone());
+                qb.ac_was_open = false;
+                qb.ac_rect = None;
             } else if accept {
                 if let Some((tok_start, tok_end, insert)) =
                     candidates.get(qb.ac_selected).cloned()
@@ -160,10 +180,13 @@ pub fn unified_query_bar(
                     apply_completion(query, tok_start, tok_end, &insert, edit_id, ui.ctx());
                     qb.ac_selected = 0;
                     qb.ac_dismissed_for = None;
+                    qb.ac_was_open = false;
+                    qb.ac_rect = None;
+                    resp.request_focus();
                 }
             } else {
                 let mut clicked_idx: Option<usize> = None;
-                egui::Area::new(ui.make_persistent_id((salt, "ac_popup")))
+                let area_resp = egui::Area::new(ui.make_persistent_id((salt, "ac_popup")))
                     .order(egui::Order::Foreground)
                     .fixed_pos(egui::pos2(resp.rect.left(), resp.rect.bottom() + 2.0))
                     .show(ui.ctx(), |ui| {
@@ -185,18 +208,26 @@ pub fn unified_query_bar(
                                 }
                             });
                     });
+                qb.ac_was_open = true;
+                qb.ac_rect = Some(area_resp.response.rect);
                 if let Some(idx) = clicked_idx {
                     if let Some((tok_start, tok_end, insert)) = candidates.get(idx).cloned() {
                         apply_completion(query, tok_start, tok_end, &insert, edit_id, ui.ctx());
                         qb.ac_selected = 0;
                         qb.ac_dismissed_for = None;
+                        qb.ac_was_open = false;
+                        qb.ac_rect = None;
                         resp.request_focus();
                     }
                 }
             }
-        } else if !resp.has_focus() || resp.changed() {
-            qb.ac_dismissed_for = None;
-            qb.ac_selected = 0;
+        } else {
+            qb.ac_was_open = false;
+            qb.ac_rect = None;
+            if !resp.has_focus() || resp.changed() {
+                qb.ac_dismissed_for = None;
+                qb.ac_selected = 0;
+            }
         }
 
         // Multi-select Presets dropdown with inline Save / Rename / Delete.
@@ -961,5 +992,30 @@ mod tests {
         assert!(presets.iter().any(|(_, _, v)| v == "proj-custom"));
         assert!(presets.iter().any(|(_, _, v)| v == "glob-custom"));
         assert!(presets.iter().any(|(_, _, v)| v == "no-static"));
+    }
+
+    #[test]
+    fn clicking_autocomplete_candidate_inserts_into_query_box() {
+        use egui_kittest::kittest::Queryable;
+        let app = crate::test_utils::MockAppBuilder::new().build();
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(900.0, 300.0))
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    let p = theme::DARK_WORKSTATION;
+                    let mut q = std::mem::take(&mut app.project.history_filter.query);
+                    unified_query_bar(app, ui, &p, &mut q, "test_ac", 300.0);
+                    app.project.history_filter.query = q;
+                },
+                app,
+            );
+        harness.run_steps(2);
+        let input = harness.get_by_role(egui::accesskit::Role::TextInput);
+        input.click();
+        input.type_text("he");
+        harness.run_steps(2);
+        harness.get_by_label("header:").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().project.history_filter.query, "header:");
     }
 }
