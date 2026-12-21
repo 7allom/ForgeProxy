@@ -476,12 +476,16 @@ pub(super) fn sub_scan_until(
         use_session = true;
     }
     if parsed.value("--compare-cookie").is_some() || parsed.value("--compare-auth").is_some() {
+        let headers = match parsed.value("--compare-auth").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => vec![("Authorization".into(), v.to_string())],
+            None => Vec::new(),
+        };
         sess_mgr.identities.push(crate::session::UserIdentity {
             name: "Secondary".into(),
             enabled: true,
             role: "secondary".into(),
             cookie_header: parsed.value("--compare-cookie").unwrap_or("").trim().to_string(),
-            auth_header: parsed.value("--compare-auth").unwrap_or("").trim().to_string(),
+            headers,
             macro_name: String::new(),
         });
         use_session = true;

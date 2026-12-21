@@ -389,10 +389,9 @@ pub struct SessionRule {
     pub invalid_location_contains: String,
     /// Optional case-insensitive substring in the response body indicating a logged-out page.
     pub invalid_body_contains: String,
-    /// Optional header injected from macro variables (e.g. `Authorization`).
-    pub inject_header_name: String,
-    /// Template for the injected header value (e.g. `Bearer {{access_token}}`).
-    pub inject_header_template: String,
+    /// Optional headers injected from macro variables (e.g. `("Authorization", "Bearer {{access_token}}")`,
+    /// `("X-CSRF-Token", "{{csrf}}")`).
+    pub inject_headers: Vec<(String, String)>,
 }
 
 impl Default for SessionRule {
@@ -409,8 +408,7 @@ impl Default for SessionRule {
             invalid_status_codes: vec![401],
             invalid_location_contains: "/login".into(),
             invalid_body_contains: String::new(),
-            inject_header_name: String::new(),
-            inject_header_template: String::new(),
+            inject_headers: Vec::new(),
         }
     }
 }
@@ -475,8 +473,9 @@ pub struct UserIdentity {
     pub role: String,
     /// Optional `Cookie` header value for this identity (empty for anonymous).
     pub cookie_header: String,
-    /// Optional `Authorization` header value for this identity (empty for anonymous).
-    pub auth_header: String,
+    /// Optional auth/API-key headers for this identity (e.g. `("Authorization", "Bearer ...")`,
+    /// `("X-API-Key", "...")`). Empty for anonymous or cookie-only identities.
+    pub headers: Vec<(String, String)>,
     /// Optional [`LoginMacro`] name to run once before a scan to populate this identity's cookies/tokens.
     pub macro_name: String,
 }
@@ -485,12 +484,13 @@ impl UserIdentity {
     /// True when this identity carries no static credentials and no login macro (unauthenticated).
     pub fn is_anonymous(&self) -> bool {
         self.cookie_header.trim().is_empty()
-            && self.auth_header.trim().is_empty()
+            && self.headers.iter().all(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
             && self.macro_name.trim().is_empty()
     }
 
-    /// Build a copy of `req` with the primary session's `Cookie` and `Authorization` headers
-    /// replaced by this identity's credentials (or stripped completely for an anonymous identity).
+    /// Build a copy of `req` with the primary session's `Cookie`, `Authorization`, and any
+    /// identity-specific header names replaced by this identity's credentials (or stripped
+    /// completely for an anonymous identity).
     pub fn apply_to(
         &self,
         req: &PreparedRequest,
@@ -498,7 +498,14 @@ impl UserIdentity {
         resolved_vars: &HashMap<String, String>,
     ) -> PreparedRequest {
         let mut out = req.clone();
-        out.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie") && !k.eq_ignore_ascii_case("authorization"));
+        out.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("cookie")
+                && !k.eq_ignore_ascii_case("authorization")
+                && !self
+                    .headers
+                    .iter()
+                    .any(|(hk, _)| !hk.trim().is_empty() && k.eq_ignore_ascii_case(hk.trim()))
+        });
         let cookie = resolved_cookies
             .filter(|c| !c.trim().is_empty())
             .map(str::to_string)
@@ -506,9 +513,15 @@ impl UserIdentity {
         if !cookie.trim().is_empty() {
             out.headers.push(("Cookie".into(), cookie.trim().to_string()));
         }
-        let auth = substitute_vars(&self.auth_header, resolved_vars);
-        if !auth.trim().is_empty() {
-            out.headers.push(("Authorization".into(), auth.trim().to_string()));
+        for (name, tmpl) in &self.headers {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let val = substitute_vars(tmpl, resolved_vars);
+            if !val.trim().is_empty() {
+                out.headers.push((name.to_string(), val.trim().to_string()));
+            }
         }
         out
     }
@@ -844,10 +857,13 @@ impl SessionManager {
             if rule.use_cookie_jar {
                 use_jar = true;
             }
-            if !rule.inject_header_name.trim().is_empty() && !rule.inject_header_template.trim().is_empty() {
-                let val = substitute_vars(&rule.inject_header_template, &self.vars);
-                if !val.contains("{{") {
-                    inject.push((rule.inject_header_name.trim().to_string(), val));
+            for (name, tmpl) in &rule.inject_headers {
+                let name = name.trim();
+                if !name.is_empty() && !tmpl.trim().is_empty() {
+                    let val = substitute_vars(tmpl, &self.vars);
+                    if !val.contains("{{") {
+                        inject.push((name.to_string(), val));
+                    }
                 }
             }
         }
@@ -1264,8 +1280,7 @@ mod tests {
             invalid_status_codes: vec![401],
             invalid_location_contains: String::new(),
             invalid_body_contains: String::new(),
-            inject_header_name: "Authorization".into(),
-            inject_header_template: "Bearer {{token}}".into(),
+            inject_headers: vec![("Authorization".into(), "Bearer {{token}}".into())],
         });
 
         let opts = crate::http::SendOptions::default();
@@ -1455,7 +1470,7 @@ mod tests {
             enabled: true,
             role: "peer".into(),
             cookie_header: String::new(),
-            auth_header: "Bearer {{bob_jwt}}".into(),
+            headers: vec![("Authorization".into(), "Bearer {{bob_jwt}}".into())],
             macro_name: "BobLogin".into(),
         });
 
@@ -1550,8 +1565,7 @@ mod tests {
             invalid_status_codes: vec![401],
             invalid_location_contains: String::new(),
             invalid_body_contains: String::new(),
-            inject_header_name: "Authorization".into(),
-            inject_header_template: "Bearer {{tok}}".into(),
+            inject_headers: vec![("Authorization".into(), "Bearer {{tok}}".into())],
         });
 
         let shared: SharedSession = Arc::new(Mutex::new(mgr));
@@ -1692,8 +1706,7 @@ mod tests {
             invalid_status_codes: vec![401],
             invalid_location_contains: String::new(),
             invalid_body_contains: String::new(),
-            inject_header_name: String::new(),
-            inject_header_template: String::new(),
+            inject_headers: Vec::new(),
         });
 
         let shared: SharedSession = Arc::new(Mutex::new(mgr));

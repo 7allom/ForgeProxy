@@ -1137,7 +1137,7 @@ mod tests {
             name: "Viewer".into(),
             enabled: true,
             role: "viewer".into(),
-            auth_header: "Bearer viewer-tok".into(),
+            headers: vec![("Authorization".into(), "Bearer viewer-tok".into())],
             ..Default::default()
         });
         let h = crate::codec::base64_encode(br#"{"alg":"HS256","typ":"JWT"}"#, true, false);
@@ -1412,8 +1412,7 @@ mod tests {
             invalid_status_codes: Vec::new(),
             invalid_location_contains: String::new(),
             invalid_body_contains: String::new(),
-            inject_header_name: "X-Session-Token".into(),
-            inject_header_template: "Bearer {{tok}}".into(),
+            inject_headers: vec![("X-Session-Token".into(), "Bearer {{tok}}".into())],
         });
         let session = Arc::new(Mutex::new(mgr));
 

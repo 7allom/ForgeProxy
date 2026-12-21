@@ -276,7 +276,7 @@ pub struct ProjectFile {
 }
 
 /// The format a project is written in: a SQLite database with the project's JSON in it.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 /// How often the open project's state is saved on its own. Its traffic needs no saving: each
 /// entry is written to the project file as it is recorded.
@@ -486,10 +486,21 @@ fn write_with(file: &ProjectFile, path: &str, fresh: bool) -> Result<(), String>
 /// be opened.
 const MAX_PROJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+#[derive(serde::Deserialize)]
+struct VersionHeader {
+    version: u32,
+}
+
 fn check_version(version: u32, path: &std::path::Path) -> Result<(), String> {
     if version > FORMAT {
         return Err(format!(
             "Cannot open {}: project format version {version} is newer than this version of ForgeProxy supports (format {FORMAT}). Please upgrade ForgeProxy.",
+            path.display()
+        ));
+    }
+    if version < FORMAT {
+        return Err(format!(
+            "Cannot open {}: project format version {version} is older than this version of ForgeProxy requires (format {FORMAT}).",
             path.display()
         ));
     }
@@ -528,6 +539,10 @@ pub fn read_all(path: &str) -> Result<ProjectFile, String> {
 
 fn read_database(p: &std::path::Path) -> Result<ProjectFile, String> {
     let stored = crate::store::read_project(p)?;
+    if let Some(json) = &stored.meta {
+        let hdr: VersionHeader = serde_json::from_str(json).map_err(|e| format!("Not a project file: {e}"))?;
+        check_version(hdr.version, p)?;
+    }
     let mut f: ProjectFile = match &stored.meta {
         Some(json) => serde_json::from_str(json).map_err(|e| format!("Not a project file: {e}"))?,
         None => ProjectFile::fresh(&p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()),
@@ -776,6 +791,20 @@ mod tests {
             .expect_err("future JSON project migrate must be rejected");
         assert!(err_mig.contains(&format!("version {}", FORMAT + 1)), "{err_mig}");
         assert_eq!(std::fs::read_to_string(&json_path).unwrap(), raw, "file is left untouched");
+
+        // 3. Older format-2 SQLite project with version < FORMAT is rejected cleanly on check_version.
+        let old_db_path = dir.join("legacy_v2.forge");
+        let mut old_meta = serde_json::to_value(ProjectFile::fresh("legacy")).unwrap();
+        old_meta["version"] = serde_json::json!(2);
+        let w_old = crate::store::ProjectWriter::create(&old_db_path, true).unwrap();
+        w_old.finish(&old_meta.to_string(), &[]).unwrap();
+        let err_old = read(&old_db_path.display().to_string())
+            .err()
+            .expect("older format-2 project must be rejected");
+        assert!(
+            err_old.contains("version 2") && err_old.contains(&format!("format {FORMAT}")),
+            "{err_old}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

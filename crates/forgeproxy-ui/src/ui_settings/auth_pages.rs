@@ -259,10 +259,26 @@ pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
                 ui.add(egui::TextEdit::singleline(&mut rule.invalid_body_contains).desired_width(110.0).hint_text("Body: Sign in"));
             });
             ui.end_row();
-            theme::grid_label(ui, p, "Inject header:");
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut rule.inject_header_name).desired_width(120.0).hint_text("Authorization"));
-                ui.add(egui::TextEdit::singleline(&mut rule.inject_header_template).desired_width(180.0).hint_text("Bearer {{token}}"));
+            theme::grid_label(ui, p, "Inject headers:");
+            ui.vertical(|ui| {
+                let mut rem_hdr = None;
+                for (hi, (hname, htmpl)) in rule.inject_headers.iter_mut().enumerate() {
+                    ui.push_id(("sess_rule_inj_hdr", idx, hi), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::TextEdit::singleline(hname).desired_width(120.0).hint_text("Authorization"));
+                            ui.add(egui::TextEdit::singleline(htmpl).desired_width(180.0).hint_text("Bearer {{token}}"));
+                            if theme::plain_button(ui, p, "×", true).on_hover_text("Remove header").clicked() {
+                                rem_hdr = Some(hi);
+                            }
+                        });
+                    });
+                }
+                if let Some(hi) = rem_hdr {
+                    rule.inject_headers.remove(hi);
+                }
+                if theme::plain_button(ui, p, "+ Header", true).clicked() {
+                    rule.inject_headers.push((String::new(), String::new()));
+                }
             });
             ui.end_row();
         });
@@ -552,8 +568,27 @@ pub(super) fn user_identities(app: &mut App, ui: &mut Ui, p: &Palette) {
             theme::grid_label(ui, p, "Cookie:");
             ui.add(egui::TextEdit::singleline(&mut id.cookie_header).desired_width(240.0).hint_text("sid=user_b"));
             ui.end_row();
-            theme::grid_label(ui, p, "Auth header:");
-            ui.add(egui::TextEdit::singleline(&mut id.auth_header).desired_width(240.0).hint_text("Bearer ..."));
+            theme::grid_label(ui, p, "Headers:");
+            ui.vertical(|ui| {
+                let mut rem_hdr = None;
+                for (hi, (hname, hval)) in id.headers.iter_mut().enumerate() {
+                    ui.push_id(("user_id_hdr", idx, hi), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::TextEdit::singleline(hname).desired_width(120.0).hint_text("Authorization / X-API-Key"));
+                            ui.add(egui::TextEdit::singleline(hval).desired_width(180.0).hint_text("Bearer ..."));
+                            if theme::plain_button(ui, p, "×", true).on_hover_text("Remove header").clicked() {
+                                rem_hdr = Some(hi);
+                            }
+                        });
+                    });
+                }
+                if let Some(hi) = rem_hdr {
+                    id.headers.remove(hi);
+                }
+                if theme::plain_button(ui, p, "+ Header", true).clicked() {
+                    id.headers.push((String::new(), String::new()));
+                }
+            });
             ui.end_row();
         });
     }
