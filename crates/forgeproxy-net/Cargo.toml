@@ -17,6 +17,7 @@ md-5.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 regex.workspace = true
+ring.workspace = true
 rsa.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

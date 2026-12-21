@@ -601,12 +601,12 @@ pub(crate) fn jwt_verify_badge(ui: &mut Ui, p: &Palette, status: &crate::jwt::Jw
     let (color, tip) = match status {
         crate::jwt::JwtVerifyStatus::Valid { alg } => (
             p.success,
-            format!("{} signature verified against the provided secret.", alg.as_str()),
+            format!("{} signature verified against the provided key/secret.", alg.as_str()),
         ),
         crate::jwt::JwtVerifyStatus::Invalid { reason, .. } => (p.error, reason.clone()),
         crate::jwt::JwtVerifyStatus::Unsupported { alg } => (
             p.warning,
-            format!("Algorithm \"{alg}\" is not supported for verification/re-signing (supported: HS256, HS384, HS512, none)."),
+            format!("Algorithm \"{alg}\" is not supported for verification/re-signing (supported: HS256, HS384, HS512, RS256, ES256, none)."),
         ),
         crate::jwt::JwtVerifyStatus::Unsigned => (
             p.error,
@@ -614,7 +614,11 @@ pub(crate) fn jwt_verify_badge(ui: &mut Ui, p: &Palette, status: &crate::jwt::Jw
         ),
         crate::jwt::JwtVerifyStatus::NeedsKey { alg } => (
             p.disabled,
-            format!("Enter the shared secret to verify the {} signature.", alg.as_str()),
+            if alg.is_asymmetric() {
+                format!("Paste a PEM public or private key to verify the {} signature.", alg.as_str())
+            } else {
+                format!("Enter the shared secret to verify the {} signature.", alg.as_str())
+            },
         ),
     };
     theme::status_badge(ui, p, status.badge_label(), color).on_hover_text(tip);
@@ -636,17 +640,32 @@ pub(crate) fn jwt_editor_body(
     let status = crate::jwt::verify_jwt(token, &editor.secret);
     let mut resigned = None;
 
-    // Verification & re-sign toolbar
+    // Key/secret input (supports both single-line HMAC secrets and pasted PEM public/private keys)
+    let is_asym = editor.alg.is_asymmetric()
+        || parsed
+            .alg
+            .as_deref()
+            .and_then(crate::jwt::JwtAlg::parse)
+            .is_some_and(crate::jwt::JwtAlg::is_asymmetric);
+    let key_label = if is_asym { "Key / PEM" } else { "Secret / Key" };
+    let key_hint = if is_asym {
+        "PEM public key to verify, or private key (PKCS#8/PKCS#1) to re-sign"
+    } else {
+        "Shared secret (HS256/384/512) or PEM key (RS256/ES256)"
+    };
+    let show_multiline = is_asym || editor.secret.contains('\n') || editor.secret.contains("BEGIN ");
     theme::wrapping_toolbar(ui, p, (id_prefix, "verify_bar"), 6.0, 4.0, |ui, bar| {
         bar.item(ui, |ui| {
-            ui.label(RichText::new("Secret").size(theme::FONT_CAPTION).color(p.disabled));
-            ui.add(
-                egui::TextEdit::singleline(&mut editor.secret)
-                    .id_salt((id_prefix, "secret"))
-                    .desired_width(210.0)
-                    .font(FontId::monospace(theme::FONT_CODE))
-                    .hint_text("Shared secret (HS256/384/512)"),
-            );
+            ui.label(RichText::new(key_label).size(theme::FONT_CAPTION).color(p.disabled));
+            if !show_multiline {
+                ui.add(
+                    egui::TextEdit::singleline(&mut editor.secret)
+                        .id_salt((id_prefix, "secret"))
+                        .desired_width(240.0)
+                        .font(FontId::monospace(theme::FONT_CODE))
+                        .hint_text(key_hint),
+                );
+            }
             jwt_verify_badge(ui, p, &status);
         });
         bar.divider();
@@ -709,6 +728,28 @@ pub(crate) fn jwt_editor_body(
             }
         });
     });
+
+    if show_multiline {
+        ui.add_space(4.0);
+        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt((id_prefix, "pem_scroll"))
+                .max_height(84.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut editor.secret)
+                            .id_salt((id_prefix, "secret_pem"))
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .font(FontId::monospace(theme::FONT_CODE))
+                            .frame(false)
+                            .hint_text(key_hint),
+                    );
+                });
+        });
+    }
 
     if let Some(err) = &editor.error {
         ui.add_space(2.0);

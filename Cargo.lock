@@ -1603,6 +1603,7 @@ dependencies = [
  "rand 0.10.3",
  "rcgen",
  "regex",
+ "ring",
  "rsa",
  "rustls",
  "rustls-pki-types",
