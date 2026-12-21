@@ -221,6 +221,7 @@ impl RepeaterTab {
         self.method = ex.method;
         self.url = ex.url;
         self.request = ex.request;
+        self.raw_body = None;
         self.response = ex.response;
         self.response_status = ex.response_status;
         self.response_time_ms = ex.response_time_ms;
@@ -1201,6 +1202,26 @@ mod tests {
                 ("Cookie".into(), "sid=bob".into()),
             ]
         );
+    }
+
+    #[test]
+    fn select_history_clears_stale_raw_body() {
+        let mut tab = RepeaterTab::new(1, "1".into(), "POST", "https://example.com/upload", "POST /upload HTTP/1.1\r\nHost: example.com\r\n\r\nold");
+        tab.raw_body = Some(vec![0x00, 0x01, 0xff]);
+        tab.record_exchange(RepeaterExchange {
+            method: "POST".into(),
+            url: "https://example.com/upload".into(),
+            request: "POST /upload HTTP/1.1\r\nHost: example.com\r\n\r\nhistory".into(),
+            response: Some("HTTP/1.1 200 OK\r\n\r\nok".into()),
+            response_status: Some(200),
+            response_time_ms: Some(12),
+            response_bytes: Some(2),
+            status_text: "200 OK".into(),
+            time_ms: 1,
+        });
+        assert!(tab.select_history(0));
+        assert!(tab.raw_body.is_none());
+        assert_eq!(tab.raw_request_bytes(), tab.request.as_bytes());
     }
 }
 

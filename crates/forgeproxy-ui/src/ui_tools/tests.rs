@@ -1409,4 +1409,15 @@ mod interactor_tests {
         assert!(app.global.history.entries().is_empty(), "relay traffic must not enter the shared traffic store");
         assert_eq!(*app.global.next_id.lock().unwrap_or_else(|e| e.into_inner()), 0);
     }
+
+    #[test]
+    fn repeater_view_recovers_from_empty_repeater_tabs() {
+        let (ctx, mut app) = crate::test_utils::MockAppBuilder::new().with_tab(Tab::Repeater).build_with_ctx();
+        app.repeater_tabs.clear();
+        app.active_repeater_tab = 0;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest())
+        });
+        assert_eq!(app.repeater_tabs.len(), 1);
+    }
 }

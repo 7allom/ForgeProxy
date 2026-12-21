@@ -1022,4 +1022,21 @@ mod tests {
         run_frame(&ctx, &mut app, click(runs_rect));
         assert_eq!(app.global.drawer, None);
     }
+
+    #[test]
+    fn sidebar_tool_edits_mark_config_dirty() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+
+        let rev = app.global.config_rev;
+        apply_sidebar_edit(&mut app, SidebarEdit::NewProgram);
+        assert_ne!(app.global.config_rev, rev, "NewProgram must mark config dirty");
+
+        let rev = app.global.config_rev;
+        apply_sidebar_edit(&mut app, SidebarEdit::Duplicate);
+        assert_ne!(app.global.config_rev, rev, "Duplicate must mark config dirty");
+
+        let rev = app.global.config_rev;
+        apply_sidebar_edit(&mut app, SidebarEdit::Delete);
+        assert_ne!(app.global.config_rev, rev, "Delete must mark config dirty");
+    }
 }

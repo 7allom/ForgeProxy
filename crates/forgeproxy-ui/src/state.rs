@@ -1640,6 +1640,8 @@ impl App {
             || self.project.macro_builder_modal.is_some()
             || self.project.oauth2_preset_modal.is_some()
             || self.project.browser_signin_modal.is_some()
+            || self.project.reauth_prompt.is_some()
+            || self.project.show_interactor_self_host
     }
 
     /// True when any modal dialog, floating settings window, command palette, or overlay rail is open.

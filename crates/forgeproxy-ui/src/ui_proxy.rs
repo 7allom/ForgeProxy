@@ -153,7 +153,12 @@ pub fn start_listener(app: &mut App) -> bool {
         Err(_) => format!("{host}:{port_str}"),
     };
     let opts = proxy::ListenerOptions { invisible: app.global.settings.proxy_invisible, ..Default::default() };
-    if let Err(e) = proxy::start_with(app.global.proxy.clone(), addr, opts, app.global.proxy.running.clone(), app.global.proxy.stop.clone()) {
+    app.global.proxy.stop.store(true, Ordering::SeqCst);
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.global.proxy.running = running.clone();
+    app.global.proxy.stop = stop.clone();
+    if let Err(e) = proxy::start_with(app.global.proxy.clone(), addr, opts, running, stop) {
         proxy::log_error(&app.global.proxy.events, e.clone());
         app.global.proxy_msg = e;
         false
@@ -1303,7 +1308,10 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.label(":");
         ui.add_enabled(!running, egui::TextEdit::singleline(&mut app.global.proxy_port).desired_width(60.0));
         if running {
-            if theme::plain_button(ui, p, "Stop", true).clicked() { app.global.proxy.stop.store(true, Ordering::SeqCst); }
+            if theme::plain_button(ui, p, "Stop", true).clicked() {
+                app.global.proxy.stop.store(true, Ordering::SeqCst);
+                app.global.proxy.running.store(false, Ordering::SeqCst);
+            }
             theme::status_badge(ui, p, "Running", p.success);
         } else {
             if theme::primary_button(ui, p, "Start").clicked() { start_listener(app); }
@@ -1812,8 +1820,14 @@ pub fn scope_menu_pick_for(
 
 pub fn scope_menu_apply(app: &mut App, e: &crate::http::EntryRow, prefix: &str, action: RowAction) {
     match action {
-        RowAction::AddToScope => app.target_scope.add(prefix),
-        RowAction::RemoveFromScope => app.target_scope.remove(prefix, &crate::actions::entry_url(e)),
+        RowAction::AddToScope => {
+            app.target_scope.add(prefix);
+            app.mark_config_dirty();
+        }
+        RowAction::RemoveFromScope => {
+            app.target_scope.remove(prefix, &crate::actions::entry_url(e));
+            app.mark_config_dirty();
+        }
         RowAction::Highlight(h) => {
             app.global.history.set_highlight(e.id, h);
         }
@@ -2611,6 +2625,43 @@ mod tests {
         assert!(app.global.pending_toasts.iter().any(|(k, _)| *k == theme::NoticeKind::Warning));
         app.global.proxy.stop.store(true, Ordering::SeqCst);
         drop(blocker);
+    }
+
+    #[test]
+    fn scope_menu_apply_marks_config_dirty() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        let row = crate::http::EntryRow {
+            id: 1,
+            tool: "Proxy".into(),
+            method: "GET".into(),
+            url: "https://example.com/api".into(),
+            host: "example.com".into(),
+            path: "/api".into(),
+            status: "200 OK".into(),
+            ..Default::default()
+        };
+        let rev_before = app.global.config_rev;
+        scope_menu_apply(&mut app, &row, "https://example.com", RowAction::AddToScope);
+        assert_ne!(app.global.config_rev, rev_before, "AddToScope must mark config dirty");
+
+        let rev_before = app.global.config_rev;
+        scope_menu_apply(&mut app, &row, "https://example.com", RowAction::RemoveFromScope);
+        assert_ne!(app.global.config_rev, rev_before, "RemoveFromScope must mark config dirty");
+    }
+
+    #[test]
+    fn start_listener_allocates_fresh_running_and_stop_atomics() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        let old_running = app.global.proxy.running.clone();
+        let old_stop = app.global.proxy.stop.clone();
+        app.global.proxy_host = "127.0.0.1".into();
+        app.global.proxy_port = "0".into();
+        let _ = start_listener(&mut app);
+        assert!(old_stop.load(Ordering::SeqCst), "previous listener stop flag must be raised");
+        assert!(!std::sync::Arc::ptr_eq(&old_running, &app.global.proxy.running));
+        assert!(!std::sync::Arc::ptr_eq(&old_stop, &app.global.proxy.stop));
+        app.global.proxy.stop.store(true, Ordering::SeqCst);
+        let _ = old_running;
     }
 
 }
