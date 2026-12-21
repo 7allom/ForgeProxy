@@ -112,12 +112,14 @@ pub fn cmd_quote(arg: &str) -> String {
                 backslashes += 1;
             }
             '"' => {
-                // Double preceding backslashes and escape the embedded quote for MSVC argv parsing.
+                // Double preceding backslashes so trailing slashes do not escape the quote for
+                // argv parsers, then emit `""` so `cmd.exe` closes and immediately reopens quotes
+                // instead of toggling out of quote mode on embedded `"`.
                 for _ in 0..backslashes * 2 {
                     out.push('\\');
                 }
                 backslashes = 0;
-                out.push_str("\\\"");
+                out.push_str("\"\"");
             }
             '%' => {
                 for _ in 0..backslashes {
@@ -253,7 +255,7 @@ pub fn build_cmd_wrapper_command(
 ) -> String {
     let mut prefix = String::new();
     for (k, v) in env_vars {
-        let safe_val = v.replace('"', "").replace(['\r', '\n'], " ");
+        let safe_val = sanitize_cmd_set_value(v);
         prefix.push_str(&format!("set \"{k}={safe_val}\" & "));
     }
     let mut parts = Vec::with_capacity(argv.len() + 1);
@@ -828,6 +830,12 @@ pub fn build_interactive_powershell_script(
     )
 }
 
+fn sanitize_cmd_set_value(val: &str) -> String {
+    val.replace('"', "")
+        .replace(['\r', '\n'], " ")
+        .replace('%', "^%")
+}
+
 /// Build the `cmd.exe` fallback wrapper command for `Open in Terminal` on Windows.
 pub fn build_interactive_cmd_command(
     target_summary: &str,
@@ -836,11 +844,12 @@ pub fn build_interactive_cmd_command(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     for (k, v) in env_vars {
-        let safe_val = v.replace('"', "").replace(['\r', '\n'], " ");
+        let safe_val = sanitize_cmd_set_value(v);
         parts.push(format!("set \"{k}={safe_val}\""));
     }
     let exported: Vec<String> = env_vars.iter().map(|(k, _)| format!("%{k}%")).collect();
-    let safe_target = target_summary.replace(['&', '|', '<', '>', '\r', '\n'], " ");
+    let safe_target =
+        target_summary.replace(['&', '|', '<', '>', '^', '(', ')', '"', '%', '\r', '\n'], " ");
     parts.push(format!("echo [ForgeProxy] Target: {safe_target}"));
     parts.push(format!("echo [ForgeProxy] Exported: {}", exported.join(" ")));
     parts.push("cmd.exe".to_string());

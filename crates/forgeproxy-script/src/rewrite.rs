@@ -161,14 +161,18 @@ fn apply_headers(rule: &Rule, headers: &str, warnings: &mut Vec<String>) -> Stri
         if rule.replace_text.is_empty() {
             return headers.to_string();
         }
-        if headers.lines().any(|line| header_line_matches(line, &rule.replace_text)) {
+        let replacement = rule.replace_text.replace(['\r', '\n'], "");
+        if replacement.trim().is_empty() {
+            return headers.to_string();
+        }
+        if headers.lines().any(|line| header_line_matches(line, &replacement)) {
             return headers.to_string();
         }
         let mut h = headers.trim_end_matches(['\r', '\n']).to_string();
         if !h.is_empty() {
             h.push('\n');
         }
-        h.push_str(&rule.replace_text);
+        h.push_str(&replacement);
         return h;
     }
     let re = match matcher_with_warning(rule) {
@@ -189,7 +193,10 @@ fn apply_headers(rule: &Rule, headers: &str, warnings: &mut Vec<String>) -> Stri
                 } else {
                     re.replace_all(line, regex::NoExpand(&rule.replace_text)).into_owned()
                 };
-                out.push(replaced);
+                let sanitized = replaced.replace(['\r', '\n'], "");
+                if !sanitized.trim().is_empty() {
+                    out.push(sanitized);
+                }
             } // blank replacement: the header is removed
         } else {
             out.push(line.to_string());
@@ -805,5 +812,26 @@ mod tests {
             "hello",
         );
         assert!(clean_warnings.is_empty(), "valid regex must produce no warnings: {clean_warnings:?}");
+    }
+
+    #[test]
+    fn header_rules_strip_crlf_and_drop_empty_replacements() {
+        let append_crlf = r(RuleType::RequestHeader, false, "", "X-One: 1\r\nX-Injected: 2");
+        let (h, _, _) = apply_collecting(&[append_crlf], true, "Host: example.test", "");
+        assert!(!h.contains('\r'), "appended header must not contain CR: {h:?}");
+        assert_eq!(h.lines().count(), 2, "must not inject extra header line: {h:?}");
+
+        let replace_crlf = r(RuleType::ResponseHeader, false, "Server: old", "Server: new\r\n\r\nbody");
+        let (h, _, _) = apply_collecting(&[replace_crlf], false, "Server: old\nX-Keep: 1", "");
+        assert!(!h.contains('\r'), "replaced header must not contain CR: {h:?}");
+        assert!(
+            h.lines().all(|l| !l.trim().is_empty()),
+            "replaced header must not insert blank line: {h:?}"
+        );
+        assert_eq!(h.lines().count(), 2, "must not split header block: {h:?}");
+
+        let empty_capture = r(RuleType::ResponseHeader, true, "^X-Drop: (.*)$", "$1");
+        let (h, _, _) = apply_collecting(&[empty_capture], false, "X-Drop: \nX-Keep: 1", "");
+        assert_eq!(h, "X-Keep: 1", "empty regex capture must drop header line instead of blank line");
     }
 }
