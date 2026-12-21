@@ -1058,6 +1058,12 @@ fn extract_header_value(raw_headers: &str, name: &str) -> Option<String> {
     found
 }
 
+fn response_status_code(response_headers: &str) -> Option<u16> {
+    let first = response_headers.lines().next()?;
+    let rest = first.split_once(' ')?.1;
+    crate::http::status_code(rest)
+}
+
 fn extract_bearer_token(raw_headers: &str) -> Option<String> {
     let auth = extract_header_value(raw_headers, "authorization")?;
     let (scheme, token) = auth.split_once(char::is_whitespace)?;
@@ -1140,10 +1146,13 @@ impl SessionManager {
                 update.cookies_changed = true;
             }
         }
+        // Skip falling back to outgoing request tokens when the server rejected auth (401/403),
+        // so a stale browser tab or probe never overwrites a fresh saved token.
+        let allow_req_fallback = !matches!(response_status_code(response_headers), Some(401 | 403));
         let bearer_var = self.proxy_sync.bearer_var.trim().to_string();
         if !bearer_var.is_empty() {
             let token = extract_bearer_token(response_headers)
-                .or_else(|| extract_bearer_token(request_headers));
+                .or_else(|| allow_req_fallback.then(|| extract_bearer_token(request_headers)).flatten());
             if let Some(tok) = token {
                 if self.vars.get(&bearer_var).map(String::as_str) != Some(tok.as_str()) {
                     self.vars.insert(bearer_var, tok);
@@ -1155,7 +1164,7 @@ impl SessionManager {
         let token_var = self.proxy_sync.token_var.trim().to_string();
         if !token_hdr.is_empty() && !token_var.is_empty() {
             let val = extract_header_value(response_headers, &token_hdr)
-                .or_else(|| extract_header_value(request_headers, &token_hdr));
+                .or_else(|| allow_req_fallback.then(|| extract_header_value(request_headers, &token_hdr)).flatten());
             if let Some(v) = val {
                 if self.vars.get(&token_var).map(String::as_str) != Some(v.as_str()) {
                     self.vars.insert(token_var, v);
@@ -2325,5 +2334,44 @@ mod tests {
         assert_eq!(upd_no_cookie.vars_updated, 1);
         assert!(!mgr.cookie_jar.entries.iter().any(|c| c.name == "ignored"));
         assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("v6_jwt"));
+    }
+
+    #[test]
+    fn proxy_sync_does_not_overwrite_tokens_from_401_or_403_request_headers() {
+        let mut scope = crate::scope::TargetScope::default();
+        scope.add("https://app.example.com/");
+        let mut mgr = SessionManager::default();
+        mgr.proxy_sync.enabled = true;
+        mgr.proxy_sync.bearer_var = "access_token".into();
+        mgr.proxy_sync.token_header = "X-CSRF-Token".into();
+        mgr.proxy_sync.token_var = "csrf_token".into();
+        mgr.vars.insert("access_token".into(), "fresh_jwt".into());
+        mgr.vars.insert("csrf_token".into(), "fresh_csrf".into());
+
+        let stale_req = "GET /api/me HTTP/1.1\r\nHost: app.example.com\r\nAuthorization: Bearer stale_jwt\r\nX-CSRF-Token: stale_csrf\r\n";
+
+        // 401 and 403 without response tokens must NOT overwrite saved vars with rejected request headers.
+        for status in ["HTTP/1.1 401 Unauthorized\r\n\r\n", "HTTP/1.1 403 Forbidden\r\n\r\n"] {
+            let upd = mgr.sync_from_proxy_exchange("https://app.example.com/api/me", stale_req, status, &scope);
+            assert_eq!(upd.vars_updated, 0, "expected no var overwrite on {status:?}");
+            assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("fresh_jwt"));
+            assert_eq!(mgr.vars.get("csrf_token").map(String::as_str), Some("fresh_csrf"));
+        }
+
+        // Fresh response headers on 401/403 (e.g. rotated CSRF token) and Set-Cookie still ingest.
+        let resp_with_fresh = "HTTP/1.1 403 Forbidden\r\nX-CSRF-Token: rotated_csrf\r\nSet-Cookie: sid=s_new; Path=/\r\n";
+        let upd = mgr.sync_from_proxy_exchange("https://app.example.com/api/me", stale_req, resp_with_fresh, &scope);
+        assert!(upd.cookies_changed);
+        assert_eq!(upd.vars_updated, 1);
+        assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("fresh_jwt"));
+        assert_eq!(mgr.vars.get("csrf_token").map(String::as_str), Some("rotated_csrf"));
+        assert!(mgr.cookie_jar.entries.iter().any(|c| c.name == "sid" && c.value == "s_new"));
+
+        // 200 OK without repeating token headers still falls back to request headers.
+        let ok_req = "GET /api/me HTTP/1.1\r\nHost: app.example.com\r\nAuthorization: Bearer ok_jwt\r\nX-CSRF-Token: ok_csrf\r\n";
+        let upd = mgr.sync_from_proxy_exchange("https://app.example.com/api/me", ok_req, "HTTP/1.1 200 OK\r\n", &scope);
+        assert_eq!(upd.vars_updated, 2);
+        assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("ok_jwt"));
+        assert_eq!(mgr.vars.get("csrf_token").map(String::as_str), Some("ok_csrf"));
     }
 }
