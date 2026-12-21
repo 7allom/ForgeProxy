@@ -292,8 +292,9 @@ fn invalidate_jwt_signature(token: &str) -> Option<String> {
         return None;
     }
     let mut chars: Vec<char> = s.chars().collect();
-    let last = chars.len() - 1;
-    chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+    // Flip a leading character rather than the last one, because trailing base64url characters
+    // carry discarded padding bits on HS256/HS512/RS256 signatures and can decode unchanged.
+    chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
     let bad_sig: String = chars.into_iter().collect();
     Some(format!("{h}.{p}.{bad_sig}"))
 }
@@ -682,5 +683,23 @@ mod tests {
         no_sig.insert(JWT_WEAK_SECRET.1.to_string());
         assert!(jwt_active_filtered(&base, &[], &["sample-test-key".into()], &no_sig, &mut jwt_srv).is_empty());
         assert_eq!(jwt_calls.get(), 0);
+    }
+
+    #[test]
+    fn invalidate_jwt_signature_changes_decoded_bytes_for_trailing_padding() {
+        // 32-byte (HS256), 64-byte (HS512), and 256-byte (RS256) zero-filled signatures all end
+        // in 'A' with discarded trailing base64url padding bits.
+        for len in [32usize, 64, 256] {
+            let sig_b64 = crate::codec::base64_encode(&vec![0u8; len], true, false);
+            assert!(sig_b64.ends_with('A'), "expected trailing 'A' for len {len}: {sig_b64}");
+            let tok = format!("hdr.pay.{sig_b64}");
+            let bad = invalidate_jwt_signature(&tok).expect("mutated token");
+            let bad_sig = bad.rsplit('.').next().unwrap();
+            assert_ne!(
+                crate::codec::base64_decode(&sig_b64),
+                crate::codec::base64_decode(bad_sig),
+                "decoded bytes must differ for {len}-byte signature"
+            );
+        }
     }
 }

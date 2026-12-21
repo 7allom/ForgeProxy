@@ -1600,4 +1600,144 @@ mod tests {
         assert!(!eligible_paths.contains(&"/.git/HEAD"), "failed active probe /.git/HEAD excluded: {eligible_paths:?}");
         assert!(!eligible_paths.contains(&"/.env.local"), "soft-404 active probe /.env.local excluded: {eligible_paths:?}");
     }
+
+    #[test]
+    fn oast_skipped_in_passive_only_mode() {
+        let mocks = crate::test_utils::OastMocks::start();
+        let opts = crate::http::SendOptions::default();
+        let oast = ScanInteractor::configure(&mocks.relay, "", &opts).expect("relay configured");
+        let limits = ScanLimits {
+            depth: 0,
+            max_pages: 1,
+            intensity: crate::checks::Intensity::PassiveOnly,
+            oast_settle: std::time::Duration::from_millis(50),
+            ..ScanLimits::default()
+        };
+        let url = format!("{}/app", mocks.target);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ScanContext::default(), &stop, &mut |_, _, _, _, _, _| {});
+        assert!(
+            !outcome.history.iter().any(|e| {
+                let req = e.request.text();
+                req.contains("X-Forwarded-Host:")
+                    || req.contains("application/xml")
+                    || e.url.contains("?url=")
+                    || e.url.contains("?cmd=")
+            }),
+            "PassiveOnly scan must not transmit any OAST probes: {:?}",
+            outcome.history.iter().map(|e| (&e.method, &e.url)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn oast_plant_honors_per_check_disabled_checks() {
+        let mocks = crate::test_utils::OastMocks::start();
+        let opts = crate::http::SendOptions::default();
+        let oast = ScanInteractor::configure(&mocks.relay, "", &opts).expect("relay configured");
+        let mut disabled = std::collections::HashSet::new();
+        disabled.insert(BLIND_XXE.1.to_string());
+        disabled.insert(OOB_COMMAND_INJECTION.1.to_string());
+        let limits = ScanLimits {
+            depth: 0,
+            max_pages: 1,
+            intensity: crate::checks::Intensity::Light,
+            oast_settle: std::time::Duration::from_millis(50),
+            disabled_checks: disabled,
+            ..ScanLimits::default()
+        };
+        let seed = crate::insertion::BaseRequest::get(&format!("{}/seeded?target=1", mocks.target));
+        let ctx = ScanContext {
+            seeds: vec![seed],
+            ..ScanContext::default()
+        };
+        let url = format!("{}/app", mocks.target);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let outcome = run_scan(&url, false, limits, Some(oast), &opts, &ctx, &stop, &mut |_, _, _, _, _, _| {});
+        assert!(
+            outcome.history.iter().any(|e| e.request.text().contains("X-Forwarded-Host:")),
+            "enabled BLIND_SSRF should still transmit its forwarding-header probe"
+        );
+        assert!(
+            !outcome.history.iter().any(|e| e.request.text().contains("application/xml")),
+            "disabled BLIND_XXE must not transmit XML probes"
+        );
+        assert!(
+            !outcome.history.iter().any(|e| e.url.contains("$(") || e.url.contains("%24%28") || e.url.contains("?cmd=")),
+            "disabled OOB_COMMAND_INJECTION must not transmit command-substitution probes"
+        );
+    }
+
+    #[test]
+    fn session_not_rotated_detects_missing_set_cookie_on_login() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_bg = shutdown.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let line = req.lines().next().unwrap_or("");
+                        let resp = if line.starts_with("POST /login") {
+                            // Vulnerable login: authenticates the pre-login session without rotating or re-sending Set-Cookie.
+                            "HTTP/1.1 302 Found\r\nLocation: /home\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else if line.starts_with("GET /login") {
+                            let body = "<html><body><form method=\"post\" action=\"/login\"><input name=\"user\"><input type=\"password\" name=\"pass\"></form></body></html>";
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=fixed123; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.flush();
+                            continue;
+                        } else {
+                            let body = "<html><body><h1>Welcome back</h1></body></html>";
+                            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.flush();
+                            continue;
+                        };
+                        let _ = sock.write_all(resp.as_bytes());
+                        let _ = sock.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/login");
+        let limits = ScanLimits {
+            depth: 0,
+            max_pages: 3,
+            intensity: crate::checks::Intensity::PassiveOnly,
+            ..ScanLimits::default()
+        };
+        let ctx = ScanContext {
+            login: Some(Login {
+                username: "alice".into(),
+                password: "secret".into(),
+                logged_in_indicator: "Welcome back".into(),
+                ..Login::default()
+            }),
+            ..ScanContext::default()
+        };
+        let stop = AtomicBool::new(false);
+        let outcome = run_scan(&url, false, limits, None, &crate::http::SendOptions::default(), &ctx, &stop, &mut |_, _, _, _, _, _| {});
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+
+        assert!(
+            outcome.findings.iter().any(|f| f.name == SESSION_NOT_ROTATED.1),
+            "expected SESSION_NOT_ROTATED when login omits Set-Cookie, got {:?}",
+            outcome.findings.iter().map(|f| &f.name).collect::<Vec<_>>()
+        );
+    }
 }
