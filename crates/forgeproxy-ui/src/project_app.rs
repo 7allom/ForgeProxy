@@ -1026,7 +1026,7 @@ mod tests {
         assert!(binary_json["response"]["b64"].is_string(), "a binary message is written as base64");
         let gql_body = r#"{"query":"mutation SignIn { signIn { token } }"}"#;
         let v1 = serde_json::json!({
-            "version": 1, "name": "older", "match_replace": [], "tasks": [], "organizer": [],
+            "version": crate::project::FORMAT, "name": "older", "match_replace": [], "tasks": [], "organizer": [],
             "repeater_url": "", "repeater_request": "", "intruder_target": "", "intruder_template": "",
             "intruder_payloads": "", "intruder_payloads_b": "", "interactor_server": "",
             "skip_extensions": ["png"],
@@ -1353,8 +1353,7 @@ mod tests {
             mgr.rules.push(crate::session::SessionRule {
                 name: "KeepAlive".into(),
                 macro_name: "PrimaryLogin".into(),
-                inject_header_name: "Authorization".into(),
-                inject_header_template: "Bearer {{jwt}}".into(),
+                inject_headers: vec![("Authorization".into(), "Bearer {{jwt}}".into())],
                 ..Default::default()
             });
             mgr.identities.push(crate::session::UserIdentity {

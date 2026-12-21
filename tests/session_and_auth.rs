@@ -228,8 +228,7 @@ fn session_refresh_and_multi_identity_comparison_end_to_end() {
             "invalid_status_codes": [401],
             "invalid_location_contains": "/login",
             "invalid_body_contains": "",
-            "inject_header_name": "Authorization",
-            "inject_header_template": "Bearer {{token}}"
+            "inject_headers": [["Authorization", "Bearer {{token}}"]]
         }],
         "identities": [
             {
@@ -237,7 +236,7 @@ fn session_refresh_and_multi_identity_comparison_end_to_end() {
                 "enabled": true,
                 "role": "peer-user",
                 "cookie_header": "sid=bob_valid",
-                "auth_header": "",
+                "headers": [],
                 "macro_name": ""
             },
             {
@@ -245,7 +244,7 @@ fn session_refresh_and_multi_identity_comparison_end_to_end() {
                 "enabled": true,
                 "role": "anonymous",
                 "cookie_header": "",
-                "auth_header": "",
+                "headers": [],
                 "macro_name": ""
             }
         ],
