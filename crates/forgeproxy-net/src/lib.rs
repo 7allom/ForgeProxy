@@ -12,6 +12,7 @@ pub mod h2;
 pub mod http;
 pub mod insertion;
 pub mod interactor;
+pub mod jwt;
 pub mod pool;
 pub mod upstream;
 pub mod websocket;

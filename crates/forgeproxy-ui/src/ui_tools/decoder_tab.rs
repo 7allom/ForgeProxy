@@ -517,8 +517,16 @@ fn jwt_layout(text: &str, colors: [Color32; 3], dot: Color32, size: f32) -> egui
     job
 }
 
-/// Read-only, selectable JSON viewer with syntax highlighting and bounded scroll so Header and Payload share height.
-fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, json: &str, pane_h: f32) {
+/// Editable, syntax-highlighted JSON pane with Copy button and bounded vertical scroll.
+fn json_edit(
+    ui: &mut Ui,
+    p: &Palette,
+    id: &str,
+    title: &str,
+    color: Color32,
+    json: &mut String,
+    pane_h: f32,
+) {
     ui.horizontal(|ui| {
         ui.label(bold(title, theme::FONT_UI).color(color));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -526,13 +534,13 @@ fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, js
                 .on_hover_text(format!("Copy {title} JSON"))
                 .clicked()
             {
-                ui.ctx().copy_text(json.to_owned());
+                ui.ctx().copy_text(json.clone());
                 theme::push_toast(ui.ctx(), theme::NoticeKind::Success, format!("Copied JWT {title}"));
             }
         });
     });
     ui.add_space(2.0);
-    let rows = (pane_h / 18.0).floor().max(8.0) as usize;
+    let rows = (pane_h / 18.0).floor().max(6.0) as usize;
     theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         egui::ScrollArea::vertical()
@@ -541,7 +549,6 @@ fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, js
             .min_scrolled_height(pane_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut text: &str = json;
                 let pal_hash = crate::editor::palette_syntax_hash(p);
                 let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
                     crate::editor::cached_highlighted_galley(
@@ -555,7 +562,7 @@ fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, js
                     )
                 };
                 ui.add(
-                    egui::TextEdit::multiline(&mut text)
+                    egui::TextEdit::multiline(json)
                         .id_salt(id)
                         .font(FontId::monospace(theme::FONT_CODE))
                         .frame(false)
@@ -565,6 +572,316 @@ fn json_view(ui: &mut Ui, p: &Palette, id: &str, title: &str, color: Color32, js
                 );
             });
     });
+}
+
+/// Sync editable header/payload JSON drafts and default algorithm when the source token changes.
+pub(crate) fn sync_jwt_drafts(
+    editor: &mut crate::state::JwtEditorState,
+    token: &str,
+    parsed: &crate::codec::JwtParts,
+) {
+    let trimmed = token.trim();
+    if editor.draft_source == trimmed {
+        return;
+    }
+    editor.header_draft = parsed.header_json.clone();
+    editor.payload_draft = parsed.payload_json.clone();
+    editor.draft_source = trimmed.to_string();
+    editor.error = None;
+    if let Some(alg) = parsed.alg.as_deref().and_then(crate::jwt::JwtAlg::parse) {
+        editor.alg = alg;
+        if alg != crate::jwt::JwtAlg::None {
+            editor.prev_alg = alg;
+        }
+    }
+}
+
+/// Render a colour-coded Valid / Invalid / Unsupported / Unsigned / Enter secret badge.
+pub(crate) fn jwt_verify_badge(ui: &mut Ui, p: &Palette, status: &crate::jwt::JwtVerifyStatus) {
+    let (color, tip) = match status {
+        crate::jwt::JwtVerifyStatus::Valid { alg } => (
+            p.success,
+            format!("{} signature verified against the provided secret.", alg.as_str()),
+        ),
+        crate::jwt::JwtVerifyStatus::Invalid { reason, .. } => (p.error, reason.clone()),
+        crate::jwt::JwtVerifyStatus::Unsupported { alg } => (
+            p.warning,
+            format!("Algorithm \"{alg}\" is not supported for verification/re-signing (supported: HS256, HS384, HS512, none)."),
+        ),
+        crate::jwt::JwtVerifyStatus::Unsigned => (
+            p.error,
+            "Header declares alg \"none\": token is unsigned and carries no cryptographic signature.".into(),
+        ),
+        crate::jwt::JwtVerifyStatus::NeedsKey { alg } => (
+            p.disabled,
+            format!("Enter the shared secret to verify the {} signature.", alg.as_str()),
+        ),
+    };
+    theme::status_badge(ui, p, status.badge_label(), color).on_hover_text(tip);
+}
+
+/// Shared verify + edit + re-sign UI used by both Decoder's JWT Inspector and Repeater's JWT modal.
+///
+/// Returns `Some(new_token)` when the user clicks Re-sign and signing succeeds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn jwt_editor_body(
+    ui: &mut Ui,
+    p: &Palette,
+    id_prefix: &str,
+    token: &mut String,
+    editor: &mut crate::state::JwtEditorState,
+    parsed: &crate::codec::JwtParts,
+    pane_h: f32,
+) -> Option<String> {
+    let status = crate::jwt::verify_jwt(token, &editor.secret);
+    let mut resigned = None;
+
+    // Verification & re-sign toolbar
+    theme::wrapping_toolbar(ui, p, (id_prefix, "verify_bar"), 6.0, 4.0, |ui, bar| {
+        bar.item(ui, |ui| {
+            ui.label(RichText::new("Secret").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.add(
+                egui::TextEdit::singleline(&mut editor.secret)
+                    .id_salt((id_prefix, "secret"))
+                    .desired_width(210.0)
+                    .font(FontId::monospace(theme::FONT_CODE))
+                    .hint_text("Shared secret (HS256/384/512)"),
+            );
+            jwt_verify_badge(ui, p, &status);
+        });
+        bar.divider();
+        bar.item(ui, |ui| {
+            ui.label(RichText::new("Alg").size(theme::FONT_CAPTION).color(p.disabled));
+            egui::ComboBox::from_id_salt((id_prefix, "alg"))
+                .width(126.0)
+                .selected_text(editor.alg.label())
+                .show_ui(ui, |ui| {
+                    for alg in crate::jwt::JwtAlg::ALL {
+                        if ui.selectable_value(&mut editor.alg, alg, alg.label()).clicked()
+                            && alg != crate::jwt::JwtAlg::None
+                        {
+                            editor.prev_alg = alg;
+                        }
+                    }
+                });
+            let is_none = editor.alg == crate::jwt::JwtAlg::None;
+            if theme::pill(ui, p, "alg: none", is_none)
+                .on_hover_text("Toggle unsigned alg: \"none\" header for security testing")
+                .clicked()
+            {
+                if is_none {
+                    editor.alg = editor.prev_alg;
+                } else {
+                    editor.prev_alg = editor.alg;
+                    editor.alg = crate::jwt::JwtAlg::None;
+                }
+            }
+            if theme::primary_button(ui, p, "Re-sign")
+                .on_hover_text("Encode edited Header/Payload JSON and update the token signature")
+                .clicked()
+            {
+                match crate::jwt::resign_jwt(
+                    &editor.header_draft,
+                    &editor.payload_draft,
+                    editor.alg,
+                    &editor.secret,
+                ) {
+                    Ok(new_tok) => {
+                        *token = new_tok.clone();
+                        editor.draft_source.clear();
+                        editor.error = None;
+                        resigned = Some(new_tok);
+                    }
+                    Err(e) => {
+                        editor.error = Some(e);
+                    }
+                }
+            }
+            let dirty = editor.header_draft != parsed.header_json
+                || editor.payload_draft != parsed.payload_json;
+            if theme::compact_button(ui, p, "Reset", dirty)
+                .on_hover_text("Reload Header and Payload JSON from the current token")
+                .clicked()
+            {
+                editor.header_draft = parsed.header_json.clone();
+                editor.payload_draft = parsed.payload_json.clone();
+                editor.error = None;
+            }
+        });
+    });
+
+    if let Some(err) = &editor.error {
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(err).size(theme::FONT_CAPTION).color(p.error)).wrap());
+    }
+    ui.add_space(6.0);
+
+    let colors = [p.jwt_header, p.jwt_payload, p.jwt_sig];
+    theme::columns(ui, 2, |cols| {
+        json_edit(
+            &mut cols[0],
+            p,
+            &format!("{id_prefix}_header"),
+            "Header",
+            colors[0],
+            &mut editor.header_draft,
+            pane_h,
+        );
+        json_edit(
+            &mut cols[1],
+            p,
+            &format!("{id_prefix}_payload"),
+            "Payload",
+            colors[1],
+            &mut editor.payload_draft,
+            pane_h,
+        );
+    });
+
+    resigned
+}
+
+/// Modal dialog opened from Repeater to inspect, verify, edit, re-sign, and optionally apply a JWT.
+pub(super) fn jwt_modal_window(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let Some(mut modal_state) = app.project.jwt_modal.take() else {
+        return;
+    };
+    let mut keep_open = true;
+    let mut apply_token: Option<(usize, String)> = None;
+    let mut open_in_decoder: Option<String> = None;
+
+    let colors = [p.jwt_header, p.jwt_payload, p.jwt_sig];
+    let modal = egui::Modal::new(egui::Id::new("rep_jwt_modal")).show(ui.ctx(), |ui| {
+        ui.set_width(theme::modal_width(ui.ctx(), 780.0));
+        ui.horizontal(|ui| {
+            ui.label(bold(&modal_state.title, theme::FONT_TITLE).color(p.strong));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::close_button_sized(ui, p, 18.0, "Close").clicked() {
+                    keep_open = false;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let dot = p.text;
+            let pal_hash = crate::editor::palette_syntax_hash(p);
+            let mut layouter = |ui: &Ui, s: &str, wrap: f32| {
+                crate::editor::cached_highlighted_galley(
+                    ui,
+                    "rep_jwt_modal_token",
+                    s,
+                    pal_hash,
+                    theme::FONT_CODE,
+                    wrap,
+                    || jwt_layout(s, colors, dot, theme::FONT_CODE),
+                )
+            };
+            ui.add(
+                egui::TextEdit::multiline(&mut modal_state.token)
+                    .id_salt("rep_jwt_modal_input")
+                    .frame(false)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3)
+                    .layouter(&mut layouter),
+            );
+        });
+        ui.add_space(6.0);
+
+        let parsed = ui.ctx().memory_mut(|m| {
+            m.caches
+                .cache::<JwtParseCache>()
+                .get((modal_state.token.as_str(),))
+        });
+        match parsed.as_ref() {
+            Ok(j) => {
+                sync_jwt_drafts(&mut modal_state.editor, &modal_state.token, j);
+                if let Some(_new_tok) = jwt_editor_body(
+                    ui,
+                    p,
+                    "rep_jwt",
+                    &mut modal_state.token,
+                    &mut modal_state.editor,
+                    j,
+                    220.0,
+                ) {
+                    let msg = if modal_state.editor.alg == crate::jwt::JwtAlg::None {
+                        "JWT re-signed (unsigned alg: none)"
+                    } else {
+                        "JWT re-signed"
+                    };
+                    theme::push_toast(ui.ctx(), theme::NoticeKind::Success, msg);
+                }
+            }
+            Err(e) => {
+                ui.label(RichText::new(format!("Not a JWT: {e}")).color(p.error));
+            }
+        }
+
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(tab_id) = modal_state.target_request_tab {
+                if theme::primary_button(ui, p, "Apply to Request")
+                    .on_hover_text("Re-sign with current edits and replace the JWT in this request")
+                    .clicked()
+                {
+                    match crate::jwt::resign_jwt(
+                        &modal_state.editor.header_draft,
+                        &modal_state.editor.payload_draft,
+                        modal_state.editor.alg,
+                        &modal_state.editor.secret,
+                    ) {
+                        Ok(new_tok) => {
+                            apply_token = Some((tab_id, new_tok));
+                            keep_open = false;
+                        }
+                        Err(e) => {
+                            modal_state.editor.error = Some(e);
+                        }
+                    }
+                }
+            }
+            if theme::plain_button(ui, p, "Copy token", !modal_state.token.trim().is_empty()).clicked() {
+                ui.ctx().copy_text(modal_state.token.trim().to_string());
+                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Copied JWT");
+            }
+            if theme::plain_button(ui, p, "Open in Decoder", !modal_state.token.trim().is_empty())
+                .clicked()
+            {
+                open_in_decoder = Some(modal_state.token.trim().to_string());
+                keep_open = false;
+            }
+            if theme::plain_button(ui, p, "Close", true).clicked() {
+                keep_open = false;
+            }
+        });
+    });
+
+    if modal.should_close() {
+        keep_open = false;
+    }
+
+    if let Some((tab_id, new_tok)) = apply_token {
+        if let Some(tab) = app.repeater_tabs.iter_mut().find(|t| t.id == tab_id) {
+            if let Some((range, _)) = crate::jwt::extract_jwt_in_text(&tab.request) {
+                tab.request.replace_range(range, &new_tok);
+                tab.raw_body = None;
+                theme::push_toast(ui.ctx(), theme::NoticeKind::Success, "Updated JWT in request");
+            } else {
+                theme::push_toast(ui.ctx(), theme::NoticeKind::Warning, "No JWT found in request to replace");
+            }
+        }
+    } else if let Some(tok) = open_in_decoder {
+        app.jwt_input = tok;
+        app.jwt_editor.secret = modal_state.editor.secret.clone();
+        app.jwt_editor.draft_source.clear();
+        app.dec_view = 1;
+        app.global.tab = Tab::Decoder;
+    }
+
+    if keep_open {
+        app.project.jwt_modal = Some(modal_state);
+    }
 }
 
 fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
@@ -676,16 +993,40 @@ fn jwt_inspector(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.end_row();
         }
         key(ui, "Signature");
-        let sig = if j.signature_len == 0 { "none".to_string() } else { format!("{} bytes (unverified)", j.signature_len) };
-        ui.label(RichText::new(sig).color(colors[2]));
+        let verify_status = crate::jwt::verify_jwt(&app.jwt_input, &app.jwt_editor.secret);
+        ui.horizontal(|ui| {
+            let sig = if j.signature_len == 0 {
+                "none".to_string()
+            } else {
+                format!("{} bytes", j.signature_len)
+            };
+            ui.label(RichText::new(sig).color(colors[2]));
+            jwt_verify_badge(ui, p, &verify_status);
+        });
         ui.end_row();
     });
     ui.add_space(8.0);
+    let j_clone = j.clone();
+    sync_jwt_drafts(&mut app.project.jwt_editor, &app.project.jwt_input, &j_clone);
     let used = (ui.cursor().top() - page_top).max(0.0);
-    let pane_h = (outer_h - used - 36.0).max(120.0);
-    theme::columns(ui, 2, |cols| {
-        json_view(&mut cols[0], p, "jwt_header", "Header", colors[0], &j.header_json, pane_h);
-        json_view(&mut cols[1], p, "jwt_payload", "Payload", colors[1], &j.payload_json, pane_h);
-    });
+    let pane_h = (outer_h - used - 78.0).max(120.0);
+    if jwt_editor_body(
+        ui,
+        p,
+        "dec_jwt",
+        &mut app.project.jwt_input,
+        &mut app.project.jwt_editor,
+        &j_clone,
+        pane_h,
+    )
+    .is_some()
+    {
+        let msg = if app.project.jwt_editor.alg == crate::jwt::JwtAlg::None {
+            "JWT re-signed (unsigned alg: none)"
+        } else {
+            "JWT re-signed"
+        };
+        theme::push_toast(ui.ctx(), theme::NoticeKind::Success, msg);
+    }
 }
 

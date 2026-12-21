@@ -138,6 +138,45 @@ pub struct DecBlock {
     pub label: Option<String>,
 }
 
+/// Transient state for JWT signature verification, JSON editing, and re-signing.
+/// Never persisted to `.forge` project files so shared secrets stay in memory only.
+#[derive(Debug, Clone)]
+pub struct JwtEditorState {
+    pub secret: String,
+    pub header_draft: String,
+    pub payload_draft: String,
+    /// Snapshot of the token string the JSON drafts were last synced from.
+    pub draft_source: String,
+    pub alg: crate::jwt::JwtAlg,
+    /// Previous signing algorithm restored when toggling `alg: "none"` off.
+    pub prev_alg: crate::jwt::JwtAlg,
+    pub error: Option<String>,
+}
+
+impl Default for JwtEditorState {
+    fn default() -> Self {
+        Self {
+            secret: String::new(),
+            header_draft: String::new(),
+            payload_draft: String::new(),
+            draft_source: String::new(),
+            alg: crate::jwt::JwtAlg::Hs256,
+            prev_alg: crate::jwt::JwtAlg::Hs256,
+            error: None,
+        }
+    }
+}
+
+/// Modal state opened from Repeater when a request or response contains a JWT.
+#[derive(Debug, Clone)]
+pub struct JwtModalState {
+    pub title: String,
+    pub token: String,
+    pub editor: JwtEditorState,
+    /// When `Some(tab_id)`, the modal offers "Apply to Request" for that Repeater tab.
+    pub target_request_tab: Option<usize>,
+}
+
 /// Messages from background worker threads.
 /// Pending prompt shown when a Scanner or Intruder task pauses on
 /// `SessionRefreshError::InteractiveRequired`.
@@ -731,6 +770,8 @@ pub struct ProjectWorkspaceState {
     pub decoder_pending_delete: Option<usize>,
     pub dec_hmac_key: String,
     pub jwt_input: String,
+    pub jwt_editor: JwtEditorState,
+    pub jwt_modal: Option<JwtModalState>,
 
     // comparer
     pub comparer_items: Vec<crate::comparer::ComparerItem>,
@@ -999,6 +1040,8 @@ impl ProjectWorkspaceState {
             decoder_pending_delete: None,
             dec_hmac_key: String::new(),
             jwt_input: String::new(),
+            jwt_editor: JwtEditorState::default(),
+            jwt_modal: None,
             comparer_items: Vec::new(),
             comparer_sel_a: None,
             comparer_sel_b: None,
@@ -1639,6 +1682,7 @@ impl App {
             || self.global.show_new_project_dialog
             || self.global.ca_confirm_regenerate
             || self.project.decoder_pending_delete.is_some()
+            || self.project.jwt_modal.is_some()
             || self.project.auth_capture_modal.is_some()
             || self.project.macro_builder_modal.is_some()
             || self.project.oauth2_preset_modal.is_some()

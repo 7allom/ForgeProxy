@@ -7,7 +7,7 @@ pub(crate) use forgeproxy_core::{
 #[cfg(test)]
 pub(crate) use forgeproxy_core::tokenize;
 pub(crate) use forgeproxy_net::{
-    api_import, auth, autodecode, ca, decoder_ops, http, insertion, interactor,
+    api_import, auth, autodecode, ca, decoder_ops, http, insertion, interactor, jwt,
     upstream, websocket,
 };
 pub(crate) use forgeproxy_project::{project, settings};
