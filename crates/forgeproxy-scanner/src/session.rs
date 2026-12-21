@@ -46,6 +46,11 @@ impl Default for CookieEntry {
     }
 }
 
+/// Normalize a cookie domain by trimming whitespace, stripping leading dots, and lowercasing.
+pub(crate) fn normalize_cookie_domain(raw: &str) -> String {
+    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
 /// Domain/path/scheme-aware cookie jar shared across tools within a project.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -144,7 +149,8 @@ impl CookieJar {
                 if c.secure && !is_https {
                     return false;
                 }
-                let host_ok = host == c.domain || host.ends_with(&format!(".{}", c.domain));
+                let dom = normalize_cookie_domain(&c.domain);
+                let host_ok = !dom.is_empty() && (host == dom || host.ends_with(&format!(".{dom}")));
                 let path_ok = path_only == c.path
                     || path_only.starts_with(&c.path)
                         && (c.path.ends_with('/') || path_only.as_bytes().get(c.path.len()) == Some(&b'/'));
@@ -782,6 +788,15 @@ pub struct UserIdentity {
     pub macro_name: String,
 }
 
+const PRIMARY_AUTH_HEADERS: &[&str] = &[
+    "cookie",
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+];
+
 impl UserIdentity {
     /// True when this identity carries no static credentials and no login macro (unauthenticated).
     pub fn is_anonymous(&self) -> bool {
@@ -801,12 +816,12 @@ impl UserIdentity {
     ) -> PreparedRequest {
         let mut out = req.clone();
         out.headers.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("cookie")
-                && !k.eq_ignore_ascii_case("authorization")
+            let name = k.trim();
+            !PRIMARY_AUTH_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
                 && !self
                     .headers
                     .iter()
-                    .any(|(hk, _)| !hk.trim().is_empty() && k.eq_ignore_ascii_case(hk.trim()))
+                    .any(|(hk, _)| !hk.trim().is_empty() && name.eq_ignore_ascii_case(hk.trim()))
         });
         let cookie = resolved_cookies
             .filter(|c| !c.trim().is_empty())
@@ -855,10 +870,11 @@ pub struct AccessCheckCandidate {
     pub explicit_target: bool,
 }
 
-/// True when `headers` carries primary authentication (`Cookie` or `Authorization`).
+/// True when `headers` carries primary authentication (`Cookie`, `Authorization`, or common API-key headers).
 pub fn has_primary_auth(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, v)| {
-        (k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization")) && !v.trim().is_empty()
+        let name = k.trim();
+        PRIMARY_AUTH_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)) && !v.trim().is_empty()
     })
 }
 
@@ -1079,7 +1095,7 @@ struct RefreshState {
 type RefreshWaiter = Arc<(Mutex<RefreshState>, Condvar)>;
 
 #[derive(Debug, Default)]
-struct RefreshSlot(Option<(u64, RefreshWaiter)>);
+struct RefreshSlot(HashMap<String, RefreshWaiter>);
 
 impl Clone for RefreshSlot {
     fn clone(&self) -> Self {
@@ -1586,12 +1602,13 @@ fn run_browser_macro_steps(
     client.close();
     drop(browser);
 
-    for entry in cookies {
-        if let Some(pos) = jar
-            .entries
-            .iter()
-            .position(|e| e.name == entry.name && e.domain == entry.domain && e.path == entry.path)
-        {
+    for mut entry in cookies {
+        entry.domain = normalize_cookie_domain(&entry.domain);
+        if let Some(pos) = jar.entries.iter().position(|e| {
+            e.name == entry.name
+                && normalize_cookie_domain(&e.domain) == entry.domain
+                && e.path == entry.path
+        }) {
             jar.entries[pos] = entry;
         } else {
             jar.entries.push(entry);
@@ -1630,6 +1647,7 @@ enum RefreshDecision {
 
 struct RefreshGuard<'a> {
     session: &'a SharedSession,
+    macro_name: String,
     waiter: RefreshWaiter,
     completed: bool,
 }
@@ -1641,8 +1659,13 @@ impl Drop for RefreshGuard<'_> {
         }
         {
             let mut mgr = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            if mgr.refresh_in_flight.0.as_ref().is_some_and(|(_, w)| Arc::ptr_eq(w, &self.waiter)) {
-                mgr.refresh_in_flight.0 = None;
+            if mgr
+                .refresh_in_flight
+                .0
+                .get(&self.macro_name)
+                .is_some_and(|w| Arc::ptr_eq(w, &self.waiter))
+            {
+                mgr.refresh_in_flight.0.remove(&self.macro_name);
             }
         }
         let (lock, cvar) = &*self.waiter;
@@ -1687,11 +1710,12 @@ pub fn on_response_shared(
         }
         match macro_to_run {
             None => RefreshDecision::NoRetry,
-            Some(_) if mgr.generation != sent_gen => RefreshDecision::AlreadyRefreshed,
             Some(_) if stop.is_some_and(|s| s.load(Ordering::Relaxed)) => RefreshDecision::NoRetry,
             Some(mname) => {
-                if let Some((_, waiter)) = &mgr.refresh_in_flight.0 {
+                if let Some(waiter) = mgr.refresh_in_flight.0.get(&mname) {
                     RefreshDecision::Wait(Arc::clone(waiter))
+                } else if mgr.generation != sent_gen {
+                    RefreshDecision::AlreadyRefreshed
                 } else {
                     let Some(login_macro) = mgr.macros.iter().find(|m| m.name == mname).cloned() else {
                         return Err(SessionRefreshError::Failed(format!(
@@ -1702,7 +1726,7 @@ pub fn on_response_shared(
                         Mutex::new(RefreshState { done: false, result: Ok(()) }),
                         Condvar::new(),
                     ));
-                    mgr.refresh_in_flight.0 = Some((sent_gen, Arc::clone(&waiter)));
+                    mgr.refresh_in_flight.0.insert(mname, Arc::clone(&waiter));
                     RefreshDecision::Run {
                         login_macro,
                         before_jar: mgr.cookie_jar.clone(),
@@ -1743,6 +1767,7 @@ pub fn on_response_shared(
         RefreshDecision::Run { login_macro, before_jar, initial_vars, runtime_secrets, waiter } => {
             let mut guard = RefreshGuard {
                 session,
+                macro_name: login_macro.name.clone(),
                 waiter: Arc::clone(&waiter),
                 completed: false,
             };
@@ -1762,8 +1787,13 @@ pub fn on_response_shared(
             };
             let notify_res = {
                 let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
-                if mgr.refresh_in_flight.0.as_ref().is_some_and(|(_, w)| Arc::ptr_eq(w, &waiter)) {
-                    mgr.refresh_in_flight.0 = None;
+                if mgr
+                    .refresh_in_flight
+                    .0
+                    .get(&login_macro.name)
+                    .is_some_and(|w| Arc::ptr_eq(w, &waiter))
+                {
+                    mgr.refresh_in_flight.0.remove(&login_macro.name);
                 }
                 match run_res {
                     Ok(new_vars) => {
@@ -2715,5 +2745,163 @@ mod tests {
         assert!(back.macros[0].is_browser());
         assert_eq!(back.macros[0].browser_steps().len(), 4);
         assert_eq!(back, mgr);
+    }
+
+    #[test]
+    fn cookie_jar_matches_legacy_leading_dot_and_mixed_case_domain() {
+        let jar = CookieJar {
+            entries: vec![CookieEntry {
+                name: "sid".into(),
+                value: "v1".into(),
+                domain: ".App.Example.COM".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+            }],
+        };
+        assert_eq!(jar.cookie_header_for("https://app.example.com/dashboard"), Some("sid=v1".into()));
+        assert_eq!(jar.cookie_header_for("https://api.app.example.com/v1"), Some("sid=v1".into()));
+        assert_eq!(jar.cookie_header_for("https://other.example.com/"), None);
+    }
+
+    #[test]
+    fn anonymous_and_named_identity_strip_primary_api_key_headers() {
+        let headers = vec![
+            ("X-API-Key".into(), "primary-key".into()),
+            ("X-Auth-Token".into(), "primary-tok".into()),
+            ("X-Custom".into(), "keep-me".into()),
+        ];
+        assert!(has_primary_auth(&headers));
+        assert!(!has_primary_auth(&[("X-Custom".into(), "v".into())]));
+
+        let req = PreparedRequest {
+            method: "GET".into(),
+            url: "https://api.example.com/me".into(),
+            headers,
+            body: String::new(),
+        };
+        let anon = UserIdentity { name: "Anon".into(), enabled: true, ..Default::default() };
+        let anon_req = anon.apply_to(&req, None, &HashMap::new());
+        assert_eq!(anon_req.headers, vec![("X-Custom".into(), "keep-me".into())]);
+
+        let peer = UserIdentity {
+            name: "Peer".into(),
+            enabled: true,
+            cookie_header: "sid=peer".into(),
+            ..Default::default()
+        };
+        let peer_req = peer.apply_to(&req, None, &HashMap::new());
+        assert_eq!(
+            peer_req.headers,
+            vec![("X-Custom".into(), "keep-me".into()), ("Cookie".into(), "sid=peer".into())]
+        );
+    }
+
+    #[test]
+    fn on_response_shared_runs_distinct_macros_concurrently() {
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (a_tx, a_rx) = mpsc::channel::<()>();
+        let (b_tx, b_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let a_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let b_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a_hits_srv = Arc::clone(&a_hits);
+        let b_hits_srv = Arc::clone(&b_hits);
+
+        let srv = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let a_tx = a_tx.clone();
+                let b_tx = b_tx.clone();
+                let release_rx = Arc::clone(&release_rx);
+                let a_hits_srv = Arc::clone(&a_hits_srv);
+                let b_hits_srv = Arc::clone(&b_hits_srv);
+                handlers.push(std::thread::spawn(move || {
+                    let mut req_line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let _ = reader.read_line(&mut req_line);
+                    if req_line.contains("/macro-a") {
+                        a_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = a_tx.send(());
+                    } else if req_line.contains("/macro-b") {
+                        b_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = b_tx.send(());
+                    }
+                    let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    let _ = stream.flush();
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mut mgr = SessionManager::default();
+        for (name, path, host_pat) in [
+            ("MacroA", "/macro-a", "a.example.test"),
+            ("MacroB", "/macro-b", "b.example.test"),
+        ] {
+            mgr.macros.push(LoginMacro::new_http(
+                name,
+                vec![MacroStep {
+                    method: "GET".into(),
+                    url: format!("{base}{path}"),
+                    headers: Vec::new(),
+                    body: String::new(),
+                    extractors: Vec::new(),
+                }],
+            ));
+            mgr.rules.push(SessionRule {
+                name: name.into(),
+                enabled: true,
+                host_pattern: host_pat.into(),
+                macro_name: name.into(),
+                apply_scanner: true,
+                invalid_status_codes: vec![401],
+                ..Default::default()
+            });
+        }
+
+        let shared: SharedSession = Arc::new(Mutex::new(mgr));
+        let expired = SendResult {
+            status: "401 Unauthorized".into(),
+            version: "HTTP/1.1".into(),
+            headers: String::new(),
+            body: String::new(),
+            raw_body: None,
+            length: 0,
+            mime: String::new(),
+            elapsed: Duration::from_millis(1),
+            error: None,
+        };
+
+        let s1 = Arc::clone(&shared);
+        let r1 = expired.clone();
+        let t1 = std::thread::spawn(move || {
+            on_response_shared(&s1, SessionTool::Scanner, "https://a.example.test/api", &r1, 0, &crate::http::SendOptions::default(), None)
+        });
+        a_rx.recv_timeout(Duration::from_secs(5)).expect("MacroA should start");
+
+        let s2 = Arc::clone(&shared);
+        let r2 = expired.clone();
+        let t2 = std::thread::spawn(move || {
+            on_response_shared(&s2, SessionTool::Scanner, "https://b.example.test/api", &r2, 0, &crate::http::SendOptions::default(), None)
+        });
+        b_rx.recv_timeout(Duration::from_secs(5)).expect("MacroB should run concurrently without waiting on MacroA");
+
+        let _ = release_tx.send(());
+        let _ = release_tx.send(());
+        assert_eq!(t1.join().unwrap().unwrap(), true);
+        assert_eq!(t2.join().unwrap().unwrap(), true);
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+        let _ = srv.join();
     }
 }
