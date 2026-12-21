@@ -249,31 +249,41 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     let width = ui.available_width().max(0.0);
     const GAP: i8 = 6;
-    let header = |ui: &mut Ui, title: &str, status: &str, badges: &[String]| {
+    let header = |ui: &mut Ui, title: &str, status: &str, badges: &[String], jwt_btn: Option<(&str, &mut bool)>| {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.label(bold(title, theme::FONT_UI).color(p.strong));
-            if status.is_empty() {
+            if status.is_empty() && jwt_btn.is_none() {
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                for b in badges.iter().rev() {
-                    egui::Frame::new()
-                        .fill(p.deep)
-                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                        .corner_radius(egui::CornerRadius::same(p.corner))
-                        .inner_margin(egui::Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new(b).size(theme::FONT_CAPTION).monospace().color(p.disabled));
-                        });
+                if let Some((label, clicked)) = jwt_btn {
+                    if theme::compact_button(ui, p, label, true)
+                        .on_hover_text("Verify, edit claims, and re-sign JWT using shared Decoder helper")
+                        .clicked()
+                    {
+                        *clicked = true;
+                    }
                 }
-                let scol = crate::ui_core::status_color(p, status);
-                let short_status = if status.chars().count() > 28 {
-                    format!("{}…", status.chars().take(27).collect::<String>())
-                } else {
-                    status.to_string()
-                };
-                theme::status_badge(ui, p, &short_status, scol).on_hover_text(status);
+                if !status.is_empty() {
+                    for b in badges.iter().rev() {
+                        egui::Frame::new()
+                            .fill(p.deep)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .corner_radius(egui::CornerRadius::same(p.corner))
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(b).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                            });
+                    }
+                    let scol = crate::ui_core::status_color(p, status);
+                    let short_status = if status.chars().count() > 28 {
+                        format!("{}…", status.chars().take(27).collect::<String>())
+                    } else {
+                        status.to_string()
+                    };
+                    theme::status_badge(ui, p, &short_status, scol).on_hover_text(status);
+                }
             });
         });
         ui.add_space(4.0);
@@ -295,7 +305,29 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let vertical_split: bool = ui.ctx().data(|d| d.get_temp(egui::Id::new("rep_vertical_split"))).unwrap_or(false);
     let draw_response_pane = |app: &mut App, ui: &mut Ui| {
         let (status, badges) = response_summary(&app.repeater_tabs[i]);
-        header(ui, "Response", &status, &badges);
+        let resp_jwt = tab_resp.as_deref().and_then(crate::jwt::extract_jwt_in_text);
+        let mut open_resp_jwt = false;
+        header(
+            ui,
+            "Response",
+            &status,
+            &badges,
+            resp_jwt.as_ref().map(|_| ("Inspect JWT", &mut open_resp_jwt)),
+        );
+        if open_resp_jwt {
+            if let Some((_, tok)) = resp_jwt {
+                let editor = crate::state::JwtEditorState {
+                    secret: app.project.jwt_editor.secret.clone(),
+                    ..Default::default()
+                };
+                app.project.jwt_modal = Some(crate::state::JwtModalState {
+                    title: format!("JWT in Response ({tab_title})"),
+                    token: tok,
+                    editor,
+                    target_request_tab: None,
+                });
+            }
+        }
         if tab_resp.is_none() && !tab_waiting {
             let _ = theme::empty_state(
                 ui,
@@ -323,7 +355,29 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         attach_view_context_menu(&out, text, app, Tab::Repeater, &tab_url, &tab_req, tab_resp.as_deref(), &what);
     };
     let draw_request_pane = |app: &mut App, ui: &mut Ui| {
-        header(ui, "Request", "", &[]);
+        let req_jwt = crate::jwt::extract_jwt_in_text(&app.repeater_tabs[i].request);
+        let mut open_req_jwt = false;
+        header(
+            ui,
+            "Request",
+            "",
+            &[],
+            req_jwt.as_ref().map(|_| ("Edit JWT", &mut open_req_jwt)),
+        );
+        if open_req_jwt {
+            if let Some((_, tok)) = req_jwt {
+                let editor = crate::state::JwtEditorState {
+                    secret: app.project.jwt_editor.secret.clone(),
+                    ..Default::default()
+                };
+                app.project.jwt_modal = Some(crate::state::JwtModalState {
+                    title: format!("Edit JWT in Request ({tab_title})"),
+                    token: tok,
+                    editor,
+                    target_request_tab: Some(tab_id),
+                });
+            }
+        }
         let req_id = format!("rep_req:{tab_id}");
         editor::editor_action_bar(ui, p, &req_id, &app.repeater_tabs[i].request);
         let h = (ui.available_height() - 2.0).max(40.0);
@@ -391,6 +445,7 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     } else if send {
         actions::send_repeater(app);
     }
+    super::decoder_tab::jwt_modal_window(app, ui, p);
 }
 
 /// What goes next to "Response": the status line ("200 OK", "Sending...", or a transport
