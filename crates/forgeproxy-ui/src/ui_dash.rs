@@ -37,6 +37,7 @@ pub(crate) struct FindingRow {
     pub finding: Finding,
 }
 
+#[cfg(test)]
 fn non_fp_finding_count(app: &App) -> usize {
     deduped_project_findings(app)
         .into_iter()
@@ -44,8 +45,62 @@ fn non_fp_finding_count(app: &App) -> usize {
         .count()
 }
 
+#[derive(Clone)]
+struct FindingsCountsCache {
+    project_epoch: u64,
+    findings_rev: u64,
+    raw_count: usize,
+    counts: [usize; 6],
+}
+
+/// Severity counts `[Critical, High, Medium, Low, Info, FalsePositive]` for deduplicated project
+/// findings, cached in egui temp data keyed by `(project_epoch, findings_rev, raw_count)`.
+pub(crate) fn findings_counts_cached(app: &App, ctx: &egui::Context) -> [usize; 6] {
+    let id = egui::Id::new("findings_counts_cache");
+    let raw_count = app.tasks.iter().map(|t| t.findings.len()).sum::<usize>() + app.findings.len();
+    if let Some(hit) = ctx
+        .data(|d| d.get_temp::<FindingsCountsCache>(id))
+        .filter(|c| {
+            c.project_epoch == app.global.project_epoch
+                && c.findings_rev == app.findings_rev
+                && c.raw_count == raw_count
+        })
+    {
+        return hit.counts;
+    }
+    let mut counts = [0usize; 6];
+    for f in deduped_project_findings(app) {
+        let idx = if f.is_false_positive() {
+            5
+        } else {
+            match f.severity {
+                Severity::Critical => 0,
+                Severity::High => 1,
+                Severity::Medium => 2,
+                Severity::Low => 3,
+                Severity::Info => 4,
+                Severity::FalsePositive => 5,
+            }
+        };
+        counts[idx] += 1;
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            FindingsCountsCache {
+                project_epoch: app.global.project_epoch,
+                findings_rev: app.findings_rev,
+                raw_count,
+                counts,
+            },
+        );
+    });
+    counts
+}
+
 pub fn dashboard(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let active_findings = non_fp_finding_count(app);
+    let counts = findings_counts_cached(app, ui.ctx());
+    let active_findings: usize = counts[..5].iter().sum();
     let findings_tab = if active_findings > 0 {
         format!("Findings ({active_findings})")
     } else {
@@ -142,22 +197,7 @@ fn overview_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     );
                 });
                 ui.add_space(6.0);
-                let mut counts = [0usize; 6];
-                for f in deduped_project_findings(app) {
-                    let idx = if f.is_false_positive() {
-                        5
-                    } else {
-                        match f.severity {
-                            Severity::Critical => 0,
-                            Severity::High => 1,
-                            Severity::Medium => 2,
-                            Severity::Low => 3,
-                            Severity::Info => 4,
-                            Severity::FalsePositive => 5,
-                        }
-                    };
-                    counts[idx] += 1;
-                }
+                let counts = findings_counts_cached(app, ui.ctx());
                 let total_all: usize = counts.iter().sum();
                 let max = total_all.max(1) as f32;
                 let bar_w = (ui.available_width() - 160.0).clamp(80.0, 560.0);
@@ -2046,14 +2086,52 @@ fn finding_inspector(
                     ui.label(bold("Remediation", theme::FONT_UI).color(p.strong));
                     ui.add(egui::Label::new(RichText::new(remediation).color(p.text)).wrap());
                 }
-                let resolved_evidence: Option<Finding> = if f.entry_id.is_some()
+                let history_rev = app.global.history.revision();
+                let resolved_evidence: Option<std::sync::Arc<Finding>> = if f.entry_id.is_some()
                     && (f.request.trim().is_empty() || f.response.trim().is_empty())
                 {
-                    Some(crate::export::resolve_finding_with_store(f, &app.global.history))
+                    #[derive(Clone, PartialEq, Eq)]
+                    struct ResolvedEvidenceKey {
+                        project_epoch: u64,
+                        findings_rev: u64,
+                        history_rev: u64,
+                        fp_key: String,
+                    }
+                    #[derive(Clone)]
+                    struct ResolvedEvidenceCache {
+                        key: ResolvedEvidenceKey,
+                        finding: std::sync::Arc<Finding>,
+                    }
+                    let cache_id = egui::Id::new(("resolved_evidence_cache", layout_salt));
+                    let cache_key = ResolvedEvidenceKey {
+                        project_epoch: app.global.project_epoch,
+                        findings_rev: app.findings_rev,
+                        history_rev,
+                        fp_key: fp_key.clone(),
+                    };
+                    if let Some(hit) = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<ResolvedEvidenceCache>(cache_id))
+                        .filter(|c| c.key == cache_key)
+                    {
+                        Some(hit.finding)
+                    } else {
+                        let resolved = std::sync::Arc::new(crate::export::resolve_finding_with_store(f, &app.global.history));
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                cache_id,
+                                ResolvedEvidenceCache {
+                                    key: cache_key,
+                                    finding: std::sync::Arc::clone(&resolved),
+                                },
+                            );
+                        });
+                        Some(resolved)
+                    }
                 } else {
                     None
                 };
-                let ev_f: &Finding = resolved_evidence.as_ref().unwrap_or(f);
+                let ev_f: &Finding = resolved_evidence.as_deref().unwrap_or(f);
                 if !ev_f.request.is_empty() || !ev_f.response.is_empty() {
                     ui.add_space(6.0);
                     let search_id = egui::Id::new(("evidence_search", layout_salt, &fp_key));
@@ -2124,7 +2202,55 @@ fn finding_inspector(
                         });
                         ui.ctx().data_mut(|d| d.insert_temp(full_id, show_full));
                         let (snippet, preview_end, has_hidden_hi) = evidence_window(text, spans, show_full);
-                        let job = highlighted_evidence_job(snippet, spans, &ev_query, p);
+                        let dark_mode = ui.visuals().dark_mode;
+                        #[derive(Clone, PartialEq, Eq)]
+                        struct EvidenceJobKey {
+                            project_epoch: u64,
+                            findings_rev: u64,
+                            history_rev: u64,
+                            fp_key: String,
+                            heading: &'static str,
+                            show_full: bool,
+                            ev_query: String,
+                            dark_mode: bool,
+                            text_len: usize,
+                        }
+                        #[derive(Clone)]
+                        struct EvidenceJobCache {
+                            key: EvidenceJobKey,
+                            job: egui::text::LayoutJob,
+                        }
+                        let ev_job_id = egui::Id::new(("evidence_job_cache", layout_salt, heading));
+                        let ev_job_key = EvidenceJobKey {
+                            project_epoch: app.global.project_epoch,
+                            findings_rev: app.findings_rev,
+                            history_rev,
+                            fp_key: fp_key.clone(),
+                            heading,
+                            show_full,
+                            ev_query: ev_query.clone(),
+                            dark_mode,
+                            text_len: snippet.len(),
+                        };
+                        let job = if let Some(hit) = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<EvidenceJobCache>(ev_job_id))
+                            .filter(|c| c.key == ev_job_key)
+                        {
+                            hit.job
+                        } else {
+                            let built = highlighted_evidence_job(snippet, spans, &ev_query, p);
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    ev_job_id,
+                                    EvidenceJobCache {
+                                        key: ev_job_key,
+                                        job: built.clone(),
+                                    },
+                                );
+                            });
+                            built
+                        };
                         theme::input_frame(p)
                             .inner_margin(egui::Margin::same(6))
                             .show(ui, |ui| {

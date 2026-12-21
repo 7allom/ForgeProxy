@@ -244,14 +244,13 @@ fn find_jwts(text: &str) -> Vec<&str> {
 /// found in the body or a Set-Cookie value -- a token a server accepting it would trust without
 /// verifying who issued it.
 pub fn jwt_weakness(ctx: &PassiveCtx) -> Vec<Finding> {
-    let mut haystack = ctx.body.to_string();
-    for line in crate::checks::header_lines(ctx.headers, "set-cookie") {
-        haystack.push('\n');
-        haystack.push_str(line);
-    }
+    let cookies = crate::checks::header_lines(ctx.headers, "set-cookie");
+    let tokens = find_jwts(ctx.body)
+        .into_iter()
+        .chain(cookies.iter().flat_map(|line| find_jwts(line)));
     let mut out = Vec::new();
     let (mut unsigned, mut unprotected) = (false, false);
-    for tok in find_jwts(&haystack) {
+    for tok in tokens {
         let parts: Vec<&str> = tok.split('.').collect();
         if parts.len() < 2 {
             continue;
@@ -482,6 +481,21 @@ mod tests {
         assert_eq!(fs[0].point, "query parameter \"access_token\"");
         assert!(fs[0].detail.contains("access_token"), "{}", fs[0].detail);
         assert!(!fs[0].detail.contains("secret999"), "token value should not leak into detail");
+    }
+
+    #[test]
+    fn jwt_weakness_scans_body_and_set_cookie_without_body_clone() {
+        // alg:none header = eyJhbGciOiJub25lIn0
+        let body_ctx = PassiveCtx::new("a.test", "/", true, "", "token=eyJhbGciOiJub25lIn0.e30.");
+        assert!(jwt_weakness(&body_ctx).iter().any(|f| f.cwe == JWT_UNSIGNED.0));
+        let cookie_ctx = PassiveCtx::new(
+            "a.test",
+            "/",
+            true,
+            "Set-Cookie: sid=eyJhbGciOiJub25lIn0.e30.",
+            "ok",
+        );
+        assert!(jwt_weakness(&cookie_ctx).iter().any(|f| f.cwe == JWT_UNSIGNED.0));
     }
 
     #[test]

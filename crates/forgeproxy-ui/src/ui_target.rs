@@ -185,8 +185,28 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
 /// One tree node and its subtree. Branches are `CollapsingHeader`s; leaves are selectable rows.
 /// Out-of-scope nodes are dimmed, or left out altogether when the filter bar says so. Clicking
 /// a node selects its branch for the right pane.
-fn node_request_count(node: &SiteMapNode) -> usize {
-    node.history_ids.len() + node.children.values().map(node_request_count).sum::<usize>()
+/// Cached per-node `(request_count, issue_summary)` map for the Site Map tree.
+#[derive(Clone)]
+struct SiteMapNodeStatsCache {
+    project_epoch: u64,
+    history_rev: u64,
+    findings_rev: u64,
+    site_map_cursor: usize,
+    stats: std::sync::Arc<std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>>,
+}
+
+fn fill_node_stats(
+    node: &SiteMapNode,
+    all_findings: &[&crate::scan::Finding],
+    out: &mut std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>,
+) -> usize {
+    let mut count = node.history_ids.len();
+    for child in node.children.values() {
+        count += fill_node_stats(child, all_findings, out);
+    }
+    let badge = crate::target::node_issue_summary(&node.full_url, all_findings);
+    out.insert(node.full_url.clone(), (count, badge));
+    count
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -201,10 +221,10 @@ fn draw_node(
     pick: &mut Option<String>,
     menu: &mut Option<NodeAction>,
     tools: &[(usize, String)],
-    all_findings: &[&crate::scan::Finding],
-) {
+    stats: &std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>,
+) -> bool {
     if !filter.keeps(node) {
-        return;
+        return false;
     }
     let below = if filter.hits(node) { filter.below_a_match() } else { filter };
     let is_sel = selected.as_deref() == Some(node.full_url.as_str());
@@ -219,8 +239,7 @@ fn draw_node(
     } else {
         p.disabled
     };
-    let req_count = node_request_count(node);
-    let badge = crate::target::node_issue_summary(&node.full_url, all_findings);
+    let (req_count, badge) = stats.get(&node.full_url).copied().unwrap_or((0, None));
     let draw_row = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -301,10 +320,11 @@ fn draw_node(
         });
         header.body(|ui| {
             for child in node.children.values() {
-                draw_node(ui, p, child, depth + 1, below, selected, false, pick, menu, tools, all_findings);
+                draw_node(ui, p, child, depth + 1, below, selected, false, pick, menu, tools, stats);
             }
         });
     }
+    true
 }
 
 /// The site map's unified top toolbar: single search/expression filter bar, mode pills,
@@ -520,6 +540,40 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             built
         };
     let all_findings_refs: Vec<&crate::scan::Finding> = all_findings_arc.iter().collect();
+    let history_rev = app.global.history.revision();
+    let node_stats_id = egui::Id::new("site_map_node_stats_cache");
+    let node_stats: std::sync::Arc<std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>> =
+        if let Some(hit) = ui
+            .ctx()
+            .data(|d| d.get_temp::<SiteMapNodeStatsCache>(node_stats_id))
+            .filter(|c| {
+                c.project_epoch == app.global.project_epoch
+                    && c.history_rev == history_rev
+                    && c.findings_rev == app.findings_rev
+                    && c.site_map_cursor == app.site_map_cursor
+            })
+        {
+            hit.stats
+        } else {
+            let mut map = std::collections::HashMap::new();
+            for root in app.site_map.roots.values() {
+                fill_node_stats(root, &all_findings_refs, &mut map);
+            }
+            let arc = std::sync::Arc::new(map);
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    node_stats_id,
+                    SiteMapNodeStatsCache {
+                        project_epoch: app.global.project_epoch,
+                        history_rev,
+                        findings_rev: app.findings_rev,
+                        site_map_cursor: app.site_map_cursor,
+                        stats: std::sync::Arc::clone(&arc),
+                    },
+                );
+            });
+            arc
+        };
 
     // the tree gives way as the window narrows: it keeps at most 60% of whatever width there
     // is, so the requests beside it always have room, and the splitter cannot be dragged past
@@ -539,9 +593,11 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                 if app.site_map.roots.is_empty() {
                     ui.label(RichText::new("No requests recorded yet.").size(theme::FONT_UI).color(p.disabled));
                 }
-                let shown = app.site_map.roots.values().filter(|r| filter.keeps(r)).count();
+                let mut shown = 0usize;
                 for root in app.site_map.roots.values() {
-                    draw_node(ui, p, root, 0, filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools, &all_findings_refs);
+                    if draw_node(ui, p, root, 0, filter, &app.target_selected_node, true, &mut pick_node, &mut menu, &menu_tools, &node_stats) {
+                        shown += 1;
+                    }
                 }
                 if shown == 0 && !app.site_map.roots.is_empty() {
                     ui.label(RichText::new("Nothing here matches the filter.").size(theme::FONT_UI).color(p.disabled));
@@ -680,10 +736,10 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             None
         };
 
-        // the detail viewer for the selected row, pinned to the bottom
+        // the detail viewer for the selected row, pinned to the bottom (cached per history_rev/id)
         let detail = app
             .target_selected_history_id
-            .and_then(|id| app.global.history.load(id));
+            .and_then(|id| crate::ui_proxy::load_history_cached(ui.ctx(), app, id));
         if let Some(e) = detail {
             let container_h = ui.max_rect().height().max(0.0);
             let detail_tallest = (container_h * 0.7).max(0.0);
@@ -916,8 +972,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                                 }
                             }
                             ui.separator();
-                            // the row's messages are read from the store only while its menu is open
-                            let full = app.global.history.load(e.id);
+                            // Cached per (project_epoch, history_rev, id) so an open menu does not hit SQLite every frame.
+                            let full = crate::ui_proxy::load_history_cached(ui.ctx(), app, e.id);
                             if theme::context_menu_item(ui, p, "Copy as cURL", None, full.is_some()).clicked() {
                                 if let Some(full) = &full {
                                     ui.ctx().copy_text(actions::entry_as_curl(full));

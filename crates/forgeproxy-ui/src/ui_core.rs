@@ -297,7 +297,7 @@ fn rail_contents(app: &mut App, ui: &mut Ui, p: &Palette, collapsed: bool) {
     let held_count = app.global.proxy.held.lock().unwrap_or_else(|e| e.into_inner()).len();
     let proxy_armed = app.global.proxy.running.load(Ordering::SeqCst) && app.global.proxy.intercept.load(Ordering::SeqCst);
     let scan_running = app.tasks.iter().any(|t| matches!(t.kind, crate::state::TaskKind::Scan { .. }) && t.running);
-    let (issue_count, issue_col) = findings_summary(app, p);
+    let (issue_count, issue_col) = findings_summary(app, ui.ctx(), p);
     let badge_for = |tab: Tab| -> Option<theme::RailBadge> {
         match tab {
             Tab::Dashboard if scan_running => Some(theme::RailBadge::Dot(p.accent)),
@@ -409,31 +409,19 @@ fn rail_overlay(app: &mut App, ctx: &egui::Context, p: &Palette) {
 }
 
 /// Count deduplicated active findings across scan tasks and imports, picking the highest-severity colour.
-fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
-    let mut count = 0usize;
-    let mut max_sev = 0u8;
-    for f in crate::ui_dash::deduped_project_findings(app) {
-        if f.is_false_positive() {
-            continue;
-        }
-        count += 1;
-        let rank = match f.severity {
-            crate::scan::Severity::Critical => 4,
-            crate::scan::Severity::High => 3,
-            crate::scan::Severity::Medium => 2,
-            crate::scan::Severity::Low => 1,
-            crate::scan::Severity::Info | crate::scan::Severity::FalsePositive => 0,
-        };
-        if rank > max_sev {
-            max_sev = rank;
-        }
-    }
-    let col = match max_sev {
-        4 => p.critical,
-        3 => p.high,
-        2 => p.medium,
-        1 => p.low,
-        _ => p.badge_info,
+fn findings_summary(app: &App, ctx: &egui::Context, p: &Palette) -> (usize, Color32) {
+    let counts = crate::ui_dash::findings_counts_cached(app, ctx);
+    let count: usize = counts[..5].iter().sum();
+    let col = if counts[0] > 0 {
+        p.critical
+    } else if counts[1] > 0 {
+        p.high
+    } else if counts[2] > 0 {
+        p.medium
+    } else if counts[3] > 0 {
+        p.low
+    } else {
+        p.badge_info
     };
     (count, col)
 }
@@ -441,7 +429,7 @@ fn findings_summary(app: &App, p: &Palette) -> (usize, Color32) {
 fn status_bar(app: &mut App, ctx: &egui::Context, p: &Palette) {
     use std::sync::atomic::Ordering;
     let event_count = app.global.proxy.events.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let (issue_count, issue_col) = findings_summary(app, p);
+    let (issue_count, issue_col) = findings_summary(app, ctx, p);
     egui::TopBottomPanel::bottom("status")
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(6, 2)))
         .show_separator_line(true)

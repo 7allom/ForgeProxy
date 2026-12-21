@@ -388,6 +388,28 @@ mod tests {
     /// A program that is not there, and one that fails, are both recorded as having failed
     /// and say so on the run's standard error rather than being passed over in silence.
     #[test]
+    fn run_log_snapshot_meta_rev_is_newest_first_and_matches_full_runs() {
+        let log = RunLog::new(None);
+        let ctx1 = ToolContext { url: "https://a.test/1".into(), ..Default::default() };
+        let ctx2 = ToolContext { url: "https://b.test/2".into(), ..Default::default() };
+        let id1 = log.begin("tool-a", RunOrigin::Program("tool-a".into()), &ctx1);
+        log.append_stdout(id1, "large stdout 1");
+        let id2 = log.begin("tool-b", RunOrigin::Program("tool-b".into()), &ctx2);
+        log.finish(id2, RunStatus::Failed, Some(2), 1500);
+
+        let meta = log.snapshot_meta_rev();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0].id, id2);
+        assert_eq!(meta[0].label, "tool-b");
+        assert_eq!(meta[0].target_url, "https://b.test/2");
+        assert_eq!(meta[0].status_text(), "Failed (2)");
+        assert_eq!(meta[0].elapsed_text(), "1.5 s");
+        assert_eq!(meta[1].id, id1);
+        assert_eq!(meta[1].status_text(), "Running");
+        assert_eq!(log.get(id1).unwrap().stdout, "large stdout 1");
+    }
+
+    #[test]
     fn a_tool_that_cannot_run_or_fails_is_reported_matrix() {
         let missing = ExternalTool {
             name: "missing".into(),

@@ -775,6 +775,26 @@ fn export_intruder_results(
     }
 }
 
+/// Refresh the Intruder SQLite page cache metadata (`total`) only when the query key changes,
+/// preserving the currently cached scroll window when the user is scrolled past row 64.
+fn ensure_intruder_meta(app: &mut App) {
+    let rev = app.global.history.intruder_revision();
+    let attack_id = app.int_attack_id;
+    let sort_col = app.int_sort.sort_column;
+    let sort_desc = app.int_sort.sort_desc;
+    let cache = &app.int_page_cache;
+    let meta_hit = cache.rev == rev
+        && cache.attack_id == attack_id
+        && cache.sort_col == sort_col
+        && cache.sort_desc == sort_desc
+        && cache.filter == app.int_filter
+        && cache.limit > 0;
+    if meta_hit {
+        return;
+    }
+    ensure_intruder_page(app, 0, 64);
+}
+
 fn ensure_intruder_page(app: &mut App, offset: usize, limit: usize) {
     let rev = app.global.history.intruder_revision();
     let attack_id = app.int_attack_id;
@@ -852,7 +872,7 @@ fn draw_attack_results(app: &mut App, ui: &mut Ui, p: &Palette, in_window: bool)
     let mut attack_ext_pick: Option<(usize, crate::ui_tools::ExternalToolPick)> = None;
     let menu_tools = menu_external_tools(&app.global.settings);
     let order: std::sync::Arc<Vec<usize>> = if use_sqlite_pages {
-        ensure_intruder_page(app, 0, 64);
+        ensure_intruder_meta(app);
         std::sync::Arc::new(Vec::new())
     } else {
         let cache_id = egui::Id::new("int_order_cache");

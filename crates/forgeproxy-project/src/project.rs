@@ -61,8 +61,138 @@ fn default_true() -> bool {
     true
 }
 
+thread_local! {
+    static STREAMING_META: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct StreamingMetaGuard(bool);
+
+impl StreamingMetaGuard {
+    fn enter() -> Self {
+        let prev = STREAMING_META.with(|c| {
+            let old = c.get();
+            c.set(true);
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for StreamingMetaGuard {
+    fn drop(&mut self) {
+        STREAMING_META.with(|c| c.set(self.0));
+    }
+}
+
+fn serialize_meta_version<S: serde::Serializer>(version: &u32, s: S) -> Result<S::Ok, S::Error> {
+    let v = if STREAMING_META.with(|c| c.get()) { FORMAT } else { *version };
+    s.serialize_u32(v)
+}
+
+#[derive(Serialize)]
+struct RepeaterTabMeta<'a> {
+    id: usize,
+    title: &'a str,
+    method: &'a str,
+    url: &'a str,
+    request: &'a str,
+    response: &'a Option<String>,
+    response_status: Option<u16>,
+    response_time_ms: Option<u128>,
+    response_bytes: Option<usize>,
+    view_mode: crate::view_mode::MessageViewMode,
+    status_text: &'a str,
+    group: &'a Option<String>,
+    http_version: crate::repeater::HttpVersion,
+    update_content_length: bool,
+    identity: &'a Option<String>,
+    history: &'static [(); 0],
+    history_pos: Option<usize>,
+}
+
+fn serialize_meta_repeater_tabs<S: serde::Serializer>(
+    tabs: &[crate::repeater::RepeaterTab],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    if !STREAMING_META.with(|c| c.get()) {
+        return serde::Serialize::serialize(tabs, s);
+    }
+    let mut seq = s.serialize_seq(Some(tabs.len()))?;
+    for t in tabs {
+        seq.serialize_element(&RepeaterTabMeta {
+            id: t.id,
+            title: &t.title,
+            method: &t.method,
+            url: &t.url,
+            request: &t.request,
+            response: &t.response,
+            response_status: t.response_status,
+            response_time_ms: t.response_time_ms,
+            response_bytes: t.response_bytes,
+            view_mode: t.view_mode,
+            status_text: &t.status_text,
+            group: &t.group,
+            http_version: t.http_version,
+            update_content_length: t.update_content_length,
+            identity: &t.identity,
+            history: &[],
+            history_pos: t.history_pos,
+        })?;
+    }
+    seq.end()
+}
+
+#[derive(Serialize)]
+struct OrgItemMeta<'a> {
+    id: usize,
+    collection: usize,
+    method: &'a str,
+    host: &'a str,
+    path: &'a str,
+    note: &'a str,
+    highlight: Option<usize>,
+    status: crate::organizer::OrgStatus,
+    request: &'static str,
+    response: &'static str,
+    url: &'a str,
+}
+
+fn serialize_meta_organizer<S: serde::Serializer>(items: &[OrgItem], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    if !STREAMING_META.with(|c| c.get()) {
+        return serde::Serialize::serialize(items, s);
+    }
+    let mut seq = s.serialize_seq(Some(items.len()))?;
+    for (idx, item) in items.iter().enumerate() {
+        seq.serialize_element(&OrgItemMeta {
+            id: if item.id > 0 { item.id } else { idx + 1 },
+            collection: item.collection,
+            method: &item.method,
+            host: &item.host,
+            path: &item.path,
+            note: &item.note,
+            highlight: item.highlight,
+            status: item.status,
+            request: "",
+            response: "",
+            url: &item.url,
+        })?;
+    }
+    seq.end()
+}
+
+fn serialize_meta_seq_samples<S: serde::Serializer>(samples: &[String], s: S) -> Result<S::Ok, S::Error> {
+    if !STREAMING_META.with(|c| c.get()) || samples.len() <= crate::sequencer::MAX_TOKENS {
+        return serde::Serialize::serialize(samples, s);
+    }
+    let start = samples.len() - crate::sequencer::MAX_TOKENS;
+    serde::Serialize::serialize(&samples[start..], s)
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct ProjectFile {
+    #[serde(serialize_with = "serialize_meta_version")]
     pub version: u32,
     pub name: String,
     #[serde(default)]
@@ -85,6 +215,7 @@ pub struct ProjectFile {
     #[serde(default)]
     pub next_entry_id: usize,
     pub tasks: Vec<Task>,
+    #[serde(serialize_with = "serialize_meta_organizer")]
     pub organizer: Vec<OrgItem>,
     /// The Organizer's collections. Absent from files saved before collections existed,
     /// whose items all read back in the inbox.
@@ -163,7 +294,7 @@ pub struct ProjectFile {
     #[serde(default = "crate::rules::default_skip_extensions")]
     pub skip_extensions: Vec<String>,
     /// Repeater tabs. Missing in older files, which have one request in `repeater_*`.
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_meta_repeater_tabs")]
     pub repeater_tabs: Vec<crate::repeater::RepeaterTab>,
     #[serde(default)]
     pub repeater_active: usize,
@@ -195,7 +326,7 @@ pub struct ProjectFile {
     pub seq_format: crate::sequencer::TokenFormat,
     #[serde(default = "default_seq_target_samples")]
     pub seq_target_samples: usize,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_meta_seq_samples")]
     pub seq_samples: Vec<String>,
     #[serde(default)]
     pub seq_paste: String,
@@ -403,43 +534,17 @@ fn meta_parts(file: &ProjectFile) -> Result<ProjectParts, String> {
         });
     }
 
-    let mut meta = serde_json::to_value(file).map_err(|e| e.to_string())?;
-    meta["version"] = serde_json::json!(FORMAT);
-    // Strip offloaded Repeater history entries from meta JSON.
-    if let Some(tabs) = meta.get_mut("repeater_tabs").and_then(|v| v.as_array_mut()) {
-        for tab in tabs {
-            if let Some(obj) = tab.as_object_mut() {
-                obj.insert("history".into(), serde_json::Value::Array(Vec::new()));
-            }
-        }
-    }
-    // Strip offloaded Organizer request/response payloads from meta JSON, ensuring ids match.
-    if let Some(items) = meta.get_mut("organizer").and_then(|v| v.as_array_mut()) {
-        for (idx, item) in items.iter_mut().enumerate() {
-            if let Some(obj) = item.as_object_mut() {
-                let raw_id = obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                if raw_id == 0 {
-                    obj.insert("id".into(), serde_json::json!(idx + 1));
-                }
-                obj.insert("request".into(), serde_json::Value::String(String::new()));
-                obj.insert("response".into(), serde_json::Value::String(String::new()));
-            }
-        }
-    }
-    // Bound Sequencer sample count written to metadata.
-    if let Some(samples) = meta.get_mut("seq_samples").and_then(|v| v.as_array_mut()) {
-        if samples.len() > crate::sequencer::MAX_TOKENS {
-            let start = samples.len() - crate::sequencer::MAX_TOKENS;
-            samples.drain(..start);
-        }
-    }
+    let meta = {
+        let _guard = StreamingMetaGuard::enter();
+        serde_json::to_string(file).map_err(|e| e.to_string())?
+    };
     let ws = file
         .websocket_messages
         .iter()
         .map(|m| serde_json::to_string(&**m).map(|j| (m.id, j)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    Ok(ProjectParts { meta: meta.to_string(), ws, repeater_history, organizer_payloads })
+    Ok(ProjectParts { meta, ws, repeater_history, organizer_payloads })
 }
 
 pub fn make_parent(p: &std::path::Path) -> Result<(), String> {
@@ -871,6 +976,44 @@ mod tests {
         assert!(loaded.organizer[0].response.contains("offloaded-org-resp"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_parts_streams_without_cloning_offloaded_fields_and_preserves_normal_serde() {
+        let mut f = ProjectFile::fresh("stream-test");
+        f.version = 1;
+        f.organizer.push(OrgItem {
+            id: 0,
+            collection: crate::organizer::INBOX,
+            method: "GET".into(),
+            host: "example.test".into(),
+            path: "/".into(),
+            note: "n".into(),
+            highlight: None,
+            status: crate::organizer::OrgStatus::New,
+            request: "REQ-SECRET".into(),
+            response: "RESP-SECRET".into(),
+            url: "https://example.test/".into(),
+        });
+        f.seq_samples = (0..crate::sequencer::MAX_TOKENS + 5)
+            .map(|i| format!("tok-{i}"))
+            .collect();
+
+        let parts = meta_parts(&f).unwrap();
+        let meta_val: serde_json::Value = serde_json::from_str(&parts.meta).unwrap();
+        assert_eq!(meta_val["version"], FORMAT);
+        assert_eq!(meta_val["organizer"][0]["id"], 1);
+        assert_eq!(meta_val["organizer"][0]["request"], "");
+        assert_eq!(meta_val["organizer"][0]["response"], "");
+        let samples = meta_val["seq_samples"].as_array().unwrap();
+        assert_eq!(samples.len(), crate::sequencer::MAX_TOKENS);
+        assert_eq!(samples[0], "tok-5");
+
+        // Outside meta_parts, serde_json::to_value preserves full fields.
+        let normal = serde_json::to_value(&f).unwrap();
+        assert_eq!(normal["organizer"][0]["request"], "REQ-SECRET");
+        assert_eq!(normal["organizer"][0]["id"], 0);
+        assert_eq!(normal["seq_samples"].as_array().unwrap().len(), crate::sequencer::MAX_TOKENS + 5);
     }
 
     #[test]

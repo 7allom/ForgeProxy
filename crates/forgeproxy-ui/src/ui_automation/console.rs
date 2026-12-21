@@ -351,6 +351,7 @@ pub fn filter_and_highlight_job(
 
     let full = job.text.as_str();
     let mut line_start = 0usize;
+    let mut sec_idx = 0usize;
     let mut first_line = true;
 
     while line_start <= full.len() {
@@ -390,11 +391,20 @@ pub fn filter_and_highlight_job(
                 total_matches += 1;
             }
 
-            // Re-emit sections intersecting `[line_start..line_end]`, splitting on match spans.
-            for sec in &job.sections {
+            // Advance a monotonic cursor across `job.sections` so matching is O(lines + sections).
+            while sec_idx < job.sections.len() && job.sections[sec_idx].byte_range.end <= line_start {
+                sec_idx += 1;
+            }
+            let mut k = sec_idx;
+            while k < job.sections.len() {
+                let sec = &job.sections[k];
+                if sec.byte_range.start >= line_end {
+                    break;
+                }
                 let s0 = sec.byte_range.start.max(line_start);
                 let s1 = sec.byte_range.end.min(line_end);
                 if s0 >= s1 {
+                    k += 1;
                     continue;
                 }
                 let rel_start = s0 - line_start;
@@ -422,6 +432,14 @@ pub fn filter_and_highlight_job(
                 }
                 if cursor < rel_end {
                     out.append(&line[cursor..rel_end], 0.0, sec.format.clone());
+                }
+                if sec.byte_range.end <= line_end {
+                    k += 1;
+                    sec_idx = k;
+                } else {
+                    // Section continues onto subsequent lines; leave `sec_idx` on it.
+                    sec_idx = k;
+                    break;
                 }
             }
         }
@@ -1006,6 +1024,37 @@ mod tests {
             &filtered.text[s.byte_range.clone()] == "alpha" && s.format.background != Color32::TRANSPARENT
         }));
         assert_eq!(state.rebuild_count, 3, "search query change must invalidate cache");
+    }
+
+    #[test]
+    fn filter_and_highlight_job_handles_spanning_and_multi_section_lines() {
+        let p = theme::palette(theme::ThemeMode::DarkWorkstation);
+        let mut job = egui::text::LayoutJob::default();
+        let fmt_a = egui::TextFormat {
+            font_id: egui::FontId::monospace(12.0),
+            color: p.ed_text,
+            ..Default::default()
+        };
+        let fmt_b = egui::TextFormat {
+            font_id: egui::FontId::monospace(12.0),
+            color: p.badge_info,
+            ..Default::default()
+        };
+        // One section spanning two lines, then two sections on the third line.
+        job.append("hit one\nskip line\nhit two\n", 0.0, fmt_a.clone());
+        job.append("prefix ", 0.0, fmt_a);
+        job.append("HIT three", 0.0, fmt_b);
+
+        let (filtered, matches) = filter_and_highlight_job(&job, "hit", &p);
+        assert_eq!(matches, 3);
+        assert_eq!(filtered.text, "hit one\nhit two\nprefix HIT three");
+        let highlighted: Vec<&str> = filtered
+            .sections
+            .iter()
+            .filter(|s| s.format.background != Color32::TRANSPARENT)
+            .map(|s| &filtered.text[s.byte_range.clone()])
+            .collect();
+        assert_eq!(highlighted, vec!["hit", "hit", "HIT"]);
     }
 
     #[test]
