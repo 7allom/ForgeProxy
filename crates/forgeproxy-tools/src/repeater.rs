@@ -106,6 +106,11 @@ pub struct RepeaterTab {
     /// Uncheck to send custom/mismatched `Content-Length` headers verbatim.
     #[serde(default = "default_true")]
     pub update_content_length: bool,
+    /// Selected identity override for manual auth testing: `None` sends the request as-is
+    /// (Primary), `Some(ANONYMOUS_IDENTITY)` strips auth headers, and any other name applies
+    /// the matching enabled [`crate::session::UserIdentity`].
+    #[serde(default)]
+    pub identity: Option<String>,
     /// Optional raw binary body bytes when a non-UTF-8 request was loaded into this tab.
     #[serde(skip)]
     pub raw_body: Option<Vec<u8>>,
@@ -151,6 +156,7 @@ impl RepeaterTab {
             group: None,
             http_version: HttpVersion::Auto,
             update_content_length: true,
+            identity: None,
             raw_body: None,
             history: Vec::new(),
             history_pos: None,
@@ -362,6 +368,47 @@ impl Drop for GateParticipant {
     }
 }
 
+/// Sentinel [`RepeaterSendRequest::identity_name`] value that strips authentication headers
+/// on that send without mutating the editor buffer.
+pub const ANONYMOUS_IDENTITY: &str = "__anonymous__";
+
+const COMMON_AUTH_HEADERS: &[&str] = &[
+    "cookie",
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+];
+
+fn strip_auth_headers(hv: &mut Vec<(String, String)>) {
+    hv.retain(|(k, _)| {
+        let name = k.trim();
+        !COMMON_AUTH_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h))
+    });
+}
+
+fn apply_identity_headers(hv: &mut Vec<(String, String)>, id: &crate::session::UserIdentity) {
+    if id.is_anonymous() {
+        strip_auth_headers(hv);
+        return;
+    }
+    for (k, v) in &id.headers {
+        let name = k.trim();
+        let val = v.trim();
+        if name.is_empty() || val.is_empty() {
+            continue;
+        }
+        hv.retain(|(ek, _)| !ek.trim().eq_ignore_ascii_case(name));
+        hv.push((name.to_string(), val.to_string()));
+    }
+    let cookie = id.cookie_header.trim();
+    if !cookie.is_empty() {
+        hv.retain(|(ek, _)| !ek.trim().eq_ignore_ascii_case("cookie"));
+        hv.push(("Cookie".to_string(), cookie.to_string()));
+    }
+}
+
 /// Input specification for one Repeater request execution.
 #[derive(Clone, Debug)]
 pub struct RepeaterSendRequest {
@@ -374,6 +421,9 @@ pub struct RepeaterSendRequest {
     pub unpack_response: bool,
     /// When true, preserves an explicit `Content-Length` header verbatim on the wire.
     pub preserve_content_length: bool,
+    /// Optional identity override (`None` = Primary as-is, `Some(ANONYMOUS_IDENTITY)` = strip
+    /// auth headers, `Some(name)` = apply matching enabled [`crate::session::UserIdentity`]).
+    pub identity_name: Option<String>,
 }
 
 /// Shared execution environment for Repeater (Match & Replace, scope, transport, session, recorder).
@@ -485,17 +535,38 @@ pub fn execute_repeater(
     let mut hv = crate::http::parse_headers(&htext);
     let hv_before_session = hv.clone();
 
-    let (session_active, sent_gen) = env.session.as_ref().map_or((false, 0u64), |s| {
-        let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
-        if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
-            (
-                true,
-                mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv),
-            )
-        } else {
-            (false, 0)
+    let (session_active, sent_gen) = match req.identity_name.as_deref() {
+        Some(ANONYMOUS_IDENTITY) => {
+            strip_auth_headers(&mut hv);
+            (false, 0u64)
         }
-    });
+        Some(name) => {
+            let matched = env.session.as_ref().and_then(|s| {
+                let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.identities
+                    .iter()
+                    .find(|id| id.enabled && id.name == name)
+                    .cloned()
+            });
+            if let Some(id) = matched {
+                apply_identity_headers(&mut hv, &id);
+            } else {
+                warnings.push(format!("Repeater identity '{name}' not found or disabled; sent request as-is."));
+            }
+            (false, 0u64)
+        }
+        None => env.session.as_ref().map_or((false, 0u64), |s| {
+            let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.has_active_rule(crate::session::SessionTool::Repeater, &url) {
+                (
+                    true,
+                    mgr.prepare_request(crate::session::SessionTool::Repeater, &url, &mut hv),
+                )
+            } else {
+                (false, 0)
+            }
+        }),
+    };
 
     if let Some(g) = gate {
         if !g.arrive_and_wait(cancel, env.send_options.timeout) {
@@ -769,6 +840,7 @@ mod tests {
             follow_redirects: false,
             unpack_response: true,
             preserve_content_length: true,
+            identity_name: None,
         };
         let env = RepeaterEnv {
             match_replace: Vec::new(),
@@ -817,6 +889,7 @@ mod tests {
             follow_redirects: false,
             unpack_response: true,
             preserve_content_length: false,
+            identity_name: None,
         };
         let out2 = execute_repeater(&req2, &env, &cancel2, None);
         release.store(true, Ordering::SeqCst);
@@ -824,6 +897,113 @@ mod tests {
         srv2.join().unwrap();
         assert!(out2.cancelled);
         assert_eq!(rec.history.len(), 1, "cancelled request must not be recorded in SQLite");
+    }
+
+    #[test]
+    fn execute_repeater_applies_primary_anonymous_and_multi_header_identity() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = received.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if crate::http::find_head_body_sep(&buf).is_some() {
+                        break;
+                    }
+                }
+                rec_srv.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+
+        let mut mgr = crate::session::SessionManager::default();
+        mgr.identities.push(crate::session::UserIdentity {
+            name: "peer-user".into(),
+            enabled: true,
+            role: "peer".into(),
+            cookie_header: "sid=peer-cookie".into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer peer-token".into()),
+                ("X-API-Key".into(), "peer-api-key".into()),
+                ("X-Tenant-Id".into(), "tenant-b".into()),
+            ],
+            macro_name: String::new(),
+        });
+        let env = RepeaterEnv {
+            match_replace: Vec::new(),
+            scope: crate::scope::TargetScope::default(),
+            send_options: crate::http::SendOptions::default(),
+            session: Some(Arc::new(Mutex::new(mgr))),
+            recorder: None,
+        };
+        let raw = format!(
+            "GET /profile HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: sid=primary\r\nAuthorization: Bearer primary-token\r\nx-api-key: primary-key\r\nApi-Key: legacy-key\r\nX-Auth-Token: auth-tok\r\nX-Access-Token: access-tok\r\nX-Keep: yes\r\n\r\n"
+        )
+        .into_bytes();
+        let make_req = |identity_name: Option<String>| RepeaterSendRequest {
+            raw_bytes: raw.clone(),
+            target_url: format!("http://127.0.0.1:{port}/profile"),
+            http_version: HttpVersion::Http11,
+            follow_redirects: false,
+            unpack_response: true,
+            preserve_content_length: false,
+            identity_name,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1. Primary (request as-is)
+        let out_primary = execute_repeater(&make_req(None), &env, &cancel, None);
+        assert_eq!(out_primary.result.error, None);
+        // 2. Anonymous (strips Cookie, Authorization, and common auth headers)
+        let out_anon = execute_repeater(&make_req(Some(ANONYMOUS_IDENTITY.into())), &env, &cancel, None);
+        assert_eq!(out_anon.result.error, None);
+        // 3. Multi-header UserIdentity (replaces case-insensitively and adds extra header)
+        let out_peer = execute_repeater(&make_req(Some("peer-user".into())), &env, &cancel, None);
+        assert_eq!(out_peer.result.error, None);
+
+        srv.join().unwrap();
+        let wire = received.lock().unwrap();
+        assert_eq!(wire.len(), 3);
+
+        let w_primary = wire[0].to_ascii_lowercase();
+        assert!(w_primary.contains("cookie: sid=primary"));
+        assert!(w_primary.contains("authorization: bearer primary-token"));
+        assert!(w_primary.contains("x-api-key: primary-key"));
+
+        let w_anon = wire[1].to_ascii_lowercase();
+        for forbidden in [
+            "cookie:",
+            "authorization:",
+            "x-api-key:",
+            "api-key:",
+            "x-auth-token:",
+            "x-access-token:",
+        ] {
+            assert!(!w_anon.contains(forbidden), "anonymous request kept {forbidden}: {}", wire[1]);
+        }
+        assert!(w_anon.contains("x-keep: yes"));
+
+        let w_peer = wire[2].to_ascii_lowercase();
+        assert!(w_peer.contains("cookie: sid=peer-cookie"));
+        assert!(!w_peer.contains("sid=primary"));
+        assert!(w_peer.contains("authorization: bearer peer-token"));
+        assert!(!w_peer.contains("primary-token"));
+        assert!(w_peer.contains("x-api-key: peer-api-key"));
+        assert!(!w_peer.contains("primary-key"));
+        assert!(w_peer.contains("x-tenant-id: tenant-b"));
+        assert!(w_peer.contains("x-keep: yes"));
     }
 }
 

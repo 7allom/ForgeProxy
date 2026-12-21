@@ -93,6 +93,7 @@ pub(super) fn sub_repeat_until(
         follow_redirects: parsed.has("--follow-redirects"),
         unpack_response: true,
         preserve_content_length,
+        identity_name: None,
     };
     let env = crate::repeater::RepeaterEnv {
         match_replace: proj
