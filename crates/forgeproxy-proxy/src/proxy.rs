@@ -791,15 +791,39 @@ impl Shared {
     /// and offering ALPN `h2` when HTTP/2 is enabled. Uses the global ALPN/mTLS cache unless
     /// a custom `upstream_tls` root store was injected (e.g. in tests).
     fn target_tls_for(&self, cfg: &ProxyConfig, host: &str, port: u16) -> Result<Arc<rustls::ClientConfig>, String> {
+        self.target_tls_with_alpn(cfg, host, port, true)
+    }
+
+    /// TLS settings for `host` restricted to HTTP/1.1 ALPN (for WebSocket upgrades and NTLM,
+    /// which cannot be spoken over HTTP/2).
+    fn target_tls_for_h1(&self, cfg: &ProxyConfig, host: &str, port: u16) -> Result<Arc<rustls::ClientConfig>, String> {
+        self.target_tls_with_alpn(cfg, host, port, false)
+    }
+
+    fn target_tls_with_alpn(
+        &self,
+        cfg: &ProxyConfig,
+        host: &str,
+        port: u16,
+        allow_h2: bool,
+    ) -> Result<Arc<rustls::ClientConfig>, String> {
         let match_target = crate::upstream::authority(host, port);
-        let alpn: &[&[u8]] = if cfg.enable_http2 { &[b"h2", b"http/1.1"] } else { &[b"http/1.1"] };
+        let offer_h2 = allow_h2 && cfg.enable_http2;
+        let alpn: &[&[u8]] = if offer_h2 { &[b"h2", b"http/1.1"] } else { &[b"http/1.1"] };
         if cfg.verify_upstream_tls
             && crate::auth::matching_cert(&cfg.client_certs, &match_target).is_none()
             && !Arc::ptr_eq(&self.upstream_tls, &upstream_client_config())
         {
-            if cfg.enable_http2 {
+            if offer_h2 {
                 let mut custom = (*self.upstream_tls).clone();
                 custom.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                return Ok(Arc::new(custom));
+            }
+            if !self.upstream_tls.alpn_protocols.is_empty()
+                && self.upstream_tls.alpn_protocols != [b"http/1.1".to_vec()]
+            {
+                let mut custom = (*self.upstream_tls).clone();
+                custom.alpn_protocols = vec![b"http/1.1".to_vec()];
                 return Ok(Arc::new(custom));
             }
             return Ok(Arc::clone(&self.upstream_tls));

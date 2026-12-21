@@ -124,7 +124,7 @@ pub(super) fn websocket_exchange<S: Read + Write + PollTimeout>(sh: &Shared, io:
     let _ = upstream.set_read_timeout(Some(cfg.read_timeout()));
     let _ = upstream.set_write_timeout(Some(cfg.read_timeout()));
     if at.https {
-        let Ok(tls_cfg) = sh.target_tls_for(&cfg, &at.host, at.port) else { return };
+        let Ok(tls_cfg) = sh.target_tls_for_h1(&cfg, &at.host, at.port) else { return };
         let Ok(name) = rustls_pki_types::ServerName::try_from(at.host.clone()) else { return };
         let Ok(conn) = rustls::ClientConnection::new(tls_cfg, name) else { return };
         relay_handshake(sh, io, &mut BufReader::new(rustls::StreamOwned::new(conn, upstream)), &wire, head, path, at, &url, started, stop);

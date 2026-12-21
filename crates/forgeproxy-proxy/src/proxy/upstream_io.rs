@@ -250,7 +250,7 @@ fn send_upstream_ntlm(sh: &Shared, cfg: &ProxyConfig, at: &Target, wire: &[u8], 
     let _ = tcp.set_read_timeout(Some(idle));
     let _ = tcp.set_write_timeout(Some(idle));
     if at.https {
-        let tls_cfg = sh.target_tls_for(cfg, &at.host, at.port)?;
+        let tls_cfg = sh.target_tls_for_h1(cfg, &at.host, at.port)?;
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
         let conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
         let tls = rustls::StreamOwned::new(conn, tcp);
