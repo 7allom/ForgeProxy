@@ -165,6 +165,8 @@ pub enum Job {
         msg: String,
         trace: Option<crate::session::MacroRunTrace>,
     },
+    /// Result of an interactive "Sign in with Browser" capture.
+    BrowserSignInDone(Result<crate::cdp::InteractiveAuthCapture, String>),
     PlatformAuthTestDone(String),
     ScanLoginTestDone(String),
     /// Event from a standalone WebSocket Replay client connection (C12).
@@ -775,6 +777,8 @@ pub struct ProjectWorkspaceState {
     pub auth_capture_modal: Option<crate::ui_auth_modals::AuthCaptureDraft>,
     pub macro_builder_modal: Option<crate::ui_auth_modals::MacroBuilderDraft>,
     pub oauth2_preset_modal: Option<crate::ui_auth_modals::OAuth2PresetDraft>,
+    pub browser_signin_modal: Option<crate::ui_auth_modals::BrowserSignInDraft>,
+    pub browser_signin_handle: Option<crate::cdp::InteractiveSignInHandle>,
     pub scan_login_user: String,
     pub scan_login_password: String,
     pub scan_login_url: String,
@@ -1030,6 +1034,8 @@ impl ProjectWorkspaceState {
             auth_capture_modal: None,
             macro_builder_modal: None,
             oauth2_preset_modal: None,
+            browser_signin_modal: None,
+            browser_signin_handle: None,
             scan_login_user: String::new(),
             scan_login_password: String::new(),
             scan_login_url: String::new(),
@@ -1613,6 +1619,7 @@ impl App {
             || self.project.auth_capture_modal.is_some()
             || self.project.macro_builder_modal.is_some()
             || self.project.oauth2_preset_modal.is_some()
+            || self.project.browser_signin_modal.is_some()
     }
 
     /// True when any modal dialog, floating settings window, command palette, or overlay rail is open.
@@ -1870,8 +1877,19 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(handle) = self.project.browser_signin_handle.take() {
+            handle.cancel();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(handle) = self.project.browser_signin_handle.take() {
+            handle.cancel();
+        }
         let _ = crate::tooling::cleanup_detached_temp_files();
         self.global.proxy.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         for l in &self.global.extra_listeners {
@@ -2023,6 +2041,30 @@ impl eframe::App for App {
                     self.sess_msg = msg;
                     self.sess_macro_running = false;
                     self.sess_macro_trace = trace;
+                }
+                Job::BrowserSignInDone(res) => {
+                    self.project.browser_signin_handle = None;
+                    match res {
+                        Ok(capture) => {
+                            let cookies = capture.cookies.len();
+                            let headers = capture.observed_headers.len();
+                            let tokens = capture.storage_tokens.len();
+                            if let Some(draft) = self.project.browser_signin_modal.as_mut() {
+                                draft.set_capture(capture);
+                            }
+                            self.toast(
+                                crate::theme::NoticeKind::Info,
+                                format!("Captured {cookies} cookie(s), {headers} header(s), {tokens} storage token(s) — review before applying."),
+                            );
+                        }
+                        Err(msg) => {
+                            if let Some(draft) = self.project.browser_signin_modal.as_mut() {
+                                draft.phase = crate::ui_auth_modals::BrowserSignInPhase::Prompt;
+                                draft.error = msg.clone();
+                            }
+                            self.toast(crate::theme::NoticeKind::Info, msg);
+                        }
+                    }
                 }
                 Job::PlatformAuthTestDone(msg) => {
                     self.global.pa_test_msg = msg;

@@ -275,11 +275,201 @@ pub fn apply_oauth2_preset(app: &mut App, draft: &OAuth2PresetDraft) -> String {
     format!("Created OAuth2 ({}) macro '{name}' with bound SessionRule.", draft.grant.label())
 }
 
-/// Render active auth capture / macro builder / OAuth2 preset modals.
+/// Current step in the interactive "Sign in with Browser" modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserSignInPhase {
+    Prompt,
+    Waiting,
+    Review,
+}
+
+/// Draft state for the interactive "Sign in with Browser" modal (PR 2).
+#[derive(Clone, Debug)]
+pub struct BrowserSignInDraft {
+    pub phase: BrowserSignInPhase,
+    pub start_url: String,
+    pub verify_tls: bool,
+    pub error: String,
+    pub capture: Option<crate::cdp::InteractiveAuthCapture>,
+    /// Cookies grouped by normalized domain with checkboxes so unrelated SSO/CDN domains can be excluded.
+    pub domain_enabled: std::collections::BTreeMap<String, bool>,
+    pub header_enabled: Vec<bool>,
+    pub storage_enabled: Vec<bool>,
+    pub destination: AuthCaptureDestination,
+    pub host_pattern: String,
+    pub rule_name: String,
+    pub existing_identity_idx: Option<usize>,
+    pub identity_name: String,
+    pub identity_role: String,
+}
+
+fn normalized_cookie_domain(domain: &str) -> String {
+    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if d.is_empty() { "(no domain)".into() } else { d }
+}
+
+fn host_from_start_url(url: &str) -> String {
+    let (host_port, _) = crate::http::split_url(url.trim());
+    crate::http::split_host_port(&host_port)
+        .0
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+impl BrowserSignInDraft {
+    pub fn for_session(start_url: String) -> Self {
+        let host = host_from_start_url(&start_url);
+        let host_pattern = if host.is_empty() { "*".into() } else { host };
+        Self {
+            phase: BrowserSignInPhase::Prompt,
+            start_url,
+            verify_tls: true,
+            error: String::new(),
+            capture: None,
+            domain_enabled: std::collections::BTreeMap::new(),
+            header_enabled: Vec::new(),
+            storage_enabled: Vec::new(),
+            destination: AuthCaptureDestination::SessionRuleAndVars,
+            rule_name: format!("Browser ({host_pattern})"),
+            host_pattern,
+            existing_identity_idx: None,
+            identity_name: "Browser user".into(),
+            identity_role: "captured".into(),
+        }
+    }
+
+    pub fn for_identity(start_url: String, identity_idx: usize, identity_name: String) -> Self {
+        let mut d = Self::for_session(start_url);
+        d.destination = AuthCaptureDestination::UserIdentity;
+        d.existing_identity_idx = Some(identity_idx);
+        d.identity_name = identity_name;
+        d
+    }
+
+    pub fn set_capture(&mut self, capture: crate::cdp::InteractiveAuthCapture) {
+        let mut domains = std::collections::BTreeMap::new();
+        for c in &capture.cookies {
+            domains.entry(normalized_cookie_domain(&c.domain)).or_insert(true);
+        }
+        self.header_enabled = vec![true; capture.observed_headers.len()];
+        self.storage_enabled = capture.storage_tokens.iter().map(|t| t.is_jwt).collect();
+        if self.host_pattern == "*" {
+            if let Some(first_origin) = capture.observed_headers.first().map(|(o, _, _)| o.as_str()) {
+                let h = host_from_start_url(first_origin);
+                if !h.is_empty() {
+                    self.host_pattern = h;
+                }
+            } else if let Some(first_dom) = domains.keys().next() {
+                if first_dom != "(no domain)" {
+                    self.host_pattern = first_dom.clone();
+                }
+            }
+        }
+        self.domain_enabled = domains;
+        self.capture = Some(capture);
+        self.error.clear();
+        self.phase = BrowserSignInPhase::Review;
+    }
+
+    /// Build a reusable [`AuthCaptureDraft`] from checked domains, headers, and storage tokens.
+    pub fn to_auth_capture_draft(&self) -> Option<AuthCaptureDraft> {
+        let capture = self.capture.as_ref()?;
+        let cookies: Vec<crate::session::CookieEntry> = capture
+            .cookies
+            .iter()
+            .filter(|c| {
+                self.domain_enabled
+                    .get(&normalized_cookie_domain(&c.domain))
+                    .copied()
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+
+        let mut selected_headers: Vec<(String, String)> = Vec::new();
+        for (i, (_origin, name, value)) in capture.observed_headers.iter().enumerate() {
+            if self.header_enabled.get(i).copied().unwrap_or(false) {
+                selected_headers.push((name.clone(), value.clone()));
+            }
+        }
+        let has_auth = selected_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        for (i, tok) in capture.storage_tokens.iter().enumerate() {
+            if !self.storage_enabled.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            if !has_auth && !selected_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+                selected_headers.push(("Authorization".into(), format!("Bearer {}", tok.value)));
+            } else {
+                selected_headers.push((format!("X-Storage-{}", tok.key), tok.value.clone()));
+            }
+        }
+
+        let https = self.start_url.trim().to_ascii_lowercase().starts_with("https://");
+        let artifacts = capture.to_session_artifacts(&self.host_pattern, https, cookies, &selected_headers);
+        let include_cookies = !artifacts.cookies.is_empty();
+        let include_bearer = artifacts.bearer_token.is_some();
+        let include_api_keys = vec![true; artifacts.api_key_headers.len()];
+        Some(AuthCaptureDraft {
+            artifacts,
+            destination: self.destination,
+            include_cookies,
+            include_bearer,
+            include_api_keys,
+            host_pattern: self.host_pattern.clone(),
+            rule_name: self.rule_name.clone(),
+            existing_identity_idx: self.existing_identity_idx,
+            identity_name: self.identity_name.clone(),
+            identity_role: self.identity_role.clone(),
+        })
+    }
+}
+
+/// Suggest a default start URL for "Sign in with Browser" from active Repeater tab, Target Scope,
+/// or the most recent Proxy history entry.
+pub fn suggested_signin_url(app: &App) -> String {
+    if let Some(tab) = app.repeater_tabs.get(app.active_repeater_tab) {
+        let u = tab.url.trim();
+        if u.starts_with("http://") || u.starts_with("https://") {
+            return u.to_string();
+        }
+    }
+    for rule in &app.target_scope.include {
+        if !rule.enabled {
+            continue;
+        }
+        let h = rule.host.trim();
+        if !h.is_empty() && !h.contains('*') && !h.contains('[') && !h.contains('(') {
+            let prefix = if rule.file.trim().is_empty() { "/" } else { rule.file.trim() };
+            let scheme = if matches!(rule.protocol, crate::scope::ScopeProtocol::Http) { "http" } else { "https" };
+            return format!("{scheme}://{h}{prefix}");
+        }
+    }
+    if let Some(row) = app.global.history.rows().back() {
+        let u = row.url.trim();
+        if u.starts_with("http://") || u.starts_with("https://") {
+            return u.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Commit a reviewed [`BrowserSignInDraft`] by reusing [`apply_auth_capture`].
+pub fn apply_browser_signin(app: &mut App, draft: &BrowserSignInDraft) -> String {
+    let Some(cap_draft) = draft.to_auth_capture_draft() else {
+        return "No captured browser session to apply.".into();
+    };
+    apply_auth_capture(app, &cap_draft)
+}
+
+/// Render active auth capture / macro builder / OAuth2 preset / browser sign-in modals.
 pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
     auth_capture_modal(app, ctx, p);
     macro_builder_modal(app, ctx, p);
     oauth2_preset_modal(app, ctx, p);
+    browser_signin_modal(app, ctx, p);
 }
 
 fn auth_capture_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
@@ -563,6 +753,304 @@ fn oauth2_preset_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
     }
 }
 
+fn browser_signin_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
+    let Some(mut draft) = app.project.browser_signin_modal.take() else {
+        return;
+    };
+    let mut start_launch = false;
+    let mut capture_now = false;
+    let mut cancel = false;
+    let mut apply = false;
+    let observed_count = app
+        .project
+        .browser_signin_handle
+        .as_ref()
+        .map(|h| h.observed_headers())
+        .unwrap_or(0);
+    let identity_names: Vec<String> = {
+        let mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+        mgr.identities.iter().map(|i| i.name.clone()).collect()
+    };
+
+    if draft.phase == BrowserSignInPhase::Waiting {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    let dlg_w = theme::modal_width(ctx, 560.0);
+    let modal = egui::Modal::new(egui::Id::new("browser_signin_dialog")).show(ctx, |ui| {
+        ui.set_width(dlg_w);
+        ui.horizontal(|ui| {
+            ui.label(bold("Sign in with Browser", theme::FONT_TITLE).color(p.strong));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::close_button(ui, p, "Close").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        ui.separator();
+
+        match draft.phase {
+            BrowserSignInPhase::Prompt => {
+                egui::Grid::new("browser_signin_prompt_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    theme::grid_label(ui, p, "Start URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.start_url)
+                            .desired_width(340.0)
+                            .hint_text("https://app.example.com/login"),
+                    );
+                    ui.end_row();
+                    theme::grid_label(ui, p, "TLS verification:");
+                    ui.checkbox(&mut draft.verify_tls, "Verify TLS certificates (recommended for SSO / IdP)");
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Opens an isolated visible Chromium window allowing cross-origin SSO/IdP redirects, MFA, and CAPTCHA. Nothing is modified until you review and click Apply.")
+                        .size(theme::FONT_CAPTION)
+                        .color(p.disabled),
+                );
+                if !draft.error.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&draft.error).size(theme::FONT_CAPTION).color(p.error));
+                }
+                ui.add_space(8.0);
+                let valid_url = {
+                    let u = draft.start_url.trim().to_ascii_lowercase();
+                    u.starts_with("http://") || u.starts_with("https://")
+                };
+                theme::wrapping_toolbar(ui, p, "browser_signin_prompt_bar", 6.0, 4.0, |ui, bar| {
+                    bar.item(ui, |ui| {
+                        if theme::action_button(ui, p, "Open Browser", valid_url, egui::vec2(110.0, 26.0)).clicked() {
+                            start_launch = true;
+                        }
+                    });
+                    bar.item(ui, |ui| {
+                        if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            }
+            BrowserSignInPhase::Waiting => {
+                ui.label(
+                    RichText::new("Browser open — complete login (SSO / MFA / CAPTCHA), then click Capture & Close.")
+                        .size(theme::FONT_UI)
+                        .color(p.text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Observed {observed_count} auth header(s) so far."))
+                        .size(theme::FONT_CAPTION)
+                        .color(p.disabled),
+                );
+                ui.add_space(8.0);
+                theme::wrapping_toolbar(ui, p, "browser_signin_wait_bar", 6.0, 4.0, |ui, bar| {
+                    bar.item(ui, |ui| {
+                        if theme::action_button(ui, p, "Capture & Close", true, egui::vec2(124.0, 26.0)).clicked() {
+                            capture_now = true;
+                        }
+                    });
+                    bar.item(ui, |ui| {
+                        if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            }
+            BrowserSignInPhase::Review => {
+                if let Some(capture) = &draft.capture {
+                    let total_cookies = capture.cookies.len();
+                    let http_only_count = capture.cookies.iter().filter(|c| c.http_only).count();
+                    ui.label(
+                        bold(
+                            format!("Cookies by domain ({total_cookies} total, {http_only_count} HttpOnly)"),
+                            theme::FONT_UI,
+                        )
+                        .color(p.strong),
+                    );
+                    if capture.cookies.is_empty() {
+                        ui.label(RichText::new("No cookies captured.").size(theme::FONT_CAPTION).color(p.disabled));
+                    } else {
+                        let mut domain_counts: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
+                        for c in &capture.cookies {
+                            let entry = domain_counts.entry(normalized_cookie_domain(&c.domain)).or_insert((0, 0));
+                            entry.0 += 1;
+                            if c.http_only {
+                                entry.1 += 1;
+                            }
+                        }
+                        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical().id_salt("bsi_cookie_domains").max_height(120.0).auto_shrink([false, true]).show(ui, |ui| {
+                                for (dom, (cnt, ho)) in &domain_counts {
+                                    ui.push_id(("bsi_dom", dom), |ui| {
+                                        let flag = draft.domain_enabled.entry(dom.clone()).or_insert(true);
+                                        ui.checkbox(flag, format!("{dom} ({cnt} cookie(s), {ho} HttpOnly)"));
+                                    });
+                                }
+                            });
+                        });
+                    }
+
+                    if !capture.observed_headers.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(bold("Observed auth headers", theme::FONT_UI).color(p.strong));
+                        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical().id_salt("bsi_headers").max_height(90.0).auto_shrink([false, true]).show(ui, |ui| {
+                                for (i, (origin, name, val)) in capture.observed_headers.iter().enumerate() {
+                                    ui.push_id(("bsi_hdr", i), |ui| {
+                                        let preview = if val.len() > 26 { format!("{}...", &val[..val.floor_char_boundary(26)]) } else { val.clone() };
+                                        let flag = draft.header_enabled.get_mut(i);
+                                        if let Some(f) = flag {
+                                            ui.checkbox(f, format!("{origin} - {name}: {preview}"));
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    }
+
+                    if !capture.storage_tokens.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(bold("Web storage tokens", theme::FONT_UI).color(p.strong));
+                        theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical().id_salt("bsi_storage").max_height(90.0).auto_shrink([false, true]).show(ui, |ui| {
+                                for (i, tok) in capture.storage_tokens.iter().enumerate() {
+                                    ui.push_id(("bsi_tok", i), |ui| {
+                                        let tag = if tok.is_jwt { " [JWT]" } else { "" };
+                                        let preview = if tok.value.len() > 24 { format!("{}...", &tok.value[..tok.value.floor_char_boundary(24)]) } else { tok.value.clone() };
+                                        if let Some(f) = draft.storage_enabled.get_mut(i) {
+                                            ui.checkbox(f, format!("{}.{}{tag} = {preview}", tok.storage, tok.key));
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(bold("Destination", theme::FONT_UI).color(p.strong));
+                ui.radio_value(
+                    &mut draft.destination,
+                    AuthCaptureDestination::SessionRuleAndVars,
+                    "SessionRule + CookieJar / vars",
+                );
+                ui.radio_value(
+                    &mut draft.destination,
+                    AuthCaptureDestination::PlatformAuth,
+                    "Platform Auth Rule (Project Override - Proxy + all tools)",
+                );
+                ui.radio_value(
+                    &mut draft.destination,
+                    AuthCaptureDestination::UserIdentity,
+                    "User identity (multi-user access-control testing)",
+                );
+
+                ui.add_space(6.0);
+                egui::Grid::new("bsi_dest_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                    match draft.destination {
+                        AuthCaptureDestination::PlatformAuth => {
+                            theme::grid_label(ui, p, "Host pattern:");
+                            ui.add(egui::TextEdit::singleline(&mut draft.host_pattern).desired_width(240.0));
+                            ui.end_row();
+                        }
+                        AuthCaptureDestination::SessionRuleAndVars => {
+                            theme::grid_label(ui, p, "Rule name:");
+                            ui.add(egui::TextEdit::singleline(&mut draft.rule_name).desired_width(240.0));
+                            ui.end_row();
+                            theme::grid_label(ui, p, "Host pattern:");
+                            ui.add(egui::TextEdit::singleline(&mut draft.host_pattern).desired_width(240.0));
+                            ui.end_row();
+                        }
+                        AuthCaptureDestination::UserIdentity => {
+                            theme::grid_label(ui, p, "Target identity:");
+                            let selected_label = draft
+                                .existing_identity_idx
+                                .and_then(|i| identity_names.get(i))
+                                .map(String::as_str)
+                                .unwrap_or("Create new identity");
+                            egui::ComboBox::from_id_salt("bsi_id_target")
+                                .selected_text(selected_label)
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut draft.existing_identity_idx, None, "Create new identity");
+                                    for (i, name) in identity_names.iter().enumerate() {
+                                        ui.selectable_value(&mut draft.existing_identity_idx, Some(i), name);
+                                    }
+                                });
+                            ui.end_row();
+                            if draft.existing_identity_idx.is_none() {
+                                theme::grid_label(ui, p, "Identity name:");
+                                ui.add(egui::TextEdit::singleline(&mut draft.identity_name).desired_width(200.0));
+                                ui.end_row();
+                                theme::grid_label(ui, p, "Role:");
+                                ui.add(egui::TextEdit::singleline(&mut draft.identity_role).desired_width(140.0));
+                                ui.end_row();
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                let has_capture = draft.capture.as_ref().is_some_and(|c| !c.is_empty());
+                theme::wrapping_toolbar(ui, p, "browser_signin_review_bar", 6.0, 4.0, |ui, bar| {
+                    bar.item(ui, |ui| {
+                        if theme::action_button(ui, p, "Apply", has_capture, egui::vec2(72.0, 26.0)).clicked() {
+                            apply = true;
+                        }
+                    });
+                    bar.item(ui, |ui| {
+                        if theme::plain_button(ui, p, "Cancel", true).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            }
+        }
+    });
+
+    if start_launch {
+        let eff = app.eff().clone();
+        let cfg = crate::cdp::InteractiveSignInConfig {
+            start_url: draft.start_url.trim().to_string(),
+            browser_override: if eff.browser_binary.trim().is_empty() {
+                None
+            } else {
+                Some(eff.browser_binary.trim().to_string())
+            },
+            extra_args: eff.browser_extra_args.clone(),
+            upstream: eff.upstream_proxy.clone(),
+            verify_tls: draft.verify_tls,
+            launch_timeout: std::time::Duration::from_secs(20),
+        };
+        let tx = app.global.tx.clone();
+        let handle = crate::cdp::InteractiveSignInHandle::spawn(cfg, move |res| {
+            let _ = tx.send(crate::state::Job::BrowserSignInDone(res));
+        });
+        app.project.browser_signin_handle = Some(handle);
+        draft.phase = BrowserSignInPhase::Waiting;
+        draft.error.clear();
+        app.project.browser_signin_modal = Some(draft);
+    } else if capture_now {
+        if let Some(handle) = &app.project.browser_signin_handle {
+            handle.request_capture();
+        }
+        app.project.browser_signin_modal = Some(draft);
+    } else if apply {
+        let msg = apply_browser_signin(app, &draft);
+        app.toast(theme::NoticeKind::Success, msg);
+    } else if modal.should_close() || cancel {
+        if let Some(handle) = app.project.browser_signin_handle.take() {
+            handle.cancel();
+        }
+    } else {
+        app.project.browser_signin_modal = Some(draft);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +1121,73 @@ mod tests {
         assert_eq!(mgr.macros.len(), 2);
         assert_eq!(mgr.rules.len(), 2);
         assert!(mgr.vars.contains_key("refresh_token"));
+    }
+
+    #[test]
+    fn browser_signin_domain_checkbox_exclusion_and_apply_targets() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        let mut draft = BrowserSignInDraft::for_session("https://app.example.com/login".into());
+        assert!(draft.verify_tls, "visible sign-in must verify TLS by default");
+        let capture = crate::cdp::InteractiveAuthCapture {
+            cookies: vec![
+                crate::session::CookieEntry {
+                    name: "app_sid".into(),
+                    value: "v1".into(),
+                    domain: ".app.example.com".into(),
+                    path: "/".into(),
+                    secure: true,
+                    http_only: true,
+                },
+                crate::session::CookieEntry {
+                    name: "cdn_track".into(),
+                    value: "t1".into(),
+                    domain: "cdn.unrelated.example".into(),
+                    path: "/".into(),
+                    secure: true,
+                    http_only: false,
+                },
+            ],
+            storage_tokens: vec![],
+            observed_headers: vec![
+                (
+                    "https://api.example.com".into(),
+                    "Authorization".into(),
+                    "Bearer tok_bsi_1".into(),
+                ),
+                (
+                    "https://api.example.com".into(),
+                    "X-Auth-Token".into(),
+                    "xtok_2".into(),
+                ),
+            ],
+        };
+        draft.set_capture(capture);
+        assert_eq!(draft.phase, BrowserSignInPhase::Review);
+        assert_eq!(draft.domain_enabled.get("app.example.com"), Some(&true));
+        assert_eq!(draft.domain_enabled.get("cdn.unrelated.example"), Some(&true));
+
+        // Uncheck the unrelated CDN domain before applying.
+        draft.domain_enabled.insert("cdn.unrelated.example".into(), false);
+        apply_browser_signin(&mut app, &draft);
+        {
+            let mgr = app.session.lock().unwrap();
+            assert_eq!(mgr.cookie_jar.entries.len(), 1);
+            assert_eq!(mgr.cookie_jar.entries[0].name, "app_sid");
+            assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("tok_bsi_1"));
+            assert_eq!(mgr.vars.get("x_auth_token").map(String::as_str), Some("xtok_2"));
+        }
+
+        // Also apply to PlatformAuth override.
+        let mut pa_draft = draft.clone();
+        pa_draft.destination = AuthCaptureDestination::PlatformAuth;
+        apply_browser_signin(&mut app, &pa_draft);
+        let pa = app.overrides.platform_auth.as_ref().expect("platform_auth override set");
+        assert!(pa.iter().any(|r| r.scheme == crate::auth::AuthScheme::Bearer && r.token == "tok_bsi_1"));
+
+        // Reset clears active modal/handle cleanly.
+        app.project.browser_signin_modal = Some(draft);
+        crate::project_app::reset(&mut app);
+        assert!(app.project.browser_signin_modal.is_none());
+        assert!(app.project.browser_signin_handle.is_none());
     }
 }

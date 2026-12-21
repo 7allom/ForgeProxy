@@ -256,6 +256,10 @@ pub fn stop_running_work(app: &mut App) {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     app.ws_iter_running = false;
     app.runs.cancel_all();
+    if let Some(handle) = app.project.browser_signin_handle.take() {
+        handle.cancel();
+    }
+    app.project.browser_signin_modal = None;
     crate::ui_proxy::drop_all(app);
     crate::actions::ws_replay_disconnect(app);
     crate::actions::stop_discovery(app);

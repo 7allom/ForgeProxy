@@ -524,4 +524,78 @@ mod tests {
         assert!(labels.iter().any(|l| l.contains("Expired")), "missing JWT expiry pill: {labels:?}");
         assert!(labels.iter().any(|l| l.contains("Macro trace: DemoLogin")), "missing macro trace: {labels:?}");
     }
+
+    #[test]
+    fn auth_settings_browser_signin_buttons_and_job_done() {
+        use crate::test_utils::MockAppBuilder;
+
+        let (ctx, mut app) = MockAppBuilder::new().build_with_ctx();
+        ctx.enable_accesskit();
+        app.global.show_settings = true;
+        app.global.settings_page = SettingsPage::Authentication;
+        {
+            let mut mgr = app.session.lock().unwrap();
+            mgr.identities.push(crate::session::UserIdentity {
+                name: "Bob".into(),
+                enabled: true,
+                role: "user".into(),
+                ..Default::default()
+            });
+        }
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("user_identity_sel"), 0usize));
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| crate::ui_core::frame(&mut app, ctx));
+        let out = ctx.run(input, |ctx| crate::ui_core::frame(&mut app, ctx));
+        let update = out.platform_output.accesskit_update.expect("accesskit update");
+        let signin_btns = update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label())
+            .filter(|l| l.contains("Sign in with Browser"))
+            .count();
+        assert!(signin_btns >= 2, "expected Sign in with Browser buttons in Session handling and User identities, got {signin_btns}");
+
+        // Delivering Job::BrowserSignInDone moves an open modal into Review and populates cookies/headers.
+        app.project.browser_signin_modal = Some(crate::ui_auth_modals::BrowserSignInDraft::for_identity(
+            "https://app.example.com/login".into(),
+            0,
+            "Bob".into(),
+        ));
+        app.global
+            .tx
+            .send(crate::state::Job::BrowserSignInDone(Ok(crate::cdp::InteractiveAuthCapture {
+                cookies: vec![crate::session::CookieEntry {
+                    name: "sid".into(),
+                    value: "bob_sid".into(),
+                    domain: "app.example.com".into(),
+                    path: "/".into(),
+                    secure: true,
+                    http_only: true,
+                }],
+                storage_tokens: vec![],
+                observed_headers: vec![(
+                    "https://api.example.com".into(),
+                    "Authorization".into(),
+                    "Bearer bob_jwt".into(),
+                )],
+            })))
+            .unwrap();
+        // Run update-equivalent drain directly to verify Job::BrowserSignInDone.
+        let job = app.global.rx.try_recv().expect("job queued");
+        if let crate::state::Job::BrowserSignInDone(res) = job {
+            if let (Some(draft), Ok(cap)) = (app.project.browser_signin_modal.as_mut(), res) {
+                draft.set_capture(cap);
+            }
+        }
+        let draft = app.project.browser_signin_modal.take().expect("modal still open");
+        assert_eq!(draft.phase, crate::ui_auth_modals::BrowserSignInPhase::Review);
+        crate::ui_auth_modals::apply_browser_signin(&mut app, &draft);
+        let mgr = app.session.lock().unwrap();
+        assert_eq!(mgr.identities[0].cookie_header, "sid=bob_sid");
+        assert!(mgr.identities[0].headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer bob_jwt"));
+    }
 }
