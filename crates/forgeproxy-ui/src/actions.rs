@@ -730,13 +730,14 @@ pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
     let session = app.session.clone();
     let tx = app.global.tx.clone();
     std::thread::spawn(move || {
-        let mut jar = session.lock().unwrap_or_else(|e| e.into_inner()).cookie_jar.clone();
-        let msg = match macro_def.run(&mut jar, &opts) {
+        let before_jar = session.lock().unwrap_or_else(|e| e.into_inner()).cookie_jar.clone();
+        let mut working_jar = before_jar.clone();
+        let msg = match macro_def.run(&mut working_jar, &opts) {
             Ok(vars) => {
                 let extracted = vars.len();
                 let cookies = {
                     let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.cookie_jar = jar;
+                    mgr.cookie_jar.merge_diff(&before_jar, &working_jar);
                     mgr.vars.extend(vars);
                     mgr.cookie_jar.entries.len()
                 };
@@ -761,10 +762,14 @@ pub fn test_platform_auth(app: &mut App, mut rule: crate::auth::PlatformAuthRule
         return;
     }
     let (authority, path) = crate::http::split_url(&url);
-    let host = crate::http::split_host_port(&authority).0;
+    let (raw_host, port_opt) = crate::http::split_host_port(&authority);
+    let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+    let default_port = if low.starts_with("https://") { 443 } else { 80 };
+    let port = port_opt.and_then(|p| p.parse::<u16>().ok()).unwrap_or(default_port);
+    let match_target = crate::upstream::authority(host, port);
     rule.enabled = true;
-    if crate::auth::matching_auth_for(std::slice::from_ref(&rule), &host, &path).is_none() {
-        app.global.pa_test_msg = format!("Rule does not match host '{host}' and path '{path}'.");
+    if crate::auth::matching_auth_for(std::slice::from_ref(&rule), &match_target, &path).is_none() {
+        app.global.pa_test_msg = format!("Rule does not match host '{match_target}' and path '{path}'.");
         return;
     }
     app.global.pa_test_running = true;
