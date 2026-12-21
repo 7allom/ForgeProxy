@@ -365,6 +365,60 @@ pub fn expiry_status(exp: i64, now: i64) -> String {
     }
 }
 
+/// Compact lifecycle classification of a JWT's `exp` claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JwtExpiryState {
+    /// More than 5 minutes remaining.
+    Valid { remaining_secs: u64 },
+    /// 5 minutes or less remaining (non-expired).
+    ExpiringSoon { remaining_secs: u64 },
+    /// Already expired at or before `now`.
+    Expired { ago_secs: u64 },
+}
+
+/// Parsed JWT `exp` claim and human-readable status pill label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JwtExpiryInfo {
+    pub exp: i64,
+    pub state: JwtExpiryState,
+    pub label: String,
+}
+
+fn compact_duration_label(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// Inspect `token` (optionally prefixed with `"Bearer "`) for a JWT `exp` claim relative to `now_unix`.
+/// Returns `None` for opaque non-JWT tokens or JWTs without a numeric `exp` claim.
+pub fn jwt_expiry_at(token: &str, now_unix: i64) -> Option<JwtExpiryInfo> {
+    let parts = parse_jwt(token)?;
+    let exp = parts.exp?;
+    let diff = now_unix.abs_diff(exp);
+    let compact = compact_duration_label(diff);
+    let (state, label) = if exp <= now_unix {
+        (JwtExpiryState::Expired { ago_secs: diff }, format!("Expired {compact} ago"))
+    } else if diff <= 300 {
+        (JwtExpiryState::ExpiringSoon { remaining_secs: diff }, format!("Expiring ({compact} left)"))
+    } else {
+        (JwtExpiryState::Valid { remaining_secs: diff }, format!("Valid ({compact} left)"))
+    };
+    Some(JwtExpiryInfo { exp, state, label })
+}
+
+/// Inspect `token` for a JWT `exp` claim relative to the current wall-clock time.
+pub fn jwt_expiry_now(token: &str) -> Option<JwtExpiryInfo> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    jwt_expiry_at(token, now)
+}
+
 // ---- HTTP/1.1 chunked transfer coding ---------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -921,6 +975,25 @@ mod tests {
 
         assert_eq!(expiry_status(1_700_003_600, 1_700_004_320), "Expired 12 minutes ago");
         assert_eq!(expiry_status(1_700_003_600, 1_699_996_400), "Valid for 2 hours");
+
+        // jwt_expiry_at: valid, expiring soon, expired, Bearer-prefixed, missing exp, and opaque
+        let hdr_b64 = base64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let tok_with_exp = format!("{hdr_b64}.{}.sig", base64url_encode(br#"{"sub":"u1","exp":1700003600}"#));
+        let valid = jwt_expiry_at(&tok_with_exp, 1_700_002_760).unwrap();
+        assert_eq!(valid.state, JwtExpiryState::Valid { remaining_secs: 840 });
+        assert_eq!(valid.label, "Valid (14m left)");
+
+        let soon = jwt_expiry_at(&format!("Bearer {tok_with_exp}"), 1_700_003_480).unwrap();
+        assert_eq!(soon.state, JwtExpiryState::ExpiringSoon { remaining_secs: 120 });
+        assert_eq!(soon.label, "Expiring (2m left)");
+
+        let expired = jwt_expiry_at(&tok_with_exp, 1_700_003_780).unwrap();
+        assert_eq!(expired.state, JwtExpiryState::Expired { ago_secs: 180 });
+        assert_eq!(expired.label, "Expired 3m ago");
+
+        let no_exp = format!("{hdr_b64}.{}.sig", base64url_encode(br#"{"sub":"u1"}"#));
+        assert!(jwt_expiry_at(&no_exp, 1_700_000_000).is_none());
+        assert!(jwt_expiry_at("opaque-api-key-12345", 1_700_000_000).is_none());
     }
 
     #[test]

@@ -5,7 +5,7 @@ pub(crate) use forgeproxy_core::{
     browser, codec, findings, graphql, paths, regex_cache, rules, scope, tokenize,
 };
 pub(crate) use forgeproxy_net::{
-    decoder_ops, http, insertion, interactor, pool, upstream, websocket,
+    auth, decoder_ops, http, insertion, interactor, pool, upstream, websocket,
 };
 pub(crate) use forgeproxy_script::script;
 
@@ -14,6 +14,7 @@ pub mod checks;
 pub mod crawler;
 pub mod scan;
 pub mod session;
+pub mod session_capture;
 
 #[cfg(test)]
 pub(crate) mod test_utils {
