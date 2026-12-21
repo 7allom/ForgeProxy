@@ -16,45 +16,178 @@ use crate::scan::{
 /// no declared type at all (which a browser sniffs). JSON, plain text, images and the like
 /// echo a value without ever running it, so a reflection there is not cross-site scripting.
 fn renders_as_html(r: &crate::http::SendResult) -> bool {
+    if crate::checks::header_value(&r.headers, "content-disposition")
+        .is_some_and(|cd| cd.split(';').next().is_some_and(|d| d.trim().eq_ignore_ascii_case("attachment")))
+    {
+        return false;
+    }
+    let nosniff = crate::checks::header_value(&r.headers, "x-content-type-options")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"));
     match crate::checks::header_value(&r.headers, "content-type") {
-        None => true,
+        None => !nosniff,
         Some(ct) => {
-            let ct = ct.to_ascii_lowercase();
-            ct.trim().is_empty() || ct.contains("text/html") || ct.contains("application/xhtml")
+            let essence = ct.split(';').next().unwrap_or("").trim();
+            if essence.is_empty() {
+                return !nosniff;
+            }
+            essence.eq_ignore_ascii_case("text/html")
+                || essence.eq_ignore_ascii_case("application/xhtml+xml")
         }
     }
 }
 
-/// Elements and constructs whose content is inert text: markup reflected inside them is not
-/// parsed as markup unless the element is closed first, which the probe does not try.
-const INERT: [(&str, &str); 5] =
-    [("<textarea", "</textarea"), ("<title", "</title"), ("<!--", "-->"), ("<noscript", "</noscript"), ("<xmp", "</xmp")];
+/// Elements whose content is inert raw text: markup reflected inside them is not parsed as
+/// markup unless the element is closed first, which the probe does not try.
+const INERT_TAGS: [&[u8]; 4] = [b"textarea", b"title", b"noscript", b"xmp"];
+
+fn is_tag_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b'>' || b == b'/'
+}
+
+fn tag_name_matches_ci(bytes: &[u8], tag: &[u8]) -> bool {
+    bytes.len() > tag.len()
+        && bytes[..tag.len()].eq_ignore_ascii_case(tag)
+        && is_tag_delim(bytes[tag.len()])
+}
+
+/// Scan `body[..at]` once without allocating, returning `(in_comment_or_inert, open_attr_quote)`.
+fn scan_html_context(body: &str, at: usize) -> (bool, Option<u8>) {
+    let Some(before) = body.get(..at) else {
+        return (false, None);
+    };
+    let bytes = before.as_bytes();
+    let mut i = 0;
+    let mut in_comment = false;
+    let mut inert_tag: Option<&'static [u8]> = None;
+    let mut in_tag = false;
+    let mut attr_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        if in_comment {
+            if bytes[i..].starts_with(b"-->") {
+                in_comment = false;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(tag) = inert_tag {
+            if bytes[i] == b'<'
+                && bytes.get(i + 1) == Some(&b'/')
+                && tag_name_matches_ci(&bytes[i + 2..], tag)
+            {
+                inert_tag = None;
+                i += 2 + tag.len();
+                in_tag = true;
+                attr_quote = None;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_tag {
+            let b = bytes[i];
+            if let Some(q) = attr_quote {
+                if b == q {
+                    attr_quote = None;
+                }
+            } else if b == b'>' {
+                in_tag = false;
+            } else if (b == b'"' || b == b'\'')
+                && bytes[..i]
+                    .iter()
+                    .rev()
+                    .find(|c| !c.is_ascii_whitespace())
+                    .copied()
+                    == Some(b'=')
+            {
+                attr_quote = Some(b);
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                in_comment = true;
+                i += 4;
+                continue;
+            }
+            if let Some(&tag) = INERT_TAGS
+                .iter()
+                .find(|t| tag_name_matches_ci(&bytes[i + 1..], t))
+            {
+                // Advance past the opening tag to avoid treating attributes inside `<textarea ...>`
+                // as inert body text; only enter inert mode after the tag's closing `>`.
+                let mut j = i + 1 + tag.len();
+                let mut q: Option<u8> = None;
+                let mut closed = false;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if let Some(qc) = q {
+                        if b == qc {
+                            q = None;
+                        }
+                    } else if b == b'>' {
+                        closed = true;
+                        j += 1;
+                        break;
+                    } else if (b == b'"' || b == b'\'')
+                        && bytes[..j]
+                            .iter()
+                            .rev()
+                            .find(|c| !c.is_ascii_whitespace())
+                            .copied()
+                            == Some(b'=')
+                    {
+                        q = Some(b);
+                    }
+                    j += 1;
+                }
+                if closed {
+                    inert_tag = Some(tag);
+                    i = j;
+                    continue;
+                }
+                in_tag = true;
+                attr_quote = q;
+                i = j;
+                continue;
+            }
+            if bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/') {
+                in_tag = true;
+                attr_quote = None;
+            }
+        }
+        i += 1;
+    }
+
+    (in_comment || inert_tag.is_some(), if in_tag { attr_quote } else { None })
+}
 
 /// Is byte offset `at` of `body` inside an inert element or an HTML comment?
 fn in_inert_context(body: &str, at: usize) -> bool {
-    let before = body[..at].to_ascii_lowercase();
-    INERT.iter().any(|(open, close)| match (before.rfind(open), before.rfind(close)) {
-        (Some(o), Some(c)) => o > c,
-        (Some(_), None) => true,
-        _ => false,
-    })
+    scan_html_context(body, at).0
 }
 
-/// When `at` lies inside a quoted attribute value of an open tag, the quote character that
-/// opened that value.
+/// When `at` lies inside a quoted attribute value of an open tag (and not inside a comment or
+/// inert element), the quote character that opened that value.
 fn attribute_quote(body: &str, at: usize) -> Option<char> {
-    let before = &body[..at];
-    let tag_open = before.rfind('<')?;
-    if before.rfind('>').is_some_and(|close| close > tag_open) {
-        return None;
+    let (inert, quote) = scan_html_context(body, at);
+    if inert {
+        None
+    } else {
+        quote.map(char::from)
     }
-    let inside = &before[tag_open..];
-    // the last `=` followed by a quote opens the value the marker sits in, provided that
-    // quote has not been closed again before the marker
-    let eq = inside.rfind(['"', '\''])?;
-    let quote = inside[eq..].chars().next()?;
-    let opened = inside[..eq].trim_end().ends_with('=');
-    (opened && !inside[eq + 1..].contains(quote)).then_some(quote)
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 /// A value reflected into the page. When the markup-significant characters come back unencoded
@@ -87,10 +220,14 @@ pub fn reflected_filtered(
         n.clone()
     };
     let r = send(&base.apply(point, &probe), true);
+    if r.error.is_some() {
+        return Vec::new();
+    }
     let html = renders_as_html(&r);
     if check_xss && html {
-        if let Some(at) = r.body.find(&probe) {
-            let inert = in_inert_context(&r.body, at);
+        let mut matches = r.body.match_indices(&probe).peekable();
+        if matches.peek().is_some() {
+            let inert = matches.all(|(at, _)| in_inert_context(&r.body, at));
             let mut f = Finding::new(
                 REFLECTED_XSS,
                 if inert { Confidence::Tentative } else { Confidence::Firm },
@@ -121,35 +258,41 @@ pub fn reflected_filtered(
             // where a plain marker lands, without characters of the probe's own changing it
             let plain = crate::insertion::nonce();
             let located = send(&base.apply(point, &plain), true);
-            let quote = located.body.match_indices(&plain).find_map(|(at, _)| attribute_quote(&located.body, at));
-            if let Some(q) = quote {
-                let n2 = crate::insertion::nonce();
-                let breakout = format!("{n2}{q}");
-                let r2 = send(&base.apply(point, &breakout), true);
-                let escaped = r2.body.match_indices(&breakout).any(|(at, _)| attribute_quote(&r2.body, at).is_some());
-                if escaped {
-                    let mut f = Finding::new(
-                        REFLECTED_XSS,
-                        Confidence::Firm,
-                        "",
-                        "",
-                        &format!(
-                            "A value sent in the {} is reflected inside a quoted HTML attribute, and the quote \
-                             character that delimits that attribute comes back unencoded. A value can close \
-                             the attribute and add an event handler of its own, which is reflected cross-site \
-                             scripting even though angle brackets are encoded. Encode quotes in attribute values.",
-                            point.label()
-                        ),
-                    );
-                    f.point = point.label();
-                    f.payload = breakout;
-                    return vec![f];
+            if located.error.is_none() {
+                let quote = located.body.match_indices(&plain).find_map(|(at, _)| attribute_quote(&located.body, at));
+                if let Some(q) = quote {
+                    let n2 = crate::insertion::nonce();
+                    let breakout = format!("{n2}{q}");
+                    let r2 = send(&base.apply(point, &breakout), true);
+                    let escaped = r2.error.is_none()
+                        && r2.body.match_indices(&breakout).any(|(at, _)| {
+                            attribute_quote(&r2.body, at) == Some(q) && !in_inert_context(&r2.body, at)
+                        });
+                    if escaped {
+                        let mut f = Finding::new(
+                            REFLECTED_XSS,
+                            Confidence::Firm,
+                            "",
+                            "",
+                            &format!(
+                                "A value sent in the {} is reflected inside a quoted HTML attribute, and the quote \
+                                 character that delimits that attribute comes back unencoded. A value can close \
+                                 the attribute and add an event handler of its own, which is reflected cross-site \
+                                 scripting even though angle brackets are encoded. Encode quotes in attribute values.",
+                                point.label()
+                            ),
+                        );
+                        f.point = point.label();
+                        f.payload = breakout;
+                        return vec![f];
+                    }
                 }
             }
         }
         if check_reflected {
             let n2 = crate::insertion::nonce();
-            if reflects_marker(&send(&base.apply(point, &n2), true).body, &n2) {
+            let r2 = send(&base.apply(point, &n2), true);
+            if r2.error.is_none() && reflects_marker(&r2.body, &n2) {
                 let mut f = Finding::new(
                     INPUT_REFLECTED,
                     Confidence::Certain,
@@ -184,6 +327,9 @@ pub fn sql_error(base: &BaseRequest, point: &InsertionPoint, baseline: &Baseline
         let marker = crate::insertion::nonce();
         let probe = format!("{}{}{}", marker, quote, ')');
         let r = send(&base.apply(point, &probe), true);
+        if r.error.is_some() {
+            continue;
+        }
         let Some(sig) = sql_error_signature(&r.body) else { continue };
         let mut f = Finding::new(
             SQL_INJECTION,
@@ -220,6 +366,9 @@ pub fn ssti(base: &BaseRequest, point: &InsertionPoint, baseline: &Baseline, sen
     ];
     for expr in candidates {
         let r = send(&base.apply(point, &expr), true);
+        if r.error.is_some() {
+            continue;
+        }
         if r.body.contains(&product) && !r.body.contains(&expr) {
             let mut f = Finding::new(
                 SSTI,
@@ -267,6 +416,9 @@ pub fn path_traversal(base: &BaseRequest, point: &InsertionPoint, baseline: &Bas
         for (v, raw) in vectors {
             let req = if raw { base.apply_raw(point, &v) } else { base.apply(point, &v) };
             let r = send(&req, true);
+            if r.error.is_some() {
+                continue;
+            }
             if sig.is_match(&r.body) {
                 let mut f = Finding::new(
                     PATH_TRAVERSAL,
@@ -301,13 +453,18 @@ pub fn xpath_ldap(base: &BaseRequest, point: &InsertionPoint, baseline: &Baselin
         "ldap: error code", "invalid dn syntax", "not a valid ldap", "ldap search filter",
         "bad search filter",
     ];
-    let base_low = baseline.result.body.to_ascii_lowercase();
     let marker = crate::insertion::nonce();
     // a quote, a parenthesis and an asterisk: what breaks XPath and LDAP filters, built from parts
     let probe = format!("{}{}{}{}", marker, '\'', ')', '*');
-    let body = send(&base.apply(point, &probe), true).body.to_ascii_lowercase();
+    let r = send(&base.apply(point, &probe), true);
+    if r.error.is_some() {
+        return Vec::new();
+    }
 
-    if let Some(sig) = XPATH_SIGS.iter().find(|s| body.contains(**s) && !base_low.contains(**s)) {
+    if let Some(sig) = XPATH_SIGS
+        .iter()
+        .find(|s| contains_ascii_ci(&r.body, s) && !contains_ascii_ci(&baseline.result.body, s))
+    {
         let mut f = Finding::new(XPATH_INJECTION, Confidence::Tentative, "", "",
             &format!("Probing the {} drew an XPath error ({sig}) the baseline did not show, which points to \
                       XPath injection.", point.label()));
@@ -315,7 +472,10 @@ pub fn xpath_ldap(base: &BaseRequest, point: &InsertionPoint, baseline: &Baselin
         f.payload = probe;
         return vec![f];
     }
-    if let Some(sig) = LDAP_SIGS.iter().find(|s| body.contains(**s) && !base_low.contains(**s)) {
+    if let Some(sig) = LDAP_SIGS
+        .iter()
+        .find(|s| contains_ascii_ci(&r.body, s) && !contains_ascii_ci(&baseline.result.body, s))
+    {
         let mut f = Finding::new(LDAP_INJECTION, Confidence::Tentative, "", "",
             &format!("Probing the {} drew an LDAP error ({sig}) the baseline did not show, which points to \
                       LDAP injection.", point.label()));
@@ -339,9 +499,15 @@ pub fn crlf(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) -> Ve
     // value, then CR, LF and a header line -- assembled from control characters at run time
     let probe = format!("v{}{}{header_name}: 1", '\r', '\n');
     let r = send(&base.apply(point, &probe), false);
+    if r.error.is_some() {
+        return Vec::new();
+    }
     // the probe's header has to come back as a header of its own -- its name at the start of a
     // line -- not merely inside the value of a Location or Set-Cookie that echoes the URL
-    let split = r.headers.lines().any(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(&header_name)));
+    let split = r
+        .headers
+        .split(['\r', '\n'])
+        .any(|l| l.split_once(':').is_some_and(|(k, _)| k.eq_ignore_ascii_case(&header_name)));
     if split {
         let mut f = Finding::new(
             CRLF_INJECTION,
@@ -365,10 +531,14 @@ pub fn crlf(base: &BaseRequest, point: &InsertionPoint, send: &mut Sender) -> Ve
 /// it, not the call, which may also hold a wait the resource pool put before the request (a
 /// delay between requests, or a pause the target asked for) and would read as a slow response.
 /// A sender that doesn't time its exchanges (a test's) is measured around the call instead.
-fn timed(send: &mut Sender, req: &crate::insertion::PreparedRequest) -> f64 {
+/// Returns `None` if the request failed with a transport or timeout error.
+fn timed(send: &mut Sender, req: &crate::insertion::PreparedRequest) -> Option<f64> {
     let t0 = std::time::Instant::now();
     let r = send(req, true);
-    if r.elapsed.is_zero() { t0.elapsed() } else { r.elapsed }.as_secs_f64()
+    if r.error.is_some() {
+        return None;
+    }
+    Some(if r.elapsed.is_zero() { t0.elapsed() } else { r.elapsed }.as_secs_f64())
 }
 
 /// Time-based injection: a payload that makes the back end wait, confirmed by the response taking
@@ -413,9 +583,18 @@ fn timing_probe(
     check_sql: bool,
     check_cmd: bool,
 ) -> Vec<Finding> {
-    // the slowest of three ordinary requests: a single fast sample on an endpoint whose latency
-    // wanders would make any slow response look like a delay the probe caused
-    let baseline = (0..3).map(|_| timed(send, &base.apply(point, "1"))).fold(0.0_f64, f64::max);
+    // median of three ordinary requests: a single spike on an endpoint whose latency wanders
+    // won't inflate the baseline, and an errored baseline aborts instead of skewing comparisons
+    let base_req = base.apply(point, "1");
+    let mut base_samples = [0.0_f64; 3];
+    for slot in &mut base_samples {
+        let Some(t) = timed(send, &base_req) else {
+            return Vec::new();
+        };
+        *slot = t;
+    }
+    base_samples.sort_by(|a, b| a.total_cmp(b));
+    let baseline = base_samples[1];
 
     // database sleep calls and a shell sleep, each composed at run time around the delay so no
     // whole vector is written as a literal in the source
@@ -439,18 +618,25 @@ fn timing_probe(
 
     for (def, vector) in vectors {
         let payload = vector(delay_s);
-        let dt = timed(send, &base.apply(point, &payload));
+        let probe_req = base.apply(point, &payload);
+        let Some(dt) = timed(send, &probe_req) else {
+            continue;
+        };
         if dt - baseline < threshold {
             continue;
         }
         // confirm: the delay reproduces...
-        let again = timed(send, &base.apply(point, &payload));
+        let Some(again) = timed(send, &probe_req) else {
+            continue;
+        };
         if again - baseline < threshold {
             continue;
         }
         // ...and the same vector asking for no delay at all comes back at ordinary speed, so
         // it is the delay value that the back end acted on, not the shape of the request
-        let control = timed(send, &base.apply(point, &vector(0)));
+        let Some(control) = timed(send, &base.apply(point, &vector(0))) else {
+            continue;
+        };
         if control - baseline >= threshold {
             continue;
         }
@@ -490,14 +676,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(300));
             SendResult { elapsed: std::time::Duration::from_millis(10), ..ok() }
         };
-        let took = super::timed(&mut waited_then_fast, &req);
+        let took = super::timed(&mut waited_then_fast, &req).expect("no error");
         assert!(took < 0.05, "the exchange's own time, not the call's: {took}");
         // a sender that doesn't time its exchanges is measured around the call
         let mut untimed = |_: &PreparedRequest, _: bool| {
             std::thread::sleep(std::time::Duration::from_millis(60));
             ok()
         };
-        assert!(super::timed(&mut untimed, &req) >= 0.05);
+        assert!(super::timed(&mut untimed, &req).expect("no error") >= 0.05);
     }
 
     fn ok() -> SendResult {
@@ -685,5 +871,168 @@ mod tests {
             ok()
         };
         assert!(timing_probe(&base, &point, &mut srv, 1, 0.03, true, true).is_empty());
+    }
+
+    #[test]
+    fn renders_as_html_checks_mime_essence_nosniff_and_attachment() {
+        let mut r = typed(Some("text/html; charset=utf-8"), String::new());
+        assert!(renders_as_html(&r));
+        r = typed(Some("application/xhtml+xml; charset=utf-8"), String::new());
+        assert!(renders_as_html(&r));
+        r = typed(Some("text/plain; profile=\"text/html\""), String::new());
+        assert!(!renders_as_html(&r), "parameter substring must not match HTML");
+        r = typed(None, String::new());
+        assert!(renders_as_html(&r));
+        r.headers = "x-content-type-options: nosniff\n".into();
+        assert!(!renders_as_html(&r), "missing Content-Type with nosniff is not sniffed as HTML");
+        r.headers = "content-type:   \nx-content-type-options: nosniff\n".into();
+        assert!(!renders_as_html(&r), "empty Content-Type with nosniff is not sniffed as HTML");
+        r.headers = "content-type: text/html\ncontent-disposition: attachment; filename=\"a.html\"\n".into();
+        assert!(!renders_as_html(&r), "attachment download is not rendered as HTML");
+    }
+
+    #[test]
+    fn html_context_handles_comments_tag_boundaries_and_quoted_brackets() {
+        let comment_then_div = "<!-- <textarea> --><div>ECHO</div>";
+        let at = comment_then_div.find("ECHO").unwrap();
+        assert!(!in_inert_context(comment_then_div, at));
+
+        let prefix_tag = "<titlediv>ECHO</titlediv>";
+        let at = prefix_tag.find("ECHO").unwrap();
+        assert!(!in_inert_context(prefix_tag, at));
+
+        let inside_textarea = "<TEXTAREA rows=\"3\" data-x=\">\">ECHO</textarea>";
+        let at = inside_textarea.find("ECHO").unwrap();
+        assert!(in_inert_context(inside_textarea, at));
+
+        let attr_with_gt = "<a title=\"a > b\" href=\"ECHO\">x</a>";
+        let at = attr_with_gt.find("ECHO").unwrap();
+        assert_eq!(attribute_quote(attr_with_gt, at), Some('"'));
+
+        let attr_with_lt = "<a title=\"a < b\" href='ECHO'>x</a>";
+        let at = attr_with_lt.find("ECHO").unwrap();
+        assert_eq!(attribute_quote(attr_with_lt, at), Some('\''));
+
+        let in_comment_attr = "<!-- <input value=\"ECHO\"> -->";
+        let at = in_comment_attr.find("ECHO").unwrap();
+        assert_eq!(attribute_quote(in_comment_attr, at), None);
+
+        assert!(!in_inert_context("abc", 99));
+        assert_eq!(attribute_quote("abc", 99), None);
+    }
+
+    #[test]
+    fn reflected_uses_all_occurrences_for_inert_grading() {
+        let base = BaseRequest::get("https://a.test/s?q=1");
+        let point = base.points().into_iter().next().unwrap();
+        let mut srv = |p: &PreparedRequest, _f: bool| {
+            let v = q(p);
+            typed(Some("text/html"), format!("<textarea>{v}</textarea><div>{v}</div>"))
+        };
+        let f = reflected(&base, &point, &mut srv);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cwe, crate::scan::REFLECTED_XSS.0);
+        assert_eq!(f[0].confidence, Confidence::Firm, "active second reflection must stay Firm");
+    }
+
+    #[test]
+    fn crlf_handles_bare_cr_and_rejects_whitespace_before_colon() {
+        let base = BaseRequest::get("https://a.test/r?q=1");
+        let point = base.points().into_iter().next().unwrap();
+
+        let mut bare_cr = |p: &PreparedRequest, _f: bool| {
+            let injected = q(p);
+            SendResult {
+                headers: format!("content-type: text/plain\r{injected}\r\n"),
+                ..ok()
+            }
+        };
+        let f = crlf(&base, &point, &mut bare_cr);
+        assert_eq!(f.len(), 1, "bare CR header split should be detected");
+
+        let mut padded_name = |p: &PreparedRequest, _f: bool| {
+            let injected = q(p).replace('\n', "\n  ");
+            SendResult {
+                headers: format!("content-type: text/plain\n{injected}\n"),
+                ..ok()
+            }
+        };
+        assert!(
+            crlf(&base, &point, &mut padded_name).is_empty(),
+            "leading whitespace before header name is not a valid header line"
+        );
+    }
+
+    #[test]
+    fn xpath_ldap_checks_baseline_and_errors() {
+        let base = BaseRequest::get("https://a.test/x?q=1");
+        let point = base.points().into_iter().next().unwrap();
+        let clean_base = Baseline::single(ok());
+        let mut xpath_err = |_: &PreparedRequest, _f: bool| {
+            typed(Some("text/plain"), "Fatal: XPathException near token".into())
+        };
+        let f = xpath_ldap(&base, &point, &clean_base, &mut xpath_err);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cwe, crate::scan::XPATH_INJECTION.0);
+
+        let noisy_base = Baseline::single(typed(Some("text/plain"), "XPathException".into()));
+        assert!(xpath_ldap(&base, &point, &noisy_base, &mut xpath_err).is_empty());
+
+        let mut transport_err = |_: &PreparedRequest, _f: bool| SendResult {
+            error: Some("timeout".into()),
+            body: "XPathException".into(),
+            ..ok()
+        };
+        assert!(xpath_ldap(&base, &point, &clean_base, &mut transport_err).is_empty());
+    }
+
+    #[test]
+    fn timing_ignores_errors_and_uses_median_baseline() {
+        let base = BaseRequest::get("https://a.test/?q=1");
+        let point = base.points().into_iter().next().unwrap();
+
+        // Two slow transport errors followed by a fast control must not trigger a finding.
+        let mut slow_errors = |p: &PreparedRequest, _f: bool| {
+            let v = q(p).to_ascii_lowercase();
+            if v.contains("sleep") && !v.contains("(0)") && !v.contains(" 0") {
+                SendResult {
+                    elapsed: std::time::Duration::from_secs(6),
+                    error: Some("read timed out".into()),
+                    ..ok()
+                }
+            } else {
+                SendResult {
+                    elapsed: std::time::Duration::from_millis(20),
+                    ..ok()
+                }
+            }
+        };
+        assert!(timing_probe(&base, &point, &mut slow_errors, 5, 3.5, true, true).is_empty());
+
+        // Single spike in the 3 baseline probes must not blind a real delay (median = 20ms).
+        let mut baseline_idx = 0usize;
+        let mut spiky_baseline = |p: &PreparedRequest, _f: bool| {
+            let v = q(p).to_ascii_lowercase();
+            if v == "1" {
+                baseline_idx += 1;
+                let ms = if baseline_idx == 2 { 5000 } else { 20 };
+                SendResult {
+                    elapsed: std::time::Duration::from_millis(ms),
+                    ..ok()
+                }
+            } else if v.contains("sleep") && !v.contains("(0)") && !v.contains(" 0") {
+                SendResult {
+                    elapsed: std::time::Duration::from_millis(5050),
+                    ..ok()
+                }
+            } else {
+                SendResult {
+                    elapsed: std::time::Duration::from_millis(20),
+                    ..ok()
+                }
+            }
+        };
+        let f = timing_probe(&base, &point, &mut spiky_baseline, 5, 3.5, true, true);
+        assert_eq!(f.len(), 1, "median baseline should ignore one outlier spike");
     }
 }

@@ -1115,10 +1115,16 @@ fn attempt_login(
     }
     let first_code = crate::http::status_code(&first_status).unwrap_or(0);
     let final_code = crate::http::status_code(&final_resp.status).unwrap_or(0);
-    if matches!(first_code, 401 | 403) || matches!(final_code, 401 | 403) {
+    if first_code >= 400 || final_code >= 400 {
+        let status = if first_code >= 400 { first_status } else { final_resp.status };
+        let label = if matches!(first_code, 401 | 403) || matches!(final_code, 401 | 403) {
+            "server rejected credentials"
+        } else {
+            "login returned error status"
+        };
         return LoginOutcome::Failed {
             action,
-            reason: format!("server rejected credentials ({})", if matches!(first_code, 401 | 403) { first_status } else { final_resp.status }),
+            reason: format!("{label} ({status})"),
         };
     }
     let out_ind = login.logged_out_indicator.trim();

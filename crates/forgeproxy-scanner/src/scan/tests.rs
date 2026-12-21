@@ -1740,4 +1740,80 @@ mod tests {
             outcome.findings.iter().map(|f| &f.name).collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn login_form_rejects_4xx_and_5xx_error_statuses_without_session_fixation_fp() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        for status in ["404 Not Found", "500 Internal Server Error"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let s_flag = shutdown.clone();
+            listener.set_nonblocking(true).expect("nonblocking");
+            let handle = std::thread::spawn(move || {
+                while !s_flag.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("POST ") {
+                        let body = "<html><body>Welcome back</body></html>";
+                        format!(
+                            "HTTP/1.1 {status}\r\n\
+                             Content-Type: text/html\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = "<html><body><form method=\"POST\" action=\"/login\">\
+                                    <input name=\"username\" type=\"text\">\
+                                    <input name=\"password\" type=\"password\">\
+                                    </form></body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Content-Type: text/html\r\n\
+                             Set-Cookie: sessionid=pre-login-token; Path=/\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+
+            let url = format!("http://127.0.0.1:{port}/login");
+            let limits = ScanLimits {
+                depth: 0,
+                max_pages: 3,
+                intensity: crate::checks::Intensity::PassiveOnly,
+                ..ScanLimits::default()
+            };
+            let ctx = ScanContext {
+                login: Some(Login {
+                    username: "alice".into(),
+                    password: "secret".into(),
+                    logged_in_indicator: "Welcome back".into(),
+                    ..Login::default()
+                }),
+                ..ScanContext::default()
+            };
+            let stop = AtomicBool::new(false);
+            let outcome = run_scan(&url, false, limits, None, &crate::http::SendOptions::default(), &ctx, &stop, &mut |_, _, _, _, _, _| {});
+            shutdown.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+
+            assert!(
+                !outcome.findings.iter().any(|f| f.name == SESSION_NOT_ROTATED.1),
+                "HTTP {status} must not report SESSION_NOT_ROTATED"
+            );
+        }
+    }
 }
