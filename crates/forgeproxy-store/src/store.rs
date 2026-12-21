@@ -3518,8 +3518,7 @@ mod tests {
         };
 
         // Spawn 8 concurrent recorders with staggered formatting work inside the closure.
-        // Previously, allocating next_id before building caused out-of-order rows and skipped
-        // entries in incremental cursor scans (sync_site_map) and BackgroundHits.
+        // Keep next_id allocation ordered with insertion so incremental cursor scans never skip rows.
         let mut handles = Vec::new();
         for t in 0..8usize {
             let r = rec.clone();

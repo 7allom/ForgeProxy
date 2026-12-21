@@ -524,10 +524,8 @@ fn repeater_tab_strip(app: &mut App, ui: &mut Ui, p: &Palette, send_group: &mut 
                                     .min_size(egui::vec2(18.0, theme::TOOLBAR_H - 6.0)),
                                 )
                                 .on_hover_text(hover);
-                            if can_close {
-                                if theme::close_button_sized(ui, p, 14.0, "Close tab").clicked() {
-                                    action = Some(TabAction::Close(i));
-                                }
+                            if can_close && theme::close_button_sized(ui, p, 14.0, "Close tab").clicked() {
+                                action = Some(TabAction::Close(i));
                             }
                             btn
                         })

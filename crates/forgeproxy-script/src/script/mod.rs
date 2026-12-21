@@ -686,8 +686,10 @@ fn source_hash(source: &str) -> u64 {
     hasher.finish()
 }
 
-fn ast_cache() -> &'static Mutex<HashMap<(u64, u64), (String, Arc<AST>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<(u64, u64), (String, Arc<AST>)>>> = OnceLock::new();
+type AstCache = HashMap<(u64, u64), (String, Arc<AST>)>;
+
+fn ast_cache() -> &'static Mutex<AstCache> {
+    static CACHE: OnceLock<Mutex<AstCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -858,7 +860,7 @@ fn build_pooled_engine() -> Engine {
     });
 
     // Route print/debug/log to the active thread-local log buffer instead of stdout.
-    engine.on_print(|text| push_ctx_log(text));
+    engine.on_print(push_ctx_log);
     engine.on_debug(|text, _, _| push_ctx_log(text));
     engine.register_fn("log", |msg: &str| push_ctx_log(msg));
 

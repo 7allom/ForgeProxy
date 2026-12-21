@@ -1998,7 +1998,7 @@ fn stream_until_done(
             start -= 1;
         }
         if combined.len() > start {
-            let _ = out.write_all(combined[start..].as_bytes());
+            let _ = out.write_all(&combined.as_bytes()[start..]);
             let _ = out.flush();
         }
         sent_total = logical_end;

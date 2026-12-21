@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod chrome_tests {
     use crate::state::{App, Tab};
     use crate::test_utils::{assert_table, MockAppBuilder};
@@ -94,7 +95,7 @@ mod chrome_tests {
         let nodes = &update.as_ref().expect("accesskit output").nodes;
         let found = nodes
             .iter()
-            .filter(|(_, n)| n.label().as_deref() == Some(want) || n.value().as_deref() == Some(want))
+            .filter(|(_, n)| n.label() == Some(want) || n.value() == Some(want))
             .find_map(|(_, n)| n.bounds());
         let b = found.unwrap_or_else(|| panic!("no widget labelled {want:?}"));
         egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
@@ -252,7 +253,7 @@ mod chrome_tests {
         let box_of = |want: &str| -> egui::Rect {
             let b = nodes
                 .iter()
-                .filter(|(_, n)| n.label().as_deref() == Some(want))
+                .filter(|(_, n)| n.label() == Some(want))
                 .filter_map(|(_, n)| n.bounds())
                 .next()
                 .unwrap_or_else(|| panic!("nothing labelled {want:?}"));
@@ -308,7 +309,7 @@ mod chrome_tests {
             let nodes = &update.as_ref().expect("accesskit output").nodes;
             let b = nodes
                 .iter()
-                .filter(|(_, n)| n.label().as_deref() == Some(tab.label()))
+                .filter(|(_, n)| n.label() == Some(tab.label()))
                 .filter_map(|(_, n)| n.bounds())
                 .next()
                 .unwrap_or_else(|| panic!("case #{idx}: no rail row for {}", tab.label()));
@@ -838,7 +839,7 @@ mod chrome_tests {
         let nodes = &update.as_ref().expect("accesskit output").nodes;
         nodes
             .iter()
-            .filter(|(_, n)| n.label().as_deref() == Some(want))
+            .filter(|(_, n)| n.label() == Some(want))
             .filter_map(|(_, n)| n.bounds())
             .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
             .find(|r| bar.contains(r.center()))

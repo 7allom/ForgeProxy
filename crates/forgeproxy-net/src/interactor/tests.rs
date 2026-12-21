@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
     use crate::test_utils::{assert_table, HttpFixture};
@@ -807,9 +808,11 @@ mod tests {
             ("the comment", InteractorSortColumn::Comment, vec![3, 2, 1]),
         ];
         assert_table!(cases, |idx, (what, col, ascending)| {
-            let mut view = InteractorView::default();
-            view.sort_column = Some(col);
-            view.sort_ascending = true;
+            let mut view = InteractorView {
+                sort_column: Some(col),
+                sort_ascending: true,
+                ..Default::default()
+            };
             assert_eq!(shown(&hits, &session, &view), ascending, "case #{idx} ({what}): ascending");
 
             // the same header again turns it round, and nothing else about the view changes

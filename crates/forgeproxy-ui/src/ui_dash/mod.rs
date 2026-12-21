@@ -424,15 +424,14 @@ fn tasks_view(app: &mut App, ui: &mut Ui, p: &Palette) {
         ui.horizontal(|ui| {
             let full_title = format!("{}. {}", i + 1, task.title());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if is_scan {
-                    if theme::plain_button(ui, p, "View findings", true)
+                if is_scan
+                    && theme::plain_button(ui, p, "View findings", true)
                         .on_hover_text("Open Dashboard > Findings filtered to this task")
                         .clicked()
-                    {
-                        app.finding_source_filter = FindingSourceFilter::Task(task.id);
-                        app.finding_sel = None;
-                        app.dash_sub = 1;
-                    }
+                {
+                    app.finding_source_filter = FindingSourceFilter::Task(task.id);
+                    app.finding_sel = None;
+                    app.dash_sub = 1;
                 }
                 if task.running && task.stop.is_some() {
                     let stopping = task.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));

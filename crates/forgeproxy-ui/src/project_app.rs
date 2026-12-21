@@ -699,7 +699,7 @@ mod tests {
 
         assert_eq!(loaded.interactor_server, "relay.test");
         assert_eq!(loaded.interactor_token, "s3cret");
-        assert_eq!(loaded.interactor_payloads, [payload.clone()]);
+        assert_eq!(loaded.interactor_payloads, std::slice::from_ref(&payload));
         let kept = loaded.interactor_session.as_ref().expect("the session came back");
         assert_eq!(kept, &session, "the whole session: its ids, its key and the payloads it handed out");
         assert!(kept.private_key_pem.contains("PRIVATE KEY"), "with the key that can still read what the relay sends");

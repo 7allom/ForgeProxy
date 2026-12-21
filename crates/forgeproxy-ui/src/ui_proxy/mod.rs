@@ -1142,7 +1142,7 @@ fn compose_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
 /// without a word, so what it would make of the text is not a fair test of what was meant.
 fn is_hex(s: &str) -> bool {
     let digits: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
-    !digits.is_empty() && digits.len() % 2 == 0 && digits.iter().all(char::is_ascii_hexdigit)
+    !digits.is_empty() && digits.len().is_multiple_of(2) && digits.iter().all(char::is_ascii_hexdigit)
 }
 
 /// Which way a message went, in the colours the methods use: out and back.

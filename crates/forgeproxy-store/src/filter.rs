@@ -537,7 +537,8 @@ fn header_of(message: &str, name: &str) -> Option<String> {
 pub fn compiled(src: &str) -> Result<Arc<Expr>, String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Result<Arc<Expr>, String>>>> = OnceLock::new();
+    type ExprCache = HashMap<String, Result<Arc<Expr>, String>>;
+    static CACHE: OnceLock<Mutex<ExprCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = c.get(src) {

@@ -1491,13 +1491,17 @@ mod tests {
         let reloaded = crate::store::Store::at(&db_path).expect("reopen sqlite store");
         assert_eq!(reloaded.len(), 14, "all requests remain recorded in HTTP history");
 
-        let mut confirmed_env = crate::findings::Finding::default();
-        confirmed_env.entry_id = Some(13);
-        confirmed_env.point = "/.env.local".into();
+        let confirmed_env = crate::findings::Finding {
+            entry_id: Some(13),
+            point: "/.env.local".into(),
+            ..Default::default()
+        };
 
-        let mut mutated_path_finding = crate::findings::Finding::default();
-        mutated_path_finding.entry_id = Some(14);
-        mutated_path_finding.point = "URL path segment \"users\"".into();
+        let mutated_path_finding = crate::findings::Finding {
+            entry_id: Some(14),
+            point: "URL path segment \"users\"".into(),
+            ..Default::default()
+        };
 
         let confirmed_ids = confirmed_finding_entry_ids([&confirmed_env, &mutated_path_finding]);
         assert!(confirmed_ids.contains(&13));

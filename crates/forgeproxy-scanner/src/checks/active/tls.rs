@@ -617,8 +617,7 @@ mod tests {
             }
         });
 
-        let mut opts = crate::http::SendOptions::default();
-        opts.timeout = Duration::from_secs(5);
+        let opts = crate::http::SendOptions { timeout: Duration::from_secs(5), ..Default::default() };
         let pool = crate::pool::ResourcePool::new(crate::pool::PoolSettings::default());
         let stop = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));

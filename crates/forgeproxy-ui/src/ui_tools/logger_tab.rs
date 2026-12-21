@@ -167,15 +167,17 @@ struct TrafficRows {
 /// The rows the table shows, how many entries the view holds before filtering, whether a
 /// search of the messages is still reading, and any traffic-filter script diagnostics:
 /// from the cache when nothing it was built from has changed, else rebuilt and cached.
-fn traffic_rows(
-    app: &App,
-    ctx: &egui::Context,
-) -> (
+type TrafficRowsResult = (
     std::sync::Arc<Vec<std::sync::Arc<crate::http::EntryRow>>>,
     usize,
     bool,
     std::sync::Arc<Vec<String>>,
-) {
+);
+
+fn traffic_rows(
+    app: &App,
+    ctx: &egui::Context,
+) -> TrafficRowsResult {
     let id = egui::Id::new("traffic_rows");
     let (hits, searching) = filter_hits(app, ctx);
     let all = app.global.history.rows();
@@ -713,14 +715,13 @@ pub fn show_traffic_context_menu(
                     ui.close_menu();
                 }
             }
-            actions::SendTo::Scanner => {
+            actions::SendTo::Scanner
                 if theme::context_menu_item(ui, &pal, btn_label, None, has_req)
                     .on_hover_text("Actively audit this request as it is (method, headers, body) at the Settings > Scanner intensity")
-                    .clicked()
-                {
-                    actions::scan_request(app, &actions::repeater_target(request, url), request);
-                    ui.close_menu();
-                }
+                    .clicked() =>
+            {
+                actions::scan_request(app, &actions::repeater_target(request, url), request);
+                ui.close_menu();
             }
             _ => {}
         }

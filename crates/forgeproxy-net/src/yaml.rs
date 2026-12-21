@@ -159,7 +159,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let indent = leading_spaces(line);
-            if indent < seq_indent || indent > seq_indent {
+            if indent != seq_indent {
                 break;
             }
             let content = &line[indent..];
@@ -391,10 +391,8 @@ fn strip_inline_comment(s: &str) -> &str {
             match b {
                 b'"' => in_double = true,
                 b'\'' => in_single = true,
-                b'#' => {
-                    if i == 0 || bytes[i - 1].is_ascii_whitespace() {
-                        return s[..i].trim_end();
-                    }
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                    return s[..i].trim_end();
                 }
                 _ => {}
             }
@@ -433,10 +431,8 @@ fn split_mapping_entry(s: &str) -> Option<(&str, &str)> {
                 b'"' => in_double = true,
                 b'\'' => in_single = true,
                 b'{' | b'[' => return None,
-                b':' => {
-                    if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() {
-                        return Some((&s[..i], &s[i + 1..]));
-                    }
+                b':' if i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() => {
+                    return Some((&s[..i], &s[i + 1..]));
                 }
                 _ => {}
             }

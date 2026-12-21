@@ -131,8 +131,7 @@ impl CdpClient {
             Condvar::new(),
         ));
         let state_cb = Arc::clone(&state);
-        let mut opts = crate::http::SendOptions::default();
-        opts.timeout = timeout;
+        let mut opts = crate::http::SendOptions { timeout, ..Default::default() };
         opts.net.upstream = Default::default();
         let handle = connect_client(ws_url.to_string(), Vec::new(), opts, move |ev| {
             let (lock, cv) = &*state_cb;
@@ -822,8 +821,7 @@ fn discover_page_ws_url(
 ) -> Result<String, String> {
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let new_url = format!("http://127.0.0.1:{port}/json/new?about:blank");
-    let mut opts = crate::http::SendOptions::default();
-    opts.timeout = Duration::from_secs(2);
+    let mut opts = crate::http::SendOptions { timeout: Duration::from_secs(2), ..Default::default() };
     opts.net.upstream = Default::default();
     let agent = crate::http::agent_for_host(false, &opts, "127.0.0.1")?;
     let deadline = Instant::now() + timeout;
@@ -842,6 +840,7 @@ fn discover_page_ws_url(
                 }
             }
         }
+        #[allow(clippy::result_large_err)]
         if let Ok(Ok(resp)) = crate::http::call_ureq(|| agent.get(&list_url).call()) {
             if let Ok(raw) = crate::http::read_body(move || resp.into_reader(), 1024 * 1024) {
                 if let Ok(targets) = serde_json::from_slice::<Vec<Value>>(&raw) {
@@ -857,6 +856,7 @@ fn discover_page_ws_url(
                     }
                     if new_tab_attempts < 3 {
                         new_tab_attempts += 1;
+                        #[allow(clippy::result_large_err)]
                         if let Ok(Ok(nr)) = crate::http::call_ureq(|| {
                             agent.put(&new_url).set("Content-Length", "0").send_bytes(&[])
                         }) {
@@ -1256,10 +1256,10 @@ impl Drop for InteractiveSignInHandle {
 
 fn find_active_page_ws_url(port: u16) -> Option<String> {
     let list_url = format!("http://127.0.0.1:{port}/json/list");
-    let mut opts = crate::http::SendOptions::default();
-    opts.timeout = Duration::from_secs(2);
+    let mut opts = crate::http::SendOptions { timeout: Duration::from_secs(2), ..Default::default() };
     opts.net.upstream = Default::default();
     let agent = crate::http::agent_for_host(false, &opts, "127.0.0.1").ok()?;
+    #[allow(clippy::result_large_err)]
     let resp = crate::http::call_ureq(|| agent.get(&list_url).call()).ok()?.ok()?;
     let raw = crate::http::read_body(move || resp.into_reader(), 1024 * 1024).ok()?;
     let targets = serde_json::from_slice::<Vec<Value>>(&raw).ok()?;

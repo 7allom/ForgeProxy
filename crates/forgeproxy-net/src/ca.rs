@@ -304,11 +304,13 @@ impl ExpiryDate {
     }
 }
 
+type CachedServerConfigs = HashMap<(String, bool), (Arc<rustls::ServerConfig>, i64)>;
+
 /// A rustls server configuration per host, built from a freshly minted leaf certificate the
 /// first time a host is seen and reused until it nears expiry (signing is the slow part).
 pub struct TlsConfigCache {
     ca: Arc<CertificateAuthority>,
-    cache: Mutex<HashMap<(String, bool), (Arc<rustls::ServerConfig>, i64)>>,
+    cache: Mutex<CachedServerConfigs>,
 }
 
 impl TlsConfigCache {
@@ -324,6 +326,10 @@ impl TlsConfigCache {
     /// Hosts with a cached configuration.
     pub fn len(&self) -> usize {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn now_unix() -> i64 {

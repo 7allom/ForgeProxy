@@ -187,7 +187,7 @@ pub fn protocols(hits: &[InteractorInteraction]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for hit in hits {
         let name = normalize_protocol(&hit.interaction_type);
-        if !name.is_empty() && !found.iter().any(|f| *f == name) {
+        if !name.is_empty() && !found.contains(&name) {
             found.push(name);
         }
     }
@@ -334,6 +334,7 @@ pub struct InteractorPollResponse {
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 enum PollWireFormat {
     Envelope(InteractorPollResponse),
     List(Vec<InteractorInteraction>),
@@ -430,6 +431,7 @@ pub fn poll_payload(
 ) -> Result<Vec<InteractorInteraction>, String> {
     let id = payload_id(payload);
     let url = poll_url(server, id);
+    #[allow(clippy::result_large_err)]
     let resp = match crate::http::call_ureq(|| agent.get(&url).set("Accept", "application/json").call()) {
         Ok(r) => r,
         Err(note) => return Err(format!("Could not read Interactor response from {server}: {note}")),
@@ -785,6 +787,7 @@ pub fn register(session: &OastSession, token: &str, opts: &crate::http::SendOpti
     if let Some(auth) = authorization_for(token, session.raw_auth) {
         req = req.set("Authorization", &auth);
     }
+    #[allow(clippy::result_large_err)]
     let resp = match crate::http::call_ureq(|| req.send_string(&body)) {
         Ok(r) => r,
         Err(note) => {
@@ -859,6 +862,7 @@ pub fn deregister(session: &OastSession, token: &str, opts: &crate::http::SendOp
     if let Some(auth) = authorization_for(token, session.raw_auth) {
         req = req.set("Authorization", &auth);
     }
+    #[allow(clippy::result_large_err)]
     match crate::http::call_ureq(|| req.send_string(&body)) {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(ureq::Error::Status(code, r))) => {
@@ -881,7 +885,7 @@ pub fn candidate_servers(server: &str) -> Vec<String> {
 
 /// True when `token` already specifies an HTTP Authorization scheme (`Bearer `, `Basic `, etc.).
 fn has_auth_scheme(token: &str) -> bool {
-    let first = token.trim().split_whitespace().next().unwrap_or("");
+    let first = token.split_whitespace().next().unwrap_or("");
     first.eq_ignore_ascii_case("bearer") || first.eq_ignore_ascii_case("basic") || first.ends_with(':')
 }
 
@@ -1040,6 +1044,7 @@ pub fn poll_session(session: &OastSession, token: &str, opts: &crate::http::Send
     if let Some(auth) = authorization_for(token, session.raw_auth) {
         req = req.set("Authorization", &auth);
     }
+    #[allow(clippy::result_large_err)]
     let resp = match crate::http::call_ureq(|| req.call()) {
         Ok(r) => r,
         Err(note) => {

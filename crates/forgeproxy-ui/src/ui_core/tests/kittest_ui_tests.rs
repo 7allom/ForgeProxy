@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod kittest_ui_tests {
     use crate::state::{App, DrawerTab, ProjectDialog, SettingsPage, Tab};
     use crate::theme::{self, ThemeMode};
@@ -1052,7 +1053,8 @@ mod kittest_ui_tests {
             .with_response("200 OK", r#"{"orders":[]}"#)
             .into_history_entry(1, "Proxy");
 
-        let views: &[(&str, Tab, fn(&mut App))] = &[
+        type ViewCase = (&'static str, Tab, fn(&mut App));
+        let views: &[ViewCase] = &[
             ("Dashboard", Tab::Dashboard, |app| {
                 app.dash_sub = 0;
             }),

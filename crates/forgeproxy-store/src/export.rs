@@ -1917,18 +1917,18 @@ mod tests {
         let filter = ReportFilter::all();
         let meta = ReportMeta::default();
 
-        let html = report_with_store(&fs, &store, ReportFormat::Html, &filter, &meta);
+        let html = report_with_store(&fs, store, ReportFormat::Html, &filter, &meta);
         assert!(html.contains("POST /cb?access_token=tok123"), "HTML includes resolved request");
         assert!(html.contains("Set-Cookie: "), "HTML includes resolved response");
         assert!(html.contains("<mark>sid</mark>"), "HTML highlights cookie name");
         assert!(html.contains("<mark>access_token=tok123</mark>"), "HTML highlights URL param");
 
-        let md = report_with_store(&fs, &store, ReportFormat::Markdown, &filter, &meta);
+        let md = report_with_store(&fs, store, ReportFormat::Markdown, &filter, &meta);
         assert!(md.contains("POST /cb?access_token=tok123"));
         assert!(md.contains("Set-Cookie: sid=xyz"));
 
         let json: serde_json::Value =
-            serde_json::from_str(&report_with_store(&fs, &store, ReportFormat::Json, &filter, &meta)).unwrap();
+            serde_json::from_str(&report_with_store(&fs, store, ReportFormat::Json, &filter, &meta)).unwrap();
         let issues = json["issues"].as_array().unwrap();
         assert_eq!(issues.len(), 3);
         let c_issue = issues.iter().find(|i| i["name"] == crate::findings::COOKIE_NO_HTTPONLY.1).unwrap();
@@ -1942,19 +1942,19 @@ mod tests {
         assert_eq!(m_issue["response"], "");
 
         let sarif: serde_json::Value =
-            serde_json::from_str(&report_with_store(&fs, &store, ReportFormat::Sarif, &filter, &meta)).unwrap();
+            serde_json::from_str(&report_with_store(&fs, store, ReportFormat::Sarif, &filter, &meta)).unwrap();
         let s_res = sarif["runs"][0]["results"].as_array().unwrap();
         assert!(s_res[0]["properties"]["request"].as_str().unwrap().contains("POST /cb?access_token=tok123"));
         assert!(s_res[0]["properties"]["response"].as_str().unwrap().contains("Set-Cookie: sid=xyz"));
 
-        let xml = report_with_store(&fs, &store, ReportFormat::Xml, &filter, &meta);
+        let xml = report_with_store(&fs, store, ReportFormat::Xml, &filter, &meta);
         assert!(xml.contains("POST /cb?access_token=tok123"));
         assert!(xml.contains("Set-Cookie: sid=xyz"));
 
         let dir = std::env::temp_dir().join(format!("forgeproxy-export-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let out_path = dir.join("out.json");
-        let (fmt, count) = write_report_with_store(&fs, &store, &out_path, &filter, &meta).unwrap();
+        let (fmt, count) = write_report_with_store(&fs, store, &out_path, &filter, &meta).unwrap();
         assert_eq!(fmt, ReportFormat::Json);
         assert_eq!(count, 3);
         let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();

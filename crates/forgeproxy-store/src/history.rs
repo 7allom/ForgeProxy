@@ -564,10 +564,10 @@ mod tests {
         let rows = [Arc::new(e)];
         let scope = TargetScope::default();
 
-        let mut f = HistoryFilter::default();
-        f.search_term = "signin".into();
+        let f = HistoryFilter { search_term: "signin".into(), ..Default::default() };
         assert!(f.matches(&rows[0], &scope, &skip(), &Default::default()), "a search matches the operation, whatever its case");
 
+        let mut f = f;
         f.search_term = "mutation".into();
         assert!(f.matches(&rows[0], &scope, &skip(), &Default::default()), "and matches the kind on its own");
 

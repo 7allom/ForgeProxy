@@ -1035,6 +1035,7 @@ pub const WIDGET_ROW_HEIGHT: f32 = 24.0;
 /// The row senses clicks, as [`table_row`] does, and anything the caller puts in it is added
 /// afterwards and so lies on top: a click on a dropdown in a cell goes to the dropdown, and a
 /// click anywhere else in the row goes to the row.
+#[allow(clippy::too_many_arguments)]
 pub fn table_row_cells(
     ui: &mut Ui,
     p: &Palette,

@@ -29,7 +29,7 @@ pub fn intruder(app: &mut App, ui: &mut Ui, p: &Palette) {
         let running = app.int_running;
         let problem = actions::attack_problem_cached(app);
         bar.item(ui, |ui| {
-            let combo_w = top_avail.min(220.0).max(130.0);
+            let combo_w = top_avail.clamp(130.0, 220.0);
             egui::ComboBox::from_id_salt("attack").width(combo_w)
                 .selected_text(format!("{} attack", app.int_attack.label()))
                 .show_ui(ui, |ui| { for t in AttackType::ALL { ui.selectable_value(&mut app.int_attack, t, format!("{} attack", t.label())); } });

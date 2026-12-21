@@ -483,7 +483,7 @@ fn interactor_filter_bar(app: &mut App, ui: &mut Ui, p: &Palette, shown: usize) 
             }
         }
         ui.add_space(6.0);
-        let search_w = ui.available_width().min(228.0).max(120.0);
+        let search_w = ui.available_width().clamp(120.0, 228.0);
         ui.add(
             egui::TextEdit::singleline(&mut app.interactor_view.search)
                 .desired_width(search_w)

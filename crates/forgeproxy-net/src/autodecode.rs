@@ -80,7 +80,7 @@ pub fn url_decoded(s: &str) -> Option<Card> {
         return None;
     }
     let d = crate::codec::url_decode(s);
-    (d != s).then(|| Card { title: "URL decoded", text: d })
+    (d != s).then_some(Card { title: "URL decoded", text: d })
 }
 
 /// Base64 or Base64URL that decodes to readable text. Hex strings and short tokens
@@ -95,7 +95,7 @@ pub fn base64(s: &str) -> Option<Card> {
     let std = body.bytes().any(|b| b == b'+' || b == b'/');
     let alphabet_ok = body.bytes().all(|b| b.is_ascii_alphanumeric() || if url { b == b'-' || b == b'_' } else { b == b'+' || b == b'/' });
     // padding only makes sense on a length that's a multiple of 4
-    if !alphabet_ok || (url && std) || pad > 2 || body.len() % 4 == 1 || (pad > 0 && s.len() % 4 != 0) {
+    if !alphabet_ok || (url && std) || pad > 2 || body.len() % 4 == 1 || (pad > 0 && !s.len().is_multiple_of(4)) {
         return None;
     }
     let bytes = crate::codec::base64_decode(body);
@@ -107,7 +107,7 @@ pub fn base64(s: &str) -> Option<Card> {
 pub fn hex_decoded(s: &str) -> Option<Card> {
     let h: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     let h = h.strip_prefix("0x").unwrap_or(&h);
-    if h.len() < 4 || h.len() % 2 != 0 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if h.len() < 4 || !h.len().is_multiple_of(2) || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let text = readable(&crate::codec::hex_decode(h))?;

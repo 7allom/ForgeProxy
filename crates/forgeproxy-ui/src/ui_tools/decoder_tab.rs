@@ -87,7 +87,7 @@ pub fn parse_hex_input(input: &str) -> Result<Vec<u8>, String> {
     if !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("Invalid hex sequence".into());
     }
-    if cleaned.len() % 2 != 0 {
+    if !cleaned.len().is_multiple_of(2) {
         return Err("Invalid hex sequence (odd number of hex digits)".into());
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
@@ -247,7 +247,8 @@ pub fn decoder(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
         ui.add_space(4.0);
     }
-    let mut action: Option<(usize, Result<Vec<(DecBlock, Vec<u8>)>, String>)> = None;
+    type StageAction = (usize, Result<Vec<(DecBlock, Vec<u8>)>, String>);
+    let mut action: Option<StageAction> = None;
     let mut open_jwt: Option<String> = None;
     let n = app.dec_blocks.len();
     egui::ScrollArea::vertical().id_salt("decoder_stages").auto_shrink([false, false]).show(ui, |ui| {

@@ -1907,7 +1907,7 @@ pub fn start_sequencer(app: &mut App) {
         raw_request: app.seq_template.as_bytes().to_vec(),
         origin: app.seq_origin.clone(),
         location: app.seq_location.clone(),
-        target_samples: app.seq_target_samples.max(1).min(crate::sequencer::MAX_TOKENS),
+        target_samples: app.seq_target_samples.clamp(1, crate::sequencer::MAX_TOKENS),
         initial_count: app.seq_samples.len(),
         threads,
         pool_settings: app.global.settings.pool(threads, 0),

@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
     use crate::test_utils::assert_table;
@@ -842,7 +843,8 @@ mod subcommand_tests {
     /// Every subcommand prints its own help and stops, touching no network.
     #[test]
     fn each_subcommand_has_its_own_help() {
-        let subs: [(&str, fn(&[String], &mut dyn Write, &mut dyn Write) -> i32); 8] = [
+        type SubFn = fn(&[String], &mut dyn Write, &mut dyn Write) -> i32;
+        let subs: [(&str, SubFn); 8] = [
             ("scan", sub_scan),
             ("intruder", sub_intruder),
             ("repeat", sub_repeat),

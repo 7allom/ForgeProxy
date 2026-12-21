@@ -127,6 +127,7 @@ fn with_evidence(mut found: Vec<Finding>, last: &LastExchange) -> Vec<Finding> {
 /// `host_wide_done` holds the origins whose host-wide checks (the Host header, prototype
 /// pollution) have already run in this scan: they test the server, not this request, so they run
 /// once per origin rather than once per audited request.
+#[allow(clippy::too_many_arguments)]
 pub fn audit_in_band_with_stop(
     base: &BaseRequest,
     host: &str,
@@ -320,7 +321,6 @@ pub fn audit_in_band_with_stop(
 /// near its path, and -- when it looks like a GraphQL endpoint -- whether introspection and
 /// query batching are open. Runs once per scanned start URL.
 #[cfg_attr(not(test), allow(dead_code))]
-#[allow(dead_code)]
 pub fn audit_endpoint(
     start: &str,
     host: &str,
@@ -333,6 +333,7 @@ pub fn audit_endpoint(
     audit_endpoint_scoped(start, host, path, intensity, &|_| true, &never_stop, &empty, send)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn audit_endpoint_scoped(
     start: &str,
     host: &str,

@@ -837,6 +837,7 @@ impl H2Response {
 
 /// Execute a single HTTP/2 request/response exchange on stream 1 over an already-connected
 /// stream (typically a `rustls::StreamOwned` whose ALPN negotiated `h2`).
+#[allow(clippy::too_many_arguments)]
 pub fn exchange_client_stream<S: Read + Write>(
     stream: &mut S,
     method: &str,
@@ -982,12 +983,12 @@ pub fn exchange_client_stream<S: Read + Write>(
         match frame.frame_type {
             FRAME_SETTINGS => {
                 if (frame.flags & FLAG_ACK) == 0 {
-                    if frame.stream_id != 0 || frame.payload.len() % 6 != 0 {
+                    if frame.stream_id != 0 || !frame.payload.len().is_multiple_of(6) {
                         let _ = write_goaway(stream, 0, ERR_PROTOCOL_ERROR);
                         let _ = stream.flush();
                         return Err("Malformed HTTP/2 SETTINGS frame from peer".into());
                     }
-                    for chunk in frame.payload.chunks_exact(6) {
+                    for chunk in frame.payload.as_chunks::<6>().0 {
                         let id = u16::from_be_bytes([chunk[0], chunk[1]]);
                         let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                         match id {
@@ -1353,12 +1354,12 @@ impl<S: Read + Write> H2ServerConn<S> {
         match frame.frame_type {
             FRAME_SETTINGS => {
                 if (frame.flags & FLAG_ACK) == 0 {
-                    if frame.stream_id != 0 || frame.payload.len() % 6 != 0 {
+                    if frame.stream_id != 0 || !frame.payload.len().is_multiple_of(6) {
                         let _ = write_goaway(&mut self.stream, self.last_stream_id, ERR_PROTOCOL_ERROR);
                         let _ = self.stream.flush();
                         return Err("Malformed HTTP/2 SETTINGS frame from client".into());
                     }
-                    for chunk in frame.payload.chunks_exact(6) {
+                    for chunk in frame.payload.as_chunks::<6>().0 {
                         let id = u16::from_be_bytes([chunk[0], chunk[1]]);
                         let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                         match id {

@@ -382,7 +382,7 @@ mod sort_header_tests {
         let width = COLS[2].1.min(HISTORY_COLS[7].0).min(crate::ui_target::SITE_MAP_COLS[6].0) - 8.0;
         let ctx = egui::Context::default();
         // fonts installed by a pass of their own: a new set only takes effect the pass after
-        let _ = ctx.run(egui::RawInput::default(), |ctx| crate::theme::install_fonts(ctx));
+        let _ = ctx.run(egui::RawInput::default(), crate::theme::install_fonts);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let phrases = ["200 OK", "404 Not Found", "403 Forbidden", "301 Moved Permanently",
                 "405 Method Not Allowed", "500 Internal Server Error", "503 Service Unavailable", "Status code"];
@@ -416,7 +416,7 @@ mod sort_header_tests {
     fn common_mime_types_fit_the_last_history_column() {
         let width = HISTORY_COLS[9].0 - 8.0;
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| crate::theme::install_fonts(ctx));
+        let _ = ctx.run(egui::RawInput::default(), crate::theme::install_fonts);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             let types = ["text/html", "application/json", "application/javascript", "image/svg+xml", "text/css", "MIME type"];
             assert_table!(types, |idx, mime| {
@@ -841,7 +841,7 @@ mod interactor_tests {
         let nodes = &update.as_ref().expect("accesskit output").nodes;
         nodes
             .iter()
-            .filter(|(_, n)| n.label().as_deref() == Some(label) || n.value().as_deref() == Some(label))
+            .filter(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
             .filter_map(|(_, n)| n.bounds())
             .map(|r| egui::Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32)))
             .collect()

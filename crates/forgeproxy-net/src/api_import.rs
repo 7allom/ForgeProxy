@@ -648,12 +648,10 @@ fn apply_postman_auth(auth: &Value, vars: &HashMap<String, String>, headers: &mu
                 headers.push(("Authorization".into(), format!("Basic {enc}")));
             }
         }
-        "apikey" => {
-            if find_attr("apikey", "in").as_deref().unwrap_or("header") == "header" {
-                if let (Some(k), Some(v)) = (find_attr("apikey", "key"), find_attr("apikey", "value")) {
-                    if !k.is_empty() {
-                        headers.push((k, v));
-                    }
+        "apikey" if find_attr("apikey", "in").as_deref().unwrap_or("header") == "header" => {
+            if let (Some(k), Some(v)) = (find_attr("apikey", "key"), find_attr("apikey", "value")) {
+                if !k.is_empty() {
+                    headers.push((k, v));
                 }
             }
         }
@@ -898,7 +896,7 @@ fn gql_type_syntax(t: &Value) -> String {
     }
 }
 
-fn gql_named_type<'a>(mut t: &'a Value) -> (Option<&'a str>, Option<&'a str>) {
+fn gql_named_type(mut t: &Value) -> (Option<&str>, Option<&str>) {
     for _ in 0..8 {
         let kind = t.get("kind").and_then(Value::as_str);
         if matches!(kind, Some("NON_NULL" | "LIST")) {

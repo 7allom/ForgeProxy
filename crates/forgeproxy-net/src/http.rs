@@ -1108,6 +1108,7 @@ fn send_with_limit_untimed_bytes(
             req = req.set(k.trim(), v.trim());
         }
     }
+    #[allow(clippy::result_large_err)]
     let resp = match call_ureq(|| if body.is_empty() { req.call() } else { req.send_bytes(body) }) {
         Ok(r) => r,
         Err(note) => return SendResult::transport_error(&format!("Request failed: {note}")),
@@ -2549,10 +2550,8 @@ impl HttpTarget {
                 rp
             } else if !is_stale_default_rep && bar_matches_req_host && bar_port.is_some() {
                 bar_port
-            } else if let Some(fb) = fallback.filter(|fb| fb.host.eq_ignore_ascii_case(&rh)) {
-                Some(fb.port)
             } else {
-                None
+                fallback.filter(|fb| fb.host.eq_ignore_ascii_case(&rh)).map(|fb| fb.port)
             };
             (rh, port)
         } else if !bar_host.is_empty() && !is_stale_default_rep {
@@ -2588,9 +2587,9 @@ impl HttpTarget {
         });
 
         let (is_tls, port) = match explicit_port {
-            Some(443) => (fb_match.map_or(true, |fb| fb.is_tls), 443),
-            Some(80) => (fb_match.map_or(false, |fb| fb.is_tls), 80),
-            Some(p) => (fb_match.map_or(false, |fb| fb.is_tls), p),
+            Some(443) => (fb_match.is_none_or(|fb| fb.is_tls), 443),
+            Some(80) => (fb_match.is_some_and(|fb| fb.is_tls), 80),
+            Some(p) => (fb_match.is_some_and(|fb| fb.is_tls), p),
             None => match fb_match {
                 Some(fb) => (fb.is_tls, fb.port),
                 None => (false, 80),

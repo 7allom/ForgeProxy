@@ -390,11 +390,13 @@ mod settings_tests {
     fn the_newer_settings_round_trip_and_are_clamped() {
         let dir = temp_dir("newer");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut s = UserSettings::default();
-        s.interactor_default_server = "relay.example.com".into();
-        s.interactor_poll_secs = 45;
-        s.default_message_view = crate::viewer::MessageViewMode::Pretty;
-        s.ca_export_dir = "/tmp/forge-export".into();
+        let mut s = UserSettings {
+            interactor_default_server: "relay.example.com".into(),
+            interactor_poll_secs: 45,
+            default_message_view: crate::viewer::MessageViewMode::Pretty,
+            ca_export_dir: "/tmp/forge-export".into(),
+            ..Default::default()
+        };
         s.hotkeys.insert("send_to_repeater".into(), "Ctrl+Alt+R".into());
         s.save(&dir).unwrap();
 
@@ -433,15 +435,17 @@ mod settings_tests {
     fn the_workstation_settings_round_trip_and_are_clamped() {
         let dir = temp_dir("workstation");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut s = UserSettings::default();
-        s.max_entries = 120_000;
-        s.max_body_kib = 2048;
-        s.display_limit_kib = 512;
-        s.pause_when_full = true;
-        s.browser_binary = "/opt/browser/run".into();
-        s.browser_profile_dir = "/home/a/profile".into();
-        s.browser_extra_args = "--window-size=1280,900".into();
-        s.browser_start_url = "http://shop.test/".into();
+        let mut s = UserSettings {
+            max_entries: 120_000,
+            max_body_kib: 2048,
+            display_limit_kib: 512,
+            pause_when_full: true,
+            browser_binary: "/opt/browser/run".into(),
+            browser_profile_dir: "/home/a/profile".into(),
+            browser_extra_args: "--window-size=1280,900".into(),
+            browser_start_url: "http://shop.test/".into(),
+            ..Default::default()
+        };
         s.external_tools = vec![crate::tooling::ExternalTool {
             name: "Inspect in script".into(),
             description: "Reads the response and reports what it finds.".into(),

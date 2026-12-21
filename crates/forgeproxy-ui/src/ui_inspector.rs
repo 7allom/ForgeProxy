@@ -294,7 +294,7 @@ impl egui::util::cache::ComputerMut<&str, std::sync::Arc<Pairs>> for GraphQlRows
 type GraphQlRowsCache = egui::util::cache::FrameCache<std::sync::Arc<Pairs>, GraphQlRowsComputer>;
 
 /// Split a raw HTTP message into `(head, Option<(separator, body)>)`, recognising mixed CRLF/LF.
-fn split_head_body_preserving<'a>(raw: &'a str) -> (&'a str, Option<(&'a str, &'a str)>) {
+fn split_head_body_preserving(raw: &str) -> (&str, Option<(&str, &str)>) {
     let mut best: Option<(usize, &'static str)> = None;
     for sep in ["\r\n\r\n", "\n\n", "\r\n\n", "\n\r\n"] {
         if let Some(pos) = raw.find(sep) {
@@ -416,7 +416,7 @@ fn inspector_panel_inner(
     id: &str,
     message: &str,
     request: &str,
-    mut editable_request: Option<&mut String>,
+    editable_request: Option<&mut String>,
     response: Option<&str>,
 ) {
     // tracked even while the panel is hidden, so it never shows a value from another message
@@ -503,7 +503,7 @@ fn inspector_panel_inner(
                 rows.headers(ui, &req.headers, res.as_ref().map(|r| r.headers.as_slice()));
 
                 // Inline header editor / adder when attached to an editable request
-                if let Some(req_mut) = editable_request.as_deref_mut() {
+                if let Some(req_mut) = editable_request {
                     if let Some((k, v)) = rows.start_edit_header.take() {
                         state.editing_header = Some((k, v));
                         state.adding_header = None;

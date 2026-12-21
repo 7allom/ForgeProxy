@@ -172,7 +172,7 @@ pub fn passive_audit_entry_with_scripts(
         out.extend(passive_checks(&host, &e.path, secure, headers, body));
         if !scripts.is_empty() {
             let hdr_pairs = parse_header_lines(headers);
-            let in_scope = scope.map_or(true, |s| s.is_in_scope(&e.url));
+            let in_scope = scope.is_none_or(|s| s.is_in_scope(&e.url));
             let (script_findings, _) = crate::script::run_passive_checks(
                 scripts,
                 &host,
@@ -1016,7 +1016,7 @@ pub fn run_scan(
     // of the site went unvisited, without a word about it.
     let wants_login = ctx.login.as_ref().is_some_and(|l| l.is_set());
     let mut cookie_header: Vec<(String, String)> =
-        ctx.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")).cloned().take(1).map(|(_, v)| ("Cookie".to_string(), v)).collect();
+        ctx.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")).take(1).map(|(_, v)| ("Cookie".to_string(), v.clone())).collect();
     let extra: Vec<(String, String)> = ctx.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("cookie")).cloned().collect();
     // what every request carries: the user's headers, then the session's cookies
     let carried = |cookies: &[(String, String)]| -> Vec<(String, String)> { extra.iter().chain(cookies.iter()).cloned().collect() };

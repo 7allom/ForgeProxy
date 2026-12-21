@@ -121,21 +121,21 @@ fn advanced_scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                 });
             } else {
                 egui::ScrollArea::vertical().id_salt(("scope_adv_rows", exclude)).max_height(rows_h).auto_shrink([false, false]).show(ui, |ui| {
-                    for i in 0..list.len() {
+                    for (i, rule) in list.iter_mut().enumerate() {
                         let (resp, cells) = theme::table_row_cells(ui, p, ("scope_adv", exclude, i), w, theme::WIDGET_ROW_HEIGHT, sel == Some(i), i % 2 == 1, None);
-                        let mut en = list[i].enabled;
+                        let mut en = rule.enabled;
                         if ui.put(cells[0], egui::Checkbox::without_text(&mut en)).changed() {
-                            list[i].enabled = en;
+                            rule.enabled = en;
                         }
-                        let bad = list[i].bad_patterns();
-                        let fallback = (!list[i].has_parts()).then(|| list[i].prefix.clone());
+                        let bad = rule.bad_patterns();
+                        let fallback = (!rule.has_parts()).then(|| rule.prefix.clone());
                         let values: [(String, Option<&str>); 4] = match &fallback {
                             Some(prefix) => [(format!("whole URL: {prefix}"), None), (String::new(), None), (String::new(), None), (String::new(), None)],
                             None => [
-                                (list[i].protocol.label().to_string(), None),
-                                (list[i].host.clone(), Some("Host")),
-                                (list[i].port.clone(), Some("Port")),
-                                (list[i].file.clone(), Some("File")),
+                                (rule.protocol.label().to_string(), None),
+                                (rule.host.clone(), Some("Host")),
+                                (rule.port.clone(), Some("Port")),
+                                (rule.file.clone(), Some("File")),
                             ],
                         };
                         let base_fg = if sel == Some(i) { p.selection_text } else { p.text };
@@ -163,7 +163,7 @@ fn advanced_scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                             }
                         }
                         if resp.clicked() { app.project.scope_sel = Some((exclude, i)); }
-                        if resp.double_clicked() { edit = Some(AdvancedScopeEdit { index: Some(i), ..of(&list[i]) }); }
+                        if resp.double_clicked() { edit = Some(AdvancedScopeEdit { index: Some(i), ..of(rule) }); }
                     }
                 });
             }
@@ -289,26 +289,26 @@ fn scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
                 });
             } else {
                 egui::ScrollArea::vertical().id_salt(("scope_rows", exclude)).max_height(rows_h).auto_shrink([false, false]).show(ui, |ui| {
-                    for i in 0..list.len() {
+                    for (i, rule) in list.iter_mut().enumerate() {
                         let (resp, cells) = theme::table_row_cells(ui, p, ("scope_row", exclude, i), w, theme::WIDGET_ROW_HEIGHT, sel == Some(i), i % 2 == 1, None);
-                        let mut en = list[i].enabled;
-                        if ui.put(cells[0], egui::Checkbox::without_text(&mut en)).changed() { list[i].enabled = en; }
+                        let mut en = rule.enabled;
+                        if ui.put(cells[0], egui::Checkbox::without_text(&mut en)).changed() { rule.enabled = en; }
                         let fg = if sel == Some(i) { p.selection_text } else { p.text };
                         let clip = cells[1].intersect(ui.clip_rect());
                         if clip.is_positive() {
                             ui.painter().with_clip_rect(clip).text(
                                 egui::pos2(cells[1].left(), cells[1].center().y),
                                 egui::Align2::LEFT_CENTER,
-                                &list[i].prefix,
+                                &rule.prefix,
                                 egui::FontId::monospace(theme::FONT_UI),
                                 fg,
                             );
                         }
-                        let mut sub = list[i].subdomains;
-                        if ui.put(cells[2], egui::Checkbox::without_text(&mut sub)).changed() { list[i].subdomains = sub; }
+                        let mut sub = rule.subdomains;
+                        if ui.put(cells[2], egui::Checkbox::without_text(&mut sub)).changed() { rule.subdomains = sub; }
                         if resp.clicked() { app.project.scope_sel = Some((exclude, i)); }
                         if resp.double_clicked() {
-                            edit = Some(ScopeEdit { index: Some(i), text: list[i].prefix.clone(), subdomains: list[i].subdomains, error: String::new() });
+                            edit = Some(ScopeEdit { index: Some(i), text: rule.prefix.clone(), subdomains: rule.subdomains, error: String::new() });
                         }
                     }
                 });
@@ -325,7 +325,7 @@ fn scope_list(app: &mut App, ui: &mut Ui, p: &Palette, exclude: bool) {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(if e.index.is_some() { "Edit rule:" } else { "New rule:" }).color(p.text));
-            let field_w = ui.available_width().min(320.0).max(140.0);
+            let field_w = ui.available_width().clamp(140.0, 320.0);
             let field = ui.add(egui::TextEdit::singleline(&mut e.text).desired_width(field_w).font(egui::FontId::monospace(theme::FONT_CODE))
                 .hint_text("https://example.com/  or  *.example.com"));
             if field.changed() { e.error.clear(); }

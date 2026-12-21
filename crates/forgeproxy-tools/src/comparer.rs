@@ -1167,7 +1167,8 @@ mod tests {
         });
 
         // Byte-level diff matrix
-        let byte_cases: [(&str, &[u8], &[u8], usize, Vec<usize>, Option<(usize, Change)>, Option<(usize, Change)>); 4] = [
+        type ByteCase = (&'static str, &'static [u8], &'static [u8], usize, Vec<usize>, Option<(usize, Change)>, Option<(usize, Change)>);
+        let byte_cases: [ByteCase; 4] = [
             (
                 "byte modification in row 0 and deletion in row 1",
                 b"0123456789abcdefXYZ",
@@ -1372,7 +1373,8 @@ mod tests {
         let under_limit_a = "token ".repeat(20_000);
         let under_limit_b = under_limit_a.replacen("token", "other", 1);
 
-        let threshold_cases: [(&str, &str, &str, Option<usize>, DiffMode, Option<&str>); 4] = [
+        type ThresholdCase<'a> = (&'a str, &'a str, &'a str, Option<usize>, DiffMode, Option<&'a str>);
+        let threshold_cases: [ThresholdCase<'_>; 4] = [
             (
                 "left exceeds 256 KB falls back to Bytes",
                 &over_limit,

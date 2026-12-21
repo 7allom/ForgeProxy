@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
     use crate::test_utils::assert_table;
@@ -940,7 +941,8 @@ mod tests {
             args: "--target {url}".into(),
             ..Default::default()
         };
-        let cases: [(&str, fn(&mut App)); 2] = [
+        type Case = (&'static str, fn(&mut App));
+        let cases: [Case; 2] = [
             ("the Automation tab's Run button", |app| {
                 app.automation_target = "http://shop.test/cart".into();
                 app.global.automation_sel = AutomationSel::Program(0);

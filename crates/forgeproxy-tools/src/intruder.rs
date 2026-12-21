@@ -553,13 +553,13 @@ fn fill_values(
     sync_cl: bool,
 ) -> String {
     let mut out = String::new();
-    for k in 0..defaults.len() {
+    for (k, default) in defaults.iter().enumerate() {
         out.push_str(parts.get(k).map_or("", |s| s.as_str()));
         match values.get(k).and_then(|v| v.as_ref()) {
             // only a substituted payload is encoded; a position left at the value the operator
             // wrote in the template is theirs, and goes out as written
             Some(v) => out.push_str(&encoding.apply_in(v, contexts.get(k).copied().unwrap_or(PositionContext::Url))),
-            None => out.push_str(&defaults[k]),
+            None => out.push_str(default),
         }
     }
     out.push_str(parts.get(defaults.len()).map_or("", |s| s.as_str()));
@@ -811,6 +811,10 @@ impl WordFile {
 
     pub fn len(&self) -> usize {
         self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
     }
 
     fn get(&self, i: usize) -> Option<String> {
@@ -1409,8 +1413,8 @@ impl AttackPlan {
         let mut values: Vec<Option<String>> = vec![None; positions];
         match self.kind {
             AttackType::Sniper => {
-                if positions > 0 {
-                    if let Some(p) = self.value_for(0, i / positions) {
+                if let Some(slot) = i.checked_div(positions) {
+                    if let Some(p) = self.value_for(0, slot) {
                         values[i % positions] = Some(p);
                     }
                 }
@@ -1423,9 +1427,9 @@ impl AttackPlan {
                 }
             }
             AttackType::Pitchfork => {
-                for k in 0..positions {
+                for (k, slot) in values.iter_mut().enumerate().take(positions) {
                     if self.sets.get(k).is_some_and(|s| !s.is_empty()) {
-                        values[k] = self.value_for(k, i);
+                        *slot = self.value_for(k, i);
                     }
                 }
             }

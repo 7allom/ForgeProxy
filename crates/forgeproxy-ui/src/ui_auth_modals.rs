@@ -72,7 +72,8 @@ impl AuthCaptureDraft {
             .api_key_headers
             .iter()
             .enumerate()
-            .filter_map(|(i, pair)| self.include_api_keys.get(i).copied().unwrap_or(false).then(|| pair.clone()))
+            .filter(|&(i, _)| self.include_api_keys.get(i).copied().unwrap_or(false))
+            .map(|(_, pair)| pair.clone())
             .collect();
         out
     }

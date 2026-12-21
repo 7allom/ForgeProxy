@@ -68,6 +68,7 @@ pub(super) struct IncomingRequest {
 }
 
 /// Outcome of [`run_exchange`].
+#[allow(clippy::large_enum_variant)]
 pub(super) enum PipelineOutcome {
     DroppedRequest { method: String, path: String },
     DroppedResponse { method: String, path: String },
@@ -346,14 +347,9 @@ pub(super) fn run_exchange(
 
     let has_resp_scripts = has_active_traffic_hook(&cfg.scripts, in_scope);
     let sent_at = std::time::Instant::now();
-    let (status, resp_head, resp_body, mut mime, mut remainder, resp_latin1): (
-        String,
-        String,
-        Vec<u8>,
-        String,
-        Option<Box<dyn Read + Send>>,
-        bool,
-    ) = match send_upstream_authed(sh, &cfg, at, &wire, &method, &path, method.eq_ignore_ascii_case("HEAD")) {
+    type UpstreamParts = (String, String, Vec<u8>, String, Option<Box<dyn Read + Send>>, bool);
+    let (status, resp_head, resp_body, mut mime, mut remainder, resp_latin1): UpstreamParts =
+        match send_upstream_authed(sh, &cfg, at, &wire, &method, &path, method.eq_ignore_ascii_case("HEAD")) {
         Ok(Upstream::Complete(buf)) => {
             let mut res = crate::codec::normalize_response(crate::codec::HttpResponse::parse(&buf));
             let head_s0 = res.head_text();
