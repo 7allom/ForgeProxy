@@ -329,11 +329,8 @@ fn draw_node(
     true
 }
 
-/// The site map's unified top toolbar: single search/expression filter bar, mode pills,
-/// scope toggle, and API import.
+/// The site map's unified top toolbar: unified FTS5 query bar, scope toggle, and API import.
 fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let expr_mode = app.site_map_expr_mode || !app.site_map_expression.is_empty();
-    let msg_mode = !expr_mode && (app.site_map_search_messages || !app.site_map_global_search.is_empty());
     egui::Frame::new()
         .fill(p.panel)
         .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
@@ -343,76 +340,19 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
             ui.set_width(ui.available_width());
             let bar_w = ui.max_rect().width();
             theme::wrapping_toolbar(ui, p, "site_map_filter_bar", 6.0, 4.0, |ui, bar| {
-                if expr_mode {
-                    bar.item(ui, |ui| {
-                        crate::ui_proxy::expression_field(ui, p, &mut app.site_map_expression, "site_map_expression");
-                    });
-                } else {
-                    bar.item(ui, |ui| {
-                        let search_w = (bar_w * 0.30).clamp(140.0, 300.0).min((bar_w - 24.0).max(100.0));
-                        let (buf, salt, hint, tip) = if msg_mode {
-                            (
-                                &mut app.site_map_global_search,
-                                "site_map_global_search",
-                                "Search all traffic headers & bodies…",
-                                "Search request and response headers and bodies across all captured traffic",
-                            )
-                        } else {
-                            (
-                                &mut app.site_map_search,
-                                "site_map_search",
-                                "Filter site map host, path, URL…",
-                                "Matches host, path segment, or full address (case-insensitive)",
-                            )
-                        };
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        ui.add(egui::TextEdit::singleline(buf).id_salt(salt).hint_text(hint).desired_width(search_w))
-                            .on_hover_text(tip);
-                        if !buf.is_empty()
-                            && theme::close_button_sized(ui, p, 18.0, "Clear search").clicked()
-                        {
-                            buf.clear();
-                        }
-                    });
-                }
                 bar.item(ui, |ui| {
-                    if theme::pill(ui, p, "Expr", expr_mode)
-                        .on_hover_text("Switch between quick search and filter expression syntax")
-                        .clicked()
-                    {
-                        let next = !expr_mode;
-                        app.site_map_expr_mode = next;
-                        if next {
-                            app.site_map_search.clear();
-                            app.site_map_global_search.clear();
-                            app.site_map_search_messages = false;
-                        } else {
-                            app.site_map_expression.clear();
-                        }
-                    }
+                    let search_w = (bar_w * 0.34).clamp(160.0, 340.0).min((bar_w - 180.0).max(120.0));
+                    let mut query = std::mem::take(&mut app.site_map_query);
+                    crate::ui_proxy::query_bar::unified_query_bar(
+                        app,
+                        ui,
+                        p,
+                        &mut query,
+                        "site_map_query",
+                        search_w,
+                    );
+                    app.site_map_query = query;
                 });
-                if !expr_mode {
-                    bar.item(ui, |ui| {
-                        if theme::pill(ui, p, "In messages", msg_mode)
-                            .on_hover_text("Search full request and response headers and bodies across all traffic")
-                            .clicked()
-                        {
-                            let next = !msg_mode;
-                            app.site_map_search_messages = next;
-                            if next {
-                                if app.site_map_global_search.is_empty() && !app.site_map_search.is_empty() {
-                                    app.site_map_global_search = std::mem::take(&mut app.site_map_search);
-                                } else {
-                                    app.site_map_search.clear();
-                                }
-                            } else if app.site_map_search.is_empty() && !app.site_map_global_search.is_empty() {
-                                app.site_map_search = std::mem::take(&mut app.site_map_global_search);
-                            } else {
-                                app.site_map_global_search.clear();
-                            }
-                        }
-                    });
-                }
                 bar.item(ui, |ui| {
                     if theme::pill(ui, p, "Scope only", app.site_map_scope_only)
                         .on_hover_text("Hide items outside Target > Scope")
@@ -443,22 +383,41 @@ fn filter_bar(app: &mut App, ui: &mut Ui, p: &Palette) {
     ui.add_space(4.0);
 }
 
-/// Whether the site map's expression keeps a request: always without one (or with one that
-/// doesn't parse yet); from the row, or from what the worker reading the messages has found.
-fn site_map_keeps(app: &App, ctx: &egui::Context) -> (impl Fn(&crate::http::EntryRow) -> bool, Option<usize>) {
-    let src = app.site_map_expression.trim().to_string();
-    let parsed = (!src.is_empty()).then(|| crate::filter::compiled(&src).ok()).flatten();
-    let hits = parsed.as_ref().filter(|e| e.needs_messages()).map(|e| {
-        let repaint = ctx.clone();
-        app.site_map_expression_search.expression_hits(&src, e.clone(), &app.global.history, move || repaint.request_repaint()).hits
-    });
+/// Whether the site map's unified query keeps a request: always without one (or with one that
+/// doesn't parse yet); from the row when row-only, or from the background worker hits.
+fn site_map_keeps(app: &App, ctx: &egui::Context) -> (impl Fn(&crate::http::EntryRow) -> bool, Option<usize>, bool) {
+    let src = app.site_map_query.trim().to_string();
+    let compiled = (!src.is_empty())
+        .then(|| {
+            crate::query::CompiledQuery::compile(
+                &src,
+                &app.project.filter_presets,
+                &app.global.settings.filter_presets,
+            )
+            .ok()
+            .map(std::sync::Arc::new)
+        })
+        .flatten();
+    let (hits, searching) = match compiled.as_ref().filter(|q| !q.is_row_only()) {
+        Some(q) => {
+            let repaint = ctx.clone();
+            let m = app.site_map_query_hits.query_hits(
+                src,
+                q.clone(),
+                &app.global.history,
+                move || repaint.request_repaint(),
+            );
+            (Some(m.hits), m.searching)
+        }
+        None => (None, false),
+    };
     let hits_len = hits.as_ref().map(|h| h.len());
-    let pred = move |row: &crate::http::EntryRow| match (&parsed, &hits) {
+    let pred = move |row: &crate::http::EntryRow| match (&compiled, &hits) {
         (None, _) => true,
         (Some(_), Some(hits)) => hits.contains(&row.id),
-        (Some(e), None) => e.matches_row(row),
+        (Some(q), None) => q.matches_row(row),
     };
-    (pred, hits_len)
+    (pred, hits_len, searching)
 }
 
 /// Site map request columns, as (minimum width, share of the spare width): #, Time, Method,
@@ -486,12 +445,9 @@ struct SiteMapRowsCacheKey {
     selected_node: Option<String>,
     scope: crate::scope::TargetScope,
     scope_only: bool,
-    search: String,
-    expression: String,
-    expr_search_messages: bool,
-    expr_hits_len: Option<usize>,
-    global_q: String,
-    global_hits_len: Option<usize>,
+    query: String,
+    hits_len: Option<usize>,
+    presets_len: (usize, usize),
     sort_col: Option<crate::history::HistorySortColumn>,
     sort_asc: bool,
 }
@@ -582,7 +538,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     // either edge. On a window too narrow for the usual minimum, that minimum gives way too.
     let avail_w = ui.available_width().max(0.0);
     let tree_range = theme::panel_width_range(avail_w, 160.0, 420.0, 0.42, 280.0);
-    let query = app.site_map_search.clone();
+    let query = app.site_map_query.clone();
     let filter = crate::target::SiteMapFilter { scope: &scope, scope_only: app.site_map_scope_only, query: &query };
     egui::SidePanel::left("site_map_tree")
         .resizable(true)
@@ -608,22 +564,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         });
 
     egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 6, ..Default::default() })).show_inside(ui, |ui| {
-        let (expression_keeps, expr_hits_len) = site_map_keeps(app, ui.ctx());
-        let global_q = app.site_map_global_search.trim().to_string();
-        let (global_hits, global_searching) = if !global_q.is_empty() {
-            let hf = crate::history::HistoryFilter {
-                search_term: global_q.clone(),
-                search_messages: true,
-                ..Default::default()
-            };
-            let repaint = ui.ctx().clone();
-            match app.site_map_global_hits.hits(&hf, &app.global.history, move || repaint.request_repaint()) {
-                Some(m) => (Some(m.hits), m.searching),
-                None => (None, false),
-            }
-        } else {
-            (None, false)
-        };
+        let (query_keeps, hits_len, global_searching) = site_map_keeps(app, ui.ctx());
+        let global_q = app.site_map_query.trim().to_string();
         let history_rev = app.global.history.revision();
         let sort_id = egui::Id::new("site_map_sort");
         let mut sort_state: (Option<crate::history::HistorySortColumn>, bool) =
@@ -636,12 +578,9 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             selected_node: app.target_selected_node.clone(),
             scope: scope.clone(),
             scope_only: app.site_map_scope_only,
-            search: app.site_map_search.clone(),
-            expression: app.site_map_expression.clone(),
-            expr_search_messages: app.site_map_search_messages,
-            expr_hits_len,
-            global_q: global_q.clone(),
-            global_hits_len: global_hits.as_ref().map(|h| h.len()),
+            query: global_q.clone(),
+            hits_len,
+            presets_len: (app.project.filter_presets.len(), app.global.settings.filter_presets.len()),
             sort_col: sort_state.0,
             sort_asc: sort_state.1,
         };
@@ -655,18 +594,8 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
             } else {
                 let all = app.global.history.rows();
                 let mut built: Vec<std::sync::Arc<crate::http::EntryRow>> = if !global_q.is_empty() {
-                    let qlow = global_q.to_ascii_lowercase();
                     all.iter()
-                        .filter(|e| {
-                            let meta_hit = e.host.to_ascii_lowercase().contains(&qlow)
-                                || e.path.to_ascii_lowercase().contains(&qlow)
-                                || e.method.to_ascii_lowercase().contains(&qlow)
-                                || e.status.to_ascii_lowercase().contains(&qlow)
-                                || e.comment.to_ascii_lowercase().contains(&qlow)
-                                || e.tags.iter().any(|t| t.to_ascii_lowercase().contains(&qlow));
-                            let body_hit = global_hits.as_ref().is_some_and(|h| h.contains(&e.id));
-                            (meta_hit || body_hit) && filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e)
-                        })
+                        .filter(|e| (!app.site_map_scope_only || scope.is_in_scope(&actions::entry_url(e))) && query_keeps(e))
                         .cloned()
                         .collect()
                 } else {
@@ -679,7 +608,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                         all.iter().map(|e| (e.id, e)).collect();
                     ids.iter()
                         .filter_map(|id| by_id.get(id).copied())
-                        .filter(|e| filter.keeps_url(&actions::entry_url(e)) && expression_keeps(e))
+                        .filter(|e| (!app.site_map_scope_only || scope.is_in_scope(&actions::entry_url(e))) && query_keeps(e))
                         .cloned()
                         .collect()
                 };
@@ -899,14 +828,10 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
                     egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("No requests match the active filter.").size(theme::FONT_UI).color(p.disabled));
-                            if (!app.site_map_search.is_empty() || !app.site_map_expression.is_empty() || !app.site_map_global_search.is_empty() || app.site_map_scope_only)
+                            if (!app.site_map_query.is_empty() || app.site_map_scope_only)
                                 && theme::compact_button(ui, p, "Reset filters", true).clicked()
                             {
-                                app.site_map_search.clear();
-                                app.site_map_expression.clear();
-                                app.site_map_global_search.clear();
-                                app.site_map_expr_mode = false;
-                                app.site_map_search_messages = false;
+                                app.site_map_query.clear();
                                 app.site_map_scope_only = false;
                             }
                         });

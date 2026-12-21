@@ -1688,8 +1688,7 @@ pub fn open_in_http_history(app: &mut App, entry_id: usize) {
         if app.history_tool_filter.as_deref().is_some_and(|t| t != row.tool) {
             app.history_tool_filter = None;
         }
-        let no_msg_filters = app.history_filter.search_term.trim().is_empty()
-            && app.history_filter.expression.trim().is_empty();
+        let no_msg_filters = app.history_filter.query.trim().is_empty();
         let visible = no_msg_filters
             && app.history_filter.matches(
                 &row,

@@ -10,11 +10,11 @@ pub(crate) use forgeproxy_net::{
     api_import, auth, autodecode, ca, decoder_ops, http, insertion, interactor, jwt,
     upstream, websocket,
 };
-pub(crate) use forgeproxy_project::{project, settings};
+pub(crate) use forgeproxy_project::{presets, project, settings};
 pub(crate) use forgeproxy_proxy::proxy;
 pub(crate) use forgeproxy_scanner::{cdp, checks, scan, session};
 pub(crate) use forgeproxy_script::{rewrite, script};
-pub(crate) use forgeproxy_store::{export, filter, history, store, target};
+pub(crate) use forgeproxy_store::{export, history, query, store, target};
 pub(crate) use forgeproxy_tools::{
     comparer, discovery, intruder, organizer, repeater, sequencer, tooling,
 };

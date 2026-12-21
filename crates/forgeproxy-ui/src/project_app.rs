@@ -74,6 +74,7 @@ pub fn snapshot(app: &App) -> ProjectFile {
         imported_findings: app.findings.clone(),
         scan_profiles: app.scan_profiles.clone(),
         active_scan_profile: app.active_scan_profile,
+        filter_presets: app.project.filter_presets.clone(),
         session: app
             .session
             .lock()
@@ -225,6 +226,9 @@ pub fn apply_settings(app: &mut App, f: &ProjectFile) {
         app.active_scan_profile = app
             .active_scan_profile
             .min(app.scan_profiles.len().saturating_sub(1));
+    }
+    if !f.filter_presets.is_empty() {
+        app.project.filter_presets = f.filter_presets.clone();
     }
     app.scan_login_user = f.scan_login_user.clone();
     app.scan_login_password = f.scan_login_password.clone();
@@ -379,6 +383,7 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     app.active_scan_profile = f
         .active_scan_profile
         .min(app.scan_profiles.len().saturating_sub(1));
+    app.project.filter_presets = f.filter_presets;
     *app.session.lock().unwrap_or_else(|e| e.into_inner()) = f.session;
     app.project.proxy_sync_cursor = app.global.history.rows().back().map(|e| e.id).unwrap_or(0);
     // Sequencer

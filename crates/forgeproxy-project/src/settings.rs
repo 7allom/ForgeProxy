@@ -180,6 +180,8 @@ pub struct UserSettings {
     pub browser_profile_dir: String,
     pub browser_extra_args: String,
     pub browser_start_url: String,
+    #[serde(default)]
+    pub filter_presets: Vec<crate::query::FilterPreset>,
 }
 
 fn default_true() -> bool {
@@ -251,6 +253,7 @@ impl Default for UserSettings {
             browser_profile_dir: String::new(),
             browser_extra_args: String::new(),
             browser_start_url: crate::browser::DEFAULT_START_URL.to_string(),
+            filter_presets: Vec::new(),
         }
     }
 }
