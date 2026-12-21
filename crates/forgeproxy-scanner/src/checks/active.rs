@@ -649,6 +649,64 @@ mod tests {
     }
 
     #[test]
+    fn verb_tampering_skips_405_strips_post_headers_and_uses_safe_override() {
+        // 405 Method Not Allowed on GET with 200 on POST is normal REST behavior, not an ACL bypass.
+        let get_base = BaseRequest::get("https://a.test/items");
+        let b405 = Baseline::single(resp("405 Method Not Allowed", "", "method not allowed"));
+        let mut rest_srv = |p: &PreparedRequest, _f: bool| {
+            if p.method == "POST" { resp("200 OK", "", "created") } else { resp("405 Method Not Allowed", "", "") }
+        };
+        assert!(routing::verb_tampering(&get_base, &b405, &mut rest_srv).is_empty());
+
+        // Switching a 403 POST to GET must strip stale Content-Length and Content-Type.
+        let post_403 = BaseRequest {
+            method: "POST".into(),
+            url: "https://a.test/admin".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Content-Length".into(), "9".into()),
+            ],
+            body: r#"{"a":"b"}"#.into(),
+            custom_points: Vec::new(),
+        };
+        let b403 = Baseline::single(resp("403 Forbidden", "", "denied"));
+        let mut seen_get_headers = Vec::new();
+        let mut check_strip = |p: &PreparedRequest, _f: bool| {
+            if p.method == "GET" {
+                seen_get_headers = p.headers.clone();
+            }
+            resp("403 Forbidden", "", "denied")
+        };
+        let _ = routing::verb_tampering(&post_403, &b403, &mut check_strip);
+        assert!(!seen_get_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length")));
+        assert!(!seen_get_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")));
+
+        // On a 200 POST, method-override must send GET (never DELETE) and detect divergence.
+        let post_200 = BaseRequest {
+            method: "POST".into(),
+            url: "https://a.test/submit".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: r#"{"ok":true}"#.into(),
+            custom_points: Vec::new(),
+        };
+        let b200 = Baseline::single(resp("200 OK", "", "created"));
+        let mut override_seen = String::new();
+        let mut override_srv = |p: &PreparedRequest, _f: bool| {
+            override_seen = p
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-http-method-override"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            resp("405 Method Not Allowed", "", "not allowed")
+        };
+        let found = routing::verb_tampering(&post_200, &b200, &mut override_srv);
+        assert_eq!(override_seen, "GET");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].payload, "GET");
+    }
+
+    #[test]
     fn backup_copies_reports_real_bak_and_skips_soft_404() {
         let mut srv = |p: &PreparedRequest, _f: bool| {
             if p.url.ends_with("/config.php.bak") {

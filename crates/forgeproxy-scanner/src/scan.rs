@@ -747,12 +747,16 @@ impl ScanInteractor {
         start: &str,
         targets: &[&crate::insertion::BaseRequest],
         cookies: &[(String, String)],
+        disabled: &std::collections::HashSet<String>,
         net: &ScanNet<'_>,
     ) -> Vec<ProbeExchange> {
         use std::sync::atomic::Ordering;
+        let check_ssrf = !disabled.contains(BLIND_SSRF.1);
+        let check_xxe = !disabled.contains(BLIND_XXE.1);
+        let check_cmd = !disabled.contains(OOB_COMMAND_INJECTION.1);
         let (host, path) = crate::http::split_url(start);
         let mut out = Vec::new();
-        if net.stop.load(Ordering::Relaxed) {
+        if net.stop.load(Ordering::Relaxed) || (!check_ssrf && !check_xxe && !check_cmd) {
             return out;
         }
         let get = |url: &str, headers: Vec<(String, String)>| crate::insertion::PreparedRequest {
@@ -764,27 +768,31 @@ impl ScanInteractor {
 
         // Blind SSRF, forwarding headers: a canary URL in X-Forwarded-Host and Referer, which
         // a back-end that trusts those headers may fetch.
-        let (uid, payload) = self.mint();
-        let canary_url = format!("http://{payload}/");
-        let ex = Self::fire(get(start, vec![("X-Forwarded-Host".into(), payload.clone()), ("Referer".into(), canary_url)]), cookies, net);
-        self.remember(uid, BLIND_SSRF, &host, &path, "X-Forwarded-Host and Referer forwarding headers", ex.request.clone());
-        out.push(ex);
-        if net.stop.load(Ordering::Relaxed) {
-            return out;
+        if check_ssrf {
+            let (uid, payload) = self.mint();
+            let canary_url = format!("http://{payload}/");
+            let ex = Self::fire(get(start, vec![("X-Forwarded-Host".into(), payload.clone()), ("Referer".into(), canary_url)]), cookies, net);
+            self.remember(uid, BLIND_SSRF, &host, &path, "X-Forwarded-Host and Referer forwarding headers", ex.request.clone());
+            out.push(ex);
+            if net.stop.load(Ordering::Relaxed) {
+                return out;
+            }
         }
 
         // Blind XXE: an XML body declaring an external entity that points at the relay.
-        let (uid, payload) = self.mint();
-        let body = xxe_probe_body(&payload);
-        let req = crate::insertion::PreparedRequest {
-            method: "POST".into(),
-            url: start.to_string(),
-            headers: vec![("Content-Type".into(), "application/xml".into())],
-            body,
-        };
-        let ex = Self::fire(req, cookies, net);
-        self.remember(uid, BLIND_XXE, &host, &path, "XML request body external entity", ex.request.clone());
-        out.push(ex);
+        if check_xxe {
+            let (uid, payload) = self.mint();
+            let body = xxe_probe_body(&payload);
+            let req = crate::insertion::PreparedRequest {
+                method: "POST".into(),
+                url: start.to_string(),
+                headers: vec![("Content-Type".into(), "application/xml".into())],
+                body,
+            };
+            let ex = Self::fire(req, cookies, net);
+            self.remember(uid, BLIND_XXE, &host, &path, "XML request body external entity", ex.request.clone());
+            out.push(ex);
+        }
 
         // Every insertion point of the audited requests: the place a real parameter takes a URL
         // or reaches a shell is one the application chose, not a name guessed for it. Also
@@ -797,7 +805,7 @@ impl ScanInteractor {
                 break;
             }
             let (thost, tpath) = crate::http::split_url(&target.url);
-            if target.body_kind() == crate::insertion::BodyKind::Xml && xml_urls_probed.insert(target.url.clone()) && planted < MAX_OOB_POINTS {
+            if check_xxe && target.body_kind() == crate::insertion::BodyKind::Xml && xml_urls_probed.insert(target.url.clone()) && planted < MAX_OOB_POINTS {
                 planted += 1;
                 let (uid, payload) = self.mint();
                 let mut hdrs = target.headers.clone();
@@ -814,42 +822,51 @@ impl ScanInteractor {
                 self.remember(uid, BLIND_XXE, &thost, &tpath, "XML request body external entity", ex.request.clone());
                 out.push(ex);
             }
+            if !check_ssrf && !check_cmd {
+                continue;
+            }
             for point in target.points() {
                 if planted >= MAX_OOB_POINTS || net.stop.load(Ordering::Relaxed) {
                     break 'targets;
                 }
                 planted += 1;
-                let (uid, payload) = self.mint();
-                let ex = Self::fire(target.apply(&point, &format!("http://{payload}/")), cookies, net);
-                self.remember(uid, BLIND_SSRF, &thost, &tpath, &point.label(), ex.request.clone());
-                out.push(ex);
-                if net.stop.load(Ordering::Relaxed) {
-                    break 'targets;
+                if check_ssrf {
+                    let (uid, payload) = self.mint();
+                    let ex = Self::fire(target.apply(&point, &format!("http://{payload}/")), cookies, net);
+                    self.remember(uid, BLIND_SSRF, &thost, &tpath, &point.label(), ex.request.clone());
+                    out.push(ex);
+                    if net.stop.load(Ordering::Relaxed) {
+                        break 'targets;
+                    }
                 }
-
-                let (uid, payload) = self.mint();
-                let ex = Self::fire(target.apply(&point, &command_substitution_vector(&payload)), cookies, net);
-                self.remember(uid, OOB_COMMAND_INJECTION, &thost, &tpath, &point.label(), ex.request.clone());
-                out.push(ex);
+                if check_cmd {
+                    let (uid, payload) = self.mint();
+                    let ex = Self::fire(target.apply(&point, &command_substitution_vector(&payload)), cookies, net);
+                    self.remember(uid, OOB_COMMAND_INJECTION, &thost, &tpath, &point.label(), ex.request.clone());
+                    out.push(ex);
+                }
             }
         }
         // nothing audited takes a parameter: try the names such parameters usually have, so a
         // bare start page is still probed
         if planted == 0 && !net.stop.load(Ordering::Relaxed) {
-            let (uid, payload) = self.mint();
-            let url = add_query_param(start, "url", &format!("http://{payload}/"));
-            let ex = Self::fire(get(&url, Vec::new()), cookies, net);
-            self.remember(uid, BLIND_SSRF, &host, &path, "url query parameter (added by the scanner)", ex.request.clone());
-            out.push(ex);
-            if net.stop.load(Ordering::Relaxed) {
-                return out;
+            if check_ssrf {
+                let (uid, payload) = self.mint();
+                let url = add_query_param(start, "url", &format!("http://{payload}/"));
+                let ex = Self::fire(get(&url, Vec::new()), cookies, net);
+                self.remember(uid, BLIND_SSRF, &host, &path, "url query parameter (added by the scanner)", ex.request.clone());
+                out.push(ex);
+                if net.stop.load(Ordering::Relaxed) {
+                    return out;
+                }
             }
-
-            let (uid, payload) = self.mint();
-            let url = add_query_param(start, "cmd", &command_substitution_vector(&payload));
-            let ex = Self::fire(get(&url, Vec::new()), cookies, net);
-            self.remember(uid, OOB_COMMAND_INJECTION, &host, &path, "cmd query parameter (added by the scanner)", ex.request.clone());
-            out.push(ex);
+            if check_cmd {
+                let (uid, payload) = self.mint();
+                let url = add_query_param(start, "cmd", &command_substitution_vector(&payload));
+                let ex = Self::fire(get(&url, Vec::new()), cookies, net);
+                self.remember(uid, OOB_COMMAND_INJECTION, &host, &path, "cmd query parameter (added by the scanner)", ex.request.clone());
+                out.push(ex);
+            }
         }
         out
     }
@@ -1013,7 +1030,6 @@ fn attempt_login(
     // on intermediate 302/303 hops are never lost.
     let mut jar = pre_all.clone();
     let mut new_cookies: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    let mut post_ids: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let mut cur_method = req.method.clone();
     let mut cur_url = req.url.clone();
     let mut cur_headers = req.headers.clone();
@@ -1061,9 +1077,6 @@ fn attempt_login(
             }
             new_cookies.insert(n, v);
         }
-        for (n, v) in session_ids(&resp.headers) {
-            post_ids.insert(n, v);
-        }
         let code = crate::http::status_code(&resp.status).unwrap_or(0);
         let next_loc = if matches!(code, 301 | 302 | 303 | 307 | 308) {
             crate::checks::header_value(&resp.headers, "location")
@@ -1091,18 +1104,6 @@ fn attempt_login(
             cur_url = next_url;
         } else {
             break;
-        }
-    }
-
-    let (host, path) = crate::http::split_url(page);
-    for (name, before) in &pre_ids {
-        if post_ids.get(name) == Some(before) {
-            let mut f = Finding::new(SESSION_NOT_ROTATED, Confidence::Firm, &host, &path,
-                &format!("The session cookie \"{name}\" was not changed when the user logged in. An \
-                          attacker who fixes a victim's session identifier before login keeps access \
-                          after it (session fixation); issue a fresh session on authentication."));
-            f.point = format!("session cookie \"{name}\"");
-            findings.push(f);
         }
     }
 
@@ -1158,6 +1159,17 @@ fn attempt_login(
             action,
             reason: format!("no new session cookie was issued ({})", final_resp.status),
         };
+    }
+    let (host, path) = crate::http::split_url(page);
+    for (name, before) in &pre_ids {
+        if jar.get(name) == Some(before) {
+            let mut f = Finding::new(SESSION_NOT_ROTATED, Confidence::Firm, &host, &path,
+                &format!("The session cookie \"{name}\" was not changed when the user logged in. An \
+                          attacker who fixes a victim's session identifier before login keeps access \
+                          after it (session fixation); issue a fresh session on authentication."));
+            f.point = format!("session cookie \"{name}\"");
+            findings.push(f);
+        }
     }
     let joined = active_cookies.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join("; ");
     LoginOutcome::Succeeded {
@@ -2367,6 +2379,7 @@ pub fn run_scan(
                                 &h,
                                 p,
                                 opts,
+                                &limits.disabled_checks,
                                 &pool,
                                 stop,
                                 limits.pause.as_deref(),
@@ -2687,40 +2700,40 @@ pub fn run_scan(
                 }
             }
         }
-    }
 
-    // Out-of-band audit: plant the canaries, record each probe exchange, settle, and poll the
-    // relay for callbacks. Skipped entirely when no relay is configured, the scan was stopped,
-    // or every OAST check is disabled.
-    let any_oast = !limits.disabled_checks.contains(BLIND_SSRF.1)
-        || !limits.disabled_checks.contains(BLIND_XXE.1)
-        || !limits.disabled_checks.contains(OOB_COMMAND_INJECTION.1);
-    if let Some(mut oast) = oast.filter(|_| any_oast) {
-        if !stop.load(Ordering::Relaxed) {
-            if let Some(note) = oast.note.take() {
-                push_warning(note);
-            }
-            let start_base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
-            let targets: Vec<&crate::insertion::BaseRequest> = std::iter::once(&start_base)
-                .chain(form_targets.iter())
-                .chain(page_targets.iter())
-                .chain(seed_targets.iter())
-                .collect();
-            let mut oast_headers = carried(&cookie_header);
-            if let Some(sess) = ctx.session.as_ref() {
-                let mgr = sess.lock().unwrap_or_else(|e| e.into_inner());
-                if mgr.has_active_rule(crate::session::SessionTool::Scanner, start) {
-                    mgr.prepare_request(crate::session::SessionTool::Scanner, start, &mut oast_headers);
+        // Out-of-band audit: plant the canaries, record each probe exchange, settle, and poll the
+        // relay for callbacks. Skipped in PassiveOnly scans, when no relay is configured, the scan
+        // was stopped, or every OAST check is disabled.
+        let any_oast = !limits.disabled_checks.contains(BLIND_SSRF.1)
+            || !limits.disabled_checks.contains(BLIND_XXE.1)
+            || !limits.disabled_checks.contains(OOB_COMMAND_INJECTION.1);
+        if let Some(mut oast) = oast.filter(|_| any_oast) {
+            if !stop.load(Ordering::Relaxed) {
+                if let Some(note) = oast.note.take() {
+                    push_warning(note);
                 }
+                let start_base = ctx.base.clone().unwrap_or_else(|| crate::insertion::BaseRequest::get(start));
+                let targets: Vec<&crate::insertion::BaseRequest> = std::iter::once(&start_base)
+                    .chain(form_targets.iter())
+                    .chain(page_targets.iter())
+                    .chain(seed_targets.iter())
+                    .collect();
+                let mut oast_headers = carried(&cookie_header);
+                if let Some(sess) = ctx.session.as_ref() {
+                    let mgr = sess.lock().unwrap_or_else(|e| e.into_inner());
+                    if mgr.has_active_rule(crate::session::SessionTool::Scanner, start) {
+                        mgr.prepare_request(crate::session::SessionTool::Scanner, start, &mut oast_headers);
+                    }
+                }
+                let oast_history_start = history.meta_len();
+                for ex in oast.plant(start, &targets, &oast_headers, &limits.disabled_checks, &net) {
+                    history.record(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result, false, true);
+                    sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result, false);
+                }
+                let oast_findings_start = findings.len();
+                findings.extend(oast.collect_with_stop(limits.oast_settle, opts, stop));
+                attach_entry_ids(&mut findings[oast_findings_start..], &history.meta[oast_history_start..]);
             }
-            let oast_history_start = history.meta_len();
-            for ex in oast.plant(start, &targets, &oast_headers, &net) {
-                history.record(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result, false, true);
-                sink(&ex.method, &ex.url, &ex.request, ex.elapsed, &ex.result, false);
-            }
-            let oast_findings_start = findings.len();
-            findings.extend(oast.collect_with_stop(limits.oast_settle, opts, stop));
-            attach_entry_ids(&mut findings[oast_findings_start..], &history.meta[oast_history_start..]);
         }
     }
 

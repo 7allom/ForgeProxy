@@ -238,25 +238,33 @@ pub fn cors_reflection(base: &BaseRequest, send: &mut Sender) -> Vec<Finding> {
 }
 
 /// Check for HTTP verb tampering / method-override handling:
-/// 1) On a `401`/`403`/`405` endpoint, test whether an alternate HTTP verb returns `200` with
+/// 1) On a `401`/`403` endpoint, test whether an alternate HTTP verb returns `200` with
 ///    different content.
 /// 2) On a `POST` endpoint, test whether `X-HTTP-Method-Override: GET` causes the response to
 ///    diverge meaningfully from the baseline (indicating method-override support that can bypass
 ///    route-level verb policies).
 pub fn verb_tampering(base: &BaseRequest, baseline: &Baseline, send: &mut Sender) -> Vec<Finding> {
     let base_code = crate::http::status_code(&baseline.result.status);
-    if matches!(base_code, Some(401 | 403 | 405)) {
+    if matches!(base_code, Some(401 | 403)) {
         let alt_methods: &[&str] = match base.method.as_str() {
             "GET" => &["POST", "HEAD"],
             "POST" => &["GET", "PUT"],
             _ => &["GET", "POST"],
         };
         for &m in alt_methods {
+            let strip_body = m == "GET" || m == "HEAD";
+            let mut headers = base.headers.clone();
+            if strip_body {
+                headers.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("content-length")
+                        && !k.eq_ignore_ascii_case("content-type")
+                });
+            }
             let req = PreparedRequest {
                 method: m.into(),
                 url: base.url.clone(),
-                headers: base.headers.clone(),
-                body: if m == "GET" || m == "HEAD" { String::new() } else { base.body.clone() },
+                headers,
+                body: if strip_body { String::new() } else { base.body.clone() },
             };
             let r = send(&req, false);
             if crate::http::status_code(&r.status) == Some(200) && (m == "HEAD" || baseline.differs_from(&r)) {
@@ -278,21 +286,25 @@ pub fn verb_tampering(base: &BaseRequest, baseline: &Baseline, send: &mut Sender
         }
     } else if base.method.eq_ignore_ascii_case("POST") && base_code == Some(200) {
         let override_pt = base.header_point("X-HTTP-Method-Override");
-        let r = send(&base.apply(&override_pt, "DELETE"), false);
+        let r = send(&base.apply(&override_pt, "GET"), false);
         let code = crate::http::status_code(&r.status);
-        if matches!(code, Some(405)) {
+        let diverged = r.error.is_none()
+            && (code == Some(405)
+                || (code.is_some() && code != base_code)
+                || baseline.differs_from(&r));
+        if diverged {
             let mut f = Finding::new(
                 HTTP_VERB_TAMPERING,
-                Confidence::Firm,
+                if code == Some(405) { Confidence::Firm } else { Confidence::Tentative },
                 "",
                 "",
-                "The server honored X-HTTP-Method-Override on a POST request (returning 405 Method Not \
-                 Allowed when overriding to DELETE). Disable method-override headers unless explicitly \
-                 required and enforced by authorization checks.",
+                "The server honored X-HTTP-Method-Override: GET on a POST request (producing a \
+                 response that diverged from the baseline). Disable method-override headers unless \
+                 explicitly required and enforced by authorization checks.",
             );
             f.severity = crate::scan::Severity::Low;
             f.point = "\"X-HTTP-Method-Override\" header".into();
-            f.payload = "DELETE".into();
+            f.payload = "GET".into();
             return vec![f];
         }
     }
