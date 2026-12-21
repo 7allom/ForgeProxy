@@ -703,10 +703,22 @@ pub fn agent(follow_redirects: bool, opts: &SendOptions) -> Result<ureq::Agent, 
     agent_for_host(follow_redirects, opts, "")
 }
 
-/// Like [`agent_for_host`], resolving the host from `url`.
+/// Extract `host:port` (with default scheme port 80/443 and bracketed IPv6) from a URL
+/// for port-aware host pattern matching.
+fn match_target_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let https = trimmed.to_ascii_lowercase().starts_with("https://");
+    let (authority, _) = split_url(trimmed);
+    match split_host_port_for_scheme(&authority, https) {
+        Some((host, port)) => crate::upstream::authority(&host, port),
+        None => authority,
+    }
+}
+
+/// Like [`agent_for_host`], resolving the host and port from `url`.
 pub fn agent_for_url(follow_redirects: bool, opts: &SendOptions, url: &str) -> Result<ureq::Agent, String> {
-    let host = host_from_url(url);
-    agent_for_host(follow_redirects, opts, &host)
+    let target = match_target_from_url(url);
+    agent_for_host(follow_redirects, opts, &target)
 }
 
 /// Like [`agent`], resolving per-host upstream routing rules and mTLS client certificates for `host`.
@@ -747,7 +759,13 @@ impl HostAgentPool {
     }
 
     pub fn agent_for_host(&self, host: &str) -> Result<ureq::Agent, String> {
-        let key = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+        let key = match split_host_port(host) {
+            (h, Some(p)) => {
+                let bare = h.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+                if bare.contains(':') { format!("[{bare}]:{p}") } else { format!("{bare}:{p}") }
+            }
+            _ => host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase(),
+        };
         {
             let guard = self.agents.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(a) = guard.get(&key) {
@@ -764,8 +782,8 @@ impl HostAgentPool {
     }
 
     pub fn agent_for_url(&self, url: &str) -> Result<ureq::Agent, String> {
-        let host = host_from_url(url);
-        self.agent_for_host(&host)
+        let target = match_target_from_url(url);
+        self.agent_for_host(&target)
     }
 
     /// Send a request using the pooled per-host agent, applying matching platform auth.
@@ -812,9 +830,8 @@ pub fn send(
     unpack: bool,
     opts: &SendOptions,
 ) -> SendResult {
-    let (authority, _) = split_url(url.trim());
-    let (host, _) = split_authority(&authority);
-    let agent = match agent_for_host(follow_redirects, opts, &host) {
+    let target = match_target_from_url(url);
+    let agent = match agent_for_host(follow_redirects, opts, &target) {
         Ok(a) => a,
         Err(e) => return SendResult {
             status: "— (transport error)".into(),
@@ -891,14 +908,15 @@ pub(crate) fn run_ntlm_for_url_bytes(
     };
     let (authority, path) = split_url(url.trim());
     let (host, port) = split_host_port_for_scheme(&authority, https)?;
-    let route = opts.net.upstream.route_for(&host).ok()?;
+    let target = crate::upstream::authority(&host, port);
+    let route = opts.net.upstream.route_for(&target).ok()?;
     let wire = request_bytes_raw(method, &path, &authority, headers, body, cfg.preserve_content_length).ok()?;
     let tcp = crate::upstream::connect_cancellable(route.as_ref(), &host, port, opts.timeout, cfg.cancel).ok()?;
     configure_stream_timeouts(&tcp, opts.timeout, cfg.cancel);
     let deadline = std::time::Instant::now() + opts.timeout;
     let is_head = method.eq_ignore_ascii_case("HEAD");
     if https {
-        let config = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &host).ok()?;
+        let config = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &target).ok()?;
         let name = rustls::pki_types::ServerName::try_from(host).ok()?;
         let conn = rustls::ClientConnection::new(config, name).ok()?;
         let stream = CancellableStream::new(tcp, cfg.cancel, deadline);
@@ -967,9 +985,9 @@ pub fn send_with_bytes(
     if opts.net.platform_auth.is_empty() {
         return send_with_limit_bytes(agent, method, url, headers, body, unpack, opts.max_body);
     }
-    let (authority, path) = split_url(url.trim());
-    let (host, _) = split_authority(&authority);
-    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &host, &path);
+    let (_, path) = split_url(url.trim());
+    let target = match_target_from_url(url);
+    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &target, &path);
     let mut owned_hdrs = Vec::new();
     let use_headers = apply_preemptive_headers(headers, auth_rule, &mut owned_hdrs);
     let res = send_with_limit_bytes(agent, method, url, use_headers, body, unpack, opts.max_body);
@@ -1464,11 +1482,12 @@ pub(crate) fn send_raw_once_bytes(
         Some(hp) => hp,
         None => return SendResult::transport_error(&format!("{url} names no host")),
     };
-    let route = match opts.net.upstream.route_for(&host) {
+    let target = crate::upstream::authority(&host, port);
+    let route = match opts.net.upstream.route_for(&target) {
         Ok(r) => r,
         Err(e) => return SendResult::transport_error(&e.to_string()),
     };
-    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &host, &path);
+    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &target, &path);
     let mut hdrs_owned = Vec::new();
     let use_headers = apply_preemptive_headers(headers, auth_rule, &mut hdrs_owned);
     let wire = match request_bytes_raw(method, &path, &authority, use_headers, body, cfg.preserve_content_length) {
@@ -1492,7 +1511,7 @@ pub(crate) fn send_raw_once_bytes(
         let deadline = std::time::Instant::now() + opts.timeout;
         let stream = CancellableStream::new(tcp, cfg.cancel, deadline);
         if https {
-            let config = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &host) {
+            let config = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &target) {
                 Ok(c) => c,
                 Err(e) => return SendResult::transport_error(&e),
             };
@@ -1537,7 +1556,8 @@ pub(crate) fn finish_h1_on_tls_stream(
     if is_cancelled(cfg.cancel) {
         return cancelled_result();
     }
-    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, host, path);
+    let target = crate::upstream::authority(host, port);
+    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &target, path);
     let mut hdrs_owned = Vec::new();
     let use_headers = apply_preemptive_headers(headers, auth_rule, &mut hdrs_owned);
     let wire = match request_bytes_raw(method, path, authority, use_headers, body, cfg.preserve_content_length) {
@@ -1564,7 +1584,7 @@ pub(crate) fn finish_h1_on_tls_stream(
         configure_stream_timeouts(&tcp, opts.timeout, cfg.cancel);
         let retry_deadline = std::time::Instant::now() + opts.timeout;
         let stream = CancellableStream::new(tcp, cfg.cancel, retry_deadline);
-        let config = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, host) {
+        let config = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &target) {
             Ok(c) => c,
             Err(e) => return SendResult::transport_error(&e),
         };
@@ -1640,7 +1660,8 @@ fn handle_raw_401_retry(
             let deadline = std::time::Instant::now() + opts.timeout;
             let stream = CancellableStream::new(tcp, cfg.cancel, deadline);
             if https {
-                let Ok(config) = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, host) else { return first_res };
+                let target = crate::upstream::authority(host, port);
+                let Ok(config) = crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &target) else { return first_res };
                 let Ok(name) = rustls::pki_types::ServerName::try_from(host.to_string()) else { return first_res };
                 let Ok(conn) = rustls::ClientConnection::new(config, name) else { return first_res };
                 let mut tls = rustls::StreamOwned::new(conn, stream);

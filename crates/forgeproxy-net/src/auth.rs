@@ -106,8 +106,11 @@ impl Default for ClientCertRule {
     }
 }
 
-/// Match a destination hostname against an upstream rule pattern (`*`, `*.example.com`,
-/// `.example.com`, or an exact hostname / IP literal). Case-insensitive.
+/// Match a destination hostname (optionally with `:port`, including bracketed IPv6 like
+/// `[::1]:8443`) against an upstream rule pattern (`*`, `*:port`, `*.example.com`,
+/// `*.example.com:port`, `.example.com`, or an exact hostname / IP literal with optional `:port`).
+/// A pattern with an explicit `:port` matches only that host and port; a pattern without a port
+/// matches any port on that host. Case-insensitive.
 pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     let norm = |s: &str| {
         s.trim()
@@ -123,16 +126,34 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
     if pat == "*" {
         return true;
     }
-    let h = norm(host);
+    let (pat_host_raw, pat_port_str) = crate::http::split_host_port(&pat);
+    let pat_port = match pat_port_str {
+        Some(ps) => match ps.parse::<u16>() {
+            Ok(p) => Some(p),
+            Err(_) => return false,
+        },
+        None => None,
+    };
+    let (raw_host, host_port_str) = crate::http::split_host_port(host);
+    if let Some(expected_port) = pat_port {
+        let actual_port = host_port_str.and_then(|p| p.parse::<u16>().ok());
+        if actual_port != Some(expected_port) {
+            return false;
+        }
+    }
+    let h = norm(raw_host);
     if h.is_empty() {
         return false;
     }
-    if let Some(domain) = pat.strip_prefix("*.").or_else(|| pat.strip_prefix('.')) {
+    if pat_host_raw == "*" {
+        return true;
+    }
+    if let Some(domain) = pat_host_raw.strip_prefix("*.").or_else(|| pat_host_raw.strip_prefix('.')) {
         let domain = norm(domain);
         !domain.is_empty()
             && (h == domain || (h.len() > domain.len() + 1 && h.ends_with(&format!(".{domain}"))))
     } else {
-        norm(&pat) == h
+        norm(pat_host_raw) == h
     }
 }
 

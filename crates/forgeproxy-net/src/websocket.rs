@@ -707,7 +707,8 @@ where
         let _ = tcp.set_write_timeout(Some(timeout));
         let _ = tcp.set_read_timeout(Some(timeout));
         let mut stream = if ep.tls {
-            let tls_cfg = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &ep.host) {
+            let match_target = crate::upstream::authority(&ep.host, ep.port);
+            let tls_cfg = match crate::upstream::client_tls_config(opts.net.verify_tls, &opts.net.client_certs, &match_target) {
                 Ok(c) => c,
                 Err(e) => {
                     on_event(WsReplayEvent::Closed(format!("TLS config error: {e}")));

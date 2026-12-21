@@ -790,10 +790,11 @@ impl Shared {
     /// TLS settings for `host`, attaching any matching per-host client certificate (mTLS)
     /// and offering ALPN `h2` when HTTP/2 is enabled. Uses the global ALPN/mTLS cache unless
     /// a custom `upstream_tls` root store was injected (e.g. in tests).
-    fn target_tls_for(&self, cfg: &ProxyConfig, host: &str) -> Result<Arc<rustls::ClientConfig>, String> {
+    fn target_tls_for(&self, cfg: &ProxyConfig, host: &str, port: u16) -> Result<Arc<rustls::ClientConfig>, String> {
+        let match_target = crate::upstream::authority(host, port);
         let alpn: &[&[u8]] = if cfg.enable_http2 { &[b"h2", b"http/1.1"] } else { &[b"http/1.1"] };
         if cfg.verify_upstream_tls
-            && crate::auth::matching_cert(&cfg.client_certs, host).is_none()
+            && crate::auth::matching_cert(&cfg.client_certs, &match_target).is_none()
             && !Arc::ptr_eq(&self.upstream_tls, &upstream_client_config())
         {
             if cfg.enable_http2 {
@@ -803,7 +804,7 @@ impl Shared {
             }
             return Ok(Arc::clone(&self.upstream_tls));
         }
-        crate::upstream::client_tls_config_with_alpn(cfg.verify_upstream_tls, &cfg.client_certs, host, alpn)
+        crate::upstream::client_tls_config_with_alpn(cfg.verify_upstream_tls, &cfg.client_certs, &match_target, alpn)
     }
 }
 
