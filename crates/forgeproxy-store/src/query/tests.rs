@@ -644,3 +644,180 @@ fn live_sync_eviction_annotations_clear_and_cancellation() {
     assert!(run_query(&store, "beta_word").is_empty());
     assert!(run_query(&store, "gamma_word").is_empty());
 }
+
+#[test]
+fn text_operators_exact_substring_glob_escaping_and_negation() {
+    let store = Store::temporary();
+
+    store.push(mk_entry(
+        1,
+        ("Proxy", "GET", "api.example.com", "/login", "200 OK", "application/json"),
+        (10, 10),
+        "GET /login HTTP/1.1\r\nHost: api.example.com\r\nX-Env: prod\r\nX-Custom-Name: val_100%_ok\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-Mode: fast\r\n\r\nok",
+    ));
+    store.push(mk_entry(
+        2,
+        ("Proxy", "POST", "sub.api.example.com", "/api/v1/users", "200 OK", "application/json; charset=utf-8"),
+        (10, 10),
+        "POST /api/v1/users HTTP/1.1\r\nHost: sub.api.example.com\r\nX-Env: production\r\nX-Custom-Name: valX100ZZZok\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX-Mode: faster\r\n\r\nok",
+    ));
+    store.push(mk_entry(
+        3,
+        ("Proxy", "PATCH", "other.test", "/api/v2/users", "200 OK", "text/plain"),
+        (10, 10),
+        "PATCH /api/v2/users HTTP/1.1\r\nHost: other.test\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\nok",
+    ));
+    store.push(mk_entry(
+        4,
+        ("Proxy", "GET", "wild.test", "/report/100%_final", "200 OK", "text/html"),
+        (10, 10),
+        "GET /report/100%_final HTTP/1.1\r\nHost: wild.test\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\nok",
+    ));
+    store.push(mk_entry(
+        5,
+        ("Proxy", "GET", "wild.test", "/report/100XYZfinal", "200 OK", "text/html"),
+        (10, 10),
+        "GET /report/100XYZfinal HTTP/1.1\r\nHost: wild.test\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\nok",
+    ));
+    store.flush();
+
+    let cases: Vec<(&str, Vec<usize>)> = vec![
+        // Exact vs substring
+        ("host:=api.example.com", vec![1]),
+        ("host:~api.example.com", vec![1, 2]),
+        ("path:=/login", vec![1]),
+        ("path:~user", vec![2, 3]),
+        ("method:=POST", vec![2]),
+        ("method:~O", vec![2]),
+        ("mime:=application/json", vec![1]),
+        ("mime:~application/json", vec![1, 2]),
+        // Glob wildcards (* and ?)
+        ("host:*.example.com", vec![1, 2]),
+        ("path:/api/*/users", vec![2, 3]),
+        ("path:/api/v?/users", vec![2, 3]),
+        ("method:P*", vec![2, 3]),
+        ("mime:text/*", vec![3, 4, 5]),
+        // Literal `%` and `_` inside globs must be escaped and NOT act as SQL wildcards
+        ("path:/report/100%_f*", vec![4]),
+        // Negated exact and negated glob
+        ("-host:=api.example.com", vec![2, 3, 4, 5]),
+        ("-host:*.example.com", vec![3, 4, 5]),
+        ("-path:/api/*/users", vec![1, 4, 5]),
+        // Header operators (exact, substring, glob)
+        ("header:x-env:=prod", vec![1]),
+        ("header:x-env:~prod", vec![1, 2]),
+        ("req.header:x-custom-*=val_100%_*", vec![1]),
+        ("res.header:x-mode:=fast", vec![1]),
+        ("res.header:x-mode=fast*", vec![1, 2]),
+    ];
+
+    assert_table!(cases, |idx, (src, want)| {
+        assert_sql_valid(&store, src);
+        assert_eq!(run_query(&store, src), want, "case #{idx}: `{src}`");
+    });
+
+    // Verify both Tier 0 (row-only) and SQL path agree for glob with literal `%` / `_`.
+    let compiled = CompiledQuery::compile("path:/report/100%_f*", &[], &[]).unwrap();
+    assert!(compiled.is_row_only());
+    let plan = compiled.to_sql_plan(None);
+    assert!(plan.where_sql.contains("ESCAPE '\\'"), "SQL must escape LIKE: {}", plan.where_sql);
+    let path = store.path().unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let mut st = conn.prepare(&format!("SELECT id FROM entries WHERE {} ORDER BY id", plan.where_sql)).unwrap();
+    let sql_ids: Vec<usize> = st
+        .query_map(rusqlite::params_from_iter(plan.params.iter()), |r| Ok(r.get::<_, i64>(0)? as usize))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(sql_ids, vec![4]);
+}
+
+#[test]
+fn json_path_filtering_scalars_arrays_malformed_and_past_64kib() {
+    let store = Store::temporary();
+
+    // 1: Rich JSON response with nested object, array, number, bool, null
+    store.push(mk_entry(
+        1,
+        ("Proxy", "GET", "api.test", "/profile", "200 OK", "application/json"),
+        (120, 10),
+        "GET /profile HTTP/1.1\r\nHost: api.test\r\n\r\n",
+        r#"HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"user":{"name":"Alice","role":"admin"},"count":42,"active":true,"deleted":null,"items":[{"name":"alpha","id":1},{"name":"beta","id":2}]}"#,
+    ));
+
+    // 2: JSON in request body (response is plain text)
+    store.push(mk_entry(
+        2,
+        ("Proxy", "POST", "api.test", "/events", "200 OK", "text/plain"),
+        (10, 10),
+        "POST /events HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"user\":{\"role\":\"guest\"},\"count\":7,\"active\":false}",
+        "HTTP/1.1 200 OK\r\n\r\naccepted",
+    ));
+
+    // 3: Non-JSON HTML body & malformed JSON body (must be safely skipped without error)
+    store.push(mk_entry(
+        3,
+        ("Proxy", "GET", "api.test", "/html", "200 OK", "text/html"),
+        (20, 10),
+        "GET /html HTTP/1.1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\n<html><body>hi</body></html>",
+    ));
+    store.push(mk_entry(
+        4,
+        ("Proxy", "GET", "api.test", "/broken", "200 OK", "application/json"),
+        (20, 10),
+        "GET /broken HTTP/1.1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\n{\"user\":{broken",
+    ));
+
+    // 5: JSON body > 64 KiB with target key located past the FTS5 body cap
+    let pad = "x".repeat(FTS_MAX_BODY_BYTES + 512);
+    let huge_json = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{{\"pad\":\"{pad}\",\"deep\":{{\"flag\":\"past64k_ok\"}}}}"
+    );
+    store.push(mk_entry(
+        5,
+        ("Proxy", "GET", "api.test", "/huge", "200 OK", "application/json"),
+        (huge_json.len(), 30),
+        "GET /huge HTTP/1.1\r\n\r\n",
+        huge_json,
+    ));
+    store.flush();
+
+    let cases: Vec<(&str, Vec<usize>)> = vec![
+        // Existence
+        ("json:user.role", vec![1, 2]),
+        ("json:deep.flag", vec![5]),
+        // Equality (= and :=) across string, number, bool, null
+        ("json:user.role=admin", vec![1]),
+        ("json:user.role:=admin", vec![1]),
+        ("json:user.role=guest", vec![2]),
+        ("json:count=42", vec![1]),
+        ("json:active=true", vec![1]),
+        ("json:active=false", vec![2]),
+        ("json:deleted=null", vec![1]),
+        // Inequality (!=)
+        ("json:user.role!=admin", vec![2]),
+        // Array indexing (dot-numeric and bracket syntax)
+        ("json:items.0.name=alpha", vec![1]),
+        ("json:items[1].id=2", vec![1]),
+        // Past 64 KiB JSON body
+        ("json:deep.flag=past64k_ok", vec![5]),
+    ];
+
+    assert_table!(cases, |idx, (src, want)| {
+        assert_eq!(run_query(&store, src), want, "case #{idx}: `{src}`");
+    });
+
+    // Invalid json: syntax returns a structured error cleanly.
+    assert!(CompiledQuery::compile("json:", &[], &[]).is_err());
+    assert!(CompiledQuery::compile("json:items[abc]", &[], &[]).is_err());
+}
