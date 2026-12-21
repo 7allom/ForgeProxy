@@ -25,9 +25,9 @@ fn external_host(src: &str, page_host: &str) -> Option<String> {
 }
 
 /// The text of each HTML tag of the given name, from `<name` up to the next `>`.
-fn tags<'a>(body: &'a str, name: &str) -> Vec<&'a str> {
+/// `low` must be the ASCII-lowercased view of `body` (e.g. `PassiveCtx::lbody`).
+fn tags<'a>(body: &'a str, low: &str, name: &str) -> Vec<&'a str> {
     let open = format!("<{name}");
-    let low = body.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut i = 0;
     while i < low.len() {
@@ -83,25 +83,25 @@ pub fn mixed_content(ctx: &PassiveCtx) -> Vec<Finding> {
     let mut active = Vec::new();
     let mut passive = Vec::new();
     for name in ["script", "iframe", "frame", "embed"] {
-        for tag in tags(ctx.body, name) {
+        for tag in tags(ctx.body, &ctx.lbody, name) {
             if insecure(attr(tag, "src")) {
                 active.push(attr(tag, "src").unwrap_or_default());
             }
         }
     }
-    for tag in tags(ctx.body, "object") {
+    for tag in tags(ctx.body, &ctx.lbody, "object") {
         if insecure(attr(tag, "data")) {
             active.push(attr(tag, "data").unwrap_or_default());
         }
     }
-    for tag in tags(ctx.body, "link") {
+    for tag in tags(ctx.body, &ctx.lbody, "link") {
         let rel = attr(tag, "rel").unwrap_or_default().to_ascii_lowercase();
         if rel.contains("stylesheet") && insecure(attr(tag, "href")) {
             active.push(attr(tag, "href").unwrap_or_default());
         }
     }
     for name in ["img", "audio", "video", "source", "track"] {
-        for tag in tags(ctx.body, name) {
+        for tag in tags(ctx.body, &ctx.lbody, name) {
             let srcset_insecure = attr(tag, "srcset").is_some_and(|s| s.split(',').any(|c| c.trim().to_ascii_lowercase().starts_with("http://")));
             if insecure(attr(tag, "src")) || srcset_insecure {
                 passive.push(attr(tag, "src").or_else(|| attr(tag, "srcset")).unwrap_or_default());
@@ -137,7 +137,7 @@ pub fn mixed_content(ctx: &PassiveCtx) -> Vec<Finding> {
 
 /// An external script loaded without a Subresource Integrity hash to pin its contents.
 pub fn missing_sri(ctx: &PassiveCtx) -> Vec<Finding> {
-    for tag in tags(ctx.body, "script") {
+    for tag in tags(ctx.body, &ctx.lbody, "script") {
         if let Some(src) = attr(tag, "src") {
             if external_host(&src, ctx.host).is_some() && attr(tag, "integrity").is_none() {
                 return vec![Finding::new(
@@ -157,7 +157,7 @@ pub fn missing_sri(ctx: &PassiveCtx) -> Vec<Finding> {
 /// Active content (a frame or embedded object) pulled in from an external origin.
 pub fn untrusted_inclusion(ctx: &PassiveCtx) -> Vec<Finding> {
     for name in ["iframe", "object", "embed"] {
-        for tag in tags(ctx.body, name) {
+        for tag in tags(ctx.body, &ctx.lbody, name) {
             let src = attr(tag, "src").or_else(|| attr(tag, "data"));
             if let Some(src) = src {
                 if external_host(&src, ctx.host).is_some() {
@@ -244,7 +244,7 @@ pub fn outdated_libraries(ctx: &PassiveCtx) -> Vec<Finding> {
     let rules = load_library_rules();
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for tag in tags(ctx.body, "script") {
+    for tag in tags(ctx.body, &ctx.lbody, "script") {
         let Some(src) = attr(tag, "src") else { continue };
         for rule in &rules {
             if let Some(ver) = extract_lib_version(&src, &rule.name) {

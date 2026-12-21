@@ -41,8 +41,8 @@ pub fn hsts(ctx: &PassiveCtx) -> Vec<Finding> {
 }
 
 /// Extract `<meta http-equiv="Content-Security-Policy" content="...">` policy text if present.
-fn meta_csp_content(body: &str) -> Option<String> {
-    let low = body.to_ascii_lowercase();
+/// `low` must be the ASCII-lowercased view of `body` (e.g. `PassiveCtx::lbody`).
+fn meta_csp_content(body: &str, low: &str) -> Option<String> {
     let mut from = 0;
     while let Some(rel) = low[from..].find("<meta") {
         let start = from + rel;
@@ -114,7 +114,7 @@ pub fn csp(ctx: &PassiveCtx) -> Vec<Finding> {
         .filter_map(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
         .filter(|v| !v.is_empty())
         .collect();
-    let meta_policy = meta_csp_content(ctx.body);
+    let meta_policy = meta_csp_content(ctx.body, &ctx.lbody);
     let report_only = header_present(ctx.headers, "content-security-policy-report-only");
 
     if header_policies.is_empty() && meta_policy.is_none() {

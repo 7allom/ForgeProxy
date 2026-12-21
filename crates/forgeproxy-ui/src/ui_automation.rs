@@ -11,7 +11,7 @@ use crate::state::{App, Tab};
 use crate::theme::{self, bold, Palette};
 use crate::tooling::{
     add_preset_tool, insert_placeholder_at_cursor, preview_tool_command, CommandPreview,
-    ExternalTool, FindingsFormat, PreviewSeverity, ToolLaunchMode, ToolPreset, ToolRun,
+    ExternalTool, FindingsFormat, PreviewSeverity, ToolLaunchMode, ToolPreset,
     ToolStdinMode, PLACEHOLDERS, STARTER_PRESETS,
 };
 use eframe::egui;
@@ -1749,13 +1749,13 @@ pub(crate) fn console_drawer(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn console_inner(app: &mut App, ui: &mut Ui, p: &Palette, id_salt_prefix: &str) {
-    let runs = app.runs.snapshot();
-    // the newest run is the one being watched, so the history reads top-down from it
-    let rows: Vec<ToolRun> = runs.into_iter().rev().collect();
-    let selected = app
+    // Snapshot lightweight metadata only so inactive runs' output buffers aren't cloned per frame.
+    let rows = app.runs.snapshot_meta_rev();
+    let selected_id = app
         .automation_run_sel
-        .and_then(|id| rows.iter().find(|r| r.id == id).cloned())
-        .or_else(|| rows.first().cloned());
+        .filter(|id| rows.iter().any(|r| r.id == *id))
+        .or_else(|| rows.first().map(|r| r.id));
+    let selected = selected_id.and_then(|id| app.runs.get(id));
 
     let mut cancel: Option<u64> = None;
     let mut clear = false;
@@ -2013,7 +2013,7 @@ const RUN_HISTORY_COLUMNS: [(&str, f32, f32); 5] = [
 fn run_history(
     ui: &mut Ui,
     p: &Palette,
-    rows: &[ToolRun],
+    rows: &[crate::tooling::ToolRunMeta],
     selected: Option<u64>,
     height: f32,
     pick: &mut Option<u64>,

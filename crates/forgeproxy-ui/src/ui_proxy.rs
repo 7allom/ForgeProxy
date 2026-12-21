@@ -1707,6 +1707,46 @@ pub fn annotation_bar(ui: &mut Ui, p: &Palette, store: &crate::store::Store, row
     });
 }
 
+#[derive(Clone)]
+struct CachedHistoryEntry {
+    project_epoch: u64,
+    history_rev: u64,
+    id: usize,
+    entry: Option<std::sync::Arc<crate::http::HttpEntry>>,
+}
+
+/// Load a history entry from SQLite with per-context caching keyed by `(project_epoch, history_rev, id)`
+/// so detail panes and open context menus do not re-query SQLite at 60 Hz.
+pub(crate) fn load_history_cached(
+    ctx: &egui::Context,
+    app: &App,
+    id: usize,
+) -> Option<std::sync::Arc<crate::http::HttpEntry>> {
+    let history_rev = app.global.history.revision();
+    let cache_id = egui::Id::new("cached_history_entry");
+    if let Some(hit) = ctx.data(|d| d.get_temp::<CachedHistoryEntry>(cache_id)) {
+        if hit.project_epoch == app.global.project_epoch
+            && hit.history_rev == history_rev
+            && hit.id == id
+        {
+            return hit.entry;
+        }
+    }
+    let entry = app.global.history.load(id);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedHistoryEntry {
+                project_epoch: app.global.project_epoch,
+                history_rev,
+                id,
+                entry: entry.clone(),
+            },
+        );
+    });
+    entry
+}
+
 /// Right-click menu for a history row or site map item. The scope and routing choices can't
 /// change the app while it is drawing, so they are returned for `scope_menu_apply` to carry
 /// out; a registered program is started where it is picked, which needs nothing undrawn.
@@ -1749,8 +1789,8 @@ pub fn scope_menu_pick_for(
         }
     }
     ui.separator();
-    // the row's messages are read from the store only while its menu is open
-    let full = app.global.history.load(e.id);
+    // Cached per (project_epoch, history_rev, id) so an open menu does not hit SQLite every frame.
+    let full = load_history_cached(ui.ctx(), app, e.id);
     if theme::context_menu_item(ui, &pal, "Copy as cURL", None, full.is_some()).on_hover_text("Copy the request as a curl command").clicked() {
         if let Some(full) = &full {
             ui.ctx().copy_text(crate::actions::entry_as_curl(full));

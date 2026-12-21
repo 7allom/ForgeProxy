@@ -576,12 +576,54 @@ impl ToolRun {
 
     /// The run's own account of itself for the history row: the exit status, when it has one.
     pub fn status_text(&self) -> String {
-        match (self.status, self.exit_code) {
-            (RunStatus::Succeeded, _) => RunStatus::Succeeded.label().to_string(),
-            (RunStatus::Detached, _) => RunStatus::Detached.label().to_string(),
-            (s, Some(code)) if s.finished() => format!("{} ({code})", s.label()),
-            (s, _) => s.label().to_string(),
+        format_run_status(self.status, self.exit_code)
+    }
+
+    pub fn meta(&self) -> ToolRunMeta {
+        ToolRunMeta {
+            id: self.id,
+            label: self.label.clone(),
+            target_url: self.target_url.clone(),
+            status: self.status,
+            exit_code: self.exit_code,
+            elapsed_ms: self.elapsed_ms,
+            imported_count: self.imported_count,
         }
+    }
+}
+
+/// Lightweight per-run metadata for UI history tables without cloning stdout/stderr buffers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRunMeta {
+    pub id: u64,
+    pub label: String,
+    pub target_url: String,
+    pub status: RunStatus,
+    pub exit_code: Option<i32>,
+    pub elapsed_ms: u128,
+    pub imported_count: usize,
+}
+
+impl ToolRunMeta {
+    pub fn elapsed_text(&self) -> String {
+        if self.elapsed_ms < 1000 {
+            format!("{} ms", self.elapsed_ms)
+        } else {
+            format!("{:.1} s", self.elapsed_ms as f64 / 1000.0)
+        }
+    }
+
+    pub fn status_text(&self) -> String {
+        format_run_status(self.status, self.exit_code)
+    }
+}
+
+fn format_run_status(status: RunStatus, exit_code: Option<i32>) -> String {
+    match (status, exit_code) {
+        (RunStatus::Succeeded, _) => RunStatus::Succeeded.label().to_string(),
+        (RunStatus::Detached, _) => RunStatus::Detached.label().to_string(),
+        (s, Some(code)) if s.finished() => format!("{} ({code})", s.label()),
+        (s, _) => s.label().to_string(),
     }
 }
 
@@ -974,6 +1016,11 @@ impl RunLog {
     /// Every run, oldest first.
     pub fn snapshot(&self) -> Vec<ToolRun> {
         self.guard().iter().cloned().collect()
+    }
+
+    /// Lightweight metadata for every run, newest first (avoids cloning output buffers per frame).
+    pub fn snapshot_meta_rev(&self) -> Vec<ToolRunMeta> {
+        self.guard().iter().rev().map(ToolRun::meta).collect()
     }
 
     pub fn get(&self, id: u64) -> Option<ToolRun> {
