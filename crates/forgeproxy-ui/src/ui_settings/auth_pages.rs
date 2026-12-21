@@ -61,8 +61,10 @@ pub(super) fn scanner_form_login(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 /// Project-scoped cookie jar and automatic session-handling rules.
 pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
-    let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
-    let macro_names: Vec<String> = mgr.macros.iter().map(|m| m.name.clone()).collect();
+    let mut rerun_macro: Option<crate::session::LoginMacro> = None;
+    {
+        let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+        let macro_names: Vec<String> = mgr.macros.iter().map(|m| m.name.clone()).collect();
     ui.horizontal(|ui| {
         ui.label(bold(format!("Cookie jar ({} cookies)", mgr.cookie_jar.entries.len()), theme::FONT_UI).color(p.strong));
         if theme::plain_button(ui, p, "Clear jar", !mgr.cookie_jar.entries.is_empty()).clicked() {
@@ -107,21 +109,35 @@ pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
                 mgr.vars.clear();
             }
         });
-        let mut pairs: Vec<(&String, &String)> = mgr.vars.iter().collect();
-        pairs.sort_by_key(|(k, _)| *k);
+        let mut pairs: Vec<(String, String)> = mgr.vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let first_macro = mgr.macros.first().cloned();
         theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let render_vars = |ui: &mut Ui| {
+            let mut render_vars = |ui: &mut Ui| {
                 for (k, v) in &pairs {
-                    ui.label(
-                        RichText::new(format!(
-                            "{{{{{k}}}}} = {}",
-                            if v.len() > 36 { format!("{}…", &v[..v.floor_char_boundary(36)]) } else { (*v).clone() },
-                        ))
-                        .size(theme::FONT_CAPTION)
-                        .monospace()
-                        .color(p.text),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{{{{{k}}}}} = {}",
+                                if v.len() > 36 { format!("{}...", &v[..v.floor_char_boundary(36)]) } else { v.clone() },
+                            ))
+                            .size(theme::FONT_CAPTION)
+                            .monospace()
+                            .color(p.text),
+                        );
+                        if let Some(exp) = crate::codec::jwt_expiry_now(v) {
+                            let col = jwt_expiry_color(p, exp.state);
+                            theme::status_pill(ui, p, &exp.label, col);
+                            if !matches!(exp.state, crate::codec::JwtExpiryState::Valid { .. }) {
+                                if let Some(m) = &first_macro {
+                                    if theme::compact_button(ui, p, "Re-run macro", !app.project.sess_macro_running).clicked() {
+                                        rerun_macro = Some(m.clone());
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
             };
             if pairs.len() > 6 {
@@ -289,6 +305,18 @@ pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
             d.remove_temp::<usize>(sel_id);
         }
     });
+    }
+    if let Some(m) = rerun_macro {
+        crate::actions::test_login_macro(app, m);
+    }
+}
+
+fn jwt_expiry_color(p: &Palette, state: crate::codec::JwtExpiryState) -> egui::Color32 {
+    match state {
+        crate::codec::JwtExpiryState::Valid { .. } => p.success,
+        crate::codec::JwtExpiryState::ExpiringSoon { .. } => p.medium,
+        crate::codec::JwtExpiryState::Expired { .. } => p.error,
+    }
 }
 
 /// Recorded login macros with response extractors (regex, header, JSON pointer).
@@ -316,6 +344,9 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                 mgr.macros.push(crate::session::LoginMacro { name: app.project.sess_new_macro_name.trim().to_string(), steps: Vec::new() });
                 app.project.sess_macro_sel = mgr.macros.len() - 1;
                 app.project.sess_new_macro_name.clear();
+            }
+            if theme::plain_button(ui, p, "+ OAuth2 token macro", true).clicked() {
+                app.project.oauth2_preset_modal = Some(crate::ui_auth_modals::OAuth2PresetDraft::default());
             }
             if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Delete", true).clicked() {
                 let removed_idx = app.project.sess_macro_sel;
@@ -349,6 +380,53 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
         if !app.project.sess_msg.is_empty() {
             ui.add_space(4.0);
             ui.label(RichText::new(&app.project.sess_msg).size(theme::FONT_CAPTION).color(p.disabled));
+        }
+        if let Some(trace) = &app.project.sess_macro_trace {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "Macro trace: {} ({} steps, {} ms, {})",
+                    trace.macro_name,
+                    trace.steps.len(),
+                    trace.total_elapsed_ms,
+                    if trace.succeeded { "OK" } else { "Failed" }
+                ))
+                .size(theme::FONT_CAPTION)
+                .color(if trace.succeeded { p.success } else { p.error }),
+            )
+            .id_salt("macro_run_trace_header")
+            .default_open(!trace.succeeded)
+            .show(ui, |ui| {
+                for st in &trace.steps {
+                    theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(bold(format!("Step {}: {} {}", st.step_index, st.method, st.url), theme::FONT_CAPTION).color(p.strong));
+                            if !st.status.is_empty() {
+                                theme::status_pill(ui, p, &st.status, p.badge_info);
+                            }
+                            ui.label(RichText::new(format!("{} ms | +{} cookies", st.elapsed_ms, st.set_cookies_added)).size(theme::FONT_CAPTION).color(p.disabled));
+                        });
+                        if let Some(err) = &st.error {
+                            ui.label(RichText::new(err).size(theme::FONT_CAPTION).color(p.error));
+                        }
+                        for ex in &st.extractors {
+                            let (txt, col) = match (&ex.matched, &ex.error) {
+                                (Some(val), _) => {
+                                    let preview = if val.len() > 28 { format!("{}...", &val[..val.floor_char_boundary(28)]) } else { val.clone() };
+                                    (format!("{{{{{}}}}} ({}) -> {preview}", ex.var_name, ex.target.label()), p.success)
+                                }
+                                (None, Some(err)) => (format!("{{{{{}}}}} ({}) -> {err}", ex.var_name, ex.target.label()), p.error),
+                                (None, None) => (format!("{{{{{}}}}} ({}) -> no match", ex.var_name, ex.target.label()), p.medium),
+                            };
+                            ui.label(RichText::new(txt).size(theme::FONT_CAPTION).monospace().color(col));
+                        }
+                        if !st.response_snippet.is_empty() {
+                            ui.label(RichText::new(&st.response_snippet).size(theme::FONT_CAPTION).monospace().color(p.disabled));
+                        }
+                    });
+                }
+            });
         }
         if let Some(m) = mgr.macros.get_mut(app.project.sess_macro_sel) {
             ui.add_space(6.0);
@@ -579,6 +657,9 @@ pub(super) fn user_identities(app: &mut App, ui: &mut Ui, p: &Palette) {
                             if theme::plain_button(ui, p, "×", true).on_hover_text("Remove header").clicked() {
                                 rem_hdr = Some(hi);
                             }
+                            if let Some(exp) = crate::codec::jwt_expiry_now(hval) {
+                                theme::status_pill(ui, p, &exp.label, jwt_expiry_color(p, exp.state));
+                            }
                         });
                     });
                 }
@@ -705,7 +786,12 @@ pub(super) fn platform_auth(app: &mut App, ui: &mut Ui, p: &Palette) {
                 match r.scheme {
                     AuthScheme::Bearer => {
                         theme::grid_label(ui, p, "Token:");
-                        ui.add(egui::TextEdit::singleline(&mut r.token).password(true).desired_width(240.0).hint_text("eyJ..."));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut r.token).password(true).desired_width(240.0).hint_text("eyJ..."));
+                            if let Some(exp) = crate::codec::jwt_expiry_now(&r.token) {
+                                theme::status_pill(ui, p, &exp.label, jwt_expiry_color(p, exp.state));
+                            }
+                        });
                         ui.end_row();
                     }
                     AuthScheme::ApiKey => {

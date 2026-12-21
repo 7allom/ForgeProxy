@@ -730,9 +730,13 @@ pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
     let session = app.session.clone();
     let tx = app.global.tx.clone();
     std::thread::spawn(move || {
-        let before_jar = session.lock().unwrap_or_else(|e| e.into_inner()).cookie_jar.clone();
+        let (before_jar, initial_vars) = {
+            let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+            (mgr.cookie_jar.clone(), mgr.vars.clone())
+        };
         let mut working_jar = before_jar.clone();
-        let msg = match macro_def.run(&mut working_jar, &opts) {
+        let (res, trace) = macro_def.run_traced(&mut working_jar, &initial_vars, &opts, None, None);
+        let msg = match res {
             Ok(vars) => {
                 let extracted = vars.len();
                 let cookies = {
@@ -745,7 +749,7 @@ pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
             }
             Err(e) => e,
         };
-        let _ = tx.send(Job::SessionMacroDone(msg));
+        let _ = tx.send(Job::SessionMacroDone { msg, trace: Some(trace) });
     });
 }
 

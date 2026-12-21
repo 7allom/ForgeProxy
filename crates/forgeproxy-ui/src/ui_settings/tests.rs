@@ -456,4 +456,72 @@ mod tests {
         assert_eq!(ids.len(), 4, "expected 4 segment buttons across two controls");
         assert_eq!(unique.len(), 4, "all segment buttons must have distinct widget IDs");
     }
+
+    #[test]
+    fn auth_settings_renders_jwt_expiry_macro_trace_and_oauth2_preset() {
+        use crate::test_utils::MockAppBuilder;
+
+        let (ctx, mut app) = MockAppBuilder::new().build_with_ctx();
+        ctx.enable_accesskit();
+        app.global.show_settings = true;
+        app.global.settings_page = SettingsPage::Authentication;
+
+        let hdr = crate::codec::base64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let pay = crate::codec::base64url_encode(br#"{"sub":"u1","exp":1000000000}"#);
+        let expired_jwt = format!("{hdr}.{pay}.sig");
+
+        {
+            let mut mgr = app.session.lock().unwrap();
+            mgr.vars.insert("access_token".into(), expired_jwt);
+            mgr.macros.push(crate::session::LoginMacro {
+                name: "DemoLogin".into(),
+                steps: vec![crate::session::MacroStep {
+                    method: "POST".into(),
+                    url: "https://app.test/login".into(),
+                    ..Default::default()
+                }],
+            });
+        }
+        app.project.sess_msg = "Macro 'DemoLogin' succeeded.".into();
+        app.project.sess_macro_trace = Some(crate::session::MacroRunTrace {
+            macro_name: "DemoLogin".into(),
+            steps: vec![crate::session::MacroStepTrace {
+                step_index: 1,
+                method: "POST".into(),
+                url: "https://app.test/login".into(),
+                status: "200 OK".into(),
+                elapsed_ms: 12,
+                set_cookies_added: 1,
+                extractors: vec![crate::session::ExtractorOutcome {
+                    var_name: "access_token".into(),
+                    target: crate::session::ExtractorTarget::JsonPointer,
+                    pattern: "/access_token".into(),
+                    matched: None,
+                    error: Some("JSON pointer '/access_token' not found.".into()),
+                }],
+                response_snippet: "{\"err\":\"missing\"}".into(),
+                error: None,
+            }],
+            total_elapsed_ms: 12,
+            succeeded: true,
+            error: None,
+        });
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| crate::ui_core::frame(&mut app, ctx));
+        let out = ctx.run(input, |ctx| crate::ui_core::frame(&mut app, ctx));
+        let update = out.platform_output.accesskit_update.expect("accesskit update");
+        let labels: Vec<String> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().map(str::to_string))
+            .collect();
+
+        assert!(labels.iter().any(|l| l.contains("+ OAuth2 token macro")), "missing OAuth2 button: {labels:?}");
+        assert!(labels.iter().any(|l| l.contains("Expired")), "missing JWT expiry pill: {labels:?}");
+        assert!(labels.iter().any(|l| l.contains("Macro trace: DemoLogin")), "missing macro trace: {labels:?}");
+    }
 }

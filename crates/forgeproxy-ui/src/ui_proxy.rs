@@ -1582,7 +1582,7 @@ fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
 
 /// What was chosen in a row's right-click menu.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum RowAction { AddToScope, RemoveFromScope, Highlight(Option<usize>), Send(crate::actions::SendTo), AddManualFinding }
+pub enum RowAction { AddToScope, RemoveFromScope, Highlight(Option<usize>), Send(crate::actions::SendTo), AddManualFinding, UseAsSession, CreateLoginMacro }
 
 /// Draw a small highlight swatch chip (matching Organizer's palette swatches).
 fn highlight_swatch(ui: &mut Ui, p: &Palette, colour: Option<egui::Color32>) {
@@ -1769,6 +1769,32 @@ pub fn scope_menu_pick_for(
     {
         pick = Some(RowAction::AddManualFinding);
     }
+    if source_tab == crate::state::Tab::Proxy {
+        ui.separator();
+        if theme::context_menu_item(ui, &pal, "Use as session…", None, full.is_some())
+            .on_hover_text("Extract cookies, Bearer token, or API-key headers into ForgeProxy auth")
+            .clicked()
+        {
+            pick = Some(RowAction::UseAsSession);
+        }
+        let multi_ids: Vec<usize> = if app.history_multi_sel.contains(&e.id) && app.history_multi_sel.len() > 1 {
+            app.history_multi_sel.iter().copied().collect()
+        } else {
+            vec![e.id]
+        };
+        let macro_label = if multi_ids.len() > 1 {
+            format!("Create login macro ({} requests)…", multi_ids.len())
+        } else {
+            "Create login macro…".into()
+        };
+        let macro_ok = full.is_some() && (1..=8).contains(&multi_ids.len());
+        if theme::context_menu_item(ui, &pal, &macro_label, None, macro_ok)
+            .on_hover_text("Synthesize a multi-step LoginMacro from 1-8 selected HTTP history requests")
+            .clicked()
+        {
+            pick = Some(RowAction::CreateLoginMacro);
+        }
+    }
     // the same programs the editors and viewers offer, so a row's menu is not the poorer for
     // being a row's menu
     if let Some(full) = &full {
@@ -1806,6 +1832,40 @@ pub fn scope_menu_apply(app: &mut App, e: &crate::http::EntryRow, prefix: &str, 
                     Some(e.id),
                 );
                 crate::ui_dash::open_manual_finding(app, draft);
+            }
+        }
+        RowAction::UseAsSession => {
+            if let Some(full) = app.global.history.load(e.id) {
+                let resp = full.response.text();
+                let resp_opt = (!resp.is_empty()).then_some(resp.as_ref());
+                app.project.auth_capture_modal = Some(crate::ui_auth_modals::AuthCaptureDraft::from_exchange(
+                    &crate::actions::entry_url(e),
+                    &crate::actions::raw_request(&full),
+                    resp_opt,
+                ));
+            }
+        }
+        RowAction::CreateLoginMacro => {
+            let mut ids: Vec<usize> = if app.history_multi_sel.contains(&e.id) && app.history_multi_sel.len() > 1 {
+                app.history_multi_sel.iter().copied().collect()
+            } else {
+                vec![e.id]
+            };
+            ids.sort_unstable();
+            ids.truncate(8);
+            let mut exchanges = Vec::new();
+            for id in ids {
+                if let Some(full) = app.global.history.load(id) {
+                    let resp = full.response.text();
+                    exchanges.push((
+                        crate::actions::entry_url(&full),
+                        crate::actions::raw_request(&full),
+                        (!resp.is_empty()).then(|| resp.into_owned()),
+                    ));
+                }
+            }
+            if !exchanges.is_empty() {
+                app.project.macro_builder_modal = Some(crate::ui_auth_modals::MacroBuilderDraft::from_exchanges(&exchanges));
             }
         }
     }
@@ -2096,6 +2156,144 @@ mod tests {
             !open.iter().any(|l| l == crate::ui_tools::MENU_TOOLS_SUBMENU),
             "and one program needs no submenu to hold it: {open:?}"
         );
+    }
+
+    #[test]
+    fn history_multiselect_shift_command_and_filter_pruning() {
+        let (ctx, mut app) = history_app();
+        app.global.history.push(
+            crate::test_utils::HttpFixture::get("shop.test", "/profile")
+                .with_response("200 OK", "ok")
+                .into_history_entry(2, "Proxy"),
+        );
+        app.global.history.push(
+            crate::test_utils::HttpFixture::get("other.test", "/health")
+                .with_response("200 OK", "ok")
+                .into_history_entry(3, "Proxy"),
+        );
+
+        let first = first_row_under(&frame(&ctx, &mut app, vec![]), "Host");
+        let row2 = egui::pos2(first.x, first.y + theme::ROW_HEIGHT);
+        let row3 = egui::pos2(first.x, first.y + theme::ROW_HEIGHT * 2.0);
+
+        // Plain click selects row 1
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(first),
+                egui::Event::PointerButton {
+                    pos: first,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: first,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.history_sel, Some(1));
+        assert!(app.history_multi_sel.is_empty());
+
+        // Shift+click row 3 selects 1..=3
+        let shift_mods = egui::Modifiers { shift: true, ..Default::default() };
+        let run_with_mods = |app: &mut App, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 800.0))),
+                events,
+                modifiers,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| crate::ui_core::frame(app, ctx));
+        };
+        run_with_mods(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(row3),
+                egui::Event::PointerButton {
+                    pos: row3,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: shift_mods,
+                },
+            ],
+            shift_mods,
+        );
+        run_with_mods(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: row3,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: shift_mods,
+            }],
+            shift_mods,
+        );
+        assert_eq!(app.history_multi_sel.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+
+        // Cmd/Ctrl+click row 2 toggles it off
+        let cmd_mods = egui::Modifiers { command: true, ..Default::default() };
+        run_with_mods(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(row2),
+                egui::Event::PointerButton {
+                    pos: row2,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: cmd_mods,
+                },
+            ],
+            cmd_mods,
+        );
+        run_with_mods(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: row2,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: cmd_mods,
+            }],
+            cmd_mods,
+        );
+        assert_eq!(app.history_multi_sel.iter().copied().collect::<Vec<_>>(), vec![1, 3]);
+
+        // Filtering out `other.test` prunes id 3 from history_multi_sel
+        app.history_filter.search_term = "shop.test".into();
+        let _ = frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.history_multi_sel.iter().copied().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn history_context_menu_offers_session_capture_and_macro_builder() {
+        let (ctx, mut app) = intercept_app();
+        app.proxy_sub = 1;
+        let mut entry = crate::test_utils::HttpFixture::get("api.shop.test", "/me")
+            .with_response("200 OK", "{\"ok\":true}")
+            .into_history_entry(1, "Proxy");
+        entry.request = "GET /me HTTP/1.1\r\nHost: api.shop.test\r\nAuthorization: Bearer jwt_xyz\r\n\r\n".into();
+        app.global.history.push(entry);
+
+        let open = history_row_menu(&ctx, &mut app);
+        assert!(open.iter().any(|l| l == "Use as session…"), "menu: {open:?}");
+        assert!(open.iter().any(|l| l == "Create login macro…"), "menu: {open:?}");
+
+        let row = app.global.history.rows()[0].clone();
+        scope_menu_apply(&mut app, &row, "https://api.shop.test", RowAction::UseAsSession);
+        let cap = app.project.auth_capture_modal.as_ref().expect("auth capture modal opened");
+        assert_eq!(cap.destination, crate::ui_auth_modals::AuthCaptureDestination::PlatformAuth);
+        app.project.auth_capture_modal = None;
+
+        scope_menu_apply(&mut app, &row, "https://api.shop.test", RowAction::CreateLoginMacro);
+        assert!(app.project.macro_builder_modal.is_some());
     }
 
     /// A registry too long to list is grouped behind a submenu, so a row's menu cannot grow
