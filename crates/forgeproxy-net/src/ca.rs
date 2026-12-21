@@ -631,7 +631,8 @@ mod tests {
         assert!(contains(&cert, b"shop.example.com"), "lower-cased, trailing dot dropped");
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let ymd = |ts: i64| { let (y, m, d) = crate::codec::unix_to_date(ts); format!("{:02}{m:02}{d:02}000000Z", y % 100) };
-        let times: Vec<String> = cert.windows(15).filter(|w| w[0] == 0x17 && w[1] == 13).map(|w| String::from_utf8_lossy(&w[2..15]).into_owned()).collect();
+        let is_utc_time = |w: &[u8]| w[0] == 0x17 && w[1] == 13 && w[14] == b'Z' && w[2..14].iter().all(u8::is_ascii_digit);
+        let times: Vec<String> = cert.windows(15).filter(|w| is_utc_time(w)).map(|w| String::from_utf8_lossy(&w[2..15]).into_owned()).collect();
         assert_eq!(times, [ymd(now - 86_400), ymd(now + LEAF_DAYS * 86_400)]);
         for bad in ["", "bad host", "a..b", "exa$mple.com", &"x".repeat(64), "*", "*.com", "*.example.com", "a*.example.com", "shop.*.example.com"] {
             assert!(matches!(ca.mint_leaf_cert(bad), Err(CaError::InvalidHost(_))), "{bad:?}");
