@@ -99,7 +99,13 @@ forgeproxy-ui.workspace = true
 image.workspace = true
 
 [dev-dependencies]
+forgeproxy-net.workspace = true
+forgeproxy-project.workspace = true
+forgeproxy-scanner.workspace = true
+rcgen.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde_json.workspace = true
 
 [profile.dev]
