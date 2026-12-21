@@ -167,17 +167,18 @@ pub fn audit_tls_origin(
     port: u16,
     opts: &crate::http::SendOptions,
 ) -> Vec<Finding> {
-    let Ok(route) = opts.net.upstream.route_for(host) else {
+    let clean_host = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    let Ok(route) = opts.net.upstream.route_for(clean_host) else {
         return Vec::new();
     };
-    let Ok(mut tcp) = crate::upstream::connect(route.as_ref(), host, port, opts.timeout) else {
+    let Ok(mut tcp) = crate::upstream::connect(route.as_ref(), clean_host, port, opts.timeout) else {
         return Vec::new();
     };
     let _ = tcp.set_read_timeout(Some(opts.timeout));
     let _ = tcp.set_write_timeout(Some(opts.timeout));
 
     let cfg: Arc<rustls::ClientConfig> = crate::upstream::insecure_client_config();
-    let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.to_string()) else {
+    let Ok(server_name) = rustls::pki_types::ServerName::try_from(clean_host.to_string()) else {
         return Vec::new();
     };
     let Ok(mut conn) = rustls::ClientConnection::new(cfg, server_name) else {

@@ -533,6 +533,81 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<Frame>> {
     Ok(Some(Frame { frame_type, flags, stream_id, payload }))
 }
 
+/// Like [`read_frame`], but tolerates short read timeouts (`WouldBlock`/`TimedOut`) so callers
+/// can check `stop` without discarding partially read frame bytes.
+fn read_frame_stoppable<R: Read>(
+    r: &mut R,
+    idle: std::time::Duration,
+    stop: &std::sync::atomic::AtomicBool,
+) -> io::Result<Option<Frame>> {
+    let is_timeout = |e: &io::Error| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
+    let mut last_activity = std::time::Instant::now();
+    let mut hdr = [0u8; 9];
+    let mut read = 0usize;
+    while read < 9 {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match r.read(&mut hdr[read..]) {
+            Ok(0) if read == 0 => return Ok(None),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF in HTTP/2 frame header")),
+            Ok(n) => {
+                read += n;
+                last_activity = std::time::Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_timeout(&e) => {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                if last_activity.elapsed() >= idle {
+                    return if read == 0 {
+                        Ok(None)
+                    } else {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out reading HTTP/2 frame header"))
+                    };
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+    if len > MAX_ACCEPTED_FRAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("HTTP/2 frame payload {len} exceeds {MAX_ACCEPTED_FRAME_LEN} bytes"),
+        ));
+    }
+    let frame_type = hdr[3];
+    let flags = hdr[4];
+    let stream_id = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+    let mut payload = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match r.read(&mut payload[filled..]) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF in HTTP/2 frame payload")),
+            Ok(n) => {
+                filled += n;
+                last_activity = std::time::Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if is_timeout(&e) => {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                if last_activity.elapsed() >= idle {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Timed out reading HTTP/2 frame payload"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(Frame { frame_type, flags, stream_id, payload }))
+}
+
 pub fn write_frame<W: Write>(w: &mut W, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> io::Result<()> {
     let len = payload.len();
     let sid = stream_id & 0x7fff_ffff;
@@ -1027,6 +1102,13 @@ pub fn exchange_client_stream<S: Read + Write>(
                     } else if !data.is_empty() {
                         truncated = true;
                     }
+                    if truncated {
+                        if (frame.flags & FLAG_END_STREAM) == 0 {
+                            let _ = write_rst_stream(stream, 1, ERR_CANCEL);
+                            let _ = stream.flush();
+                        }
+                        break;
+                    }
                 }
                 if wire_len > 0 {
                     conn_received_since_update += wire_len;
@@ -1417,6 +1499,11 @@ impl<S: Read + Write> H2ServerConn<S> {
         Ok(())
     }
 
+    /// Borrow the underlying transport stream (for example, to adjust socket read timeouts).
+    pub fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
     /// Read frames until the next complete client HTTP/2 request arrives (END_STREAM), or return
     /// `Ok(None)` when the client closes cleanly or sends `GOAWAY`.
     pub fn next_request(&mut self) -> Result<Option<H2Request>, String> {
@@ -1429,6 +1516,41 @@ impl<S: Read + Write> H2ServerConn<S> {
 
         loop {
             let Some(frame) = read_frame(&mut self.stream).map_err(|e| format!("HTTP/2 read error: {e}"))? else {
+                self.closed = true;
+                return Ok(None);
+            };
+            self.process_incoming_frame(frame)?;
+            if let Some(req) = self.ready_requests.pop_front() {
+                return Ok(Some(req));
+            }
+            if self.closed {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Like [`Self::next_request`], but polls `stop` when the underlying stream uses a short read
+    /// timeout, returning `Ok(None)` promptly on shutdown or after `idle` without traffic.
+    pub fn next_request_stoppable(
+        &mut self,
+        idle: std::time::Duration,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<H2Request>, String> {
+        if let Some(req) = self.ready_requests.pop_front() {
+            return Ok(Some(req));
+        }
+        if self.closed {
+            return Ok(None);
+        }
+
+        loop {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                self.closed = true;
+                return Ok(None);
+            }
+            let Some(frame) = read_frame_stoppable(&mut self.stream, idle, stop)
+                .map_err(|e| format!("HTTP/2 read error: {e}"))?
+            else {
                 self.closed = true;
                 return Ok(None);
             };
@@ -1727,7 +1849,8 @@ fn send_http2_once(
             "HTTP/2 requires an https:// target (ALPN h2); switch to Auto or HTTP/1.1 for plain HTTP.",
         );
     }
-    let (host, port_opt) = crate::http::split_authority(&authority);
+    let (raw_host, port_opt) = crate::http::split_authority(&authority);
+    let host = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(raw_host);
     let port = port_opt.unwrap_or(443);
     let match_target = crate::upstream::authority(host, port);
     let route = match opts.net.upstream.route_for(&match_target) {
@@ -2755,5 +2878,190 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(r.error.as_deref(), Some("Cancelled"));
         assert!(elapsed < std::time::Duration::from_secs(2), "H2 cancel must abort promptly: {elapsed:?}");
+    }
+
+    #[test]
+    fn exchange_client_stream_sends_rst_stream_on_max_body_truncation() {
+        struct MockStream {
+            read_buf: std::io::Cursor<Vec<u8>>,
+            written: Vec<u8>,
+        }
+        impl Read for MockStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.read_buf.read(buf)
+            }
+        }
+        impl Write for MockStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Case 1: overflowing DATA frame without END_STREAM -> sends RST_STREAM(ERR_CANCEL) and breaks.
+        let mut server_bytes = Vec::new();
+        write_settings(&mut server_bytes, &[]).unwrap();
+        let hdr_block = hpack_encode(&[(":status".into(), "200".into())]);
+        write_frame(&mut server_bytes, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdr_block).unwrap();
+        write_frame(&mut server_bytes, FRAME_DATA, 0, 1, b"0123456789").unwrap();
+        write_frame(&mut server_bytes, FRAME_DATA, FLAG_END_STREAM, 1, b"abcdefghij").unwrap();
+
+        let mut mock = MockStream { read_buf: std::io::Cursor::new(server_bytes), written: Vec::new() };
+        let resp = exchange_client_stream(&mut mock, "GET", "https", "example.test", "/", &[], b"", 5).unwrap();
+        assert!(resp.truncated, "body should be marked truncated");
+        assert_eq!(resp.body, b"01234");
+
+        // Skip client 24-byte preface and scan written frames for RST_STREAM(1, ERR_CANCEL).
+        let mut cur = std::io::Cursor::new(&mock.written[CLIENT_PREFACE.len()..]);
+        let mut saw_rst = false;
+        let mut saw_window_update_after = false;
+        while let Ok(Some(f)) = read_frame(&mut cur) {
+            if f.frame_type == FRAME_RST_STREAM && f.stream_id == 1 && f.payload == ERR_CANCEL.to_be_bytes() {
+                saw_rst = true;
+            }
+            if saw_rst && f.frame_type == FRAME_WINDOW_UPDATE {
+                saw_window_update_after = true;
+            }
+        }
+        assert!(saw_rst, "client must send RST_STREAM(ERR_CANCEL) on max_body truncation");
+        assert!(!saw_window_update_after, "client must not issue WINDOW_UPDATE after RST_STREAM");
+
+        // Case 2: overflowing DATA frame with END_STREAM already set -> no RST_STREAM needed.
+        let mut server_bytes2 = Vec::new();
+        write_settings(&mut server_bytes2, &[]).unwrap();
+        write_frame(&mut server_bytes2, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdr_block).unwrap();
+        write_frame(&mut server_bytes2, FRAME_DATA, FLAG_END_STREAM, 1, b"0123456789").unwrap();
+        let mut mock2 = MockStream { read_buf: std::io::Cursor::new(server_bytes2), written: Vec::new() };
+        let resp2 = exchange_client_stream(&mut mock2, "GET", "https", "example.test", "/", &[], b"", 5).unwrap();
+        assert!(resp2.truncated);
+        assert_eq!(resp2.body, b"01234");
+        let mut cur2 = std::io::Cursor::new(&mock2.written[CLIENT_PREFACE.len()..]);
+        while let Ok(Some(f)) = read_frame(&mut cur2) {
+            assert_ne!(f.frame_type, FRAME_RST_STREAM, "must not RST_STREAM when END_STREAM already received");
+        }
+
+        // Case 3: exact fit (len == max_body) -> not truncated.
+        let mut server_bytes3 = Vec::new();
+        write_settings(&mut server_bytes3, &[]).unwrap();
+        write_frame(&mut server_bytes3, FRAME_HEADERS, FLAG_END_HEADERS, 1, &hdr_block).unwrap();
+        write_frame(&mut server_bytes3, FRAME_DATA, FLAG_END_STREAM, 1, b"01234").unwrap();
+        let mut mock3 = MockStream { read_buf: std::io::Cursor::new(server_bytes3), written: Vec::new() };
+        let resp3 = exchange_client_stream(&mut mock3, "GET", "https", "example.test", "/", &[], b"", 5).unwrap();
+        assert!(!resp3.truncated);
+        assert_eq!(resp3.body, b"01234");
+    }
+
+    #[test]
+    fn next_request_stoppable_preserves_partial_frames_and_exits_on_stop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // Build a valid client preface + SETTINGS frame split with a simulated timeout mid-header.
+        let mut req_frame = Vec::new();
+        let hdrs = hpack_encode(&[
+            (":method".into(), "GET".into()),
+            (":scheme".into(), "https".into()),
+            (":authority".into(), "example.test".into()),
+            (":path".into(), "/partial".into()),
+        ]);
+        write_frame(&mut req_frame, FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &hdrs).unwrap();
+
+        struct ChunkedTimeoutStream {
+            chunks: std::collections::VecDeque<io::Result<Vec<u8>>>,
+            rem: Vec<u8>,
+            written: Vec<u8>,
+        }
+        impl Read for ChunkedTimeoutStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.rem.is_empty() {
+                    let n = self.rem.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.rem[..n]);
+                    self.rem.drain(..n);
+                    return Ok(n);
+                }
+                match self.chunks.pop_front() {
+                    Some(Ok(bytes)) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        if n < bytes.len() {
+                            self.rem.extend_from_slice(&bytes[n..]);
+                        }
+                        Ok(n)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(io::Error::new(io::ErrorKind::TimedOut, "poll")),
+                }
+            }
+        }
+        impl Write for ChunkedTimeoutStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut chunks = std::collections::VecDeque::new();
+        chunks.push_back(Ok(CLIENT_PREFACE.to_vec()));
+        chunks.push_back(Ok(req_frame[..3].to_vec()));
+        chunks.push_back(Err(io::Error::new(io::ErrorKind::TimedOut, "mid-header")));
+        chunks.push_back(Ok(req_frame[3..].to_vec()));
+
+        let stream = ChunkedTimeoutStream { chunks, rem: Vec::new(), written: Vec::new() };
+        let mut conn = H2ServerConn::accept(stream, 1024).unwrap();
+        let stop = AtomicBool::new(false);
+        let req = conn.next_request_stoppable(Duration::from_secs(5), &stop).unwrap().unwrap();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/partial");
+
+        // Now verify stop returns Ok(None) immediately even when stream keeps timing out.
+        stop.store(true, Ordering::SeqCst);
+        let next = conn.next_request_stoppable(Duration::from_secs(5), &stop).unwrap();
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn send_http2_request_handles_ipv6_literal_authority() {
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return; // Skip cleanly when IPv6 loopback is unavailable.
+        };
+        let port = listener.local_addr().unwrap().port();
+        let srv_cfg = test_tls_server_config(true);
+        let srv = std::thread::spawn(move || {
+            let Ok((tcp, _)) = listener.accept() else { return };
+            let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            let tls = rustls::StreamOwned::new(conn, tcp);
+            let mut h2 = H2ServerConn::accept(tls, 1024 * 1024).unwrap();
+            if let Ok(Some(req)) = h2.next_request() {
+                let _ = h2.send_response(req.stream_id, 200, &[], b"ipv6-h2-ok");
+            }
+            let _ = h2.into_inner().flush();
+        });
+
+        let mut opts = crate::http::SendOptions::default();
+        opts.net.verify_tls = false;
+        let r = send_http2_request_with(
+            "GET",
+            &format!("https://[::1]:{port}/v6"),
+            &[],
+            b"",
+            crate::http::RawSendConfig {
+                follow_redirects: false,
+                unpack: true,
+                preserve_content_length: false,
+                cancel: None,
+            },
+            false,
+            &opts,
+        );
+        srv.join().unwrap();
+        assert_eq!(r.error, None, "{r:?}");
+        assert_eq!(r.version, "HTTP/2");
+        assert_eq!(r.body, "ipv6-h2-ok");
     }
 }

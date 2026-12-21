@@ -3754,4 +3754,103 @@ mod tests {
         assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
         up_handle.join().unwrap();
     }
+
+    #[test]
+    fn target_tls_for_h1_offers_only_http11_even_when_h2_enabled() {
+        let sh = shared();
+        let mut cfg = (*sh.config()).clone();
+        cfg.enable_http2 = true;
+        cfg.verify_upstream_tls = false;
+
+        let h2_tls = sh.target_tls_for(&cfg, "example.test", 443).unwrap();
+        assert_eq!(h2_tls.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+
+        let h1_tls = sh.target_tls_for_h1(&cfg, "example.test", 443).unwrap();
+        assert_eq!(h1_tls.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        // Also verify custom injected upstream_tls carrying `h2` is stripped for HTTP/1.1-only paths.
+        let mut custom = (*upstream_client_config()).clone();
+        custom.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let sh_custom = Shared {
+            upstream_tls: Arc::new(custom),
+            ..sh.clone()
+        };
+        let mut verify_cfg = (*sh_custom.config()).clone();
+        verify_cfg.enable_http2 = true;
+        verify_cfg.verify_upstream_tls = true;
+        let custom_h1 = sh_custom.target_tls_for_h1(&verify_cfg, "example.test", 443).unwrap();
+        assert_eq!(custom_h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn invisible_tls_respects_decrypt_https_false() {
+        let ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let server_ca = Arc::new(CertificateAuthority::generate().unwrap());
+        let https_up = mock_https(server_ca.clone(), 1);
+        let sh = shared();
+        *sh.tls.lock().unwrap() = Some(Arc::new(TlsConfigCache::new(ca)));
+        sh.update_config(|c| c.decrypt_https = false);
+
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let running = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let opts = ListenerOptions {
+            invisible: true,
+            redirect_host: "127.0.0.1".into(),
+            redirect_port: https_up,
+            force_tls: false,
+        };
+        let listener = listen_with(sh.clone(), format!("127.0.0.1:{port}"), opts, running, stop).unwrap();
+
+        // Trust ONLY the upstream's own CA cert: if the proxy MITMs, the TLS handshake fails.
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(rustls_pki_types::CertificateDer::from(server_ca.ca_cert_der.clone())).unwrap();
+        let cfg = client_config_with(roots);
+        let sni = rustls_pki_types::ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let conn = rustls::ClientConnection::new(cfg, sni).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        tls.write_all(b"GET /opaque HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        tls.flush().unwrap();
+        let mut resp = String::new();
+        let _ = tls.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains("got GET /opaque"), "{resp}");
+        assert!(!resp.to_ascii_lowercase().contains("content-length:"), "raw upstream response must pass through untouched: {resp}");
+        drop(tls);
+        assert_eq!(listener.shutdown(Duration::from_secs(2)), 0);
+        assert_eq!(sh.history.len(), 0, "opaque tunnel must not decrypt or record traffic");
+    }
+
+    #[test]
+    fn serve_h2_requests_exits_promptly_when_stop_is_set() {
+        let sh = shared();
+        sh.update_config(|c| c.read_timeout_secs = 30);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let sh_srv = sh.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let at = Target { https: true, host: "127.0.0.1".into(), port };
+            tls_h2::serve_h2_requests(&sh_srv, &mut sock, &at, &stop_srv);
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(crate::h2::CLIENT_PREFACE).unwrap();
+        client.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let started = std::time::Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "serve_h2_requests must exit promptly on stop, took {:?}",
+            started.elapsed()
+        );
+    }
 }

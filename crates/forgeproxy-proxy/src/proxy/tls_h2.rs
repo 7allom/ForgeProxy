@@ -225,10 +225,15 @@ fn invisible_tls(
     };
     let dest_port = if opts.redirect_port != 0 { opts.redirect_port } else { 443 };
     let Some(cert_host) = cert_host else { return };
-    if should_passthrough_tls(&cert_host, &cfg_snap.tls_passthrough)
+    if !cfg_snap.decrypt_https
+        || should_passthrough_tls(&cert_host, &cfg_snap.tls_passthrough)
         || should_passthrough_tls(&dest_host, &cfg_snap.tls_passthrough)
     {
-        log(&sh.events, format!("Invisible TLS passthrough enabled for {cert_host}; tunneling opaque TCP"));
+        if !cfg_snap.decrypt_https {
+            log(&sh.events, format!("Invisible TLS decryption disabled for {cert_host}; tunneling opaque TCP"));
+        } else {
+            log(&sh.events, format!("Invisible TLS passthrough enabled for {cert_host}; tunneling opaque TCP"));
+        }
         if let Ok(upstream) = sh.connect_target(&cfg_snap, &dest_host, dest_port) {
             upstream_io::relay_raw_tunnel(client, upstream, &early, cfg_snap.read_timeout(), stop);
         } else {
@@ -480,7 +485,7 @@ pub(super) fn parse_wire_request_bytes(wire: &[u8]) -> (String, String, Vec<(Str
 /// Serve decrypted HTTP/2 streams on a TLS connection whose ALPN negotiated `h2`.
 /// Delegates Match & Replace, Rhai hooks, Request/Response Intercept, Platform Auth, upstream
 /// routing, and history recording to the unified [`pipeline`] module.
-pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at: &Target, stop: &AtomicBool) {
+pub(super) fn serve_h2_requests<S: Read + Write + PollTimeout>(sh: &Shared, stream: &mut S, at: &Target, stop: &AtomicBool) {
     let mut h2 = match crate::h2::H2ServerConn::accept(stream, MAX_REQUEST_BODY as usize) {
         Ok(c) => c,
         Err(e) => {
@@ -488,8 +493,10 @@ pub(super) fn serve_h2_requests<S: Read + Write>(sh: &Shared, stream: &mut S, at
             return;
         }
     };
+    let idle = sh.read_timeout();
+    h2.stream_mut().set_read_timeout_only(STOP_POLL);
     while !stop.load(Ordering::SeqCst) {
-        let req = match h2.next_request() {
+        let req = match h2.next_request_stoppable(idle, stop) {
             Ok(Some(r)) => r,
             Ok(None) => break,
             Err(e) => {
