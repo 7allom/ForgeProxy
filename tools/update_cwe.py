@@ -5,7 +5,8 @@
     python3 tools/update_cwe.py --from-dir <dir>    # or read the API's JSON from files
 
 Writes assets/cwe/catalog.json, the file the app embeds. Only the CWEs the scanner can
-actually report are kept -- the numbers in the IssueDef constants of src/scan.rs -- each with
+actually report are kept -- the numbers in the IssueDef constants of
+crates/forgeproxy-core/src/findings.rs -- each with
 MITRE's official name, description and potential mitigations. Add a check with a new CWE,
 run this again, and its explanation comes with it; the test suite fails until you do.
 
@@ -33,7 +34,7 @@ MAX_MITIGATIONS = 4
 
 
 def scanner_cwes():
-    """The CWE numbers of every `pub const NAME: IssueDef = (89, ...)` in src/scan.rs."""
+    """The CWE numbers of every `pub const NAME: IssueDef = (89, ...)` in findings.rs."""
     found = {int(n) for n in re.findall(r"^pub const \w+: IssueDef =\s*\(\s*(\d+),", SCAN_RS.read_text(), re.M)}
     if not found:
         sys.exit(f"no IssueDef constants found in {SCAN_RS}")
@@ -49,7 +50,7 @@ def get_json(url, allow_404=False):
         if e.code == 404:
             if allow_404:
                 return None
-            sys.exit(f"{url}: 404 -- one of the numbers in src/scan.rs is not a current CWE entry")
+            sys.exit(f"{url}: 404 -- one of the numbers in {SCAN_RS} is not a current CWE entry")
         raise
     except urllib.error.URLError as e:
         sys.exit(f"could not reach {API} ({e.reason}); try --from-dir with a copy of MITRE's json_repo")
@@ -155,7 +156,7 @@ def main():
     entries = sorted((entry(w) for w in weaknesses if w.get("Status") != "Deprecated"), key=lambda e: e["id"])
     missing = ids - {e["id"] for e in entries}
     if missing:
-        sys.exit(f"MITRE has no current weakness for CWE {sorted(missing)}; check the numbers in src/scan.rs")
+        sys.exit(f"MITRE has no current weakness for CWE {sorted(missing)}; check the numbers in {SCAN_RS}")
 
     head = {
         "version": str(version.get("ContentVersion", "unknown")),

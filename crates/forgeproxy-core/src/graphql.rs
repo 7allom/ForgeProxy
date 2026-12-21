@@ -473,9 +473,13 @@ fn settle(out: &mut String, at_line_start: &mut bool, pending_space: &mut bool, 
 fn copy_string_literal(out: &mut String, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     // Check for GraphQL block string `"""..."""`
     if chars.peek() == Some(&'"') {
-        out.push(chars.next().unwrap());
+        if let Some(q1) = chars.next() {
+            out.push(q1);
+        }
         if chars.peek() == Some(&'"') {
-            out.push(chars.next().unwrap());
+            if let Some(q2) = chars.next() {
+                out.push(q2);
+            }
             let mut quotes = 0u8;
             while let Some(c) = chars.next() {
                 out.push(c);

@@ -338,15 +338,14 @@ fn graphql_doc_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
     };
     while i < s.len() {
         let rest = &s[i..];
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else { break };
         let (end, col) = if ch == '#' {
             let e = rest.find('\n').map_or(s.len(), |k| i + k);
             (e, p.ed_line_numbers)
         } else if ch == '"' {
             let mut j = i + 1;
             let mut esc = false;
-            while j < s.len() {
-                let c = s[j..].chars().next().unwrap();
+            while let Some(c) = s[j..].chars().next() {
                 j += c.len_utf8();
                 if esc {
                     esc = false;
@@ -359,22 +358,19 @@ fn graphql_doc_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
             (j, p.syn_string)
         } else if ch == '$' || ch == '@' {
             let mut j = i + ch.len_utf8();
-            while j < s.len() {
-                let c = s[j..].chars().next().unwrap();
+            while let Some(c) = s[j..].chars().next() {
                 if c.is_ascii_alphanumeric() || c == '_' { j += c.len_utf8(); } else { break; }
             }
             (j, if ch == '$' { p.ed_param_name } else { p.syn_literal })
         } else if ch == '-' || ch.is_ascii_digit() {
             let mut j = i + ch.len_utf8();
-            while j < s.len() {
-                let c = s[j..].chars().next().unwrap();
+            while let Some(c) = s[j..].chars().next() {
                 if c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-') { j += 1; } else { break; }
             }
             (j, p.syn_number)
         } else if ch.is_ascii_alphabetic() || ch == '_' {
             let mut j = i + 1;
-            while j < s.len() {
-                let c = s[j..].chars().next().unwrap();
+            while let Some(c) = s[j..].chars().next() {
                 if c.is_ascii_alphanumeric() || c == '_' { j += 1; } else { break; }
             }
             let word = &s[i..j];
@@ -409,12 +405,11 @@ fn json_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
     };
     while i < s.len() {
         let rest = &s[i..];
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else { break };
         let (end, col) = if ch == '"' {
             let mut j = i + 1;
             let mut esc = false;
-            while j < s.len() {
-                let c = s[j..].chars().next().unwrap();
+            while let Some(c) = s[j..].chars().next() {
                 j += c.len_utf8();
                 if esc {
                     esc = false;
@@ -429,8 +424,7 @@ fn json_spans(job: &mut LayoutJob, p: &Palette, s: &str, size: f32) {
             (j, if key { p.syn_key } else { p.syn_string })
         } else if ch == '-' || ch.is_ascii_digit() {
             let mut j = i + 1;
-            while j < s.len() {
-                let c = s[j..].chars().next().unwrap();
+            while let Some(c) = s[j..].chars().next() {
                 if c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-') { j += 1; } else { break; }
             }
             (j, p.syn_number)

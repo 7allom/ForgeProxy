@@ -1472,11 +1472,10 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
     };
     let lines = text_now.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
     let digits = lines.to_string().len().max(3);
-    let mut out = None;
     // the message's vertical scroll offset, reported each frame so the gutter can follow it
     let offset_id = egui::Id::new(id).with("gutter_follow");
     let min_height = min_height.max(32.0);
-    crate::theme::input_frame(p).show(ui, |ui| {
+    let out = crate::theme::input_frame(p).show(ui, |ui| {
         let inner_h = (min_height - 2.0).max(28.0);
         ui.set_min_height(inner_h);
         ui.horizontal_top(|ui| {
@@ -1558,16 +1557,16 @@ fn show_text(ui: &mut Ui, p: &Palette, id: &str, buf: Buffer, style: Style, min_
                         ui.scroll_to_rect(at.expand(row_h), Some(egui::Align::Center));
                     }
                 }
-                out = Some(shown);
+                shown
             });
             let prev: f32 = ui.ctx().data(|d| d.get_temp(offset_id)).unwrap_or(0.0);
             if (area.state.offset.y - prev).abs() > 0.5 {
                 ui.ctx().data_mut(|d| d.insert_temp(offset_id, area.state.offset.y));
                 ui.ctx().request_repaint();
             }
-        });
-    });
-    let out = out.unwrap();
+            area.inner
+        }).inner
+    }).inner;
     // remembered for find: which widget this pane is, and whether it is the one in use
     let (focused, hovered, last_drawn) = active_pane_ids();
     let pass = ctx.cumulative_pass_nr();

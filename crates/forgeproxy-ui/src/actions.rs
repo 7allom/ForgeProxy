@@ -1943,10 +1943,13 @@ pub fn interactor_session(app: &mut App) -> &mut crate::interactor::OastSession 
     });
     if !matches {
         let first = candidates.into_iter().next().unwrap_or(server);
-        app.interactor_session = Some(crate::interactor::OastSession::begin(&first));
         app.interactor_registering = false;
+        return app.interactor_session.insert(crate::interactor::OastSession::begin(&first));
     }
-    app.interactor_session.as_mut().expect("a session was just put there")
+    app.interactor_session.get_or_insert_with(|| {
+        let first = candidates.into_iter().next().unwrap_or(server);
+        crate::interactor::OastSession::begin(&first)
+    })
 }
 
 /// Politely deregister a previously registered Interactsh session in the background.
