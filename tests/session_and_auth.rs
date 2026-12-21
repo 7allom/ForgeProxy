@@ -798,21 +798,43 @@ fn strict_h2_ntlm_returns_clear_error_hint() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        if let Ok((sock, _)) = listener.accept() {
-            let conn = rustls::ServerConnection::new(scfg).unwrap();
-            let mut tls = rustls::StreamOwned::new(conn, sock);
-            if let Ok(mut h2) = H2ServerConn::accept(&mut tls, 1024 * 1024) {
-                if let Ok(Some(req)) = h2.next_request() {
-                    let _ = h2.send_response(
-                        req.stream_id,
-                        401,
-                        &[("www-authenticate".into(), "NTLM".into())],
-                        b"ntlm required",
-                    );
-                }
+    let server = std::thread::spawn(move || -> Result<(), String> {
+        let (sock, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+        let conn = rustls::ServerConnection::new(scfg).map_err(|e| format!("tls server conn: {e}"))?;
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        let last_stream_id;
+        {
+            let mut h2 = H2ServerConn::accept(&mut tls, 1024 * 1024)
+                .map_err(|e| format!("h2 accept: {e}"))?;
+            let req = h2
+                .next_request()
+                .map_err(|e| format!("h2 next_request: {e}"))?
+                .ok_or_else(|| "mock H2 server received no request".to_string())?;
+            last_stream_id = req.stream_id;
+            h2.send_response(
+                req.stream_id,
+                401,
+                &[("www-authenticate".into(), "NTLM".into())],
+                b"ntlm required",
+            )
+            .map_err(|e| format!("h2 send_response: {e}"))?;
+        }
+        // Gracefully close H2 + TLS + TCP and drain unread client bytes so Windows
+        // does not emit a TCP RST (os error 10054) while the client reads the 401.
+        let _ = h2::write_goaway(&mut tls, last_stream_id, 0);
+        let _ = tls.flush();
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+        let _ = tls.sock.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+        let mut drain = [0u8; 4096];
+        loop {
+            match tls.sock.read(&mut drain) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
         }
+        Ok(())
     });
 
     let mut opts = SendOptions::default();
@@ -834,6 +856,10 @@ fn strict_h2_ntlm_returns_clear_error_hint() {
         false,
         &opts,
     );
+    server
+        .join()
+        .expect("mock H2 server thread panicked")
+        .expect("mock H2 server failed");
     let err = res.error.expect("expected strict H2 NTLM error");
     assert!(
         err.contains("NTLM") && (err.contains("Auto") || err.contains("HTTP/1.1")),
