@@ -3040,7 +3040,14 @@ mod tests {
             if let Ok(Some(req)) = h2.next_request() {
                 let _ = h2.send_response(req.stream_id, 200, &[], b"ipv6-h2-ok");
             }
-            let _ = h2.into_inner().flush();
+            let mut tls = h2.into_inner();
+            let _ = tls.flush();
+            tls.conn.send_close_notify();
+            let _ = tls.conn.write_tls(&mut tls.sock);
+            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+            let _ = tls.sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut drain = [0u8; 256];
+            while tls.sock.read(&mut drain).unwrap_or(0) > 0 {}
         });
 
         let mut opts = crate::http::SendOptions::default();
