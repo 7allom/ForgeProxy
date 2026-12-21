@@ -2209,7 +2209,10 @@ mod kittest_ui_tests {
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").simulate_click();
             harness.run();
             assert!(harness.state().global.project_dialog.is_none(), "{vp_name}: Cancel closed ProjectDialog");
-            harness.state_mut().global.exit_after_save = false;
+            assert!(
+                !harness.state().global.exit_after_save,
+                "{vp_name}: Cancel cleared exit_after_save"
+            );
 
             // 6. Settings window: open via gear -> switch to Display -> scroll to Theme -> toggle Dark Workstation -> CA modal
             harness.get_by_role_and_label(egui::accesskit::Role::Button, "Settings").simulate_click();

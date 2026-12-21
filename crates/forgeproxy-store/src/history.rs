@@ -394,6 +394,8 @@ pub type MessageSearch = BackgroundHits;
 struct SearchState {
     /// What the hits answer, as a key: a new key is a new question.
     key: Option<String>,
+    /// Store epoch this search state belongs to, so project switches with `last_id >= searched_to` reset.
+    store_epoch: u64,
     hits: Arc<HashSet<usize>>,
     /// Every entry up to this id has been read.
     searched_to: usize,
@@ -459,14 +461,16 @@ impl BackgroundHits {
         read: impl FnOnce(&crate::store::Store, usize, &std::sync::atomic::AtomicBool) -> Vec<usize> + Send + 'static,
         done: impl Fn() + Send + 'static,
     ) -> MessageHits {
+        let store_epoch = store.epoch();
         let last_id = store.rows().back().map_or(0, |r| r.id);
         let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // a new question, or a store that started over (another project, or cleared)
-        if st.key.as_ref() != Some(&key) || last_id < st.searched_to {
+        if st.key.as_ref() != Some(&key) || st.store_epoch != store_epoch || last_id < st.searched_to {
             st.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             st.generation += 1;
             *st = SearchState {
                 key: Some(key),
+                store_epoch,
                 generation: st.generation,
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 ..SearchState::default()
@@ -1272,5 +1276,60 @@ mod tests {
         let final_hits = search.ask("query-2".into(), &store, |_, _, _| vec![2], || {});
         assert!(!final_hits.searching);
         assert_eq!(final_hits.hits.iter().copied().collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
+    fn background_hits_resets_when_store_epoch_changes_even_with_higher_last_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgeproxy-bghits-epoch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj_b = dir.join("proj_b.forge");
+        {
+            let sb = crate::store::Store::at(&proj_b).unwrap();
+            sb.push(entry(1, "https://b.test/one", "200 OK"));
+            let mut e2 = entry(2, "https://b.test/two", "200 OK");
+            e2.response = "alpha-in-b".into();
+            sb.push(e2);
+            sb.flush();
+        }
+
+        let store = crate::store::Store::temporary();
+        let mut e1 = entry(1, "https://a.test/one", "200 OK");
+        e1.response = "alpha-in-a".into();
+        store.push(e1);
+        store.flush();
+
+        let search = BackgroundHits::default();
+        let done_a = Arc::new(std::sync::Barrier::new(2));
+        let da = done_a.clone();
+        let _ = search.ask(
+            "alpha".into(),
+            &store,
+            |s, after, cancel| s.search_messages_cancellable(after, cancel, |b| b.windows(5).any(|w| w == b"alpha")),
+            move || { da.wait(); },
+        );
+        done_a.wait();
+        let hits_a = search.ask("alpha".into(), &store, |_, _, _| vec![], || {});
+        assert_eq!(hits_a.hits.iter().copied().collect::<Vec<_>>(), vec![1]);
+
+        // Open project B whose last_id (2) > searched_to (1)
+        store.open(&proj_b).unwrap();
+        let done_b = Arc::new(std::sync::Barrier::new(2));
+        let db = done_b.clone();
+        let _ = search.ask(
+            "alpha".into(),
+            &store,
+            |s, after, cancel| s.search_messages_cancellable(after, cancel, |b| b.windows(5).any(|w| w == b"alpha")),
+            move || { db.wait(); },
+        );
+        done_b.wait();
+        let hits_b = search.ask("alpha".into(), &store, |_, _, _| vec![], || {});
+        assert_eq!(hits_b.hits.iter().copied().collect::<Vec<_>>(), vec![2]);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

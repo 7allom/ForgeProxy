@@ -192,6 +192,8 @@ pub struct SiteMap {
     node_count: usize,
     /// Lowest history id already pruned up to, avoiding redundant tree walks.
     pruned_before: usize,
+    /// Store epoch last synced from, so switching to a project with `last_id >= cursor` rebuilds.
+    store_epoch: u64,
 }
 
 /// Split a URL into its normalized origin ("scheme://authority") and its path (no query or fragment),
@@ -327,11 +329,12 @@ impl SiteMap {
             site_map_eligible: Option<bool>,
         }
 
+        let store_epoch = store.epoch();
         let (rebuild, min_id, snapshot) = {
             let hist = store.rows();
             let first_id = hist.front().map(|e| e.id).unwrap_or(0);
             let last_id = hist.back().map(|e| e.id).unwrap_or(0);
-            let rebuild = *cursor == 0 || last_id < *cursor;
+            let rebuild = *cursor == 0 || last_id < *cursor || self.store_epoch != store_epoch;
             let to_row = |e: &std::sync::Arc<crate::http::EntryRow>| SyncRow {
                 url: crate::http::entry_url(e),
                 path: e.path.clone(),
@@ -362,6 +365,7 @@ impl SiteMap {
         } else if min_id > 1 {
             self.prune_before(min_id);
         }
+        self.store_epoch = store_epoch;
 
         for row in snapshot {
             let origin = origin_for(&row.url);
@@ -1509,6 +1513,62 @@ mod tests {
             let full = format!("{origin}{dropped}");
             assert!(!map.contains_url(&full), "expected {full} to be excluded from rebuilt SiteMap");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sitemap_rebuilds_when_store_epoch_changes_even_with_higher_last_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgeproxy-sitemap-epoch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj_b = dir.join("proj_b.forge");
+
+        let mk = |id: usize, url: &str| crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                host: "app.test".into(),
+                path: url.strip_prefix("https://app.test").unwrap_or("/").into(),
+                status: "200 OK".into(),
+                length: 10,
+                mime: "text/html".into(),
+                url: url.into(),
+                site_map_eligible: Some(true),
+                ..Default::default()
+            },
+            request: crate::http::Message::from("GET / HTTP/1.1\r\nHost: app.test\r\n\r\n"),
+            response: crate::http::Message::from("HTTP/1.1 200 OK\r\n\r\nok"),
+        };
+
+        {
+            let sb = crate::store::Store::at(&proj_b).unwrap();
+            sb.push(mk(1, "https://app.test/new-a"));
+            sb.push(mk(2, "https://app.test/new-b"));
+            sb.flush();
+        }
+
+        let store = crate::store::Store::temporary();
+        store.push(mk(1, "https://app.test/old"));
+        store.flush();
+
+        let mut map = SiteMap::default();
+        let mut cursor = 0;
+        let mut baselines = SiteMapBaselines::new();
+        let confirmed = HashSet::new();
+        map.sync_from_store(&store, &mut cursor, &mut baselines, &confirmed);
+        assert!(map.contains_url("https://app.test/old"));
+
+        store.open(&proj_b).unwrap();
+        map.sync_from_store(&store, &mut cursor, &mut baselines, &confirmed);
+        assert!(!map.contains_url("https://app.test/old"));
+        assert!(map.contains_url("https://app.test/new-a"));
+        assert!(map.contains_url("https://app.test/new-b"));
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

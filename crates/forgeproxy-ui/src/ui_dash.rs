@@ -830,6 +830,8 @@ fn merge_duplicate_finding(dst: &mut Finding, incoming: Finding) {
         if !chosen.is_false_positive() && dst.is_false_positive() {
             chosen.status = dst.status;
             chosen.severity = dst.severity;
+        } else if chosen.status == FindingStatus::New && dst.status != FindingStatus::New {
+            chosen.status = dst.status;
         }
         if chosen.severity_override.is_none() && dst.severity_override.is_some() {
             chosen.severity_override = dst.severity_override;
@@ -847,6 +849,21 @@ fn merge_duplicate_finding(dst: &mut Finding, incoming: Finding) {
         }
         if dst.original_severity.is_none() {
             dst.original_severity = incoming.original_severity;
+        }
+        if !dst.is_false_positive() && incoming.is_false_positive() {
+            dst.status = incoming.status;
+            dst.severity = incoming.severity;
+        } else if dst.status == FindingStatus::New && incoming.status != FindingStatus::New {
+            dst.status = incoming.status;
+        }
+        if dst.severity_override.is_none() && incoming.severity_override.is_some() {
+            dst.severity_override = incoming.severity_override;
+            if !dst.is_false_positive() {
+                dst.severity = incoming.severity;
+            }
+        }
+        if dst.notes.trim().is_empty() && !incoming.notes.trim().is_empty() {
+            dst.notes = incoming.notes;
         }
     }
 }
@@ -3879,5 +3896,63 @@ mod tests {
             }),
             "expanded evidence should render marker past 2 KiB"
         );
+    }
+
+    #[test]
+    fn merge_duplicate_finding_preserves_triage_in_both_directions() {
+        // dst has higher evidence score, incoming carries analyst triage
+        let mut dst = Finding {
+            confidence: crate::scan::Confidence::Firm,
+            request: "GET / HTTP/1.1\r\n\r\n".into(),
+            response: "HTTP/1.1 200 OK\r\n\r\n".into(),
+            ..Default::default()
+        };
+        let mut incoming = Finding {
+            confidence: crate::scan::Confidence::Tentative,
+            notes: "verified by analyst".into(),
+            ..Default::default()
+        };
+        incoming.status = FindingStatus::Confirmed;
+        incoming.severity_override = Some(Severity::High);
+        incoming.severity = Severity::High;
+
+        merge_duplicate_finding(&mut dst, incoming);
+        assert_eq!(dst.status, FindingStatus::Confirmed);
+        assert_eq!(dst.severity_override, Some(Severity::High));
+        assert_eq!(dst.severity, Severity::High);
+        assert_eq!(dst.notes, "verified by analyst");
+
+        // dst has higher evidence score, incoming is FalsePositive
+        let mut dst_fp = Finding {
+            confidence: crate::scan::Confidence::Firm,
+            request: "GET / HTTP/1.1\r\n\r\n".into(),
+            response: "HTTP/1.1 200 OK\r\n\r\n".into(),
+            severity: Severity::Medium,
+            ..Default::default()
+        };
+        let mut inc_fp = Finding {
+            confidence: crate::scan::Confidence::Tentative,
+            severity: Severity::Info,
+            ..Default::default()
+        };
+        inc_fp.status = FindingStatus::FalsePositive;
+        merge_duplicate_finding(&mut dst_fp, inc_fp);
+        assert_eq!(dst_fp.status, FindingStatus::FalsePositive);
+        assert_eq!(dst_fp.severity, Severity::Info);
+
+        // incoming has higher evidence score, dst is Confirmed
+        let mut dst_conf = Finding {
+            confidence: crate::scan::Confidence::Tentative,
+            status: FindingStatus::Confirmed,
+            ..Default::default()
+        };
+        let inc_rich = Finding {
+            confidence: crate::scan::Confidence::Firm,
+            request: "GET / HTTP/1.1\r\n\r\n".into(),
+            response: "HTTP/1.1 200 OK\r\n\r\n".into(),
+            ..Default::default()
+        };
+        merge_duplicate_finding(&mut dst_conf, inc_rich);
+        assert_eq!(dst_conf.status, FindingStatus::Confirmed);
     }
 }
