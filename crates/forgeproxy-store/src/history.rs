@@ -536,23 +536,36 @@ mod tests {
     }
 
     /// Every GraphQL request is the same method on the same path, so the operation is the
-    /// only thing in the row that tells one apart from another: the search box has to reach it.
+    /// only thing in the row that tells one apart from another: both keyed `op:` and bare-word
+    /// FTS5 queries have to reach it.
     #[test]
     fn the_search_box_matches_an_operation() {
         let mut e = entry(1, "http://a.test/graphql", "200 OK");
         e.graphql = "mutation SignIn".into();
-        let rows = [Arc::new(e)];
+        let store = crate::store::Store::temporary();
+        store.push(e);
+        store.flush();
+        let row = store.rows().front().cloned().expect("row exists");
         let scope = TargetScope::default();
 
-        let f = HistoryFilter { query: "signin".into(), ..Default::default() };
-        assert!(f.matches(&rows[0], &scope, &skip(), &Default::default()), "a search matches the operation, whatever its case");
+        // Keyed `op:` runs on the row-only fast path (no worker hits needed).
+        let mut f = HistoryFilter { query: "op:signin".into(), ..Default::default() };
+        assert!(f.matches(&row, &scope, &skip(), &Default::default()), "op: matches the operation, whatever its case");
+        f.query = "op:mutation".into();
+        assert!(f.matches(&row, &scope, &skip(), &Default::default()), "op: matches the kind on its own");
+        f.query = "op:signup".into();
+        assert!(!f.matches(&row, &scope, &skip(), &Default::default()), "op: does not match an operation that isn't there");
 
-        let mut f = f;
-        f.query = "mutation".into();
-        assert!(f.matches(&rows[0], &scope, &skip(), &Default::default()), "and matches the kind on its own");
-
-        f.query = "signup".into();
-        assert!(!f.matches(&rows[0], &scope, &skip(), &Default::default()), "and does not match an operation that isn't there");
+        // Bare-word queries run via FTS5 against `meta_text` (which indexes `graphql`).
+        let fts_match = |q: &str| -> bool {
+            let filter = HistoryFilter { query: q.into(), ..Default::default() };
+            let compiled = filter.compile_query(&[], &[]).unwrap().unwrap();
+            let hits: Arc<HashSet<usize>> = Arc::new(store.query_entries(&compiled).into_iter().collect());
+            filter.matches(&row, &scope, &skip(), &FilterHits { query: Some(hits) })
+        };
+        assert!(fts_match("signin"), "a bare-word search matches the operation, whatever its case");
+        assert!(fts_match("mutation"), "and matches the kind on its own");
+        assert!(!fts_match("signup"), "and does not match an operation that isn't there");
     }
 
     /// Sorting by the operation groups a GraphQL session by what it was doing.
