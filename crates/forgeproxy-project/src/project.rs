@@ -396,6 +396,9 @@ pub struct ProjectFile {
     pub ws_iter_list: String,
     #[serde(default = "default_ws_iter_delay_ms")]
     pub ws_iter_delay_ms: u64,
+    /// Saved per-project search filter presets (Project → Global → Built-in precedence).
+    #[serde(default)]
+    pub filter_presets: Vec<crate::query::FilterPreset>,
     /// WebSocket messages captured by the proxy. Absent from projects saved before they were
     /// captured, which open with none. Kept in a table of their own in a format-2 file.
     #[serde(default, skip_serializing)]

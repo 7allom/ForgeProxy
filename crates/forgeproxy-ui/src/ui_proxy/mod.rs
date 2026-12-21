@@ -11,6 +11,8 @@ use eframe::egui;
 use egui::{FontId, RichText, Ui};
 use std::sync::atomic::Ordering;
 
+pub mod query_bar;
+
 pub fn proxy(app: &mut App, ui: &mut Ui, p: &Palette) {
     sub_tabs(ui, p, Tab::Proxy.sub_views(), &mut app.proxy_sub);
     match app.proxy_sub {
@@ -1397,8 +1399,7 @@ pub fn filter_ribbon_with_trailing(
     searching: bool,
     trailing: impl FnOnce(&mut Ui),
 ) {
-    let expr_mode = app.project.history_expr_mode || !app.project.history_filter.expression.is_empty();
-    let f = &mut app.project.history_filter;
+    let backfill = app.global.history.fts_backfill_progress();
     egui::Frame::new()
         .fill(p.panel)
         .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
@@ -1408,65 +1409,20 @@ pub fn filter_ribbon_with_trailing(
             ui.set_width(ui.available_width());
             let bar_w = ui.max_rect().width();
             theme::wrapping_toolbar(ui, p, "history_filter_ribbon", 6.0, 4.0, |ui, bar| {
-                if expr_mode {
-                    bar.item(ui, |ui| {
-                        expression_field(ui, p, &mut f.expression, "history_expression");
-                    });
-                } else {
-                    bar.item(ui, |ui| {
-                        // search, with an "×" to clear it; red while a regex doesn't compile
-                        let bad = f.regex_error();
-                        let hint = if f.is_regex { "Regex search" } else { "Search host, path, status…" };
-                        let search_w = (bar_w * 0.28).clamp(140.0, 260.0).min((bar_w - 24.0).max(100.0));
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let mut edit = egui::TextEdit::singleline(&mut f.search_term).id_salt("history_search").hint_text(hint).desired_width(search_w);
-                        let tip = "Matches method, host, path, status code or MIME type (case-insensitive)";
-                        if bad {
-                            edit = edit.text_color(p.error);
-                        }
-                        let r = ui.add(edit).on_hover_text(tip);
-                        if bad {
-                            r.on_hover_text("Invalid regular expression");
-                        }
-                        if !f.search_term.is_empty()
-                            && theme::close_button_sized(ui, p, 18.0, "Clear search").clicked()
-                        {
-                            f.search_term.clear();
-                        }
-                    });
-                }
                 bar.item(ui, |ui| {
-                    if pill(ui, p, "Expr", expr_mode)
-                        .on_hover_text("Switch between quick search and filter expression syntax (e.g. status == 4xx and method == POST)")
-                        .clicked()
-                    {
-                        let next = !expr_mode;
-                        app.project.history_expr_mode = next;
-                        if next {
-                            f.search_term.clear();
-                        } else {
-                            f.expression.clear();
-                        }
-                    }
+                    let search_w = (bar_w * 0.34).clamp(160.0, 340.0).min((bar_w - 180.0).max(120.0));
+                    let mut query = std::mem::take(&mut app.project.history_filter.query);
+                    query_bar::unified_query_bar(app, ui, p, &mut query, "history_query", search_w);
+                    app.project.history_filter.query = query;
                 });
-                if !expr_mode {
-                    bar.item(ui, |ui| {
-                        if pill(ui, p, ".* Regex", f.is_regex).on_hover_text("Regular expression search (case-insensitive)").clicked() {
-                            f.is_regex = !f.is_regex;
-                        }
-                    });
-                    bar.item(ui, |ui| {
-                        if pill(ui, p, "In messages", f.search_messages).on_hover_text("Search the full requests and responses too: headers, parameters and bodies").clicked() {
-                            f.search_messages = !f.search_messages;
-                        }
-                    });
-                }
                 bar.item(ui, |ui| {
+                    let f = &mut app.project.history_filter;
                     if pill(ui, p, "Scope only", f.only_in_scope).on_hover_text("Only requests inside Target > Scope").clicked() {
                         f.only_in_scope = !f.only_in_scope;
                     }
                 });
                 bar.item(ui, |ui| {
+                    let f = &mut app.project.history_filter;
                     let active_more = usize::from(f.only_highlighted)
                         + usize::from(f.only_annotated)
                         + usize::from(f.hide_static_assets)
@@ -1498,6 +1454,7 @@ pub fn filter_ribbon_with_trailing(
                 });
             });
             ui.add_space(2.0);
+            let f = &mut app.project.history_filter;
             let show_stacked = bar_w < 540.0;
             let mut meta = |ui: &mut Ui| {
                 let col = if shown < total { p.accent } else { p.disabled };
@@ -1511,14 +1468,19 @@ pub fn filter_ribbon_with_trailing(
                 );
                 if searching {
                     ui.add(egui::Spinner::new().size(theme::FONT_CAPTION));
-                    ui.label(RichText::new("Searching messages…").size(theme::FONT_CAPTION).color(p.disabled));
+                    ui.label(RichText::new("Searching…").size(theme::FONT_CAPTION).color(p.disabled));
+                } else if let Some((done, all)) = backfill {
+                    ui.label(
+                        RichText::new(format!("Indexing history ({done} / {all})…"))
+                            .size(theme::FONT_CAPTION)
+                            .color(p.disabled),
+                    );
                 }
                 let tool_non_default = app.project.history_tool_filter.as_deref() != Some("Proxy");
                 if (!f.is_default_filter() || tool_non_default)
                     && theme::plain_button(ui, p, "Reset", true).on_hover_text("Reset filters").clicked()
                 {
                     f.reset_filter();
-                    app.project.history_expr_mode = false;
                     app.project.history_tool_filter = Some("Proxy".to_string());
                 }
             };
@@ -1539,50 +1501,6 @@ pub fn filter_ribbon_with_trailing(
             }
         });
 }
-
-/// A filter expression field (see `filter.rs`): red, with the problem on hover, while what is
-/// typed doesn't parse; otherwise its tooltip says what can be written.
-pub fn expression_field(ui: &mut Ui, p: &Palette, expression: &mut String, salt: &str) {
-    let src = expression.trim();
-    let problem = (!src.is_empty()).then(|| crate::filter::compiled(src).err()).flatten();
-    let width = (ui.max_rect().width() * 0.28).clamp(180.0, 320.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let mut edit = egui::TextEdit::singleline(expression)
-            .id_salt(salt)
-            .hint_text("Expression, e.g. status == 4xx and method == POST")
-            .desired_width(width)
-            .font(egui::FontId::monospace(theme::FONT_CODE));
-        if problem.is_some() {
-            edit = edit.text_color(p.error);
-        }
-        let r = ui.add(edit);
-        match problem {
-            Some(e) => {
-                r.on_hover_text(e);
-            }
-            None => {
-                r.on_hover_text(EXPRESSION_HELP);
-            }
-        }
-        if !expression.is_empty()
-            && theme::close_button_sized(ui, p, 18.0, "Clear expression").clicked()
-        {
-            expression.clear();
-        }
-    });
-}
-
-/// The filter expression field's tooltip: what can be written in it.
-const EXPRESSION_HELP: &str = "Filter with an expression, joined by and / or / not, grouped with ( ):\n\
-  method == POST and status >= 400\n\
-  host contains api and not path ends .js\n\
-  highlight == red or tag == idor or comment contains token\n\
-  status == 5xx or resp.header(\"Set-Cookie\") contains samesite=none\n\n\
-Fields: id, tool, method, host, path, url, status, length, mime, operation, elapsed,\n\
-highlight, comment (or note), tag, req, resp, req.body, resp.body, req.header(\"Name\"), resp.header(\"Name\").\n\
-Comparisons: == != contains starts ends matches < <= > >=. Text ignores case;\n\
-put a value with spaces in double quotes. Fields of the messages are read from disk.";
 
 fn pill(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> egui::Response {
     theme::pill(ui, p, label, on)

@@ -339,7 +339,7 @@
         assert_eq!(app.history_multi_sel.iter().copied().collect::<Vec<_>>(), vec![1, 3]);
 
         // Filtering out `other.test` prunes id 3 from history_multi_sel
-        app.history_filter.search_term = "shop.test".into();
+        app.history_filter.query = "host:shop.test".into();
         let _ = frame(&ctx, &mut app, vec![]);
         assert_eq!(app.history_multi_sel.iter().copied().collect::<Vec<_>>(), vec![1]);
     }

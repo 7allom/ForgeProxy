@@ -1,7 +1,7 @@
 //! SQLite traffic store, history filtering, site map tree, and report/archive export.
 
 pub(crate) use forgeproxy_core::{
-    codec, cwe_catalog, findings, graphql, issue_defs, paths, regex_cache, rules, scope,
+    codec, cwe_catalog, findings, graphql, issue_defs, paths, rules, scope,
 };
 pub(crate) use forgeproxy_net::http;
 

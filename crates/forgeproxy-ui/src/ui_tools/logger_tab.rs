@@ -145,9 +145,11 @@ struct TrafficKey {
     filter: crate::history::HistoryFilter,
     scope: crate::scope::TargetScope,
     skip: Vec<String>,
-    /// The workers' results as of this build (their addresses: a new set each time one finds
-    /// more): the message search, and a filter expression that reads the messages.
-    hits: (usize, usize),
+    /// Worker hit set address for the active unified query.
+    hits: usize,
+    /// Project + global preset lists so edits invalidate the cache.
+    project_presets: Vec<crate::query::FilterPreset>,
+    global_presets: Vec<crate::query::FilterPreset>,
     /// Invalidates the cache whenever user TrafficFilter scripts change.
     script_revision: u64,
     /// Single-select tool filter (`None` = All tools).
@@ -189,10 +191,9 @@ fn traffic_rows(
         filter: app.history_filter.clone(),
         scope: app.target_scope.clone(),
         skip: app.skip_extensions.clone(),
-        hits: (
-            hits.messages.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
-            hits.expression.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
-        ),
+        hits: hits.query.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(h) as usize),
+        project_presets: app.project.filter_presets.clone(),
+        global_presets: app.global.settings.filter_presets.clone(),
         script_revision: app.global.script_revision,
         tool_filter: app.history_tool_filter.clone(),
         project_epoch: app.global.project_epoch,
@@ -200,6 +201,10 @@ fn traffic_rows(
     if let Some(c) = ctx.data(|d| d.get_temp::<TrafficRows>(id)).filter(|c| c.key == key) {
         return (c.rows, c.in_view, searching, c.filter_errors);
     }
+    let compiled_query = app
+        .history_filter
+        .compile_query(&app.project.filter_presets, &app.global.settings.filter_presets)
+        .and_then(|r| r.ok());
     let in_view: Vec<&std::sync::Arc<crate::http::EntryRow>> = all
         .iter()
         .filter(|e| match &app.history_tool_filter {
@@ -215,10 +220,15 @@ fn traffic_rows(
     let mut rows: Vec<std::sync::Arc<crate::http::EntryRow>> = in_view
         .iter()
         .filter(|e| {
-            app.history_filter.matches(e, &app.target_scope, &app.skip_extensions, &hits)
-                && compiled_filters
-                    .as_ref()
-                    .is_none_or(|f| f.matches(e, app.target_scope.is_in_scope(&e.url)))
+            app.history_filter.matches_with_compiled(
+                e,
+                &app.target_scope,
+                &app.skip_extensions,
+                &hits,
+                compiled_query.as_deref(),
+            ) && compiled_filters
+                .as_ref()
+                .is_none_or(|f| f.matches(e, app.target_scope.is_in_scope(&e.url)))
         })
         .map(|e| (*e).clone())
         .collect();
@@ -243,20 +253,26 @@ fn traffic_rows(
     (rows, in_view_len, searching, filter_errors)
 }
 
-/// What the workers reading the messages have found for the filter bar's search and
-/// expression, starting or continuing them as needed, and whether either is still reading.
+/// What the worker running the unified query has found (when the query requires FTS5 or raw
+/// message bodies), and whether it is still running.
 pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHits, bool) {
-    let repaint = ctx.clone();
-    let messages = app.message_search.hits(&app.history_filter, &app.global.history, move || repaint.request_repaint());
-    let expression = match app.history_filter.parsed_expression() {
-        Some(Ok(expr)) if expr.needs_messages() => {
+    let compiled = app
+        .history_filter
+        .compile_query(&app.project.filter_presets, &app.global.settings.filter_presets);
+    let query = match compiled {
+        Some(Ok(q)) if !q.is_row_only() => {
             let repaint = ctx.clone();
-            Some(app.expression_search.expression_hits(&app.history_filter.expression, expr, &app.global.history, move || repaint.request_repaint()))
+            Some(app.message_search.query_hits(
+                app.history_filter.query.trim().to_string(),
+                q,
+                &app.global.history,
+                move || repaint.request_repaint(),
+            ))
         }
         _ => None,
     };
-    let searching = messages.as_ref().is_some_and(|h| h.searching) || expression.as_ref().is_some_and(|h| h.searching);
-    (crate::history::FilterHits { messages: messages.map(|h| h.hits), expression: expression.map(|h| h.hits) }, searching)
+    let searching = query.as_ref().is_some_and(|h| h.searching);
+    (crate::history::FilterHits { query: query.map(|h| h.hits) }, searching)
 }
 
 /// Recorded HTTP traffic in Proxy > HTTP history, with a single-select `Tool:` filter,

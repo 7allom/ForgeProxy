@@ -26,12 +26,9 @@ pub enum HistorySortColumn {
 /// The filter ribbon's settings, and the table's sort order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryFilter {
-    pub search_term: String,
-    /// `search_term` is a regular expression (case-insensitive) rather than plain text.
-    pub is_regex: bool,
-    /// Search the full request and response text too, not only the table's columns: a token,
-    /// a parameter, a header or something in a body.
-    pub search_messages: bool,
+    /// Unified FTS5-backed search query (see [`crate::query`]). Empty matches all rows; a
+    /// malformed query is ignored until fixed while the bar displays the error inline.
+    pub query: String,
     pub only_in_scope: bool,
     /// Show only entries with a highlight colour.
     pub only_highlighted: bool,
@@ -50,9 +47,6 @@ pub struct HistoryFilter {
     pub show_3xx: bool,
     pub show_4xx: bool,
     pub show_5xx: bool,
-    /// A filter expression (see [`crate::filter`]), applied with the rest. Empty for none; one
-    /// that doesn't parse is ignored until fixed, and the bar says why.
-    pub expression: String,
     pub sort_column: Option<HistorySortColumn>,
     pub sort_ascending: bool,
 }
@@ -60,9 +54,7 @@ pub struct HistoryFilter {
 impl Default for HistoryFilter {
     fn default() -> Self {
         HistoryFilter {
-            search_term: String::new(),
-            is_regex: false,
-            search_messages: false,
+            query: String::new(),
             only_in_scope: false,
             only_highlighted: false,
             only_annotated: false,
@@ -73,7 +65,6 @@ impl Default for HistoryFilter {
             show_3xx: true,
             show_4xx: true,
             show_5xx: true,
-            expression: String::new(),
             sort_column: Some(HistorySortColumn::Id),
             sort_ascending: true,
         }
@@ -182,26 +173,43 @@ impl HistoryFilter {
         *self = HistoryFilter { sort_column: self.sort_column, sort_ascending: self.sort_ascending, ..HistoryFilter::default() };
     }
 
-    /// The search as a regex, when it is one and it compiles (case-insensitive).
-    fn search_regex(&self) -> Option<regex::Regex> {
-        crate::regex_cache::get(&format!("(?i){}", self.search_term.trim()))
+    /// Parse and compile `self.query` using Project → Global → Built-in preset resolution.
+    /// Returns `None` when the query is empty/whitespace.
+    pub fn compile_query(
+        &self,
+        project_presets: &[crate::query::FilterPreset],
+        global_presets: &[crate::query::FilterPreset],
+    ) -> Option<Result<Arc<crate::query::CompiledQuery>, crate::query::QueryError>> {
+        let src = self.query.trim();
+        (!src.is_empty()).then(|| {
+            crate::query::CompiledQuery::compile(src, project_presets, global_presets).map(Arc::new)
+        })
     }
 
-    /// Search is a regex that doesn't compile: it's ignored until fixed.
-    pub fn regex_error(&self) -> bool {
-        self.is_regex && !self.search_term.trim().is_empty() && self.search_regex().is_none()
+    /// Does the row pass every filter? Uses `project_presets` and `global_presets` to expand
+    /// `preset:<name>` tokens, and `hits` for queries that require FTS5 or raw message bodies.
+    pub fn matches_with_presets(
+        &self,
+        e: &EntryRow,
+        scope: &crate::scope::TargetScope,
+        skip_extensions: &[String],
+        hits: &FilterHits,
+        project_presets: &[crate::query::FilterPreset],
+        global_presets: &[crate::query::FilterPreset],
+    ) -> bool {
+        let compiled = self.compile_query(project_presets, global_presets);
+        self.matches_with_compiled(e, scope, skip_extensions, hits, compiled.as_ref().and_then(|r| r.as_deref().ok()))
     }
 
-    /// The filter expression, parsed, when there is one: `Some(Err(..))` says what is wrong.
-    pub fn parsed_expression(&self) -> Option<Result<Arc<crate::filter::Expr>, String>> {
-        let src = self.expression.trim();
-        (!src.is_empty()).then(|| crate::filter::compiled(src))
-    }
-
-    /// Does the row pass every filter? `hits` holds what the workers found in the messages:
-    /// the rows whose request or response holds the search, and those an expression that reads
-    /// the messages keeps (see [`BackgroundHits`]). A row's own columns are checked here.
-    pub fn matches(&self, e: &EntryRow, scope: &crate::scope::TargetScope, skip_extensions: &[String], hits: &FilterHits) -> bool {
+    /// Does the row pass every filter with an already-compiled query (avoids re-parsing per row)?
+    pub fn matches_with_compiled(
+        &self,
+        e: &EntryRow,
+        scope: &crate::scope::TargetScope,
+        skip_extensions: &[String],
+        hits: &FilterHits,
+        compiled: Option<&crate::query::CompiledQuery>,
+    ) -> bool {
         if self.only_in_scope && !scope.is_in_scope(&crate::http::entry_url(e)) {
             return false;
         }
@@ -228,54 +236,21 @@ impl HistoryFilter {
             Some(5) if !self.show_5xx => return false,
             _ => {}
         }
-        if let Some(Ok(expr)) = self.parsed_expression() {
-            let kept = if expr.needs_messages() { hits.expression.as_ref().is_some_and(|h| h.contains(&e.id)) } else { expr.matches_row(e) };
-            if !kept {
+        if let Some(q) = compiled {
+            if q.is_row_only() {
+                if !q.matches_row(e) {
+                    return false;
+                }
+            } else if !hits.query.as_ref().is_some_and(|h| h.contains(&e.id)) {
                 return false;
             }
         }
-        self.search_matches(e, hits.messages.as_deref())
+        true
     }
 
-    /// The search term against method, host, path, status and MIME type: any field
-    /// containing it (ignoring case), or matching it as a regex. An empty term, or a regex
-    /// that doesn't compile, matches everything.
-    fn search_matches(&self, e: &EntryRow, message_hits: Option<&HashSet<usize>>) -> bool {
-        let q = self.search_term.trim();
-        if q.is_empty() {
-            return true;
-        }
-        let fields = [e.method.as_str(), e.host.as_str(), e.path.as_str(), e.status.as_str(), e.mime.as_str(), e.graphql.as_str(), e.comment.as_str()];
-        let in_columns = if self.is_regex {
-            match self.search_regex() {
-                Some(re) => fields.iter().any(|f| re.is_match(f)) || e.tags.iter().any(|t| re.is_match(t)),
-                None => return true,
-            }
-        } else {
-            let q = q.to_lowercase();
-            fields.iter().any(|f| contains_ignore_case(f, &q)) || e.tags.iter().any(|t| contains_ignore_case(t, &q))
-        };
-        in_columns || (self.search_messages && message_hits.is_some_and(|h| h.contains(&e.id)))
-    }
-
-    /// What searching inside the messages looks for, as a test on a message's bytes (read as
-    /// text: bytes that are not UTF-8 count as U+FFFD). `None` when the messages are not being
-    /// searched, or the search is empty or a regex that doesn't compile.
-    pub fn message_matcher(&self) -> Option<impl Fn(&[u8]) -> bool + Send + 'static> {
-        let q = self.search_term.trim();
-        if !self.search_messages || q.is_empty() {
-            return None;
-        }
-        let re = if self.is_regex { Some(self.search_regex()?) } else { None };
-        let lower = q.to_lowercase();
-        Some(move |bytes: &[u8]| {
-            let text = String::from_utf8_lossy(bytes);
-            match &re {
-                Some(re) => re.is_match(&text),
-                // ASCII-insensitive containment without lower-casing a whole message
-                None => contains_ignore_case(&text, &lower),
-            }
-        })
+    /// Convenience wrapper matching with only built-in presets.
+    pub fn matches(&self, e: &EntryRow, scope: &crate::scope::TargetScope, skip_extensions: &[String], hits: &FilterHits) -> bool {
+        self.matches_with_presets(e, scope, skip_extensions, hits, &[], &[])
     }
 
     /// Click on a column header: the same column flips the order, another one sorts by it
@@ -298,15 +273,6 @@ impl HistoryFilter {
 
 /// Sort by `col`, then by id (so equal values keep a fixed order). Rows without a status
 /// sort after every status code, whichever way the column is sorted.
-/// Whether `hay` contains `needle_lower` (already lower-cased), ignoring the case of `hay`.
-fn contains_ignore_case(hay: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_ascii() {
-        let n = needle_lower.as_bytes();
-        return n.is_empty() || hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
-    }
-    hay.to_lowercase().contains(needle_lower)
-}
-
 pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: bool) {
     use std::cmp::Ordering;
     // text columns are compared by a key worked out once per row, not on every comparison
@@ -370,13 +336,11 @@ pub fn sort_rows(rows: &mut [Arc<EntryRow>], col: HistorySortColumn, ascending: 
 }
 
 /// "14:05:09" (UTC) for the Time column; empty for entries recorded before times were kept.
-/// What the workers have found in the messages so far, for [`HistoryFilter::matches`].
+/// What the workers have found for a query that needs FTS5 or raw message bodies.
 #[derive(Clone, Default)]
 pub struct FilterHits {
-    /// The rows whose request or response holds the search ("Search request and response").
-    pub messages: Option<Arc<HashSet<usize>>>,
-    /// The rows a filter expression that reads the messages keeps.
-    pub expression: Option<Arc<HashSet<usize>>>,
+    /// Entry IDs matched by the active unified query.
+    pub query: Option<Arc<HashSet<usize>>>,
 }
 
 /// A question asked of every message in the traffic store -- "Search request and response", or
@@ -396,6 +360,8 @@ struct SearchState {
     key: Option<String>,
     /// Store epoch this search state belongs to, so project switches with `last_id >= searched_to` reset.
     store_epoch: u64,
+    /// Store revision observed when the last full query ran.
+    store_revision: u64,
     hits: Arc<HashSet<usize>>,
     /// Every entry up to this id has been read.
     searched_to: usize,
@@ -415,45 +381,59 @@ pub struct MessageHits {
 }
 
 impl BackgroundHits {
-    /// The ids whose messages hold `filter`'s search, as far as it has got. `None` when the
-    /// messages are not being searched. `done` is called from the worker each time it
-    /// finishes, so the window can redraw with what it found.
-    pub fn hits(&self, filter: &HistoryFilter, store: &crate::store::Store, done: impl Fn() + Send + 'static) -> Option<MessageHits> {
-        let matcher = filter.message_matcher()?;
-        let key = format!("{}\u{0}{}", filter.is_regex, filter.search_term.trim());
-        Some(self.ask(
-            key,
-            store,
-            move |store, after, cancel| store.search_messages_cancellable(after, cancel, &matcher),
-            done,
-        ))
-    }
-
-    /// The ids `expr` (an expression that reads the messages) keeps, as far as it has got.
-    pub fn expression_hits(&self, src: &str, expr: Arc<crate::filter::Expr>, store: &crate::store::Store, done: impl Fn() + Send + 'static) -> MessageHits {
-        self.ask(
-            src.trim().to_string(),
-            store,
-            move |store, after, cancel| {
-                let mut found = Vec::new();
-                store.for_each_where_cancellable(
-                    |r| r.id > after,
-                    cancel,
-                    |e| {
-                        if expr.matches(&e) {
-                            found.push(e.id);
-                        }
-                    },
-                );
-                found
-            },
-            done,
-        )
+    /// Run a compiled [`crate::query::CompiledQuery`] on a background worker using
+    /// [`crate::store::Store::query_entries_cancellable`]. Superseded queries are cancelled
+    /// cooperatively as soon as a new key or store revision arrives.
+    pub fn query_hits(
+        &self,
+        key: String,
+        compiled: Arc<crate::query::CompiledQuery>,
+        store: &crate::store::Store,
+        done: impl Fn() + Send + 'static,
+    ) -> MessageHits {
+        let store_epoch = store.epoch();
+        let store_revision = store.revision();
+        let last_id = store.rows().back().map_or(0, |r| r.id);
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_restart = st.key.as_ref() != Some(&key)
+            || st.store_epoch != store_epoch
+            || st.store_revision != store_revision;
+        if needs_restart {
+            let preserve_hits = st.key.as_ref() == Some(&key) && st.store_epoch == store_epoch;
+            let prev_hits = if preserve_hits { st.hits.clone() } else { Arc::default() };
+            st.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            st.generation += 1;
+            st.key = Some(key);
+            st.store_epoch = store_epoch;
+            st.store_revision = store_revision;
+            st.hits = prev_hits;
+            st.searched_to = 0;
+            st.running = true;
+            st.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (generation, cancel) = (st.generation, st.cancel.clone());
+            let (state, store) = (self.0.clone(), store.clone());
+            std::thread::spawn(move || {
+                let found = store.query_entries_cancellable(&compiled, &cancel);
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation == generation {
+                    st.hits = Arc::new(found.into_iter().collect());
+                    st.searched_to = last_id;
+                    st.running = false;
+                    drop(st);
+                    done();
+                }
+            });
+        }
+        MessageHits { hits: st.hits.clone(), searching: st.running }
     }
 
     /// Ask the question `key` of every entry after the last one already asked; `read` does the
     /// reading on the worker, given the store, the id to start after, and a cooperative
     /// cancellation flag that flips to `true` as soon as a newer query supersedes this one.
+    #[cfg(test)]
     fn ask(
         &self,
         key: String,
@@ -564,14 +544,14 @@ mod tests {
         let rows = [Arc::new(e)];
         let scope = TargetScope::default();
 
-        let f = HistoryFilter { search_term: "signin".into(), ..Default::default() };
+        let f = HistoryFilter { query: "signin".into(), ..Default::default() };
         assert!(f.matches(&rows[0], &scope, &skip(), &Default::default()), "a search matches the operation, whatever its case");
 
         let mut f = f;
-        f.search_term = "mutation".into();
+        f.query = "mutation".into();
         assert!(f.matches(&rows[0], &scope, &skip(), &Default::default()), "and matches the kind on its own");
 
-        f.search_term = "signup".into();
+        f.query = "signup".into();
         assert!(!f.matches(&rows[0], &scope, &skip(), &Default::default()), "and does not match an operation that isn't there");
     }
 
@@ -662,7 +642,7 @@ mod tests {
 
         // 2. Filter reset preserves active sort column and sort direction
         let mut f = HistoryFilter {
-            search_term: "x".into(),
+            query: "x".into(),
             only_in_scope: true,
             show_2xx: false,
             sort_column: Some(HistorySortColumn::Length),
@@ -935,98 +915,98 @@ mod tests {
                 skip_ext: default_skip.clone(),
                 expected: false,
             },
-            // Substring & Regex search across host, method, path, status, MIME
+            // Unified query search across host, method, path, status, MIME, and regex
             FilterCase {
-                name: "substring search matches host case-insensitively",
-                filter: HistoryFilter { search_term: "api.test".into(), is_regex: false, ..Default::default() },
+                name: "query matches host case-insensitively",
+                filter: HistoryFilter { query: "host:api.test".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "substring search matches method case-insensitively",
-                filter: HistoryFilter { search_term: "post".into(), is_regex: false, ..Default::default() },
+                name: "query matches method case-insensitively",
+                filter: HistoryFilter { query: "method:post".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "substring search matches path case-insensitively",
-                filter: HistoryFilter { search_term: "/V1/US".into(), is_regex: false, ..Default::default() },
+                name: "query matches path case-insensitively",
+                filter: HistoryFilter { query: "path:/V1/US".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "substring search matches status code",
-                filter: HistoryFilter { search_term: "201".into(), is_regex: false, ..Default::default() },
+                name: "query matches status code",
+                filter: HistoryFilter { query: "status:201".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "substring search matches MIME type case-insensitively",
-                filter: HistoryFilter { search_term: "html".into(), is_regex: false, ..Default::default() },
+                name: "query matches MIME type case-insensitively",
+                filter: HistoryFilter { query: "mime:html".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "substring search trims surrounding whitespace",
-                filter: HistoryFilter { search_term: "  users  ".into(), is_regex: false, ..Default::default() },
+                name: "query trims surrounding whitespace",
+                filter: HistoryFilter { query: "  path:users  ".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "substring search rejects unmatched method",
-                filter: HistoryFilter { search_term: "delete".into(), is_regex: false, ..Default::default() },
+                name: "query rejects unmatched method",
+                filter: HistoryFilter { query: "method:delete".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: false,
             },
             FilterCase {
-                name: "substring search treats regex brackets literally",
-                filter: HistoryFilter { search_term: "v[0-9]".into(), is_regex: false, ..Default::default() },
+                name: "query literal path treats regex brackets literally",
+                filter: HistoryFilter { query: "path:v[0-9]".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: false,
             },
             FilterCase {
-                name: "regex search matches path digits",
-                filter: HistoryFilter { search_term: r"/v\d+/".into(), is_regex: true, ..Default::default() },
+                name: "regex query matches path digits",
+                filter: HistoryFilter { query: r"path:/\/v\d+\//".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "regex search matches whole method field case-insensitively",
-                filter: HistoryFilter { search_term: "^post$".into(), is_regex: true, ..Default::default() },
+                name: "exact method matches whole method field case-insensitively",
+                filter: HistoryFilter { query: "method:post".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "regex search matches 2xx status pattern",
-                filter: HistoryFilter { search_term: r"^2\d\d".into(), is_regex: true, ..Default::default() },
+                name: "status class query matches 2xx status",
+                filter: HistoryFilter { query: "status:2xx".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
                 expected: true,
             },
             FilterCase {
-                name: "regex search rejects non-matching 4xx status pattern",
-                filter: HistoryFilter { search_term: r"^4\d\d".into(), is_regex: true, ..Default::default() },
+                name: "status class query rejects non-matching 4xx status",
+                filter: HistoryFilter { query: "status:4xx".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
@@ -1034,7 +1014,7 @@ mod tests {
             },
             FilterCase {
                 name: "invalid regex filters nothing and allows entry through",
-                filter: HistoryFilter { search_term: "(unclosed".into(), is_regex: true, ..Default::default() },
+                filter: HistoryFilter { query: "/[unclosed/".into(), ..Default::default() },
                 entry: post_api_entry.clone(),
                 scope: default_scope.clone(),
                 skip_ext: default_skip.clone(),
@@ -1054,8 +1034,8 @@ mod tests {
         assert!(HistoryFilter::default().is_default_filter());
         assert!(!HistoryFilter { hide_static_assets: false, ..Default::default() }.is_default_filter());
         assert!(!HistoryFilter { hide_browser_noise: false, ..Default::default() }.is_default_filter());
-        assert!(HistoryFilter { search_term: "(unclosed".into(), is_regex: true, ..Default::default() }.regex_error());
-        assert!(!HistoryFilter { search_term: "(unclosed".into(), is_regex: false, ..Default::default() }.regex_error());
+        assert!(HistoryFilter { query: "/[unclosed/".into(), ..Default::default() }.compile_query(&[], &[]).unwrap().is_err());
+        assert!(HistoryFilter { query: "host:api.test".into(), ..Default::default() }.compile_query(&[], &[]).unwrap().is_ok());
     }
 
     #[test]
@@ -1114,8 +1094,8 @@ mod tests {
         assert!(f.matches(&list_accounts, &scoped, &skip, &hits), "explicit scope should bypass Hide noise");
     }
 
-    /// The messages are on disk: "Search request and response" reads them there, on a worker,
-    /// and the table then keeps the rows whose request or response holds the search.
+    /// The messages are indexed in FTS5 / stored on disk: unified queries read them on a worker,
+    /// and the table keeps the rows whose request or response matches.
     #[test]
     fn a_search_can_reach_inside_the_messages() {
         let mut e = crate::test_utils::HttpFixture::get("a.test", "/").into_history_entry(1, "Proxy");
@@ -1127,33 +1107,32 @@ mod tests {
         let store = crate::store::Store::temporary();
         store.push(e);
         store.push(other);
+        store.flush();
         let scope = crate::scope::TargetScope::default();
-        // waits for the worker the search starts, then filters the rows with what it found
-        let shown = |f: &HistoryFilter| -> Vec<usize> {
-            let search = MessageSearch::default();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut hits = search.hits(f, &store, move || { let _ = tx.send(()); });
-            if hits.as_ref().is_some_and(|h| h.searching) {
-                rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the search finishes");
-                hits = search.hits(f, &store, || {});
+        let shown = |q: &str| -> Vec<usize> {
+            let f = HistoryFilter { query: q.into(), ..HistoryFilter::default() };
+            let compiled = f.compile_query(&[], &[]).and_then(|r| r.ok());
+            let mut hits = FilterHits::default();
+            if let Some(ref c) = compiled {
+                if !c.is_row_only() {
+                    let search = MessageSearch::default();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let first = search.query_hits(f.query.clone(), c.clone(), &store, move || { let _ = tx.send(()); });
+                    if first.searching {
+                        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the search finishes");
+                    }
+                    hits.query = Some(search.query_hits(f.query.clone(), c.clone(), &store, || {}).hits);
+                }
             }
-            let hits = FilterHits { messages: hits.map(|h| h.hits), ..Default::default() };
             store.rows().iter().filter(|r| f.matches(r, &scope, &[], &hits)).map(|r| r.id).collect()
         };
-        let mut f = HistoryFilter { search_term: "tok_abc".into(), ..HistoryFilter::default() };
-        assert_eq!(shown(&f), Vec::<usize>::new(), "the columns alone do not hold it");
-        f.search_messages = true;
-        assert_eq!(shown(&f), vec![1], "the request does");
-        f.search_term = "SESSION".into();
-        assert_eq!(shown(&f), vec![1], "and so does the response, whatever the case, binary bytes and all");
-        f.search_term = r"tok_[a-z]+\d{3}".into();
-        f.is_regex = true;
-        assert_eq!(shown(&f), vec![1], "a regex reaches the messages too");
+        assert_eq!(shown("tok_ABC123"), vec![1], "the request holds the token");
+        assert_eq!(shown("SESSION"), vec![1], "and so does the response, whatever the case, binary bytes and all");
+        assert_eq!(shown(r"/tok_[a-z]+\d{3}/"), vec![1], "a regex reaches the messages too");
     }
 
-    /// The filter bar's expression: one about the row is checked as the table filters; one that
-    /// reads the messages is checked by a worker against the store; one that doesn't parse
-    /// filters nothing until it is fixed.
+    /// The unified query picks rows in memory when row-only, runs on a background worker when it
+    /// reads messages/headers, and filters nothing while malformed.
     #[test]
     fn the_filter_expression_picks_rows() {
         let store = crate::store::Store::temporary();
@@ -1167,33 +1146,34 @@ mod tests {
         store.push(make(1, "GET", "200 OK", "sid=1; Secure"));
         store.push(make(2, "POST", "500 Error", "sid=2"));
         store.push(make(3, "POST", "200 OK", "sid=3"));
+        store.flush();
         let scope = crate::scope::TargetScope::default();
-        let shown = |expression: &str| -> Vec<usize> {
-            let f = HistoryFilter { expression: expression.into(), ..HistoryFilter::default() };
+        let shown = |query: &str| -> Vec<usize> {
+            let f = HistoryFilter { query: query.into(), ..HistoryFilter::default() };
             let mut hits = FilterHits::default();
-            if let Some(Ok(expr)) = f.parsed_expression() {
-                if expr.needs_messages() {
+            if let Some(Ok(compiled)) = f.compile_query(&[], &[]) {
+                if !compiled.is_row_only() {
                     let search = BackgroundHits::default();
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let first = search.expression_hits(&f.expression, expr.clone(), &store, move || { let _ = tx.send(()); });
+                    let first = search.query_hits(f.query.clone(), compiled.clone(), &store, move || { let _ = tx.send(()); });
                     if first.searching {
                         rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the worker finishes");
                     }
-                    hits.expression = Some(search.expression_hits(&f.expression, expr, &store, || {}).hits);
+                    hits.query = Some(search.query_hits(f.query.clone(), compiled, &store, || {}).hits);
                 }
             }
             store.rows().iter().filter(|r| f.matches(r, &scope, &[], &hits)).map(|r| r.id).collect()
         };
-        assert_eq!(shown("method == POST"), vec![2, 3]);
-        assert_eq!(shown("method == POST and status == 2xx"), vec![3]);
-        assert_eq!(shown("not resp.header(\"Set-Cookie\") contains secure"), vec![2, 3], "read from the messages on disk");
-        assert_eq!(shown("method == POST and resp.header(\"Set-Cookie\") contains sid=2"), vec![2]);
-        assert_eq!(shown("method =="), vec![1, 2, 3], "an expression that doesn't parse filters nothing");
-        assert!(!HistoryFilter { expression: "method == GET".into(), ..HistoryFilter::default() }.is_default_filter(), "Reset clears it");
+        assert_eq!(shown("method:POST"), vec![2, 3]);
+        assert_eq!(shown("method:POST status:2xx"), vec![3]);
+        assert_eq!(shown("-res.header:set-cookie=secure"), vec![2, 3], "read from the messages on disk");
+        assert_eq!(shown("method:POST res.header:set-cookie=sid=2"), vec![2]);
+        assert_eq!(shown("status:abc"), vec![1, 2, 3], "a malformed query filters nothing");
+        assert!(!HistoryFilter { query: "method:GET".into(), ..HistoryFilter::default() }.is_default_filter(), "Reset clears it");
     }
 
-    /// Once a search has read the store it carries on from there as traffic arrives, and a
-    /// store that starts over (another project) is searched afresh.
+    /// Once a query has read the store it refreshes as traffic arrives, and a store that starts
+    /// over (another project) is searched afresh.
     #[test]
     fn a_message_search_follows_new_traffic() {
         let store = crate::store::Store::temporary();
@@ -1203,10 +1183,12 @@ mod tests {
             e
         };
         store.push(msg(1, "needle"));
-        let f = HistoryFilter { search_term: "needle".into(), search_messages: true, ..HistoryFilter::default() };
+        store.flush();
+        let f = HistoryFilter { query: "needle".into(), ..HistoryFilter::default() };
+        let compiled = f.compile_query(&[], &[]).unwrap().unwrap();
         let search = MessageSearch::default();
         let settled = || loop {
-            let h = search.hits(&f, &store, || {}).expect("searching the messages");
+            let h = search.query_hits(f.query.clone(), compiled.clone(), &store, || {});
             if !h.searching {
                 break h.hits;
             }
@@ -1215,11 +1197,13 @@ mod tests {
         assert_eq!(settled().iter().copied().collect::<Vec<_>>(), vec![1]);
         store.push(msg(2, "hay"));
         store.push(msg(3, "more needle"));
+        store.flush();
         let mut found: Vec<usize> = settled().iter().copied().collect();
         found.sort_unstable();
         assert_eq!(found, vec![1, 3], "the new entries were searched, the old hits kept");
         store.reset_temporary();
         store.push(msg(1, "hay"));
+        store.flush();
         assert!(settled().is_empty(), "a store that started over is searched afresh");
     }
 

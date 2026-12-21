@@ -626,18 +626,10 @@ pub struct ProjectWorkspaceState {
     pub site_map_baselines: std::collections::HashMap<String, Vec<crate::actions::ResponseSample>>,
     /// Site map filter bar: show only what the target scope covers.
     pub site_map_scope_only: bool,
-    /// Site map filter bar: plain-text search over node names and URLs.
-    pub site_map_search: String,
-    /// The site map's filter expression (see `filter.rs`), over the requests listed beside the tree.
-    pub site_map_expression: String,
-    pub site_map_expression_search: crate::history::BackgroundHits,
-    /// Unified Site map filter bar mode: true edits `site_map_expression`, false edits search.
-    pub site_map_expr_mode: bool,
-    /// When `site_map_expr_mode` is false, search request/response headers & bodies across all traffic.
-    pub site_map_search_messages: bool,
-    /// Global text search across ALL captured requests and responses (C8).
-    pub site_map_global_search: String,
-    pub site_map_global_hits: crate::history::BackgroundHits,
+    /// Site map filter bar: unified FTS5-backed search query.
+    pub site_map_query: String,
+    /// Background query hits for the site map's unified query bar.
+    pub site_map_query_hits: crate::history::BackgroundHits,
     /// Right-pane view in Target > Site map: 0 = Requests, 1 = Branch insights (C8).
     pub site_map_panel_tab: u8,
     /// Cached per-branch insights keyed by `(branch_url, history_rev, findings_rev)`.
@@ -874,10 +866,9 @@ pub struct ProjectWorkspaceState {
     pub history_multi_sel: std::collections::BTreeSet<usize>,
     pub history_scroll_to: Option<usize>,
     pub history_filter: crate::history::HistoryFilter,
-    pub history_expr_mode: bool,
     pub history_tool_filter: Option<String>,
     pub message_search: crate::history::MessageSearch,
-    pub expression_search: crate::history::BackgroundHits,
+    pub filter_presets: Vec<crate::query::FilterPreset>,
     pub sitemap_path: Option<String>,
 }
 
@@ -919,13 +910,8 @@ impl ProjectWorkspaceState {
             proxy_sync_cursor: 0,
             site_map_baselines: std::collections::HashMap::new(),
             site_map_scope_only: false,
-            site_map_search: String::new(),
-            site_map_expression: String::new(),
-            site_map_expression_search: Default::default(),
-            site_map_expr_mode: false,
-            site_map_search_messages: false,
-            site_map_global_search: String::new(),
-            site_map_global_hits: Default::default(),
+            site_map_query: String::new(),
+            site_map_query_hits: Default::default(),
             site_map_panel_tab: 0,
             site_map_insights_cache: None,
             target_selected_node: None,
@@ -1131,10 +1117,9 @@ impl ProjectWorkspaceState {
             history_multi_sel: std::collections::BTreeSet::new(),
             history_scroll_to: None,
             history_filter: crate::history::HistoryFilter::default(),
-            history_expr_mode: false,
             history_tool_filter: Some("Proxy".to_string()),
             message_search: Default::default(),
-            expression_search: Default::default(),
+            filter_presets: Vec::new(),
             sitemap_path: None,
         }
     }
@@ -1726,6 +1711,7 @@ impl App {
             || !self.project.disc_hits.is_empty()
             || !self.project.ws_rep_messages.is_empty()
             || self.project.scan_profiles != crate::scan::ScanProfile::builtins()
+            || !self.project.filter_presets.is_empty()
             || !self.project.tls_passthrough.is_empty()
             || self.project.skip_extensions != rules::default_skip_extensions()
             || self.project.dec_blocks.len() > 1
