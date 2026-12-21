@@ -283,8 +283,9 @@ pub fn label_for(overrides: &std::collections::BTreeMap<String, String>, action:
 
 fn selected(app: &App) -> Option<std::sync::Arc<crate::http::HttpEntry>> {
     let id = match app.global.tab {
-        Tab::Target => app.target_selected_history_id.or(app.history_sel)?,
-        _ => app.history_sel?,
+        Tab::Target => app.target_selected_history_id?,
+        Tab::Proxy if app.proxy_sub == 1 => app.history_sel?,
+        _ => return None,
     };
     app.global.history.load(id)
 }
@@ -346,7 +347,11 @@ pub fn perform(app: &mut App, action: Action) {
                 app.global.find_in_message = true;
             }
         }
-        Action::DropHeld => ui_proxy::drop_held(app),
+        Action::DropHeld => {
+            if app.global.tab == Tab::Proxy && app.proxy_sub == 0 {
+                ui_proxy::drop_held(app);
+            }
+        }
         Action::ToggleInspector => app.global.inspector.show_inspector = !app.global.inspector.show_inspector,
         // the pane is found by the window, which this has no hold of: see `App::update`
         Action::FindInMessage => app.global.find_in_message = true,
@@ -701,5 +706,60 @@ mod tests {
             !app.rep().waiting,
             "Ctrl+Space in WebSocket Replay mode must not fire the hidden HTTP Repeater tab"
         );
+    }
+
+    #[test]
+    fn drop_held_and_sendto_ignore_hidden_proxy_state_on_other_tabs() {
+        let mut app = crate::test_utils::MockAppBuilder::new().with_tab(Tab::Dashboard).build();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.global.proxy.held.lock().unwrap().push(crate::proxy::Held {
+            id: 42,
+            kind: crate::proxy::HeldKind::Request,
+            note: String::new(),
+            url: "https://example.com/held".into(),
+            raw: "GET /held HTTP/1.1\r\nHost: example.com\r\n\r\n".into(),
+            reply: tx,
+        });
+        app.global.history.push(crate::http::HttpEntry {
+            row: crate::http::EntryRow {
+                id: 1,
+                tool: "Proxy".into(),
+                method: "GET".into(),
+                url: "https://example.com/hist".into(),
+                host: "example.com".into(),
+                path: "/hist".into(),
+                status: "200 OK".into(),
+                ..Default::default()
+            },
+            request: Default::default(),
+            response: Default::default(),
+        });
+        app.history_sel = Some(1);
+
+        // Off Proxy > Intercept, DropHeld must do nothing.
+        perform(&mut app, Action::DropHeld);
+        assert!(rx.try_recv().is_err(), "DropHeld must not drop a held request from Dashboard");
+        assert_eq!(app.global.proxy.held.lock().unwrap().len(), 1);
+
+        // Off Proxy > HTTP history / Target / Repeater / Organizer, SendTo must not read stale history_sel.
+        assert!(!has_sendable_message(&app));
+        let tabs_before = app.repeater_tabs.len();
+        perform(&mut app, Action::SendToRepeater);
+        assert_eq!(app.repeater_tabs.len(), tabs_before, "SendToRepeater must ignore stale history_sel on Dashboard");
+    }
+
+    #[test]
+    fn reauth_prompt_and_interactor_self_host_block_global_hotkeys() {
+        let mut app = crate::test_utils::MockAppBuilder::new().with_tab(Tab::Dashboard).build();
+        app.project.reauth_prompt = Some(crate::state::ReauthPrompt {
+            reason: "expired".into(),
+            scan_task_id: None,
+            intruder_attack_id: None,
+        });
+        assert!(app.has_blocking_modal());
+        app.project.reauth_prompt = None;
+
+        app.project.show_interactor_self_host = true;
+        assert!(app.has_blocking_modal());
     }
 }

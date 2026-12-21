@@ -148,6 +148,7 @@ pub fn apply_auth_capture(app: &mut App, draft: &AuthCaptureDraft) -> String {
                     list.push(rule);
                 }
             }
+            app.mark_config_dirty();
             if !filtered.cookies.is_empty() {
                 let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
                 apply_captured_to_session(
@@ -1314,10 +1315,12 @@ mod tests {
             assert_eq!(mgr.vars.get("x_auth_token").map(String::as_str), Some("xtok_2"));
         }
 
-        // Also apply to PlatformAuth override.
+        // Also apply to PlatformAuth override and verify config_rev advances.
+        let rev_before = app.global.config_rev;
         let mut pa_draft = draft.clone();
         pa_draft.destination = AuthCaptureDestination::PlatformAuth;
         apply_browser_signin(&mut app, &pa_draft);
+        assert_ne!(app.global.config_rev, rev_before, "PlatformAuth capture must mark config dirty");
         let pa = app.overrides.platform_auth.as_ref().expect("platform_auth override set");
         assert!(pa.iter().any(|r| r.scheme == crate::auth::AuthScheme::Bearer && r.token == "tok_bsi_1"));
 

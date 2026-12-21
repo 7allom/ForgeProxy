@@ -255,6 +255,9 @@ fn import_dialog(app: &mut App, ui: &mut Ui, p: &Palette) {
     match modal.inner.or_else(|| closed.then_some(Choice::Cancel)) {
         Some(Choice::Import) => {
             let registered = crate::tooling::import_tools(&mut app.global.settings.external_tools, &preview.tools);
+            if !registered.is_empty() {
+                app.mark_config_dirty();
+            }
             app.global.automation_import = None;
             app.global.automation_sel = app
                 .global
@@ -1147,12 +1150,14 @@ fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
         SidebarEdit::NewProgram => {
             app.global.settings.external_tools.push(ExternalTool { name: "New tool".into(), ..Default::default() });
             app.global.automation_sel = AutomationSel::Program(app.global.settings.external_tools.len() - 1);
+            app.mark_config_dirty();
         }
         SidebarEdit::AddPreset(preset) => {
             let idx = add_preset_tool(&mut app.global.settings.external_tools, preset);
             let added_name = app.global.settings.external_tools[idx].name.clone();
             app.global.automation_sel = AutomationSel::Program(idx);
             app.automation_msg = format!("Added preset \"{added_name}\".");
+            app.mark_config_dirty();
         }
         SidebarEdit::Duplicate => match app.global.automation_sel {
             AutomationSel::Program(i) => {
@@ -1160,6 +1165,7 @@ fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
                     let copy = ExternalTool { name: format!("{} copy", tool.display_name()), ..tool };
                     app.global.settings.external_tools.insert(i + 1, copy);
                     app.global.automation_sel = AutomationSel::Program(i + 1);
+                    app.mark_config_dirty();
                 }
             }
             AutomationSel::None => {}
@@ -1168,6 +1174,7 @@ fn apply_sidebar_edit(app: &mut App, edit: SidebarEdit) {
             AutomationSel::Program(i) if i < app.global.settings.external_tools.len() => {
                 app.global.settings.external_tools.remove(i);
                 app.global.automation_sel = AutomationSel::None;
+                app.mark_config_dirty();
             }
             _ => app.global.automation_sel = AutomationSel::None,
         },
@@ -1370,6 +1377,7 @@ fn arguments_field_with_chips(
 }
 
 fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
+    let before = app.global.settings.external_tools[index].clone();
     let mut browse = false;
     let mut copy_schema = false;
     let field_w = (ui.available_width() - 150.0).clamp(180.0, 420.0);
@@ -1483,6 +1491,9 @@ fn program_editor(app: &mut App, ui: &mut Ui, p: &Palette, index: usize) {
         if let Some(path) = rfd::FileDialog::new().set_title("Choose a program").pick_file() {
             app.global.settings.external_tools[index].command = path.display().to_string();
         }
+    }
+    if app.global.settings.external_tools[index] != before {
+        app.mark_config_dirty();
     }
 
     ui.add_space(6.0);

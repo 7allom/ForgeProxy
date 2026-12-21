@@ -22,6 +22,9 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     repeater_tab_strip(app, ui, p, &mut send_group);
     ui.add_space(6.0);
+    if app.repeater_tabs.is_empty() {
+        app.add_repeater_tab("GET", "", "");
+    }
     let i = app.active_repeater_tab.min(app.repeater_tabs.len() - 1);
     app.active_repeater_tab = i;
     let tab_id = app.repeater_tabs[i].id;
@@ -337,6 +340,8 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         if let Some(c) = attach_editable_context_menu(&out, &cur_req, app, Tab::Repeater, &cur_url, tab_resp.as_deref(), &what) {
             if let Some(t) = app.repeater_tabs.get_mut(i).filter(|t| t.id == tab_id) {
                 c.apply_to(&mut t.request);
+                t.raw_body = None;
+                sync_repeater_target(t, &url_after_bar, &req_after_bar);
             }
         }
     };
@@ -350,7 +355,10 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             .height_range(min_h..=max_h)
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: GAP, ..Default::default() }))
             .show_separator_line(true)
-            .show_inside(ui, |ui| draw_response_pane(app, ui));
+            .show_inside(ui, |ui| {
+                ui.set_min_height(ui.max_rect().height());
+                draw_response_pane(app, ui);
+            });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { bottom: GAP, ..Default::default() }))
             .show_inside(ui, |ui| draw_request_pane(app, ui));
@@ -853,6 +861,7 @@ fn ws_repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                     .height_range(70.0_f32.min(max_prev)..=max_prev)
                     .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 4, ..Default::default() }))
                     .show_inside(ui, |ui| {
+                        ui.set_min_height(ui.max_rect().height());
                         ui.horizontal(|ui| {
                             ui.label(bold(format!("Frame #{} ({}, {} B)", m.id, m.opcode.label(), m.length), theme::FONT_CAPTION).color(p.strong));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -1724,6 +1724,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
                 .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { top: 6, ..Default::default() }))
                 .show_separator_line(true)
                 .show_inside(ui, |ui| {
+                    ui.set_min_height(ui.max_rect().height());
                     finding_inspector(app, ui, p, &selected_row, &menu_tools, layout_salt);
                 });
             egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui, |ui| {
