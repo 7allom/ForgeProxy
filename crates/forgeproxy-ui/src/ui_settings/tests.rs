@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
 
@@ -91,7 +92,7 @@ mod tests {
             let nodes = &update.as_ref().expect("accesskit output").nodes;
             nodes
                 .iter()
-                .filter(|(_, n)| n.label().as_deref() == Some(want) || n.value().as_deref() == Some(want))
+                .filter(|(_, n)| n.label() == Some(want) || n.value() == Some(want))
                 .find_map(|(_, n)| n.bounds())
                 .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
         };
@@ -224,14 +225,18 @@ mod tests {
     #[test]
     fn project_settings_apply_and_reset_all_project_scoped_cards() {
         let (_ctx, mut app) = crate::test_utils::MockAppBuilder::new().build_with_ctx();
-        let mut f = crate::project::ProjectFile::default();
-        f.intercept_at_startup = true;
-        f.scan_login_user = "alice".into();
-        f.scan_login_password = "secret".into();
-        let mut prof = crate::scan::ScanProfile::default();
-        prof.name = "Custom".into();
-        prof.depth = 5;
-        f.scan_profiles = vec![prof];
+        let prof = crate::scan::ScanProfile {
+            name: "Custom".into(),
+            depth: 5,
+            ..Default::default()
+        };
+        let f = crate::project::ProjectFile {
+            intercept_at_startup: true,
+            scan_login_user: "alice".into(),
+            scan_login_password: "secret".into(),
+            scan_profiles: vec![prof],
+            ..Default::default()
+        };
 
         crate::project_app::apply_settings(&mut app, &f);
         assert!(app.intercept_default);

@@ -14,12 +14,14 @@ use std::sync::{Arc, Mutex};
 /// SQLite-paged queries (`Store::query_intruder_results_page`).
 pub const MAX_IN_MEMORY_INT_RESULTS: usize = 2_000;
 
+pub type FileSignature = (String, Option<(u64, Option<std::time::SystemTime>)>);
+
 /// Cached result of `actions::attack_problem` so Intruder's Configure view and the command
 /// palette do not re-read wordlist files from disk or execute Rhai generator scripts at 60 Hz.
 #[derive(Clone, Debug, Default)]
 pub struct AttackProblemCache {
     pub input_sig: u64,
-    pub file_sigs: Vec<(String, Option<(u64, Option<std::time::SystemTime>)>)>,
+    pub file_sigs: Vec<FileSignature>,
     pub checked_at: Option<std::time::Instant>,
     pub result: Option<String>,
     pub evaluations: u64,
@@ -364,6 +366,7 @@ impl JobSender {
         Self { tx, wake }
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn send(&self, job: Job) -> Result<(), std::sync::mpsc::SendError<Job>> {
         let res = self.tx.send(job);
         if res.is_ok() {

@@ -186,19 +186,21 @@ fn apply_node_action(app: &mut App, action: NodeAction, ctx: &egui::Context) {
 /// Out-of-scope nodes are dimmed, or left out altogether when the filter bar says so. Clicking
 /// a node selects its branch for the right pane.
 /// Cached per-node `(request_count, issue_summary)` map for the Site Map tree.
+type NodeStatsMap = std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>;
+
 #[derive(Clone)]
 struct SiteMapNodeStatsCache {
     project_epoch: u64,
     history_rev: u64,
     findings_rev: u64,
     site_map_cursor: usize,
-    stats: std::sync::Arc<std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>>,
+    stats: std::sync::Arc<NodeStatsMap>,
 }
 
 fn fill_node_stats(
     node: &SiteMapNode,
     all_findings: &[&crate::scan::Finding],
-    out: &mut std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>,
+    out: &mut NodeStatsMap,
 ) -> usize {
     let mut count = node.history_ids.len();
     for child in node.children.values() {
@@ -221,7 +223,7 @@ fn draw_node(
     pick: &mut Option<String>,
     menu: &mut Option<NodeAction>,
     tools: &[(usize, String)],
-    stats: &std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>,
+    stats: &NodeStatsMap,
 ) -> bool {
     if !filter.keeps(node) {
         return false;
@@ -542,7 +544,7 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
     let all_findings_refs: Vec<&crate::scan::Finding> = all_findings_arc.iter().collect();
     let history_rev = app.global.history.revision();
     let node_stats_id = egui::Id::new("site_map_node_stats_cache");
-    let node_stats: std::sync::Arc<std::collections::HashMap<String, (usize, Option<(usize, crate::scan::Severity)>)>> =
+    let node_stats: std::sync::Arc<NodeStatsMap> =
         if let Some(hit) = ui
             .ctx()
             .data(|d| d.get_temp::<SiteMapNodeStatsCache>(node_stats_id))
@@ -609,9 +611,11 @@ pub fn site_map(app: &mut App, ui: &mut Ui, p: &Palette) {
         let (expression_keeps, expr_hits_len) = site_map_keeps(app, ui.ctx());
         let global_q = app.site_map_global_search.trim().to_string();
         let (global_hits, global_searching) = if !global_q.is_empty() {
-            let mut hf = crate::history::HistoryFilter::default();
-            hf.search_term = global_q.clone();
-            hf.search_messages = true;
+            let hf = crate::history::HistoryFilter {
+                search_term: global_q.clone(),
+                search_messages: true,
+                ..Default::default()
+            };
             let repaint = ui.ctx().clone();
             match app.site_map_global_hits.hits(&hf, &app.global.history, move || repaint.request_repaint()) {
                 Some(m) => (Some(m.hits), m.searching),

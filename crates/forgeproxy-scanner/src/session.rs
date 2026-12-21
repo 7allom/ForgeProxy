@@ -161,7 +161,7 @@ impl CookieJar {
             return None;
         }
         // More specific paths first (RFC 6265 §5.4)
-        matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        matched.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
         let mut seen = std::collections::HashSet::new();
         let pairs: Vec<String> = matched
             .into_iter()
@@ -760,12 +760,8 @@ impl SessionRule {
                 }
             }
         }
-        if !self.invalid_body_contains.trim().is_empty()
+        !self.invalid_body_contains.trim().is_empty()
             && resp.body.to_ascii_lowercase().contains(&self.invalid_body_contains.trim().to_ascii_lowercase())
-        {
-            return true;
-        }
-        false
     }
 }
 
@@ -2295,8 +2291,8 @@ mod tests {
 
         // Release /login so both workers complete.
         let _ = release_tx.send(());
-        assert_eq!(w1.join().unwrap().unwrap(), true);
-        assert_eq!(w2.join().unwrap().unwrap(), true);
+        assert!(w1.join().unwrap().unwrap());
+        assert!(w2.join().unwrap().unwrap());
         let _ = srv.join();
 
         assert_eq!(
@@ -2414,11 +2410,11 @@ mod tests {
         // promptly without waiting for release_tx.
         std::thread::sleep(Duration::from_millis(30));
         stop.store(true, Ordering::Relaxed);
-        assert_eq!(w2.join().unwrap().unwrap(), false, "waiting follower should exit promptly on stop");
+        assert!(!w2.join().unwrap().unwrap(), "waiting follower should exit promptly on stop");
 
         // Now release leader so the test thread cleans up cleanly.
         let _ = release_tx.send(());
-        assert_eq!(w1.join().unwrap().unwrap(), false, "stopped leader should not request retry");
+        assert!(!w1.join().unwrap().unwrap(), "stopped leader should not request retry");
         let _ = srv.join();
     }
 
@@ -2898,8 +2894,8 @@ mod tests {
 
         let _ = release_tx.send(());
         let _ = release_tx.send(());
-        assert_eq!(t1.join().unwrap().unwrap(), true);
-        assert_eq!(t2.join().unwrap().unwrap(), true);
+        assert!(t1.join().unwrap().unwrap());
+        assert!(t2.join().unwrap().unwrap());
         assert_eq!(a_hits.load(Ordering::SeqCst), 1);
         assert_eq!(b_hits.load(Ordering::SeqCst), 1);
         let _ = srv.join();

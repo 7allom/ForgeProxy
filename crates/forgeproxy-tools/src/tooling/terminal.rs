@@ -991,10 +991,13 @@ pub fn build_interactive_terminal_invocation(
     }
 }
 
+/// Prepared handoff files and environment variables for `open_interactive_terminal`.
+pub type InteractiveTerminalEnv = (String, Vec<(&'static str, String)>, Vec<PathBuf>);
+
 /// Prepare private handoff files and environment variables for `open_interactive_terminal`.
 pub fn prepare_interactive_terminal_env(
     ctx: &ToolContext,
-) -> Result<(String, Vec<(&'static str, String)>, Vec<PathBuf>), String> {
+) -> Result<InteractiveTerminalEnv, String> {
     let mut created: Vec<PathBuf> = Vec::new();
     let mut env_vars: Vec<(&'static str, String)> = Vec::new();
     let cleanup_on_err = |paths: &[PathBuf]| {

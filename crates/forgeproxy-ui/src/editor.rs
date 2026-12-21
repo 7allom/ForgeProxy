@@ -1229,7 +1229,7 @@ fn find_bar(
                     egui::TextEdit::singleline(&mut st.query)
                         .id_salt((pane, "find_field"))
                         .hint_text("Find in message")
-                        .desired_width(ui.available_width().min(200.0).max(90.0)),
+                        .desired_width(ui.available_width().clamp(90.0, 200.0)),
                 );
                 if std::mem::take(&mut st.focus_field) {
                     field.request_focus();

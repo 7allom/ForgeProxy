@@ -337,15 +337,17 @@ where
         let moved_before = busy;
         busy = false;
         // If WebSocket interception was just switched off while a partial frame waited, flush it.
-        if !should_hold_ws(sh, crate::websocket::Direction::ClientToServer, &url) && (!client_side.frag_wire.is_empty() || !client_side.pending_wire.is_empty()) {
-            if !flush_ws_pending(&mut client_side, up.get_mut()) {
-                return;
-            }
+        if !should_hold_ws(sh, crate::websocket::Direction::ClientToServer, &url)
+            && (!client_side.frag_wire.is_empty() || !client_side.pending_wire.is_empty())
+            && !flush_ws_pending(&mut client_side, up.get_mut())
+        {
+            return;
         }
-        if !should_hold_ws(sh, crate::websocket::Direction::ServerToClient, &url) && (!server_side.frag_wire.is_empty() || !server_side.pending_wire.is_empty()) {
-            if !flush_ws_pending(&mut server_side, io.get_mut()) {
-                return;
-            }
+        if !should_hold_ws(sh, crate::websocket::Direction::ServerToClient, &url)
+            && (!server_side.frag_wire.is_empty() || !server_side.pending_wire.is_empty())
+            && !flush_ws_pending(&mut server_side, io.get_mut())
+        {
+            return;
         }
         // Each side is emptied while it still has something ready, rather than a buffer per
         // turn: one thread watches both, so a side read only once per poll would hold a
@@ -485,7 +487,7 @@ fn relay_chunk<W: Write>(
                             } else {
                                 let new_payload = if message.opcode == crate::websocket::Opcode::Binary {
                                     let digits: Vec<char> = edited.chars().filter(|c| !c.is_whitespace()).collect();
-                                    if !digits.is_empty() && digits.len() % 2 == 0 && digits.iter().all(char::is_ascii_hexdigit) {
+                                    if !digits.is_empty() && digits.len().is_multiple_of(2) && digits.iter().all(char::is_ascii_hexdigit) {
                                         crate::codec::hex_decode(&edited)
                                     } else {
                                         edited.as_bytes().to_vec()
@@ -678,10 +680,11 @@ pub(super) fn exchange<S: Read + Write>(
         }
     };
     // a client that asked to be told before it sends its body is told: the proxy wants it
-    if header_has_token(head, "expect", "100-continue") && framing != BodyLen::Fixed(0) {
-        if io.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || io.get_mut().flush().is_err() {
-            return false;
-        }
+    if header_has_token(head, "expect", "100-continue")
+        && framing != BodyLen::Fixed(0)
+        && (io.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() || io.get_mut().flush().is_err())
+    {
+        return false;
     }
     let mut body = Vec::new();
     let dechunked = framing == BodyLen::Chunked;

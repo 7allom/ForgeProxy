@@ -794,6 +794,7 @@ pub(super) fn try_serve_ca_portal(sh: &Shared, client: &mut impl Write, head: &s
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plain_with(sh: Shared, mut io: BufReader<TcpStream>, head: String, latin1: bool, method: String, target: String, opts: &ListenerOptions, stop: &AtomicBool) {
     if try_serve_ca_portal(&sh, io.get_mut(), &head, &method, &target, opts) {
         return;

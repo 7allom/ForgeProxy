@@ -118,9 +118,8 @@ jobs:
       - name: Check non-test targets (warnings are errors)
         run: cargo check --workspace --bins --lib --locked
 
-      - name: Clippy (non-blocking until pre-existing warnings are resolved)
+      - name: Clippy (warnings are errors)
         if: matrix.os == 'ubuntu-latest'
-        continue-on-error: true
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build & test (warnings are errors)

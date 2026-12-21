@@ -843,7 +843,7 @@ pub(crate) fn findings_view(app: &mut App, ui: &mut Ui, p: &Palette, layout: Fin
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(
-                    bold(&format!("{} selected", selected_keys.len()), theme::FONT_CAPTION)
+                    bold(format!("{} selected", selected_keys.len()), theme::FONT_CAPTION)
                         .color(p.strong),
                 );
                 if theme::compact_button(ui, p, "Mark FP", true).clicked() {

@@ -288,7 +288,7 @@ pub(super) fn sub_scan_until(
         None => selected_profile
             .as_ref()
             .map(|p| p.intensity)
-            .unwrap_or_else(crate::checks::Intensity::default),
+            .unwrap_or_default(),
         Some(v) => match crate::checks::Intensity::parse(v) {
             Some(level) => level,
             None => return refuse(err, &format!("--intensity wants passive, light, standard or thorough, not {v:?}.")),

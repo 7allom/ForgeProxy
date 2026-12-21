@@ -475,7 +475,8 @@ pub(super) fn client_certs(app: &mut App, ui: &mut Ui, p: &Palette) {
             // filesystem and X.509 parser on every 60 Hz frame.
             let cache_id = egui::Id::new("client_cert_validation_cache");
             let key = (c.cert_path.clone(), c.key_path.clone());
-            let cached: Option<(String, String, Option<Result<String, String>>)> = ui.ctx().data(|d| d.get_temp(cache_id));
+            type CertValidationCache = (String, String, Option<Result<String, String>>);
+            let cached: Option<CertValidationCache> = ui.ctx().data(|d| d.get_temp(cache_id));
             let result = match cached {
                 Some((cp, kp, Some(res))) if !revalidate && cp == key.0 && kp == key.1 => res,
                 _ => {

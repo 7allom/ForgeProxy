@@ -259,7 +259,7 @@ fn header_and_filters(app: &mut App, ui: &mut Ui, p: &Palette, showing: usize, h
         });
         bar.divider();
         bar.item(ui, |ui| {
-            let search_w = ui.available_width().min(220.0).max(120.0);
+            let search_w = ui.available_width().clamp(120.0, 220.0);
             ui.add(egui::TextEdit::singleline(&mut app.org_view.search).desired_width(search_w).hint_text("Filter address or notes..."));
             if !app.org_view.search.is_empty()
                 && theme::close_button_sized(ui, p, 18.0, "Clear search").clicked()
@@ -822,7 +822,7 @@ mod tests {
         let nodes = &update.as_ref().expect("accesskit output").nodes;
         nodes
             .iter()
-            .filter(|(_, n)| n.label().as_deref() == Some(label) || n.value().as_deref() == Some(label))
+            .filter(|(_, n)| n.label() == Some(label) || n.value() == Some(label))
             .filter_map(|(_, n)| n.bounds())
             .map(|r| egui::Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32)))
             .collect()
@@ -863,7 +863,7 @@ mod tests {
             .and_then(|u| {
                 u.nodes
                     .iter()
-                    .find(|(_, n)| n.label().as_deref() == Some(label))
+                    .find(|(_, n)| n.label() == Some(label))
                     .and_then(|(_, n)| n.bounds())
                     .map(|r| egui::Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32)))
             })

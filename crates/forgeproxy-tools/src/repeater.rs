@@ -295,6 +295,7 @@ pub struct CancellableSyncGate {
 
 impl CancellableSyncGate {
     /// Allocate a gate and one RAII [`GateParticipant`] per worker thread.
+    #[allow(clippy::new_ret_no_self)]
     pub fn new(participants: usize) -> Vec<GateParticipant> {
         let gate = Arc::new(Self {
             state: Mutex::new(GateState {
@@ -861,7 +862,7 @@ mod tests {
         });
 
         let rec = crate::store::Recorder::new(50);
-        let mut raw = format!("POST /bin HTTP/1.1\r\nHost: vhost.test\r\nContent-Length: 77\r\n\r\n").into_bytes();
+        let mut raw = b"POST /bin HTTP/1.1\r\nHost: vhost.test\r\nContent-Length: 77\r\n\r\n".to_vec();
         raw.extend_from_slice(&[0x00, 0xfe, 0xff, 0x0d, 0x0a]);
         let req = RepeaterSendRequest {
             raw_bytes: raw,

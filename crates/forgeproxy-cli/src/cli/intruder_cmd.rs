@@ -454,7 +454,7 @@ pub(super) fn sub_intruder_until(
     let only_diff = parsed.has("--only-diff");
     let row_kept = |r: &crate::intruder::IntResult| -> bool {
         let code = crate::http::status_code(&r.status);
-        keep.as_ref().map_or(true, |f| f.allows(code))
+        keep.as_ref().is_none_or(|f| f.allows(code))
             && !hide_len.contains(&r.length)
             && (!only_diff || r.differs_from_baseline)
     };

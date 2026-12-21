@@ -1,4 +1,5 @@
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod window_tests {
     use crate::state::{App, Tab};
     use crate::test_utils::{assert_table, MockAppBuilder};
@@ -74,8 +75,10 @@ mod window_tests {
             }
             let now = egui::AreaState::load(ctx, id).map(|s| s.rect());
             // the same size twice over means nothing is still growing into place
-            if now.is_some() && now == last {
-                return now.expect("the window is on screen");
+            if let Some(rect) = now {
+                if now == last {
+                    return rect;
+                }
             }
             last = now;
         }

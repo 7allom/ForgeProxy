@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
 
@@ -23,6 +24,7 @@ mod tests {
         }
         let panicked = read_body(|| -> std::io::Cursor<Vec<u8>> { panic!("returning stream to pool") }, 10);
         assert!(matches!(panicked, Err(BodyError::Lost(ref note)) if note.contains("closed")));
+        #[allow(clippy::result_large_err)]
         let call_panicked = call_ureq(|| panic!("failed to read exact buffer length from stream"));
         assert!(matches!(call_panicked, Err(ref note) if note.contains("closed")));
         assert!(matches!(read_body(|| Broken(b"half".to_vec()), 10), Err(BodyError::Partial(ref got)) if got == b"half"));
@@ -36,7 +38,8 @@ mod tests {
     /// line or Host header has to come back out intact.
     #[test]
     fn a_request_describes_itself_matrix() {
-        let cases: [(&str, &str, Option<(&str, &str, &str)>); 10] = [
+        type Case<'a> = (&'a str, &'a str, Option<(&'a str, &'a str, &'a str)>);
+        let cases: [Case<'_>; 10] = [
             ("origin form with a Host header",
                 "GET /cart?id=2 HTTP/1.1\nHost: shop.test\nAccept: */*\n\n", Some(("GET", "/cart?id=2", "shop.test"))),
             ("an edited method and path",
@@ -69,7 +72,8 @@ mod tests {
 
     #[test]
     fn an_authority_splits_into_host_and_port_matrix() {
-        let cases: [(&str, &str, (&str, Option<u16>)); 6] = [
+        type Case<'a> = (&'a str, &'a str, (&'a str, Option<u16>));
+        let cases: [Case<'_>; 6] = [
             ("a bare name", "shop.test", ("shop.test", None)),
             ("a name and a port", "shop.test:8080", ("shop.test", Some(8080))),
             ("an IPv4 address and a port", "127.0.0.1:3000", ("127.0.0.1", Some(3000))),
@@ -86,7 +90,8 @@ mod tests {
     /// this corrects. The header is only ever corrected, never added or removed.
     #[test]
     fn content_length_follows_an_edited_body_matrix() {
-        let cases: [(&str, &str, &str); 5] = [
+        type Case<'a> = (&'a str, &'a str, &'a str);
+        let cases: [Case<'_>; 5] = [
             ("a body edited longer", "POST /p HTTP/1.1\nContent-Length: 2\n\nhello", "POST /p HTTP/1.1\nContent-Length: 5\n\nhello"),
             ("a body edited away", "POST /p HTTP/1.1\nContent-Length: 9\n\n", "POST /p HTTP/1.1\nContent-Length: 0\n\n"),
             ("CRLF endings are kept", "POST /p HTTP/1.1\r\nContent-Length: 1\r\n\r\nabc", "POST /p HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc"),
@@ -101,7 +106,8 @@ mod tests {
     #[test]
     fn request_response_parsing_matrix() {
         // 1. Raw HTTP request parsing across HTTP/1.0 and HTTP/1.1
-        let req_cases: [(&str, &str, &str, &str, Vec<(&str, &str)>, &str); 4] = [
+        type ReqCase<'a> = (&'a str, &'a str, &'a str, &'a str, Vec<(&'a str, &'a str)>, &'a str);
+        let req_cases: [ReqCase<'_>; 4] = [
             (
                 "HTTP/1.1 GET with headers and empty body",
                 "GET /v1/items?limit=10 HTTP/1.1\nHost: api.example.com\nAccept: application/json\n\n",
@@ -201,7 +207,8 @@ mod tests {
         );
 
         // 2. Raw HTTP response parsing across HTTP/1.0 and HTTP/1.1 (CRLF and LF)
-        let resp_cases: [(&str, &[u8], &str, Option<u16>, Vec<(&str, &str)>, &[u8]); 4] = [
+        type RespCase<'a> = (&'a str, &'a [u8], &'a str, Option<u16>, Vec<(&'a str, &'a str)>, &'a [u8]);
+        let resp_cases: [RespCase<'_>; 4] = [
             (
                 "HTTP/1.1 200 OK with CRLF line endings",
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Id: 7\r\n\r\nhello world",
@@ -265,7 +272,8 @@ mod tests {
         let mut d = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
         d.write_all(b"raw deflate").unwrap();
 
-        let unpack_cases: Vec<(&str, &str, Vec<u8>, Option<&[u8]>)> = vec![
+        type UnpackCase<'a> = (&'a str, &'a str, Vec<u8>, Option<&'a [u8]>);
+        let unpack_cases: Vec<UnpackCase<'_>> = vec![
             ("gzip stream", "gzip", gz.finish().unwrap(), Some(b"hello gzip")),
             ("x-gzip stream", "x-gzip", {
                 let mut g = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -300,7 +308,8 @@ mod tests {
     #[test]
     fn edge_cases_and_malformed_inputs_matrix() {
         // 1. Malformed start lines, missing headers, CRLF vs LF, and status_code edge cases
-        let malformed_cases: [(&str, &[u8], &str, usize, &[u8], Option<u16>); 6] = [
+        type MalformedCase<'a> = (&'a str, &'a [u8], &'a str, usize, &'a [u8], Option<u16>);
+        let malformed_cases: [MalformedCase<'_>; 6] = [
             ("empty byte slice", b"", "", 0, b"", None),
             ("start line only without CRLF", b"GET /only", "GET /only", 0, b"", None),
             ("header line without colon is ignored", b"HTTP/1.1 200 OK\r\nMalformedHeaderLine\r\nX-Ok: 1\r\n\r\nhi", "HTTP/1.1 200 OK", 1, b"hi", Some(200)),
@@ -328,7 +337,8 @@ mod tests {
         assert!(bomb.len() < 200 * 1024);
         let legit_4mb = gzip_of_zeros(4 * 1024 * 1024);
 
-        let cap_cases: [(&str, &str, &[u8], u64, Option<usize>); 5] = [
+        type CapCase<'a> = (&'a str, &'a str, &'a [u8], u64, Option<usize>);
+        let cap_cases: [CapCase<'_>; 5] = [
             ("gzip exact cap (1000 == 1000) succeeds", "gzip", &small, 1000, Some(1000)),
             ("gzip 1 byte over cap (1000 > 999) refused", "gzip", &small, 999, None),
             ("deflate 1 byte over cap (5000 > 4999) refused on both zlib and raw paths", "deflate", &z_bytes, 4999, None),
@@ -1012,8 +1022,7 @@ mod client_tests {
             (format!("http://127.0.0.1:{port}"), release, h)
         };
 
-        let mut opts = SendOptions::default();
-        opts.timeout = Duration::from_secs(3);
+        let opts = SendOptions { timeout: Duration::from_secs(3), ..Default::default() };
 
         // 1. Content-Length framed response returns immediately without waiting for timeout/EOF.
         let (origin_cl, rel1, h1) = spawn_keepalive(
@@ -1171,8 +1180,7 @@ mod client_tests {
                 }
             }
         });
-        let mut opts = SendOptions::default();
-        opts.timeout = Duration::from_secs(3);
+        let mut opts = SendOptions { timeout: Duration::from_secs(3), ..Default::default() };
         opts.net.platform_auth.push(crate::auth::PlatformAuthRule {
             enabled: true,
             host: "127.0.0.1".into(),
@@ -1351,8 +1359,7 @@ mod client_tests {
             std::thread::sleep(Duration::from_millis(120));
             cancel_bg.store(true, Ordering::SeqCst);
         });
-        let mut opts = SendOptions::default();
-        opts.timeout = Duration::from_secs(10);
+        let opts = SendOptions { timeout: Duration::from_secs(10), ..Default::default() };
         let started = std::time::Instant::now();
         let r = send_raw_bytes(
             "GET",
@@ -1410,8 +1417,7 @@ mod client_tests {
             "send_with_limit must not connect directly on space URLs"
         );
 
-        let mut opts = SendOptions::default();
-        opts.timeout = Duration::from_secs(2);
+        let mut opts = SendOptions { timeout: Duration::from_secs(2), ..Default::default() };
         opts.net.upstream = crate::upstream::UpstreamProxyConfig {
             rules: vec![crate::upstream::UpstreamRule {
                 enabled: true,

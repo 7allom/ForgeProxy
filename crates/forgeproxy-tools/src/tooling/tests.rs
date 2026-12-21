@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
     use crate::tokenize::DEFAULT_TIMEOUT_SECS;
@@ -1475,7 +1476,9 @@ mod tool_json_tests {
         let decoded_wt = {
             let bytes = forgeproxy_core::codec::base64_decode(inv_wt.args.last().unwrap());
             let u16s: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16(&u16s).expect("valid UTF-16LE")
@@ -1489,7 +1492,9 @@ mod tool_json_tests {
         let decoded_ps = {
             let bytes = forgeproxy_core::codec::base64_decode(inv_ps.args.last().unwrap());
             let u16s: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16(&u16s).expect("valid UTF-16LE")
@@ -2585,14 +2590,16 @@ not-json-banner-line
         std::fs::create_dir_all(&dir).unwrap();
         let pid_file = dir.join("grandchild.pid");
 
-        let mut tool = ExternalTool::default();
-        tool.name = "pgroup-test".into();
-        tool.command = "/bin/sh".into();
-        tool.args = format!(
-            "-c 'sleep 30 & echo $! > \"{}\" ; wait'",
-            pid_file.display()
-        );
-        tool.timeout_secs = 30;
+        let tool = ExternalTool {
+            name: "pgroup-test".into(),
+            command: "/bin/sh".into(),
+            args: format!(
+                "-c 'sleep 30 & echo $! > \"{}\" ; wait'",
+                pid_file.display()
+            ),
+            timeout_secs: 30,
+            ..Default::default()
+        };
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();

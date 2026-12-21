@@ -937,7 +937,7 @@ mod tests {
             assert_eq!(parsed.alg.as_deref(), Some("none"));
             assert_eq!(parsed.signature_len, 0, "case #{idx}: unsigned token");
             let padded = format!("{}=.{}.", base64url_encode(br#"{"alg":"none"}"#), base64url_encode(payload.as_bytes()));
-            if base64url_encode(br#"{"alg":"none"}"#).len() % 4 != 0 {
+            if !base64url_encode(br#"{"alg":"none"}"#).len().is_multiple_of(4) {
                 assert!(parse_jwt(&padded).is_some(), "case #{idx}: padded segment accepted");
             }
         });

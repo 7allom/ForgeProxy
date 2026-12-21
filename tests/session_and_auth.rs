@@ -481,7 +481,7 @@ fn platform_auth_schemes_scope_overwrite_and_overrides() {
                     "/ntlm" => {
                         if auth.starts_with("NTLM ") {
                             let b = "ntlm-type2";
-                            let mut type2 = vec![0u8; 48];
+                            let mut type2 = [0u8; 48];
                             type2[0..8].copy_from_slice(b"NTLMSSP\0");
                             type2[8..12].copy_from_slice(&2u32.to_le_bytes());
                             type2[24..32].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
@@ -580,15 +580,17 @@ fn platform_auth_schemes_scope_overwrite_and_overrides() {
     assert_eq!(r_over.body, "auth=Basic YWRtaW46c2VjcmV0");
 
     // Bearer via UserSettings + Project Overrides
-    let mut user = UserSettings::default();
-    user.platform_auth = vec![PlatformAuthRule {
-        enabled: true,
-        host: auth_pattern.clone(),
-        scheme: AuthScheme::Basic,
-        username: "user".into(),
-        password: "pw".into(),
+    let user = UserSettings {
+        platform_auth: vec![PlatformAuthRule {
+            enabled: true,
+            host: auth_pattern.clone(),
+            scheme: AuthScheme::Basic,
+            username: "user".into(),
+            password: "pw".into(),
+            ..Default::default()
+        }],
         ..Default::default()
-    }];
+    };
     let overrides = Overrides {
         platform_auth: Some(vec![PlatformAuthRule {
             enabled: true,

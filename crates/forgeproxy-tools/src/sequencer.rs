@@ -171,11 +171,11 @@ fn shannon_entropy(counts: impl Iterator<Item = usize>, total: usize) -> f64 {
 }
 
 fn decode_hex_str(s: &str) -> Option<Vec<u8>> {
-    if s.is_empty() || s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if s.is_empty() || !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
+    for pair in s.as_bytes().as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out.push((hi * 16 + lo) as u8);
@@ -490,7 +490,7 @@ fn fips(seq: &[u8]) -> (bool, bool, bool, bool) {
     let monobit = (ones - 0.5 * n).abs() < 275.0 * root_scale;
     let m = seq.len() / 4;
     let mut f = [0usize; 16];
-    for ch in seq.chunks_exact(4) {
+    for ch in seq.as_chunks::<4>().0 {
         f[(ch[0] * 8 + ch[1] * 4 + ch[2] * 2 + ch[3]) as usize] += 1;
     }
     let x = if m > 0 { 16.0 / m as f64 * f.iter().map(|&v| (v * v) as f64).sum::<f64>() - m as f64 } else { 0.0 };
@@ -547,7 +547,7 @@ pub fn analyse_with_format(raw: &[String], format: TokenFormat) -> String {
     let padded: Vec<Vec<char>> = kept
         .iter()
         .map(|t| {
-            let mut c: Vec<char> = std::iter::repeat('0').take(width - t.chars().count()).collect();
+            let mut c: Vec<char> = std::iter::repeat_n('0', width - t.chars().count()).collect();
             c.extend(t.chars());
             c
         })
@@ -1087,7 +1087,7 @@ mod tests {
         let random_base62 = prng_tokens(1000, 24, ALPHANUM_62, 0x517CC1B727220A95);
         // 256 distinct Unicode characters appearing uniformly -> 8.0 bits/char
         let uniform_256: Vec<String> = (0..256)
-            .map(|b| std::iter::repeat(char::from_u32(0x0100 + b).unwrap()).take(8).collect())
+            .map(|b| std::iter::repeat_n(char::from_u32(0x0100 + b).unwrap(), 8).collect())
             .collect();
 
         struct EntropyCase<'a> {
@@ -1198,7 +1198,8 @@ mod tests {
             *b = 1;
         }
 
-        let bit_cases: [(&str, &[u8], (bool, bool, bool, bool)); 5] = [
+        type BitCase<'a> = (&'a str, &'a [u8], (bool, bool, bool, bool));
+        let bit_cases: [BitCase<'_>; 5] = [
             ("PRNG 20,000-bit stream passes all 4 FIPS tests", &prng_bits, (true, true, true, true)),
             ("all-1s stream fails Monobit, Poker, Runs, and Long Run", &all_ones, (false, false, false, false)),
             ("all-0s stream fails Monobit, Poker, Runs, and Long Run", &all_zeros, (false, false, false, false)),

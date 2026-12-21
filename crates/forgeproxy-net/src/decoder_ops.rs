@@ -200,7 +200,7 @@ fn base32_decode(s: &str) -> Option<Vec<u8>> {
     if body.is_empty() || body.contains(&b'=') {
         return None;
     }
-    if pad > 0 && (cleaned.len() % 8 != 0 || !matches!(pad, 1 | 3 | 4 | 6)) {
+    if pad > 0 && (!cleaned.len().is_multiple_of(8) || !matches!(pad, 1 | 3 | 4 | 6)) {
         return None;
     }
     if matches!(body.len() % 8, 1 | 3 | 6) {
@@ -690,7 +690,7 @@ pub fn decode(c: Codec, data: &[u8]) -> Option<Vec<u8>> {
         Codec::Base32 => base32_decode(t),
         Codec::AsciiHex => {
             let digits: Vec<u8> = t.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-            if digits.len() % 2 != 0 || !digits.iter().all(|b| b.is_ascii_hexdigit()) {
+            if !digits.len().is_multiple_of(2) || !digits.iter().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             Some(codec::hex_decode(std::str::from_utf8(&digits).ok()?))
@@ -698,7 +698,7 @@ pub fn decode(c: Codec, data: &[u8]) -> Option<Vec<u8>> {
         Codec::Hex => {
             let cleaned = t.replace("\\x", "").replace("0x", "").replace("0X", "");
             let digits: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
-            if digits.is_empty() || digits.len() % 2 != 0 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            if digits.is_empty() || !digits.len().is_multiple_of(2) || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
                 return None;
             }
             let out = codec::hex_decode(&digits);
@@ -716,7 +716,7 @@ pub fn decode(c: Codec, data: &[u8]) -> Option<Vec<u8>> {
         }
         Codec::Binary => {
             let digits: String = t.chars().filter(|c| *c == '0' || *c == '1').collect();
-            if digits.is_empty() || digits.len() % 8 != 0 {
+            if digits.is_empty() || !digits.len().is_multiple_of(8) {
                 return None;
             }
             digits.as_bytes().chunks(8).map(|ch| u8::from_str_radix(std::str::from_utf8(ch).ok()?, 2).ok()).collect()
@@ -770,9 +770,7 @@ fn keccak_f1600(st: &mut [u64; 25]) {
             t = bc[0];
         }
         for j in (0..25).step_by(5) {
-            for i in 0..5 {
-                bc[i] = st[j + i];
-            }
+            bc.copy_from_slice(&st[j..j + 5]);
             for i in 0..5 {
                 st[j + i] ^= (!bc[(i + 1) % 5]) & bc[(i + 2) % 5];
             }
@@ -786,10 +784,8 @@ fn sha3_digest(data: &[u8], out_len: usize) -> Vec<u8> {
     let rate = 200 - 2 * out_len;
     let mut state = [0u64; 25];
     let absorb = |st: &mut [u64; 25], block: &[u8]| {
-        for (i, chunk) in block.chunks_exact(8).enumerate() {
-            if let Ok(bytes) = chunk.try_into() {
-                st[i] ^= u64::from_le_bytes(bytes);
-            }
+        for (i, chunk) in block.as_chunks::<8>().0.iter().enumerate() {
+            st[i] ^= u64::from_le_bytes(*chunk);
         }
         keccak_f1600(st);
     };
@@ -868,7 +864,7 @@ pub fn hmac(h: Hash, key: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 fn is_zlib_header(cmf: u8, flg: u8) -> bool {
-    (cmf & 0x0f) == 8 && (cmf >> 4) <= 7 && ((cmf as u16) * 256 + (flg as u16)) % 31 == 0
+    (cmf & 0x0f) == 8 && (cmf >> 4) <= 7 && ((cmf as u16) * 256 + (flg as u16)).is_multiple_of(31)
 }
 
 fn has_unicode_escape(s: &str) -> bool {
@@ -1205,7 +1201,8 @@ mod tests {
         let short_msg = b"The quick brown fox jumps over the lazy dog";
         let long_key = [0xaa_u8; 150];
         let long_msg = b"Test Using Larger Than Block-Size Key";
-        let cases: [(&str, Hash, &[u8], &[u8], &str); 20] = [
+        type HmacCase<'a> = (&'a str, Hash, &'a [u8], &'a [u8], &'a str);
+        let cases: [HmacCase<'_>; 20] = [
             ("HMAC-MD5 short", Hash::Md5, b"key", short_msg, "80070713463e7749b90c2dc24911e275"),
             ("HMAC-MD5 long key", Hash::Md5, &long_key, long_msg, "d74b109e52850c871d6d38f90a5e310e"),
             ("HMAC-SHA1 short", Hash::Sha1, b"key", short_msg, "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"),
@@ -1349,7 +1346,8 @@ mod tests {
         });
 
         // Text & byte operation matrix: case switching, whitespace manipulation, prefix/offset handling, and malformed rejection
-        let op_cases: Vec<(&str, Codec, &[u8], Option<&[u8]>)> = vec![
+        type OpCase<'a> = (&'a str, Codec, &'a [u8], Option<&'a [u8]>);
+        let op_cases: Vec<OpCase<'_>> = vec![
             ("AsciiHex uppercase hex", Codec::AsciiHex, b"48454C4C4F", Some(b"HELLO")),
             ("AsciiHex mixed-case with spaces and newlines", Codec::AsciiHex, b"  48 65\n6c 6C 6f\t", Some(b"Hello")),
             ("AsciiHex odd nibble count rejected", Codec::AsciiHex, b"486", None),
@@ -1462,7 +1460,8 @@ mod tests {
         // 3. Zlib -> Base64 -> Url ("a b")
         let zlib_b64_url_ab = encode(Codec::Zlib, &b64_url_ab);
 
-        let cases: Vec<(&str, Vec<u8>, Vec<Codec>, &[u8])> = vec![
+        type ChainCase<'a> = (&'a str, Vec<u8>, Vec<Codec>, &'a [u8]);
+        let cases: Vec<ChainCase<'_>> = vec![
             (
                 "2-layer Base64 -> URL ('a b')",
                 b"YSUyMGI=".to_vec(),

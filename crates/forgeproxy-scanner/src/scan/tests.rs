@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
     use crate::test_utils::assert_table;
@@ -534,7 +535,7 @@ mod tests {
             }
         });
         let url = format!("{base}/api/search");
-        let raw = format!("POST /api/search HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n{{\"q\":\"shoe\"}}");
+        let raw = "POST /api/search HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n{\"q\":\"shoe\"}".to_string();
         let ctx = ScanContext { base: Some(crate::insertion::BaseRequest::from_raw(&url, &raw)), ..Default::default() };
         let limits = ScanLimits { depth: 0, intensity: crate::checks::Intensity::Standard, ..Default::default() };
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -1002,11 +1003,13 @@ mod tests {
         assert!(started.elapsed() >= std::time::Duration::from_millis(80));
     }
 
+    type RecordedRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
     fn spawn_recording_server(
         reflect_q: bool,
     ) -> (
         String,
-        std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        RecordedRequests,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
         use std::io::{BufRead, BufReader, Read, Write};

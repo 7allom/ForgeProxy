@@ -124,7 +124,7 @@ pub(super) fn attempt_login(
         final_resp = Some(resp);
         if let Some(next_url) = next_loc {
             redirected = true;
-            if matches!(code, 301 | 302 | 303) {
+            if matches!(code, 301..=303) {
                 cur_method = "GET".into();
                 cur_body.clear();
                 cur_headers.retain(|(k, _)| {

@@ -194,7 +194,7 @@ pub(super) fn sub_proxy_until(
         if shutdown.load(Ordering::SeqCst) {
             break true;
         }
-        if duration.map_or(false, |d| started.elapsed() >= d) {
+        if duration.is_some_and(|d| started.elapsed() >= d) {
             break false;
         }
         // a snapshot every couple of seconds, so a process that is killed outright loses little

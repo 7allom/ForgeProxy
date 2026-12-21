@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::module_inception)]
 mod tests {
     use super::*;
     use crate::events::MAX_EVENTS;
@@ -1228,7 +1229,7 @@ mod tests {
         wait_for(|| !sh.history.entries().is_empty());
         assert_eq!(sh.history.entries()[0].status, "200 (Tunnel)");
         assert!(sh.events.lock().unwrap().iter().any(|e| e.level == Level::Info && e.message == "TLS passthrough enabled for 127.0.0.1; tunneling opaque TCP"));
-        assert!(sh.tls.lock().unwrap().as_ref().unwrap().len() == 0, "no certificate was issued");
+        assert!(sh.tls.lock().unwrap().as_ref().unwrap().is_empty(), "no certificate was issued");
         sh.stop.store(true, Ordering::SeqCst);
     }
 

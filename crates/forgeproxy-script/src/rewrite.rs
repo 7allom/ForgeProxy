@@ -647,7 +647,8 @@ mod tests {
         let binary_lossy = String::from_utf8_lossy(b"\x1f\x8b\x08\x00binary_payload_token\xff").into_owned();
         let binary_expected = binary_lossy.replace("binary_payload_token", "patched_token");
 
-        let cases: Vec<(&str, Vec<Rule>, bool, String, String, String, String)> = vec![
+        type Case = (&'static str, Vec<Rule>, bool, String, String, String, String);
+        let cases: Vec<Case> = vec![
             (
                 "regex capture group references ($1, $2) in header rewrite",
                 vec![r(RuleType::RequestHeader, true, r"^X-Env:\s*(\w+)-(\d+)$", "X-Env: $2/$1")],

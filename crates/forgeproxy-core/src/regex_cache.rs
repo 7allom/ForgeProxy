@@ -24,7 +24,8 @@ const MAX_COMPILED_SIZE: usize = 2 * 1024 * 1024;
 /// apart, so a rule switching between them costs one compile, not one per request.
 /// Compilation happens outside the global lock so proxy/UI threads never stall on each other.
 pub fn get_with(pattern: &str, case_insensitive: bool) -> Option<Regex> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, bool), Option<Regex>>>> = OnceLock::new();
+    type CacheMap = HashMap<(String, bool), Option<Regex>>;
+    static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let key = (pattern.to_string(), case_insensitive);
     {

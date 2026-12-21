@@ -999,7 +999,7 @@ fn multipart_points(body: &str, boundary: &str) -> Vec<InsertionPoint> {
         let mut body_end = part_end_raw;
         if body_end >= body_start + 2 && &body[body_end - 2..body_end] == "\r\n" {
             body_end -= 2;
-        } else if body_end >= body_start + 1 && &body[body_end - 1..body_end] == "\n" {
+        } else if body_end > body_start && &body[body_end - 1..body_end] == "\n" {
             body_end -= 1;
         }
         let part_headers = &body[pos..header_end];
