@@ -26,6 +26,7 @@ pub mod menus;
 pub mod project_app;
 pub mod state;
 pub mod theme;
+pub mod ui_auth_modals;
 pub mod ui_automation;
 pub mod ui_comparer;
 pub mod ui_core;

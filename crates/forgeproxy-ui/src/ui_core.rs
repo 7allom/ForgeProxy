@@ -70,6 +70,7 @@ pub fn frame(app: &mut App, ctx: &egui::Context) {
         rail(app, ctx, &p, mode);
     }
     crate::ui_dash::windows(app, ctx, &p);
+    crate::ui_auth_modals::windows(app, ctx, &p);
     crate::windows::show(app, ctx, &p);
     crate::ui_tools::attack_window(app, ctx, &p);
     crate::ui_automation::quick_launch_modal(app, ctx, &p);

@@ -262,11 +262,23 @@ pub fn filter_hits(app: &App, ctx: &egui::Context) -> (crate::history::FilterHit
 pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     let (hist, in_view_len, searching, filter_errors) = traffic_rows(app, ui.ctx());
     let hist: &[std::sync::Arc<crate::http::EntryRow>] = &hist;
+    if !app.history_multi_sel.is_empty() {
+        let visible_ids: std::collections::HashSet<usize> = hist.iter().map(|e| e.id).collect();
+        app.history_multi_sel.retain(|id| visible_ids.contains(id));
+    }
     let history_handle = app.global.history.clone();
     let tool_options = history_tool_options(&app.global.history);
     let mut tool_filter = app.history_tool_filter.clone();
     let mut tool_changed = false;
+    let mut clear_multi_sel = false;
+    let multi_count = app.history_multi_sel.len();
     crate::ui_proxy::filter_ribbon_with_trailing(app, ui, p, hist.len(), in_view_len, searching, |ui| {
+        if multi_count > 1 {
+            if theme::compact_button(ui, p, "Clear", true).on_hover_text("Clear multi-row selection").clicked() {
+                clear_multi_sel = true;
+            }
+            theme::status_pill(ui, p, &format!("{multi_count} selected"), p.badge_info);
+        }
         export_dropdown(ui, hist, &history_handle);
         let selected_tool = tool_filter.as_deref().unwrap_or("All tools");
         egui::ComboBox::from_id_salt("history_tool_filter")
@@ -287,6 +299,9 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
         ui.label(RichText::new("Tool:").size(theme::FONT_CAPTION).color(p.disabled));
     });
+    if clear_multi_sel {
+        app.history_multi_sel.clear();
+    }
     if tool_changed {
         app.history_tool_filter = tool_filter;
     }
@@ -328,7 +343,8 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     let source_tab = Tab::Proxy;
     let mut menu_pick: Option<(std::sync::Arc<crate::http::EntryRow>, String, crate::ui_proxy::RowAction)> = None;
     let sel_id = app.history_sel;
-    let mut clicked = None;
+    let mut clicked: Option<(usize, usize, bool, egui::Modifiers)> = None;
+    let mut right_clicked: Option<usize> = None;
     let mut close_detail = false;
     // the open entry's request and response are read from the store (its cache, after the
     // first frame); no other row's are
@@ -507,7 +523,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                 .and_then(|id| hist.iter().position(|e| e.id == id));
             if !app.has_modal_or_overlay() {
                 if let Some(next_idx) = theme::table_arrow_nav(ui, hist.len(), cur_idx) {
-                    clicked = Some((hist[next_idx].id, false));
+                    clicked = Some((next_idx, hist[next_idx].id, false, egui::Modifiers::NONE));
                     scroll_to_idx = Some(next_idx);
                 } else if sel_id.is_some() && app.global.drawer.is_none() && theme::detail_escape_pressed(ui) {
                     close_detail = true;
@@ -518,7 +534,7 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     theme::scroll_row_into_view(ui, idx);
                 }
                 for (i, e) in hist.iter().enumerate().skip(range.start).take(range.len()) {
-                    let selected = sel_id == Some(e.id);
+                    let selected = sel_id == Some(e.id) || app.history_multi_sel.contains(&e.id);
                     let tint = e.highlight.and_then(|h| theme::HIGHLIGHTS.get(h)).map(|(_, c)| *c);
                     let (row, cells) = theme::table_row_cells(ui, p, ("tr_row", show_tool_col, e.id), w, theme::ROW_HEIGHT, selected, i % 2 == 1, tint);
                     let fg = if selected { p.selection_text } else { p.text };
@@ -547,8 +563,13 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
                     };
                     theme::cell_text(ui, cells[9 + off], proto_short, proto_col);
                     theme::cell_text(ui, cells[10 + off], &e.note_summary(), fg);
-                    if row.clicked() { clicked = Some((e.id, true)); }
-                    if row.secondary_clicked() { clicked = Some((e.id, false)); }
+                    if row.clicked() {
+                        let mods = ui.input(|inp| inp.modifiers);
+                        clicked = Some((i, e.id, true, mods));
+                    }
+                    if row.secondary_clicked() {
+                        right_clicked = Some(e.id);
+                    }
                     let prefix = actions::scope_prefix(e);
                     row.context_menu(|ui| {
                         if let Some(a) = crate::ui_proxy::scope_menu_pick_for(ui, app, e, &prefix, source_tab) { menu_pick = Some((e.clone(), prefix.clone(), a)); }
@@ -559,8 +580,39 @@ pub fn traffic_view(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     if close_detail {
         app.history_sel = None;
-    } else if let Some((id, toggle)) = clicked {
-        app.history_sel = if toggle && app.history_sel == Some(id) { None } else { Some(id) };
+        app.history_multi_sel.clear();
+    } else if let Some((row_idx, id, toggle, mods)) = clicked {
+        if mods.shift {
+            let anchor_idx = app
+                .history_sel
+                .and_then(|aid| hist.iter().position(|e| e.id == aid))
+                .unwrap_or(row_idx);
+            let (lo, hi) = if anchor_idx <= row_idx { (anchor_idx, row_idx) } else { (row_idx, anchor_idx) };
+            for r in &hist[lo..=hi] {
+                app.history_multi_sel.insert(r.id);
+            }
+            app.history_sel = Some(id);
+        } else if mods.command {
+            if app.history_multi_sel.is_empty() {
+                if let Some(prev_id) = app.history_sel {
+                    if prev_id != id {
+                        app.history_multi_sel.insert(prev_id);
+                    }
+                }
+            }
+            if !app.history_multi_sel.remove(&id) {
+                app.history_multi_sel.insert(id);
+            }
+            app.history_sel = Some(id);
+        } else {
+            app.history_multi_sel.clear();
+            app.history_sel = if toggle && app.history_sel == Some(id) { None } else { Some(id) };
+        }
+    } else if let Some(id) = right_clicked {
+        if !app.history_multi_sel.contains(&id) {
+            app.history_multi_sel.clear();
+        }
+        app.history_sel = Some(id);
     }
     if let Some((e, prefix, action)) = menu_pick {
         crate::ui_proxy::scope_menu_apply(app, &e, &prefix, action);

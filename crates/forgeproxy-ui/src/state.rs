@@ -160,8 +160,11 @@ pub enum Job {
     InteractorPoll(Result<crate::interactor::PollRun, String>),
     /// A session registered in the background, ready for the interactions to come back to.
     InteractorSession(Result<crate::interactor::OastSession, String>),
-    /// Result message from running a login macro asynchronously in Settings > Network.
-    SessionMacroDone(String),
+    /// Result message and step trace from running a login macro asynchronously in Settings > Authentication.
+    SessionMacroDone {
+        msg: String,
+        trace: Option<crate::session::MacroRunTrace>,
+    },
     PlatformAuthTestDone(String),
     ScanLoginTestDone(String),
     /// Event from a standalone WebSocket Replay client connection (C12).
@@ -768,6 +771,10 @@ pub struct ProjectWorkspaceState {
     pub sess_new_macro_name: String,
     pub sess_msg: String,
     pub sess_macro_running: bool,
+    pub sess_macro_trace: Option<crate::session::MacroRunTrace>,
+    pub auth_capture_modal: Option<crate::ui_auth_modals::AuthCaptureDraft>,
+    pub macro_builder_modal: Option<crate::ui_auth_modals::MacroBuilderDraft>,
+    pub oauth2_preset_modal: Option<crate::ui_auth_modals::OAuth2PresetDraft>,
     pub scan_login_user: String,
     pub scan_login_password: String,
     pub scan_login_url: String,
@@ -798,6 +805,7 @@ pub struct ProjectWorkspaceState {
 
     // history / traffic filter bar
     pub history_sel: Option<usize>,
+    pub history_multi_sel: std::collections::BTreeSet<usize>,
     pub history_scroll_to: Option<usize>,
     pub history_filter: crate::history::HistoryFilter,
     pub history_expr_mode: bool,
@@ -1018,6 +1026,10 @@ impl ProjectWorkspaceState {
             sess_new_macro_name: String::new(),
             sess_msg: String::new(),
             sess_macro_running: false,
+            sess_macro_trace: None,
+            auth_capture_modal: None,
+            macro_builder_modal: None,
+            oauth2_preset_modal: None,
             scan_login_user: String::new(),
             scan_login_password: String::new(),
             scan_login_url: String::new(),
@@ -1044,6 +1056,7 @@ impl ProjectWorkspaceState {
             interactor_custom: String::new(),
             interactor_with_server: true,
             history_sel: None,
+            history_multi_sel: std::collections::BTreeSet::new(),
             history_scroll_to: None,
             history_filter: crate::history::HistoryFilter::default(),
             history_expr_mode: false,
@@ -1597,6 +1610,9 @@ impl App {
             || self.global.show_new_project_dialog
             || self.global.ca_confirm_regenerate
             || self.project.decoder_pending_delete.is_some()
+            || self.project.auth_capture_modal.is_some()
+            || self.project.macro_builder_modal.is_some()
+            || self.project.oauth2_preset_modal.is_some()
     }
 
     /// True when any modal dialog, floating settings window, command palette, or overlay rail is open.
@@ -2003,9 +2019,10 @@ impl eframe::App for App {
                 Job::InteractorSession(res) => {
                     self.apply_interactor_session(res);
                 }
-                Job::SessionMacroDone(msg) => {
+                Job::SessionMacroDone { msg, trace } => {
                     self.sess_msg = msg;
                     self.sess_macro_running = false;
+                    self.sess_macro_trace = trace;
                 }
                 Job::PlatformAuthTestDone(msg) => {
                     self.global.pa_test_msg = msg;

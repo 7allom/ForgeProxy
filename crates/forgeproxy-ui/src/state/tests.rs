@@ -908,7 +908,7 @@ mod repeater_tests {
         // 1. Settings async test jobs wake the UI immediately even when proxy is off.
         app.global.proxy.running.store(false, Ordering::SeqCst);
         let before = wakes.load(Ordering::SeqCst);
-        app.global.tx.send(crate::state::Job::SessionMacroDone("ok".into())).unwrap();
+        app.global.tx.send(crate::state::Job::SessionMacroDone { msg: "ok".into(), trace: None }).unwrap();
         app.global.tx.send(crate::state::Job::PlatformAuthTestDone("ok".into())).unwrap();
         app.global.tx.send(crate::state::Job::ScanLoginTestDone("ok".into())).unwrap();
         assert_eq!(wakes.load(Ordering::SeqCst), before + 3);
