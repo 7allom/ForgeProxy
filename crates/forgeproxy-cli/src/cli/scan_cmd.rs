@@ -248,8 +248,8 @@ pub(super) fn sub_scan_until(
     // Open `--project` before running the scan so its scope and profiles are available and
     // unreadable project paths fail immediately rather than after the scan finishes.
     let mut project = match parsed.value("--project") {
-        Some(path) => match open_or_new_project(path, url) {
-            Ok(f) => Some((path.to_string(), f)),
+        Some(path) => match ProjectSession::open(path, url) {
+            Ok(s) => Some(s),
             Err(e) => return refuse(err, &e),
         },
         None => None,
@@ -258,7 +258,7 @@ pub(super) fn sub_scan_until(
         Some(wanted) => {
             let mut candidates = project
                 .as_ref()
-                .map(|(_, f)| f.scan_profiles.clone())
+                .map(|p| p.file.scan_profiles.clone())
                 .unwrap_or_default();
             for builtin in crate::scan::ScanProfile::builtins() {
                 if !candidates.iter().any(|p| p.name.eq_ignore_ascii_case(&builtin.name)) {
@@ -323,7 +323,7 @@ pub(super) fn sub_scan_until(
     let cli_excludes = parsed.multi.get("--exclude").cloned().unwrap_or_default();
     let effective_scope: Option<crate::scope::TargetScope> =
         if project.is_some() || !cli_includes.is_empty() || !cli_excludes.is_empty() {
-            let mut sc = project.as_ref().map(|(_, f)| f.scope()).unwrap_or_default();
+            let mut sc = project.as_ref().map(|p| p.file.scope()).unwrap_or_default();
             for inc in &cli_includes {
                 sc.include.push(crate::scope::ScopeRule::new(inc.clone()));
             }
@@ -337,7 +337,7 @@ pub(super) fn sub_scan_until(
     let base_settings = settings_of_config(&parsed, err);
     let settings = project
         .as_ref()
-        .map(|(_, f)| base_settings.with_overrides(&f.overrides))
+        .map(|p| base_settings.with_overrides(&p.file.overrides))
         .unwrap_or(base_settings);
     let base_delay = selected_profile
         .as_ref()
@@ -411,7 +411,7 @@ pub(super) fn sub_scan_until(
         });
         (pair, handle)
     });
-    let proj_file = project.as_ref().map(|(_, f)| f);
+    let proj_file = project.as_ref().map(|p| &p.file);
     let password = match parsed.value("--login-password") {
         Some(p) => p.to_string(),
         None => match parsed.value("--login-password-file") {
@@ -461,7 +461,7 @@ pub(super) fn sub_scan_until(
     if let Some(c) = parsed.value("--cookie") {
         headers.push(("Cookie".to_string(), c.trim().to_string()));
     }
-    let mut sess_mgr = project.as_ref().map(|(_, f)| f.session.clone()).unwrap_or_default();
+    let mut sess_mgr = project.as_ref().map(|p| p.file.session.clone()).unwrap_or_default();
     let mut use_session = project.is_some();
     if let Some(sf) = parsed.value("--session-file") {
         let raw = match std::fs::read_to_string(sf) {
@@ -517,18 +517,66 @@ pub(super) fn sub_scan_until(
         browser_login,
         browser_max_pages: 0,
         scripts: settings.scripts.clone(),
-        stream_history: project.is_none() && parsed.value("--report").is_none(),
+        stream_history: true,
     };
     if ctx.login.is_some() {
         let _ = writeln!(err, "Logging in at the first login form the crawl finds...");
     }
+    let temp_store: Option<crate::store::Store> =
+        if project.is_none() && parsed.value("--report").is_some() {
+            Some(crate::store::Store::temporary())
+        } else {
+            None
+        };
+    let temp_next_id = Arc::new(std::sync::Mutex::new(0usize));
+    let recorder: Option<crate::store::Recorder> = if let Some(proj) = project.as_ref() {
+        Some(proj.recorder(settings.max_entries))
+    } else {
+        temp_store.as_ref().map(|s| {
+            crate::store::Recorder::for_store(
+                s.clone(),
+                temp_next_id.clone(),
+                settings.max_entries.clamp(
+                    *crate::rules::ENTRY_LIMIT_RANGE.start(),
+                    *crate::rules::ENTRY_LIMIT_RANGE.end(),
+                ),
+            )
+        })
+    };
     let mut any_ok = false;
-    let mut outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, _request, _elapsed, r, _eligible| {
+    let mut local_to_store: Vec<usize> = Vec::new();
+    let mut outcome = crate::scan::run_scan(url, crawl, limits, oast, &opts, &ctx, &stop, &mut |method, u, request, elapsed, r, site_map_eligible| {
         if r.error.is_none() {
             any_ok = true;
         }
+        if let Some(rec) = recorder.as_ref() {
+            let store_id = crate::store::record_bg_full_with_eligibility(
+                rec,
+                "Scanner",
+                method,
+                u,
+                request.to_string(),
+                elapsed,
+                r,
+                Some(site_map_eligible),
+            );
+            local_to_store.push(store_id);
+        }
         let _ = writeln!(err, "  {method} {u} — {}", r.status);
     });
+    let map_local_id = |local_id: usize| -> Option<usize> {
+        local_id
+            .checked_sub(1)
+            .and_then(|idx| local_to_store.get(idx).copied())
+            .filter(|&id| id > 0)
+    };
+    if let Some(proj) = project.as_ref() {
+        for local_id in &outcome.promoted_entry_ids {
+            if let Some(store_id) = map_local_id(*local_id) {
+                let _ = proj.store.set_site_map_eligible(store_id, Some(true));
+            }
+        }
+    }
     if let Some((pair, handle)) = timer_guard {
         let (lock, cvar) = &*pair;
         *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -548,21 +596,27 @@ pub(super) fn sub_scan_until(
     for w in &outcome.warnings {
         let _ = writeln!(err, "Warning: {w}");
     }
-    if let Some(msg) = outcome.warnings.iter().find(|w| w.starts_with("Interactive sign-in required:")) {
+    let interactive_required = if let Some(msg) = outcome.warnings.iter().find(|w| w.starts_with("Interactive sign-in required:")) {
         let _ = writeln!(
             err,
             "Error: {msg}. Headless CLI cannot complete interactive MFA/CAPTCHA/missing-secret prompts; re-authenticate in the GUI or provide FORGEPROXY_SECRET_* env vars."
         );
-        return 2;
-    }
+        true
+    } else {
+        false
+    };
 
-    // Preserve scan-local entry_ids for --report hydration when --project is omitted.
+    // Preserve mapped SQLite entry_ids for --report hydration when --project is omitted.
     let local_entry_by_fp: std::collections::HashMap<String, usize> =
         if project.is_none() && parsed.value("--report").is_some() {
             outcome
                 .findings
                 .iter()
-                .filter_map(|f| f.entry_id.map(|id| (crate::export::finding_fingerprint(f), id)))
+                .filter_map(|f| {
+                    f.entry_id
+                        .and_then(map_local_id)
+                        .map(|id| (crate::export::finding_fingerprint(f), id))
+                })
                 .collect()
         } else {
             std::collections::HashMap::new()
@@ -570,10 +624,9 @@ pub(super) fn sub_scan_until(
 
     // Link finding entry_ids to the final SQLite entries(id) when saving to --project,
     // or clear them when no .forge store is being written.
-    if let Some((_, file)) = project.as_ref() {
-        let id_offset = file.history.iter().map(|e| e.id).max().unwrap_or(0).max(file.next_entry_id);
+    if project.is_some() {
         for f in &mut outcome.findings {
-            f.entry_id = f.entry_id.map(|id| id + id_offset);
+            f.entry_id = f.entry_id.and_then(map_local_id);
         }
     } else {
         for f in &mut outcome.findings {
@@ -608,17 +661,16 @@ pub(super) fn sub_scan_until(
         print_findings(out, &reported_findings);
     }
 
-    if let Some((path, file)) = project.as_mut() {
+    if let Some(proj) = project.as_mut() {
         if let Some(sess) = shared_session.as_ref() {
-            file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            proj.file.session = sess.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
-        file.imported_findings =
-            crate::scan::merge_findings(&file.imported_findings, outcome.findings.clone());
-        append_history(file, std::mem::take(&mut outcome.history));
-        if let Err(e) = crate::project::write(file, path) {
-            return refuse(err, &format!("Couldn't save {path}: {e}"));
+        proj.file.imported_findings =
+            crate::scan::merge_findings(&proj.file.imported_findings, outcome.findings.clone());
+        if let Err(e) = proj.save() {
+            return refuse(err, &format!("Couldn't save {}: {e}", proj.path));
         }
-        let _ = writeln!(err, "Saved {path}.");
+        let _ = writeln!(err, "Saved {}.", proj.path);
     }
     if let Some(path) = parsed.value("--report") {
         let scope_summary = effective_scope
@@ -640,30 +692,39 @@ pub(super) fn sub_scan_until(
             scope_summary,
             generated_at: String::new(),
         };
-        let report_res = match project.as_ref() {
-            Some((_, file)) => crate::export::write_report_with_entries(
+        let active_store = project
+            .as_ref()
+            .map(|p| &p.store)
+            .or(temp_store.as_ref());
+        let report_res = match active_store {
+            Some(store) => {
+                store.flush();
+                let mut report_findings = reported_findings.clone();
+                for f in &mut report_findings {
+                    if f.request.trim().is_empty() || f.response.trim().is_empty() {
+                        let id = f.entry_id.or_else(|| {
+                            local_entry_by_fp
+                                .get(&crate::export::finding_fingerprint(f))
+                                .copied()
+                        });
+                        if let Some(entry) = id.and_then(|eid| store.load(eid)) {
+                            crate::export::hydrate_finding_from_entry(f, &entry);
+                        }
+                    }
+                }
+                crate::export::write_report_with_options(
+                    &report_findings,
+                    Path::new(path),
+                    &report_filter,
+                    &meta,
+                )
+            }
+            None => crate::export::write_report_with_options(
                 &reported_findings,
-                &file.history,
                 Path::new(path),
                 &report_filter,
                 &meta,
             ),
-            None => {
-                let by_id: std::collections::HashMap<usize, &crate::http::HttpEntry> =
-                    outcome.history.iter().map(|e| (e.id, e)).collect();
-                let mut report_findings = reported_findings.clone();
-                for f in &mut report_findings {
-                    if f.request.trim().is_empty() || f.response.trim().is_empty() {
-                        if let Some(entry) = local_entry_by_fp
-                            .get(&crate::export::finding_fingerprint(f))
-                            .and_then(|id| by_id.get(id))
-                        {
-                            crate::export::hydrate_finding_from_entry(f, entry);
-                        }
-                    }
-                }
-                crate::export::write_report_with_options(&report_findings, Path::new(path), &report_filter, &meta)
-            }
         };
         match report_res {
             Ok((fmt, count)) => {
@@ -681,7 +742,7 @@ pub(super) fn sub_scan_until(
         })
     };
 
-    if !any_ok {
+    if interactive_required || !any_ok {
         EXIT_FAILED
     } else if parsed.has("--fail-on-findings") && gate_matches(crate::scan::Severity::Info) {
         EXIT_FINDINGS

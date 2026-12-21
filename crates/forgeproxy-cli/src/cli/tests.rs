@@ -298,10 +298,12 @@ mod tests {
             report.display()
         ));
         assert_eq!(code, EXIT_OK, "a clean run ends well. out: {out}\nerr: {err}");
-        assert!(out.contains("Survey on http://shop.test/account."), "{out}");
-        assert!(out.contains("Succeeded after"), "{out}");
-        assert!(out.contains("[Medium] Transport protection not enforced"), "{out}");
-        assert!(out.contains("2 reported, 2 new."), "{out}");
+        assert!(err.contains("Survey on http://shop.test/account."), "{err}");
+        assert!(err.contains("Succeeded after"), "{err}");
+        assert!(err.contains("[Medium] Transport protection not enforced"), "{err}");
+        assert!(err.contains("2 reported, 2 new."), "{err}");
+        assert!(!out.contains("Survey on http://shop.test/account."), "banner must not leak to stdout: {out}");
+        assert!(!out.contains("2 reported, 2 new."), "summary must not leak to stdout: {out}");
 
         let saved = crate::project::read_all(&project.display().to_string()).expect("the project was written");
         let names: Vec<&str> = saved.imported_findings.iter().map(|f| f.name.as_str()).collect();
@@ -322,15 +324,16 @@ mod tests {
         let html = std::fs::read_to_string(&report).expect("the report was written");
         assert!(html.starts_with("<!doctype html>"), "{html}");
         assert!(html.contains("Transport protection not enforced"), "{html}");
-        assert!(out.contains("Wrote the HTML report"), "{out}");
+        assert!(err.contains("Wrote the HTML report"), "{err}");
 
-        let (code, out, _) = run_tool_cli(&format!(
+        let (code, out, err) = run_tool_cli(&format!(
             "tool run Survey --config {} --target http://shop.test/account --project {}",
             cfg.display(),
             project.display()
         ));
         assert_eq!(code, EXIT_OK);
-        assert!(out.contains("2 reported, 0 new."), "the repeat was merged: {out}");
+        assert!(err.contains("2 reported, 0 new."), "the repeat was merged: {err}");
+        assert!(!out.contains("2 reported, 0 new."), "summary must not leak to stdout: {out}");
         let again = crate::project::read_all(&project.display().to_string()).expect("still a project");
         assert_eq!(again.imported_findings.len(), 2, "and the project still holds two");
         let _ = std::fs::remove_dir_all(&dir);
@@ -355,7 +358,8 @@ mod tests {
         let xml = std::fs::read_to_string(&report).expect("the report was written");
         assert!(xml.starts_with("<?xml version=\"1.0\"?>"), "{xml}");
         assert!(xml.contains("<severity>Medium</severity>"), "{xml}");
-        assert!(out.contains("Wrote the XML report"), "{out}");
+        assert!(err.contains("Wrote the XML report"), "{err}");
+        assert!(!out.contains("Wrote the XML report"), "report notice must not leak to stdout: {out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -505,7 +509,7 @@ mod tests {
                 line: format!("tool run Broken --config {} --target http://shop.test/", cfg.display()),
                 want: EXIT_FAILED,
                 says: "Failed (exit status 3)",
-                on_err: false,
+                on_err: true,
             },
             Case {
                 name: "a project that is not a project",
@@ -660,13 +664,15 @@ mod tests {
             res.display()
         ));
         assert_eq!(code, EXIT_OK, "out: {out}\nerr: {err}");
-        assert!(out.contains("survey on http://shop.test/account."), "{out}");
+        assert!(err.contains("survey on http://shop.test/account."), "{err}");
         assert!(out.contains("host=shop.test"), "the host placeholder reached the template: {out}");
         assert!(out.contains("proxy=http://127.0.0.1:8080"), "{{proxy}} placeholder reached the template: {out}");
         assert!(out.contains("env_proxy=http://127.0.0.1:8080"), "route_via_proxy injected HTTP_PROXY: {out}");
         assert!(out.contains("GET /account HTTP/1.1"), "{{req_file}} held the request: {out}");
         assert!(out.contains("HTTP/1.1 200 OK"), "{{res_file}} held the response: {out}");
-        assert!(out.contains("0 reported, 0 new."), "{out}");
+        assert!(err.contains("0 reported, 0 new."), "{err}");
+        assert!(!out.contains("survey on http://shop.test/account."), "banner must not leak to stdout: {out}");
+        assert!(!out.contains("0 reported, 0 new."), "summary must not leak to stdout: {out}");
 
         // `--args` overrides the template for this run without mutating saved settings.
         let mut override_args = vec![
@@ -1530,13 +1536,13 @@ mod subcommand_tests {
     }
 
     #[test]
-    fn docs_unknown_page_exits_2_and_lists_pages() {
+    fn docs_unknown_page_exits_failed_and_lists_pages() {
         let args: Vec<String> = vec!["nonexistent-page".into(), "--no-open".into()];
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = sub_docs(&args, &mut out, &mut err);
         let err_s = String::from_utf8_lossy(&err);
-        assert_eq!(code, 2, "expected exit code 2, got {code}; stderr={err_s}");
+        assert_eq!(code, EXIT_FAILED, "expected EXIT_FAILED (1), got {code}; stderr={err_s}");
         assert!(err_s.contains("nonexistent-page"), "{err_s}");
         assert!(err_s.contains("index"), "should list available pages: {err_s}");
         assert!(err_s.contains("cli"), "should list available pages: {err_s}");
@@ -2265,8 +2271,11 @@ mod subcommand_tests {
             "tool run must cancel promptly instead of waiting 20s: {:?}",
             started.elapsed()
         );
-        let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("Cancelled"), "expected Cancelled status in output: {text}");
+        let err_text = String::from_utf8_lossy(&err);
+        let out_text = String::from_utf8_lossy(&out);
+        assert!(err_text.contains("Cancelled"), "expected Cancelled status on stderr: {err_text}");
+        assert!(!out_text.contains("Sleeper on "), "banner must not leak to stdout: {out_text}");
+        assert!(!out_text.contains("Cancelled"), "status summary must not leak to stdout: {out_text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

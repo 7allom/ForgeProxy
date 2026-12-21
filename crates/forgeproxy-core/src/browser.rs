@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const CHROMIUM_FAMILY: [&str; 9] = [
-    "chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "brave-browser",
+    "google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "brave-browser",
     "brave", "microsoft-edge-stable", "vivaldi-stable", "thorium-browser",
 ];
 
@@ -91,6 +91,21 @@ fn installed() -> Vec<(String, PathBuf, bool)> {
     out
 }
 
+/// Select the preferred Chromium-family browser from discovered candidates.
+/// Prefers native Chrome builds (`google-chrome*` / `chrome`) ahead of `chromium`
+/// wrappers (e.g. confined Snap packages on Ubuntu) when both are installed.
+fn preferred_chromium(browsers: &[(String, PathBuf, bool)]) -> Option<(String, PathBuf)> {
+    let chromium: Vec<&(String, PathBuf, bool)> =
+        browsers.iter().filter(|(_, _, is_chromium)| *is_chromium).collect();
+    if let Some((name, path, _)) = chromium
+        .iter()
+        .find(|(name, _, _)| name.starts_with("google-chrome") || name == "chrome")
+    {
+        return Some((name.clone(), path.clone()));
+    }
+    chromium.into_iter().next().map(|(name, path, _)| (name.clone(), path.clone()))
+}
+
 /// Return the first installed Chromium-family executable, or the caller's override path if set.
 /// Prefers native Chrome builds (`google-chrome-stable` / `google-chrome`) ahead of `chromium`
 /// wrappers (e.g. confined Snap packages on Ubuntu) when both are installed.
@@ -102,18 +117,7 @@ pub fn find_chromium(override_path: Option<&str>) -> Option<PathBuf> {
         }
         return None;
     }
-    let candidates: Vec<(String, PathBuf)> = installed()
-        .into_iter()
-        .filter(|(_, _, is_chromium)| *is_chromium)
-        .map(|(name, path, _)| (name, path))
-        .collect();
-    if let Some((_, path)) = candidates
-        .iter()
-        .find(|(name, _)| name.starts_with("google-chrome") || name == "chrome")
-    {
-        return Some(path.clone());
-    }
-    candidates.into_iter().next().map(|(_, path)| path)
+    preferred_chromium(&installed()).map(|(_, path)| path)
 }
 
 /// Where the browser lands when Settings names no page of its own.
@@ -274,7 +278,7 @@ pub fn open_with(host: &str, port: u16, url: &str, spki_pin: Option<&str>, setti
     };
     let chosen_firefox = chosen.as_ref().filter(|(_, b)| is_firefox(b)).map(|(_, b)| b.clone());
     let chosen = chosen.filter(|(_, b)| !is_firefox(b));
-    let found = if chosen_firefox.is_some() { None } else { browsers.iter().find(|(_, _, chromium)| *chromium).map(|(n, b, _)| (n.clone(), b.clone())) };
+    let found = if chosen_firefox.is_some() { None } else { preferred_chromium(&browsers) };
     if let Some((name, bin)) = chosen.or(found) {
         // a profile named in Settings is kept as it is; otherwise the managed one is used
         let profile = match settings.chosen_profile() {
@@ -482,5 +486,30 @@ mod tests {
         assert!(!is_firefox(std::path::Path::new("/usr/bin/chromium")));
         let mac = macos_candidates(std::path::Path::new("/Users/u"));
         assert!(mac.iter().any(|(n, p)| *n == "chrome" && p.ends_with("Google Chrome.app/Contents/MacOS/Google Chrome")));
+    }
+
+    #[test]
+    fn preferred_chromium_chooses_native_chrome_over_snap_chromium() {
+        let both = vec![
+            ("chromium".to_string(), PathBuf::from("/snap/bin/chromium"), true),
+            ("google-chrome-stable".to_string(), PathBuf::from("/usr/bin/google-chrome-stable"), true),
+            ("firefox".to_string(), PathBuf::from("/usr/bin/firefox"), false),
+        ];
+        assert_eq!(
+            preferred_chromium(&both),
+            Some(("google-chrome-stable".to_string(), PathBuf::from("/usr/bin/google-chrome-stable")))
+        );
+
+        let only_chromium = vec![
+            ("chromium".to_string(), PathBuf::from("/usr/bin/chromium"), true),
+            ("firefox".to_string(), PathBuf::from("/usr/bin/firefox"), false),
+        ];
+        assert_eq!(
+            preferred_chromium(&only_chromium),
+            Some(("chromium".to_string(), PathBuf::from("/usr/bin/chromium")))
+        );
+
+        let only_firefox = vec![("firefox".to_string(), PathBuf::from("/usr/bin/firefox"), false)];
+        assert_eq!(preferred_chromium(&only_firefox), None);
     }
 }

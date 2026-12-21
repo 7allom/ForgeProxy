@@ -19,6 +19,9 @@ jobs:
           - os: ubuntu-latest
             artifact_name: forgeproxy
             asset_name: forgeproxy-linux-x86_64.tar.gz
+          - os: macos-latest
+            artifact_name: forgeproxy
+            asset_name: forgeproxy-macos-arm64.tar.gz
           - os: windows-latest
             artifact_name: forgeproxy.exe
             asset_name: forgeproxy-windows-x86_64.zip
@@ -37,25 +40,52 @@ jobs:
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 
       - name: Run tests
+        env:
+          RUSTFLAGS: -D warnings
         run: cargo test --locked
 
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package Linux binary
-        if: matrix.os == 'ubuntu-latest'
+      - name: Package Unix binary
+        if: runner.os != 'Windows'
         run: |
           tar -czvf ${{ matrix.asset_name }} -C target/release ${{ matrix.artifact_name }}
 
       - name: Package Windows binary
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Compress-Archive -Path target/release/${{ matrix.artifact_name }} -DestinationPath ${{ matrix.asset_name }}
 
-      - name: Upload Release Asset
+      - name: Upload built asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: ${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum forgeproxy-* | sort -k2 > SHA256SUMS
+
+      - name: Upload Release Assets
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.asset_name }}
+          files: |
+            dist/forgeproxy-*
+            dist/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
