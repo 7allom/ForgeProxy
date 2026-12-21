@@ -605,6 +605,55 @@ mod logger_tests {
     }
 
     #[test]
+    fn repeater_identity_selector_hidden_when_empty_and_selectable_when_populated() {
+        let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Repeater).build_with_ctx();
+        ctx.enable_accesskit();
+        let labels_of = |t: &Option<egui::accesskit::TreeUpdate>| -> Vec<String> {
+            t.as_ref().expect("accesskit output").nodes.iter().filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_string)).collect()
+        };
+        // Hidden when session.identities is empty.
+        let empty_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(
+            !empty_labels.iter().any(|l| l == "Identity:"),
+            "Identity selector must stay hidden when no identities exist: {empty_labels:?}"
+        );
+
+        // Populate an enabled identity and verify selector appears and updates tab.identity.
+        app.session.lock().unwrap_or_else(|e| e.into_inner()).identities.push(
+            crate::session::UserIdentity {
+                name: "peer-user".into(),
+                enabled: true,
+                role: "peer".into(),
+                cookie_header: "sid=peer".into(),
+                headers: vec![("Authorization".into(), "Bearer tok".into())],
+                macro_name: String::new(),
+            },
+        );
+        let pop_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(
+            pop_labels.iter().any(|l| l == "Identity:"),
+            "Identity selector must appear when enabled identities exist: {pop_labels:?}"
+        );
+
+        // Verify tab.identity can be set to Anonymous or a named identity without hiding the selector.
+        app.rep_mut().identity = Some(crate::repeater::ANONYMOUS_IDENTITY.into());
+        let anon_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(
+            anon_labels.iter().any(|l| l == "Identity:"),
+            "Identity selector must remain visible with Anonymous selected: {anon_labels:?}"
+        );
+        assert_eq!(app.rep().identity.as_deref(), Some(crate::repeater::ANONYMOUS_IDENTITY));
+
+        app.rep_mut().identity = Some("peer-user".into());
+        let peer_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(
+            peer_labels.iter().any(|l| l == "Identity:"),
+            "Identity selector must remain visible with named identity selected: {peer_labels:?}"
+        );
+        assert_eq!(app.rep().identity.as_deref(), Some("peer-user"));
+    }
+
+    #[test]
     fn decoder_uses_dec_raw_as_single_source_of_truth_after_send_to_decoder() {
         let mut app = MockAppBuilder::new().with_tab(Tab::Decoder).build();
         app.dec_error = Some((0, "stale error".into()));

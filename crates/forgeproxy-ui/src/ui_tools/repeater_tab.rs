@@ -28,6 +28,15 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
     let url_before = app.repeater_tabs[i].url.clone();
     let request_before = app.repeater_tabs[i].request.clone();
     let active_group = app.repeater_tabs[i].group.clone();
+    let identities: Vec<String> = app
+        .session
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .identities
+        .iter()
+        .filter(|id| id.enabled && !id.name.trim().is_empty())
+        .map(|id| id.name.clone())
+        .collect();
     let bar_avail = ui.available_width().max(0.0);
     let compact_bar = bar_avail < 860.0;
     let draw_nav_group = |ui: &mut Ui, tab: &mut crate::repeater::RepeaterTab| {
@@ -87,6 +96,30 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
             .clicked()
         {
             tab.update_content_length = !tab.update_content_length;
+        }
+        if !identities.is_empty() {
+            let id_label = match tab.identity.as_deref() {
+                None => "Primary".to_string(),
+                Some(crate::repeater::ANONYMOUS_IDENTITY) => "Anonymous".to_string(),
+                Some(name) => name.to_string(),
+            };
+            ui.label(egui::RichText::new("Identity:").size(theme::FONT_CAPTION).color(p.text));
+            egui::ComboBox::from_id_salt(("rep_identity", tab_id))
+                .width(120.0)
+                .selected_text(&id_label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut tab.identity, None, "Primary (request as-is)");
+                    ui.selectable_value(
+                        &mut tab.identity,
+                        Some(crate::repeater::ANONYMOUS_IDENTITY.to_string()),
+                        "Anonymous (strip auth)",
+                    );
+                    for name in &identities {
+                        ui.selectable_value(&mut tab.identity, Some(name.clone()), name);
+                    }
+                })
+                .response
+                .on_hover_text("Override outgoing Cookie / Authorization / API-key headers for this send without modifying the editor buffer");
         }
     };
     let draw_right_controls = |ui: &mut Ui,

@@ -39,6 +39,7 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
     let tab_url = tab.url.clone();
     let http_version = tab.http_version;
     let preserve_content_length = !tab.update_content_length;
+    let identity_name = tab.identity.clone();
     Some(RepeaterSendSpec {
         tab_id,
         gen,
@@ -49,6 +50,7 @@ fn prepare_repeater_spec(app: &mut App, idx: usize) -> Option<RepeaterSendSpec> 
             follow_redirects: app.global.rep_follow,
             unpack_response: app.global.rep_unpack,
             preserve_content_length,
+            identity_name,
         },
         env: crate::repeater::RepeaterEnv {
             match_replace: app.mr_rules.clone(),
