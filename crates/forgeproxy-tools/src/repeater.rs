@@ -551,7 +551,28 @@ pub fn execute_repeater(
             if let Some(id) = matched {
                 apply_identity_headers(&mut hv, &id);
             } else {
-                warnings.push(format!("Repeater identity '{name}' not found or disabled; sent request as-is."));
+                let msg = format!(
+                    "Repeater identity '{name}' not found or disabled; switch to Primary or re-enable it."
+                );
+                return RepeaterOutcome {
+                    method,
+                    url,
+                    sent_request: crate::http::Message::from(rebuilt_for_parse),
+                    result: crate::http::SendResult {
+                        status: "— (error)".into(),
+                        version: String::new(),
+                        body: msg.clone(),
+                        raw_body: None,
+                        elapsed: Duration::ZERO,
+                        headers: String::new(),
+                        length: msg.len(),
+                        mime: String::new(),
+                        error: Some(msg),
+                    },
+                    elapsed_ms: 0,
+                    cancelled: false,
+                    warnings,
+                };
             }
             (false, 0u64)
         }
@@ -620,6 +641,14 @@ pub fn execute_repeater(
         preserve_content_length: req.preserve_content_length,
         cancel: Some(cancel),
     };
+    let send_opts: std::borrow::Cow<'_, crate::http::SendOptions> =
+        if req.identity_name.is_some() && !env.send_options.net.platform_auth.is_empty() {
+            let mut opts = env.send_options.clone();
+            opts.net.platform_auth.clear();
+            std::borrow::Cow::Owned(opts)
+        } else {
+            std::borrow::Cow::Borrowed(&env.send_options)
+        };
     let dispatch = |hdrs: &[(String, String)]| -> crate::http::SendResult {
         match req.http_version {
             HttpVersion::Http2 => crate::h2::send_http2_request_with(
@@ -629,9 +658,9 @@ pub fn execute_repeater(
                 &body_bytes,
                 raw_cfg,
                 false,
-                &env.send_options,
+                send_opts.as_ref(),
             ),
-            HttpVersion::Auto if env.send_options.net.enable_http2 && url.starts_with("https://") => {
+            HttpVersion::Auto if send_opts.net.enable_http2 && url.starts_with("https://") => {
                 crate::h2::send_http2_request_with(
                     &method,
                     &url,
@@ -639,7 +668,7 @@ pub fn execute_repeater(
                     &body_bytes,
                     raw_cfg,
                     true,
-                    &env.send_options,
+                    send_opts.as_ref(),
                 )
             }
             _ => crate::http::send_raw_bytes(
@@ -648,7 +677,7 @@ pub fn execute_repeater(
                 hdrs,
                 &body_bytes,
                 raw_cfg,
-                &env.send_options,
+                send_opts.as_ref(),
             ),
         }
     };
@@ -1004,6 +1033,148 @@ mod tests {
         assert!(!w_peer.contains("primary-key"));
         assert!(w_peer.contains("x-tenant-id: tenant-b"));
         assert!(w_peer.contains("x-keep: yes"));
+    }
+
+    #[test]
+    fn execute_repeater_skips_platform_auth_for_anonymous_and_named_identity() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_srv = received.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if crate::http::find_head_body_sep(&buf).is_some() {
+                        break;
+                    }
+                }
+                rec_srv.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+
+        let mut mgr = crate::session::SessionManager::default();
+        mgr.identities.push(crate::session::UserIdentity {
+            name: "peer-user".into(),
+            enabled: true,
+            role: "peer".into(),
+            cookie_header: String::new(),
+            headers: vec![("Authorization".into(), "Bearer peer-token".into())],
+            macro_name: String::new(),
+        });
+        let mut send_options = crate::http::SendOptions::default();
+        send_options.net.platform_auth.push(forgeproxy_net::auth::PlatformAuthRule {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            scheme: forgeproxy_net::auth::AuthScheme::Bearer,
+            token: "platform-secret".into(),
+            overwrite_existing: true,
+            ..Default::default()
+        });
+        let env = RepeaterEnv {
+            match_replace: Vec::new(),
+            scope: crate::scope::TargetScope::default(),
+            send_options,
+            session: Some(Arc::new(Mutex::new(mgr))),
+            recorder: None,
+        };
+        let raw = format!(
+            "GET /protected HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer primary-token\r\n\r\n"
+        )
+        .into_bytes();
+        let make_req = |identity_name: Option<String>| RepeaterSendRequest {
+            raw_bytes: raw.clone(),
+            target_url: format!("http://127.0.0.1:{port}/protected"),
+            http_version: HttpVersion::Http11,
+            follow_redirects: false,
+            unpack_response: true,
+            preserve_content_length: false,
+            identity_name,
+        };
+        let cancel = AtomicBool::new(false);
+
+        assert_eq!(execute_repeater(&make_req(None), &env, &cancel, None).result.error, None);
+        assert_eq!(
+            execute_repeater(&make_req(Some(ANONYMOUS_IDENTITY.into())), &env, &cancel, None).result.error,
+            None
+        );
+        assert_eq!(
+            execute_repeater(&make_req(Some("peer-user".into())), &env, &cancel, None).result.error,
+            None
+        );
+
+        srv.join().unwrap();
+        let wire = received.lock().unwrap();
+        assert_eq!(wire.len(), 3);
+
+        let w_primary = wire[0].to_ascii_lowercase();
+        assert!(w_primary.contains("authorization: bearer platform-secret"));
+
+        let w_anon = wire[1].to_ascii_lowercase();
+        assert!(!w_anon.contains("authorization:"), "anonymous request must not get platform auth: {}", wire[1]);
+
+        let w_peer = wire[2].to_ascii_lowercase();
+        assert!(w_peer.contains("authorization: bearer peer-token"));
+        assert!(!w_peer.contains("platform-secret"));
+    }
+
+    #[test]
+    fn execute_repeater_errors_on_missing_or_disabled_identity_without_sending() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rec = crate::store::Recorder::new(16);
+
+        let mut mgr = crate::session::SessionManager::default();
+        mgr.identities.push(crate::session::UserIdentity {
+            name: "bob".into(),
+            enabled: false,
+            role: "peer".into(),
+            cookie_header: "sid=bob".into(),
+            headers: Vec::new(),
+            macro_name: String::new(),
+        });
+        let env = RepeaterEnv {
+            match_replace: Vec::new(),
+            scope: crate::scope::TargetScope::default(),
+            send_options: crate::http::SendOptions::default(),
+            session: Some(Arc::new(Mutex::new(mgr))),
+            recorder: Some(rec.clone()),
+        };
+        let make_req = |name: &str| RepeaterSendRequest {
+            raw_bytes: format!("GET /me HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: sid=primary\r\n\r\n").into_bytes(),
+            target_url: format!("http://127.0.0.1:{port}/me"),
+            http_version: HttpVersion::Http11,
+            follow_redirects: false,
+            unpack_response: true,
+            preserve_content_length: false,
+            identity_name: Some(name.into()),
+        };
+        let cancel = AtomicBool::new(false);
+
+        let out_disabled = execute_repeater(&make_req("bob"), &env, &cancel, None);
+        assert!(!out_disabled.cancelled);
+        assert!(out_disabled.result.error.as_deref().is_some_and(|e| e.contains("bob")));
+
+        let out_deleted = execute_repeater(&make_req("ghost"), &env, &cancel, None);
+        assert!(!out_deleted.cancelled);
+        assert!(out_deleted.result.error.as_deref().is_some_and(|e| e.contains("ghost")));
+
+        assert!(listener.accept().is_err(), "missing/disabled identity must not send over the wire");
+        assert_eq!(rec.history.len(), 0, "missing/disabled identity error must not be recorded");
     }
 }
 

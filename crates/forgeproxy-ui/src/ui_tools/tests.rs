@@ -609,7 +609,12 @@ mod logger_tests {
         let (ctx, mut app) = MockAppBuilder::new().with_tab(Tab::Repeater).build_with_ctx();
         ctx.enable_accesskit();
         let labels_of = |t: &Option<egui::accesskit::TreeUpdate>| -> Vec<String> {
-            t.as_ref().expect("accesskit output").nodes.iter().filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_string)).collect()
+            t.as_ref()
+                .expect("accesskit output")
+                .nodes
+                .iter()
+                .flat_map(|(_, n)| [n.label(), n.value()].into_iter().flatten().map(str::to_string))
+                .collect()
         };
         // Hidden when session.identities is empty.
         let empty_labels = labels_of(&frame(&ctx, &mut app, vec![]));
@@ -651,6 +656,30 @@ mod logger_tests {
             "Identity selector must remain visible with named identity selected: {peer_labels:?}"
         );
         assert_eq!(app.rep().identity.as_deref(), Some("peer-user"));
+
+        // Deleting/disabling the selected identity so zero enabled identities remain must keep
+        // the selector visible and mark the stale identity as missing so it can be reset to Primary.
+        app.session.lock().unwrap_or_else(|e| e.into_inner()).identities[0].enabled = false;
+        let disabled_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(
+            disabled_labels.iter().any(|l| l == "Identity:"),
+            "Identity selector must stay visible when selected identity is disabled: {disabled_labels:?}"
+        );
+        assert!(
+            disabled_labels.iter().any(|l| l == "peer-user (missing)"),
+            "Disabled identity must be marked missing: {disabled_labels:?}"
+        );
+
+        app.session.lock().unwrap_or_else(|e| e.into_inner()).identities.clear();
+        let deleted_labels = labels_of(&frame(&ctx, &mut app, vec![]));
+        assert!(
+            deleted_labels.iter().any(|l| l == "Identity:"),
+            "Identity selector must stay visible when selected identity is deleted: {deleted_labels:?}"
+        );
+        assert!(
+            deleted_labels.iter().any(|l| l == "peer-user (missing)"),
+            "Deleted identity must be marked missing: {deleted_labels:?}"
+        );
     }
 
     #[test]

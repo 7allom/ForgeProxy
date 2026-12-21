@@ -97,16 +97,25 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
         {
             tab.update_content_length = !tab.update_content_length;
         }
-        if !identities.is_empty() {
+        if !identities.is_empty() || tab.identity.is_some() {
+            let missing_identity = tab.identity.as_deref().is_some_and(|n| {
+                n != crate::repeater::ANONYMOUS_IDENTITY && !identities.iter().any(|i| i == n)
+            });
             let id_label = match tab.identity.as_deref() {
                 None => "Primary".to_string(),
                 Some(crate::repeater::ANONYMOUS_IDENTITY) => "Anonymous".to_string(),
+                Some(name) if missing_identity => format!("{name} (missing)"),
                 Some(name) => name.to_string(),
             };
+            let selected = if missing_identity {
+                egui::RichText::new(&id_label).color(p.error)
+            } else {
+                egui::RichText::new(&id_label)
+            };
             ui.label(egui::RichText::new("Identity:").size(theme::FONT_CAPTION).color(p.text));
-            egui::ComboBox::from_id_salt(("rep_identity", tab_id))
+            let resp = egui::ComboBox::from_id_salt(("rep_identity", tab_id))
                 .width(120.0)
-                .selected_text(&id_label)
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut tab.identity, None, "Primary (request as-is)");
                     ui.selectable_value(
@@ -118,8 +127,11 @@ pub fn repeater(app: &mut App, ui: &mut Ui, p: &Palette) {
                         ui.selectable_value(&mut tab.identity, Some(name.clone()), name);
                     }
                 })
-                .response
-                .on_hover_text("Override outgoing Cookie / Authorization / API-key headers for this send without modifying the editor buffer");
+                .response;
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), &id_label)
+            });
+            resp.on_hover_text("Override outgoing Cookie / Authorization / API-key headers for this send without modifying the editor buffer; missing or disabled identities must be reset to Primary or re-enabled before sending");
         }
     };
     let draw_right_controls = |ui: &mut Ui,
