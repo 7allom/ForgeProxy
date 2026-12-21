@@ -119,7 +119,7 @@ jobs:
         run: cargo check --workspace --bins --lib --locked
 
       - name: Clippy (warnings are errors)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' || matrix.os == 'windows-latest'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build & test (warnings are errors)
