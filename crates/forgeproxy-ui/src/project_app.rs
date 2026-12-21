@@ -366,6 +366,7 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
         .active_scan_profile
         .min(app.scan_profiles.len().saturating_sub(1));
     *app.session.lock().unwrap_or_else(|e| e.into_inner()) = f.session;
+    app.project.proxy_sync_cursor = app.global.history.rows().back().map(|e| e.id).unwrap_or(0);
     // Sequencer
     app.seq_template = f.seq_template;
     app.seq_origin = f.seq_origin;

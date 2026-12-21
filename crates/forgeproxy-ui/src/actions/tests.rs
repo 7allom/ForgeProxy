@@ -1463,4 +1463,40 @@ mod tests {
         app.ws_rep_draft = "hello".into();
         assert!(ws_replay_can_send(&app), "plain text enables Send in text mode");
     }
+
+    #[test]
+    fn sync_proxy_session_advances_cursor_and_syncs_only_in_scope_proxy_entries() {
+        let mut app = crate::test_utils::MockAppBuilder::new().build();
+        app.project.target_scope.add("app.test");
+
+        let proxy_entry = |id: usize, host: &str, tool: &str, auth: &str, cookie: &str| {
+            let mut e = crate::test_utils::HttpFixture::get(host, "/api")
+                .with_response("200 OK", "{}")
+                .into_history_entry(id, tool);
+            e.request = format!("GET /api HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {auth}\r\n\r\n").into();
+            e.response = format!("HTTP/1.1 200 OK\r\nSet-Cookie: sid={cookie}; Path=/\r\n\r\n{{}}").into();
+            e
+        };
+
+        // Pre-existing row while disabled must advance cursor without being ingested later.
+        app.global.history.push(proxy_entry(1, "app.test", "Proxy", "stale_jwt", "stale_sid"));
+        sync_proxy_session(&mut app);
+        assert!(app.session.lock().unwrap().cookie_jar.entries.is_empty());
+
+        // Enable sync and push a non-Proxy entry + out-of-scope Proxy entry + in-scope Proxy entry.
+        {
+            let mut mgr = app.session.lock().unwrap();
+            mgr.proxy_sync.enabled = true;
+            mgr.proxy_sync.bearer_var = "jwt".into();
+        }
+        app.global.history.push(proxy_entry(2, "app.test", "Repeater", "rep_jwt", "rep_sid"));
+        app.global.history.push(proxy_entry(3, "other.test", "Proxy", "other_jwt", "other_sid"));
+        app.global.history.push(proxy_entry(4, "app.test", "Proxy", "live_jwt", "live_sid"));
+        sync_proxy_session(&mut app);
+
+        let mgr = app.session.lock().unwrap();
+        assert_eq!(mgr.cookie_jar.entries.len(), 1);
+        assert_eq!(mgr.cookie_jar.entries[0].value, "live_sid");
+        assert_eq!(mgr.vars.get("jwt").map(String::as_str), Some("live_jwt"));
+    }
 }

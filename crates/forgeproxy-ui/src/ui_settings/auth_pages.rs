@@ -63,6 +63,12 @@ pub(super) fn scanner_form_login(app: &mut App, ui: &mut Ui, p: &Palette) {
 pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
     let mut rerun_macro: Option<crate::session::LoginMacro> = None;
     let mut open_browser_signin = false;
+    let has_target_scope = app
+        .project
+        .target_scope
+        .include
+        .iter()
+        .any(|r| r.enabled && (!r.prefix.trim().is_empty() || (app.project.target_scope.advanced && r.has_parts())));
     {
         let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
         let macro_names: Vec<String> = mgr.macros.iter().map(|m| m.name.clone()).collect();
@@ -73,6 +79,75 @@ pub(super) fn session_handling(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
         if theme::plain_button(ui, p, "Sign in with Browser...", app.project.browser_signin_handle.is_none()).clicked() {
             open_browser_signin = true;
+        }
+        if mgr.proxy_sync.enabled {
+            let scoped = !mgr.proxy_sync.host_pattern.trim().is_empty() || has_target_scope;
+            let (label, color) = if scoped {
+                ("Proxy sync active", p.success)
+            } else {
+                ("Proxy sync waiting for scope", p.medium)
+            };
+            theme::status_pill(ui, p, label, color);
+        }
+    });
+    ui.add_space(6.0);
+    ui.push_id("proxy_sync_section", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut mgr.proxy_sync.enabled, "Sync session from live Proxy traffic");
+            if mgr.proxy_sync.enabled {
+                let host_set = !mgr.proxy_sync.host_pattern.trim().is_empty();
+                let (label, color) = if host_set {
+                    ("Host pattern", p.success)
+                } else if has_target_scope {
+                    ("Target scope", p.success)
+                } else {
+                    ("Needs scope or host", p.medium)
+                };
+                theme::status_pill(ui, p, label, color);
+            }
+        });
+        if mgr.proxy_sync.enabled {
+            ui.add_space(4.0);
+            theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::Grid::new("proxy_sync_cfg_grid").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+                    theme::grid_label(ui, p, "Host filter:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut mgr.proxy_sync.host_pattern)
+                            .id_salt("proxy_sync_host_pattern")
+                            .desired_width(280.0)
+                            .hint_text("optional (defaults to Target scope; e.g. api.example.com)"),
+                    );
+                    ui.end_row();
+                    theme::grid_label(ui, p, "Cookies:");
+                    ui.checkbox(&mut mgr.proxy_sync.sync_cookies, "Ingest response Set-Cookie into Cookie jar");
+                    ui.end_row();
+                    theme::grid_label(ui, p, "Bearer var:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut mgr.proxy_sync.bearer_var)
+                            .id_salt("proxy_sync_bearer_var")
+                            .desired_width(200.0)
+                            .hint_text("optional var name (e.g. access_token)"),
+                    );
+                    ui.end_row();
+                    theme::grid_label(ui, p, "Token header / var:");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut mgr.proxy_sync.token_header)
+                                .id_salt("proxy_sync_token_header")
+                                .desired_width(140.0)
+                                .hint_text("X-CSRF-Token"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut mgr.proxy_sync.token_var)
+                                .id_salt("proxy_sync_token_var")
+                                .desired_width(130.0)
+                                .hint_text("csrf_token"),
+                        );
+                    });
+                    ui.end_row();
+                });
+            });
         }
     });
     if !mgr.cookie_jar.entries.is_empty() {

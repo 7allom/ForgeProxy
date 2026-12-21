@@ -248,7 +248,15 @@ fn session_refresh_and_multi_identity_comparison_end_to_end() {
                 "macro_name": ""
             }
         ],
-        "vars": {}
+        "vars": {},
+        "proxy_sync": {
+            "enabled": false,
+            "host_pattern": "",
+            "sync_cookies": true,
+            "bearer_var": "",
+            "token_header": "",
+            "token_var": ""
+        }
     });
     std::fs::write(&sess_file, serde_json::to_string_pretty(&session_json).unwrap()).unwrap();
 

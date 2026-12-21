@@ -563,6 +563,8 @@ pub struct ProjectWorkspaceState {
     pub site_map: crate::target::SiteMap,
     /// How many history entries have already been filed into `site_map`.
     pub site_map_cursor: usize,
+    /// Last history entry id observed by passive Proxy session sync.
+    pub proxy_sync_cursor: usize,
     /// Per-origin baseline response samples already filed in `site_map`.
     pub site_map_baselines: std::collections::HashMap<String, Vec<crate::actions::ResponseSample>>,
     /// Site map filter bar: show only what the target scope covers.
@@ -854,6 +856,7 @@ impl ProjectWorkspaceState {
             target_scope: crate::scope::TargetScope::default(),
             site_map: crate::target::SiteMap::default(),
             site_map_cursor: 0,
+            proxy_sync_cursor: 0,
             site_map_baselines: std::collections::HashMap::new(),
             site_map_scope_only: false,
             site_map_search: String::new(),
@@ -2147,6 +2150,7 @@ impl eframe::App for App {
         // that may touch it
         crate::actions::drain_tool_findings(self);
         crate::actions::sync_site_map(self);
+        crate::actions::sync_proxy_session(self);
         // a write the traffic store could not make (disk full, say) is said once, in the log
         if let Some(e) = self.global.history.take_error() {
             crate::proxy::log_error(&self.global.proxy.events, e);
