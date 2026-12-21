@@ -203,6 +203,8 @@ fn default_cookie_path(req_path: &str) -> String {
     }
 }
 
+pub use crate::session_capture::*;
+
 // ---- Recorded login macros -----------------------------------------------------------------
 
 /// Where a [`MacroExtractor`] reads a value from a step's HTTP response.
@@ -237,31 +239,116 @@ pub struct MacroExtractor {
     pub pattern: String,
 }
 
+/// Outcome of evaluating a single [`MacroExtractor`] during a traced macro run (S3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractorOutcome {
+    pub var_name: String,
+    pub target: ExtractorTarget,
+    pub pattern: String,
+    pub matched: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Per-step execution record from [`LoginMacro::run_traced`] (S3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroStepTrace {
+    pub step_index: usize,
+    pub method: String,
+    pub url: String,
+    pub status: String,
+    pub elapsed_ms: u64,
+    pub set_cookies_added: usize,
+    pub extractors: Vec<ExtractorOutcome>,
+    /// Response body snippet capped at 512 bytes.
+    pub response_snippet: String,
+    pub error: Option<String>,
+}
+
+/// Transient dry-run trace produced by [`LoginMacro::run_traced`] (S3). Never serialized.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacroRunTrace {
+    pub macro_name: String,
+    pub steps: Vec<MacroStepTrace>,
+    pub total_elapsed_ms: u64,
+    pub succeeded: bool,
+    pub error: Option<String>,
+}
+
+fn cap_snippet_512(s: &str) -> String {
+    if s.len() <= 512 {
+        s.to_string()
+    } else {
+        let end = s.floor_char_boundary(512);
+        format!("{}…", &s[..end])
+    }
+}
+
 impl MacroExtractor {
     pub fn extract(&self, resp: &SendResult) -> Option<String> {
+        self.extract_detailed(resp).matched
+    }
+
+    /// Evaluate this extractor and return either the matched string or a human-readable diagnostic
+    /// explaining why it failed to match.
+    pub fn extract_detailed(&self, resp: &SendResult) -> ExtractorOutcome {
+        let var_name = self.var_name.clone();
+        let pattern = self.pattern.clone();
+        let target = self.target;
         let pat = self.pattern.trim();
-        if self.var_name.trim().is_empty() || pat.is_empty() {
-            return None;
+        let fail = |msg: String| ExtractorOutcome {
+            var_name: var_name.clone(),
+            target,
+            pattern: pattern.clone(),
+            matched: None,
+            error: Some(msg),
+        };
+        if self.var_name.trim().is_empty() {
+            return fail("Variable name is empty.".into());
         }
-        match self.target {
+        if pat.is_empty() {
+            return fail("Extractor pattern is empty.".into());
+        }
+        let matched = match target {
             ExtractorTarget::BodyRegex => {
-                let re = crate::regex_cache::get(pat)?;
-                let caps = re.captures(&resp.body)?;
-                let m = caps.get(1).or_else(|| caps.get(0))?;
+                let Some(re) = crate::regex_cache::get(pat) else {
+                    return fail(format!("Invalid regex: {pat}"));
+                };
+                let Some(caps) = re.captures(&resp.body) else {
+                    return fail("Regex did not match response body.".into());
+                };
+                let Some(m) = caps.get(1).or_else(|| caps.get(0)) else {
+                    return fail("Regex produced no capture.".into());
+                };
                 Some(m.as_str().to_string())
             }
-            ExtractorTarget::Header => crate::checks::header_value(&resp.headers, pat),
+            ExtractorTarget::Header => {
+                let Some(val) = crate::checks::header_value(&resp.headers, pat) else {
+                    return fail(format!("Response header '{pat}' not found."));
+                };
+                Some(val)
+            }
             ExtractorTarget::JsonPointer => {
-                let v: serde_json::Value = serde_json::from_str(&resp.body).ok()?;
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.body) else {
+                    return fail("Response body is not valid JSON.".into());
+                };
                 let ptr = if pat.starts_with('/') { pat.to_string() } else { format!("/{pat}") };
-                let slot = v.pointer(&ptr)?;
+                let Some(slot) = v.pointer(&ptr) else {
+                    return fail(format!("JSON pointer '{ptr}' not found."));
+                };
                 match slot {
                     serde_json::Value::String(s) => Some(s.clone()),
                     serde_json::Value::Number(n) => Some(n.to_string()),
                     serde_json::Value::Bool(b) => Some(b.to_string()),
-                    _ => None,
+                    _ => return fail(format!("JSON pointer '{ptr}' is not a scalar string/number/bool.")),
                 }
             }
+        };
+        ExtractorOutcome {
+            var_name,
+            target,
+            pattern,
+            matched,
+            error: None,
         }
     }
 }
@@ -323,7 +410,7 @@ impl LoginMacro {
         self.run_with_stop_and_pause(jar, opts, stop, None)
     }
 
-    /// Execute every step in order, honoring both `pause` and `stop` between steps.
+    /// Execute every step in order, honoring `pause`, `stop`, and `initial_vars`.
     pub fn run_with_stop_and_pause(
         &self,
         jar: &mut CookieJar,
@@ -331,7 +418,44 @@ impl LoginMacro {
         stop: Option<&AtomicBool>,
         pause: Option<&AtomicBool>,
     ) -> Result<HashMap<String, String>, String> {
-        let mut vars: HashMap<String, String> = HashMap::new();
+        self.run_with_vars_stop_and_pause(jar, &HashMap::new(), opts, stop, pause)
+    }
+
+    /// Execute every step in order, seeding template substitution from `initial_vars` (so
+    /// persistent variables such as rotating OAuth2 `refresh_token` values are available to step 1)
+    /// and returning only newly extracted variables.
+    pub fn run_with_vars_stop_and_pause(
+        &self,
+        jar: &mut CookieJar,
+        initial_vars: &HashMap<String, String>,
+        opts: &crate::http::SendOptions,
+        stop: Option<&AtomicBool>,
+        pause: Option<&AtomicBool>,
+    ) -> Result<HashMap<String, String>, String> {
+        self.run_traced(jar, initial_vars, opts, stop, pause).0
+    }
+
+    /// Execute every step in order and return both the extracted variable map and a per-step
+    /// [`MacroRunTrace`] for UI diagnostics.
+    pub fn run_traced(
+        &self,
+        jar: &mut CookieJar,
+        initial_vars: &HashMap<String, String>,
+        opts: &crate::http::SendOptions,
+        stop: Option<&AtomicBool>,
+        pause: Option<&AtomicBool>,
+    ) -> (Result<HashMap<String, String>, String>, MacroRunTrace) {
+        let run_start = std::time::Instant::now();
+        let mut working_vars: HashMap<String, String> = initial_vars.clone();
+        let mut extracted: HashMap<String, String> = HashMap::new();
+        let mut trace = MacroRunTrace {
+            macro_name: self.name.clone(),
+            steps: Vec::with_capacity(self.steps.len()),
+            total_elapsed_ms: 0,
+            succeeded: false,
+            error: None,
+        };
+
         for (idx, step) in self.steps.iter().enumerate() {
             if let Some(p) = pause {
                 while p.load(Ordering::Relaxed) && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -339,29 +463,79 @@ impl LoginMacro {
                 }
             }
             if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                return Err(format!("Macro '{}' cancelled before step {}.", self.name, idx + 1));
+                let err = format!("Macro '{}' cancelled before step {}.", self.name, idx + 1);
+                trace.total_elapsed_ms = run_start.elapsed().as_millis() as u64;
+                trace.error = Some(err.clone());
+                return (Err(err), trace);
             }
             let method = if step.method.trim().is_empty() { "GET" } else { step.method.trim() };
-            let url = substitute_vars(&step.url, &vars);
-            let body = substitute_vars(&step.body, &vars);
+            let url = substitute_vars(&step.url, &working_vars);
+            let body = substitute_vars(&step.body, &working_vars);
             let mut headers: Vec<(String, String)> = step
                 .headers
                 .iter()
-                .map(|(k, v)| (k.clone(), substitute_vars(v, &vars)))
+                .map(|(k, v)| (k.clone(), substitute_vars(v, &working_vars)))
                 .collect();
             jar.apply_to_headers(&url, &mut headers);
+
+            let step_start = std::time::Instant::now();
             let resp = crate::http::send(method, &url, &headers, &body, false, true, opts);
+            let elapsed_ms = step_start.elapsed().as_millis() as u64;
+
             if let Some(err) = resp.error {
-                return Err(format!("Macro '{}' step {} ({} {}) failed: {err}", self.name, idx + 1, method, url));
+                let msg = format!("Macro '{}' step {} ({} {}) failed: {err}", self.name, idx + 1, method, url);
+                trace.steps.push(MacroStepTrace {
+                    step_index: idx + 1,
+                    method: method.to_string(),
+                    url,
+                    status: resp.status,
+                    elapsed_ms,
+                    set_cookies_added: 0,
+                    extractors: Vec::new(),
+                    response_snippet: cap_snippet_512(&resp.body),
+                    error: Some(err),
+                });
+                trace.total_elapsed_ms = run_start.elapsed().as_millis() as u64;
+                trace.error = Some(msg.clone());
+                return (Err(msg), trace);
             }
+
+            let set_cookies_added = resp
+                .headers
+                .lines()
+                .filter(|line| {
+                    line.split_once(':')
+                        .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("set-cookie"))
+                })
+                .count();
             jar.ingest_set_cookie(&url, &resp.headers);
+
+            let mut outcomes = Vec::with_capacity(step.extractors.len());
             for ext in &step.extractors {
-                if let Some(val) = ext.extract(&resp) {
-                    vars.insert(ext.var_name.clone(), val);
+                let outcome = ext.extract_detailed(&resp);
+                if let Some(val) = &outcome.matched {
+                    working_vars.insert(ext.var_name.clone(), val.clone());
+                    extracted.insert(ext.var_name.clone(), val.clone());
                 }
+                outcomes.push(outcome);
             }
+
+            trace.steps.push(MacroStepTrace {
+                step_index: idx + 1,
+                method: method.to_string(),
+                url,
+                status: resp.status,
+                elapsed_ms,
+                set_cookies_added,
+                extractors: outcomes,
+                response_snippet: cap_snippet_512(&resp.body),
+                error: None,
+            });
         }
-        Ok(vars)
+
+        trace.total_elapsed_ms = run_start.elapsed().as_millis() as u64;
+        trace.succeeded = true;
+        (Ok(extracted), trace)
     }
 }
 
@@ -885,7 +1059,7 @@ impl SessionManager {
         let Some(m) = self.macros.iter().find(|m| m.name == name).cloned() else {
             return Err(format!("Session rule referenced missing login macro '{name}'"));
         };
-        let new_vars = m.run(&mut self.cookie_jar, opts)?;
+        let new_vars = m.run_with_vars_stop_and_pause(&mut self.cookie_jar, &self.vars, opts, None, None)?;
         let extracted = new_vars.len();
         self.vars.extend(new_vars);
         self.generation = self.generation.wrapping_add(1);
@@ -969,12 +1143,14 @@ impl SessionManager {
                 continue;
             };
             let mut isolated_jar = CookieJar::default();
-            match m.run_with_stop_and_pause(&mut isolated_jar, opts, stop, pause) {
-                Ok(vars) => {
+            match m.run_with_vars_stop_and_pause(&mut isolated_jar, &self.vars, opts, stop, pause) {
+                Ok(mut vars) => {
+                    let mut merged_vars = self.vars.clone();
+                    merged_vars.extend(vars.drain());
                     resolved.push(ResolvedIdentity {
                         identity: id.clone(),
                         cookie_jar: isolated_jar,
-                        vars,
+                        vars: merged_vars,
                     });
                 }
                 Err(e) => {
@@ -1000,6 +1176,7 @@ enum RefreshDecision {
     Run {
         login_macro: LoginMacro,
         before_jar: CookieJar,
+        initial_vars: HashMap<String, String>,
         waiter: RefreshWaiter,
     },
 }
@@ -1080,6 +1257,7 @@ pub fn on_response_shared(
                     RefreshDecision::Run {
                         login_macro,
                         before_jar: mgr.cookie_jar.clone(),
+                        initial_vars: mgr.vars.clone(),
                         waiter,
                     }
                 }
@@ -1112,14 +1290,14 @@ pub fn on_response_shared(
                 st = next_st;
             }
         }
-        RefreshDecision::Run { login_macro, before_jar, waiter } => {
+        RefreshDecision::Run { login_macro, before_jar, initial_vars, waiter } => {
             let mut guard = RefreshGuard {
                 session,
                 waiter: Arc::clone(&waiter),
                 completed: false,
             };
             let mut working_jar = before_jar.clone();
-            let run_res = login_macro.run_with_stop(&mut working_jar, opts, stop);
+            let run_res = login_macro.run_with_vars_stop_and_pause(&mut working_jar, &initial_vars, opts, stop, None);
             let notify_res = {
                 let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
                 if mgr.refresh_in_flight.0.as_ref().is_some_and(|(_, w)| Arc::ptr_eq(w, &waiter)) {
@@ -1790,5 +1968,139 @@ mod tests {
         assert!(resolved.is_empty(), "stopped resolution should not resolve identities");
         assert!(warnings.is_empty(), "stopped resolution should exit cleanly without warnings: {warnings:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn run_traced_captures_step_timings_extractor_diagnostics_and_caps_snippet() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let long_body = "A".repeat(900);
+        let long_body_srv = long_body.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(2) {
+                let Ok(rh) = stream.try_clone() else { continue };
+                let mut reader = BufReader::new(rh);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: sid=traced; Path=/\r\nX-Trace-Header: hdr_ok\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    long_body_srv.len(),
+                    long_body_srv
+                );
+                let mut stream = stream;
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let m = LoginMacro {
+            name: "TraceTest".into(),
+            steps: vec![MacroStep {
+                method: "GET".into(),
+                url: format!("http://{addr}/step1"),
+                headers: Vec::new(),
+                body: String::new(),
+                extractors: vec![
+                    MacroExtractor {
+                        var_name: "hdr".into(),
+                        target: ExtractorTarget::Header,
+                        pattern: "X-Trace-Header".into(),
+                    },
+                    MacroExtractor {
+                        var_name: "missing_ptr".into(),
+                        target: ExtractorTarget::JsonPointer,
+                        pattern: "/access_token".into(),
+                    },
+                    MacroExtractor {
+                        var_name: "missing_re".into(),
+                        target: ExtractorTarget::BodyRegex,
+                        pattern: "csrf=([^&]+)".into(),
+                    },
+                ],
+            }],
+        };
+
+        let mut jar = CookieJar::default();
+        let (res, trace) = m.run_traced(&mut jar, &HashMap::new(), &crate::http::SendOptions::default(), None, None);
+        let vars = res.expect("macro should succeed even if optional extractors miss");
+        assert_eq!(vars.get("hdr").map(String::as_str), Some("hdr_ok"));
+        assert!(trace.succeeded);
+        assert_eq!(trace.steps.len(), 1);
+        let st = &trace.steps[0];
+        assert_eq!(st.set_cookies_added, 1);
+        assert!(st.response_snippet.len() <= 515, "snippet should be capped near 512 bytes: {}", st.response_snippet.len());
+        assert_eq!(st.extractors[0].matched.as_deref(), Some("hdr_ok"));
+        assert!(st.extractors[1].error.as_deref().unwrap().contains("JSON"));
+        assert!(st.extractors[2].error.as_deref().unwrap().contains("did not match"));
+    }
+
+    #[test]
+    fn session_rule_injects_multiple_headers_and_identity_replays_custom_headers() {
+        let mut mgr = SessionManager::default();
+        mgr.vars.insert("jwt".into(), "tok_abc".into());
+        mgr.vars.insert("csrf".into(), "csrf_xyz".into());
+        mgr.rules.push(SessionRule {
+            name: "MultiHeader".into(),
+            enabled: true,
+            host_pattern: "app.test".into(),
+            inject_headers: vec![
+                ("Authorization".into(), "Bearer {{jwt}}".into()),
+                ("X-CSRF-Token".into(), "{{csrf}}".into()),
+            ],
+            ..Default::default()
+        });
+
+        let mut headers = vec![("Authorization".into(), "Bearer stale".into())];
+        mgr.prepare_request(SessionTool::Repeater, "https://app.test/api/profile", &mut headers);
+        assert_eq!(
+            headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).unwrap().1,
+            "Bearer tok_abc"
+        );
+        assert_eq!(
+            headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-csrf-token")).unwrap().1,
+            "csrf_xyz"
+        );
+
+        let id = UserIdentity {
+            name: "ApiClient".into(),
+            enabled: true,
+            role: "service".into(),
+            cookie_header: String::new(),
+            headers: vec![
+                ("X-API-Key".into(), "secret-key-99".into()),
+                ("X-Tenant".into(), "tenant-b".into()),
+            ],
+            macro_name: String::new(),
+        };
+        assert!(!id.is_anonymous());
+        let req = PreparedRequest {
+            method: "GET".into(),
+            url: "https://app.test/api/items".into(),
+            headers: vec![
+                ("Cookie".into(), "sid=primary".into()),
+                ("Authorization".into(), "Bearer primary".into()),
+                ("X-API-Key".into(), "primary-key".into()),
+            ],
+            body: String::new(),
+        };
+        let replayed = id.apply_to(&req, None, &HashMap::new());
+        assert!(!replayed.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie") || k.eq_ignore_ascii_case("authorization")));
+        assert_eq!(
+            replayed.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("x-api-key")).count(),
+            1
+        );
+        assert_eq!(
+            replayed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-api-key")).unwrap().1,
+            "secret-key-99"
+        );
+        assert_eq!(
+            replayed.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-tenant")).unwrap().1,
+            "tenant-b"
+        );
     }
 }
