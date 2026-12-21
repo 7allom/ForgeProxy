@@ -247,7 +247,15 @@ const CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// - v1: initial `meta`, `entries(id, row, request, response)`, `websocket_messages`, `tool_runs`.
 /// - v2: adds indexed metadata columns (`host`, `method`, `status`, `tool`, `time`, `mime`) on `entries`.
 /// - v3: adds SQLite-backed `intruder_results` table + indexes for bounded-RAM batch request runs.
-pub const SCHEMA_VERSION: u32 = 3;
+/// - v4: offloads `repeater_history` and `organizer_payloads` out of monolithic `meta` JSON.
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// Maximum historical exchanges stored per Repeater tab in SQLite.
+pub const MAX_REPEATER_HISTORY_PER_TAB: usize = 50;
+/// Maximum byte length of a stored Repeater history request or response snapshot.
+pub const MAX_REPEATER_HISTORY_TEXT_BYTES: usize = 256 * 1024;
+/// Maximum byte length of a stored Organizer request or response payload in SQLite.
+pub const MAX_ORGANIZER_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 /// How long SQLite connections wait for a concurrent writer before returning `SQLITE_BUSY`.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -302,6 +310,25 @@ const BASE_SCHEMA: &str = "
         error TEXT NOT NULL DEFAULT '',
         history_id INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (attack_id, request_idx)
+    );
+    CREATE TABLE IF NOT EXISTS repeater_history (
+        tab_id INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        method TEXT NOT NULL,
+        url TEXT NOT NULL,
+        request TEXT NOT NULL,
+        response TEXT,
+        response_status INTEGER,
+        response_time_ms INTEGER,
+        response_bytes INTEGER,
+        status_text TEXT NOT NULL DEFAULT '',
+        time_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (tab_id, seq)
+    );
+    CREATE TABLE IF NOT EXISTS organizer_payloads (
+        item_id INTEGER PRIMARY KEY,
+        request TEXT NOT NULL,
+        response TEXT NOT NULL
     );
 ";
 
@@ -489,6 +516,39 @@ const PROJECT_KEY: &str = "project";
 /// JSON of format 1.
 pub const MAGIC: &[u8] = b"SQLite format 3\0";
 
+/// One historical Repeater exchange persisted in the `repeater_history` table.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct StoredRepeaterExchange {
+    pub tab_id: usize,
+    pub seq: usize,
+    pub method: String,
+    pub url: String,
+    pub request: String,
+    pub response: Option<String>,
+    pub response_status: Option<u16>,
+    pub response_time_ms: Option<u64>,
+    pub response_bytes: Option<usize>,
+    pub status_text: String,
+    pub time_ms: u64,
+}
+
+/// Request and response payloads for one Organizer item persisted in `organizer_payloads`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct StoredOrganizerPayload {
+    pub item_id: usize,
+    pub request: String,
+    pub response: String,
+}
+
+/// Truncate UTF-8 text cleanly on a character boundary when it exceeds `max_bytes`.
+pub fn cap_utf8(s: &str, max_bytes: usize, label: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let cut = s.floor_char_boundary(max_bytes);
+    format!("{}\n\n[truncated in {label}: {} bytes total]", &s[..cut], s.len())
+}
+
 /// What a project file holds besides its traffic, as [`read_project`] gives it back.
 pub struct StoredProject {
     /// The project as JSON, or `None` in a database that has none yet.
@@ -497,6 +557,10 @@ pub struct StoredProject {
     pub websocket_messages: Vec<String>,
     /// The highest entry id in the file (0 when it holds none).
     pub max_entry_id: usize,
+    /// Offloaded Repeater tab history entries (empty for older un-migrated v2/v3 databases).
+    pub repeater_history: Vec<StoredRepeaterExchange>,
+    /// Offloaded Organizer request/response payloads (empty for older un-migrated v2/v3 databases).
+    pub organizer_payloads: Vec<StoredOrganizerPayload>,
 }
 
 #[derive(Clone)]
@@ -1174,8 +1238,108 @@ fn migrate_to_v2(conn: &Connection, current_version: u32) -> Result<(), String> 
         }
     }
     conn.execute_batch(INDEX_SCHEMA).map_err(|e| e.to_string())?;
+    if current_version < 4 {
+        migrate_to_v4(conn)?;
+    }
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Backfill `repeater_history` and `organizer_payloads` from legacy inline `meta` JSON when
+/// migrating an older v0–v3 database to v4. Leaves `meta` intact until the next save writes
+/// the stripped JSON, avoiding any risk of data loss during migration.
+fn migrate_to_v4(conn: &Connection) -> Result<(), String> {
+    let meta_opt: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![PROJECT_KEY], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(meta_json) = meta_opt else {
+        return Ok(());
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&meta_json) else {
+        return Ok(());
+    };
+
+    let rep_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM repeater_history", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let mut rep_rows = Vec::new();
+    if rep_count == 0 {
+        if let Some(tabs) = val.get("repeater_tabs").and_then(|v| v.as_array()) {
+            for tab in tabs {
+                let tab_id = tab.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let Some(hist) = tab.get("history").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                let start = hist.len().saturating_sub(MAX_REPEATER_HISTORY_PER_TAB);
+                for (seq, ex) in hist[start..].iter().enumerate() {
+                    let method = ex.get("method").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let url = ex.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let request = cap_utf8(
+                        ex.get("request").and_then(|v| v.as_str()).unwrap_or(""),
+                        MAX_REPEATER_HISTORY_TEXT_BYTES,
+                        "tab history",
+                    );
+                    let response = ex.get("response").and_then(|v| v.as_str()).map(|s| {
+                        cap_utf8(s, MAX_REPEATER_HISTORY_TEXT_BYTES, "tab history")
+                    });
+                    let response_status = ex.get("response_status").and_then(|v| v.as_u64()).map(|n| n as u16);
+                    let response_time_ms = ex.get("response_time_ms").and_then(|v| v.as_u64());
+                    let response_bytes = ex.get("response_bytes").and_then(|v| v.as_u64()).map(|n| n as usize);
+                    let status_text = ex.get("status_text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let time_ms = ex.get("time_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    rep_rows.push(StoredRepeaterExchange {
+                        tab_id,
+                        seq,
+                        method,
+                        url,
+                        request,
+                        response,
+                        response_status,
+                        response_time_ms,
+                        response_bytes,
+                        status_text,
+                        time_ms,
+                    });
+                }
+            }
+        }
+    }
+
+    let org_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM organizer_payloads", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let mut org_rows = Vec::new();
+    if org_count == 0 {
+        if let Some(items) = val.get("organizer").and_then(|v| v.as_array()) {
+            for (idx, item) in items.iter().enumerate() {
+                let raw_id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let item_id = if raw_id > 0 { raw_id } else { idx + 1 };
+                let req = item.get("request").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = item.get("response").and_then(|v| v.as_str()).unwrap_or("");
+                if req.is_empty() && resp.is_empty() {
+                    continue;
+                }
+                org_rows.push(StoredOrganizerPayload {
+                    item_id,
+                    request: cap_utf8(req, MAX_ORGANIZER_PAYLOAD_BYTES, "organizer"),
+                    response: cap_utf8(resp, MAX_ORGANIZER_PAYLOAD_BYTES, "organizer"),
+                });
+            }
+        }
+    }
+
+    if !rep_rows.is_empty() || !org_rows.is_empty() {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        if !rep_rows.is_empty() {
+            write_repeater_history_tx(&tx, &rep_rows).map_err(|e| e.to_string())?;
+        }
+        if !org_rows.is_empty() {
+            write_organizer_payloads_tx(&tx, &org_rows).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1839,6 +2003,19 @@ impl Store {
     /// `websocket_messages` the captured messages (id, JSON). Only into the file at `expected`:
     /// a save that was on its way while another project was opened is dropped.
     pub fn write_project(&self, expected: &Path, meta: &str, websocket_messages: &[(usize, String)]) -> Result<(), String> {
+        self.write_project_with_payloads(expected, meta, websocket_messages, None, None)
+    }
+
+    /// Save the project's metadata, WebSocket messages, and optionally replace offloaded
+    /// `repeater_history` and `organizer_payloads` tables inside the same SQLite transaction.
+    pub fn write_project_with_payloads(
+        &self,
+        expected: &Path,
+        meta: &str,
+        websocket_messages: &[(usize, String)],
+        repeater_history: Option<&[StoredRepeaterExchange]>,
+        organizer_payloads: Option<&[StoredOrganizerPayload]>,
+    ) -> Result<(), String> {
         self.flush();
         let db = self.db();
         if db.path.as_deref() != Some(expected) {
@@ -1847,13 +2024,50 @@ impl Store {
         let Some(conn) = &db.conn else {
             return Err(format!("{} is not open", expected.display()));
         };
-        write_project_into(conn, meta, websocket_messages).map_err(|e| format!("Couldn't save {}: {e}", expected.display()))?;
+        write_project_full_into(conn, meta, websocket_messages, repeater_history, organizer_payloads)
+            .map_err(|e| format!("Couldn't save {}: {e}", expected.display()))?;
         // projects hold captured traffic (cookies, tokens): a file someone opened up is
         // tightened again whenever it is saved
         for p in side_files(expected) {
             crate::paths::make_private(&p).map_err(|e| format!("Couldn't restrict {}: {e}", p.display()))?;
         }
         Ok(())
+    }
+
+    /// Lazily load historical exchanges for one Repeater tab from SQLite.
+    pub fn load_repeater_history(&self, tab_id: usize) -> Vec<StoredRepeaterExchange> {
+        let db = self.db();
+        let Some(conn) = &db.conn else {
+            return Vec::new();
+        };
+        load_repeater_history_for_tab(conn, tab_id).unwrap_or_default()
+    }
+
+    /// Load all persisted Repeater tab history exchanges from SQLite.
+    pub fn load_all_repeater_history(&self) -> Vec<StoredRepeaterExchange> {
+        let db = self.db();
+        let Some(conn) = &db.conn else {
+            return Vec::new();
+        };
+        load_all_repeater_history_conn(conn).unwrap_or_default()
+    }
+
+    /// Lazily load one Organizer item's request/response payload from SQLite.
+    pub fn load_organizer_payload(&self, item_id: usize) -> Option<StoredOrganizerPayload> {
+        let db = self.db();
+        let Some(conn) = &db.conn else {
+            return None;
+        };
+        load_organizer_payload_by_id(conn, item_id).ok().flatten()
+    }
+
+    /// Load all persisted Organizer payloads from SQLite.
+    pub fn load_all_organizer_payloads(&self) -> Vec<StoredOrganizerPayload> {
+        let db = self.db();
+        let Some(conn) = &db.conn else {
+            return Vec::new();
+        };
+        load_all_organizer_payloads_conn(conn).unwrap_or_default()
     }
 
     /// The last thing that went wrong writing to the database, once.
@@ -2301,7 +2515,162 @@ fn load_rows(conn: &Connection) -> rusqlite::Result<Vec<Arc<EntryRow>>> {
     Ok(out)
 }
 
+fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |r| r.get::<_, bool>(0),
+    )
+}
+
+fn write_repeater_history_tx(tx: &rusqlite::Transaction<'_>, rows: &[StoredRepeaterExchange]) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM repeater_history", [])?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut per_tab: HashMap<usize, Vec<&StoredRepeaterExchange>> = HashMap::new();
+    for r in rows {
+        per_tab.entry(r.tab_id).or_default().push(r);
+    }
+    let mut st = tx.prepare_cached(
+        "INSERT OR REPLACE INTO repeater_history \
+         (tab_id, seq, method, url, request, response, response_status, response_time_ms, response_bytes, status_text, time_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    for (tab_id, mut list) in per_tab {
+        list.sort_by_key(|r| r.seq);
+        let start = list.len().saturating_sub(MAX_REPEATER_HISTORY_PER_TAB);
+        for (seq, r) in list[start..].iter().enumerate() {
+            let req = cap_utf8(&r.request, MAX_REPEATER_HISTORY_TEXT_BYTES, "tab history");
+            let resp = r.response.as_deref().map(|s| cap_utf8(s, MAX_REPEATER_HISTORY_TEXT_BYTES, "tab history"));
+            st.execute(params![
+                tab_id as i64,
+                seq as i64,
+                &r.method,
+                &r.url,
+                req,
+                resp,
+                r.response_status.map(|n| n as i64),
+                r.response_time_ms.map(|n| n as i64),
+                r.response_bytes.map(|n| n as i64),
+                &r.status_text,
+                r.time_ms as i64,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn write_organizer_payloads_tx(tx: &rusqlite::Transaction<'_>, rows: &[StoredOrganizerPayload]) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM organizer_payloads", [])?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut st = tx.prepare_cached(
+        "INSERT OR REPLACE INTO organizer_payloads (item_id, request, response) VALUES (?1, ?2, ?3)",
+    )?;
+    for r in rows {
+        if r.request.is_empty() && r.response.is_empty() {
+            continue;
+        }
+        let req = cap_utf8(&r.request, MAX_ORGANIZER_PAYLOAD_BYTES, "organizer");
+        let resp = cap_utf8(&r.response, MAX_ORGANIZER_PAYLOAD_BYTES, "organizer");
+        st.execute(params![r.item_id as i64, req, resp])?;
+    }
+    Ok(())
+}
+
+fn row_to_repeater_exchange(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRepeaterExchange> {
+    Ok(StoredRepeaterExchange {
+        tab_id: r.get::<_, i64>(0)?.max(0) as usize,
+        seq: r.get::<_, i64>(1)?.max(0) as usize,
+        method: r.get(2)?,
+        url: r.get(3)?,
+        request: r.get(4)?,
+        response: r.get(5)?,
+        response_status: r.get::<_, Option<i64>>(6)?.map(|n| n as u16),
+        response_time_ms: r.get::<_, Option<i64>>(7)?.map(|n| n.max(0) as u64),
+        response_bytes: r.get::<_, Option<i64>>(8)?.map(|n| n.max(0) as usize),
+        status_text: r.get(9)?,
+        time_ms: r.get::<_, i64>(10)?.max(0) as u64,
+    })
+}
+
+fn load_repeater_history_for_tab(conn: &Connection, tab_id: usize) -> rusqlite::Result<Vec<StoredRepeaterExchange>> {
+    if !table_exists(conn, "repeater_history")? {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare(
+        "SELECT tab_id, seq, method, url, request, response, response_status, response_time_ms, response_bytes, status_text, time_ms \
+         FROM repeater_history WHERE tab_id = ?1 ORDER BY seq",
+    )?;
+    let rows = st
+        .query_map(params![tab_id as i64], row_to_repeater_exchange)?
+        .collect::<rusqlite::Result<Vec<_>>>();
+    rows
+}
+
+fn load_all_repeater_history_conn(conn: &Connection) -> rusqlite::Result<Vec<StoredRepeaterExchange>> {
+    if !table_exists(conn, "repeater_history")? {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare(
+        "SELECT tab_id, seq, method, url, request, response, response_status, response_time_ms, response_bytes, status_text, time_ms \
+         FROM repeater_history ORDER BY tab_id, seq",
+    )?;
+    let rows = st
+        .query_map([], row_to_repeater_exchange)?
+        .collect::<rusqlite::Result<Vec<_>>>();
+    rows
+}
+
+fn load_organizer_payload_by_id(conn: &Connection, item_id: usize) -> rusqlite::Result<Option<StoredOrganizerPayload>> {
+    if !table_exists(conn, "organizer_payloads")? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT item_id, request, response FROM organizer_payloads WHERE item_id = ?1",
+        params![item_id as i64],
+        |r| {
+            Ok(StoredOrganizerPayload {
+                item_id: r.get::<_, i64>(0)?.max(0) as usize,
+                request: r.get(1)?,
+                response: r.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn load_all_organizer_payloads_conn(conn: &Connection) -> rusqlite::Result<Vec<StoredOrganizerPayload>> {
+    if !table_exists(conn, "organizer_payloads")? {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare("SELECT item_id, request, response FROM organizer_payloads ORDER BY item_id")?;
+    let rows = st
+        .query_map([], |r| {
+            Ok(StoredOrganizerPayload {
+                item_id: r.get::<_, i64>(0)?.max(0) as usize,
+                request: r.get(1)?,
+                response: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>();
+    rows
+}
+
+#[cfg(test)]
 fn write_project_into(conn: &Connection, meta: &str, websocket_messages: &[(usize, String)]) -> rusqlite::Result<()> {
+    write_project_full_into(conn, meta, websocket_messages, None, None)
+}
+
+fn write_project_full_into(
+    conn: &Connection,
+    meta: &str,
+    websocket_messages: &[(usize, String)],
+    repeater_history: Option<&[StoredRepeaterExchange]>,
+    organizer_payloads: Option<&[StoredOrganizerPayload]>,
+) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", params![PROJECT_KEY, meta])?;
     if websocket_messages.is_empty() {
@@ -2344,6 +2713,12 @@ fn write_project_into(conn: &Connection, meta: &str, websocket_messages: &[(usiz
                 }
             }
         }
+    }
+    if let Some(rows) = repeater_history {
+        write_repeater_history_tx(&tx, rows)?;
+    }
+    if let Some(rows) = organizer_payloads {
+        write_organizer_payloads_tx(&tx, rows)?;
     }
     tx.commit()
 }
@@ -2391,7 +2766,9 @@ pub fn read_project(path: &Path) -> Result<StoredProject, String> {
         let mut st = conn.prepare("SELECT message FROM websocket_messages ORDER BY id")?;
         let websocket_messages = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let max_entry_id = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM entries", [], |r| r.get::<_, i64>(0))? as usize;
-        Ok(StoredProject { meta, websocket_messages, max_entry_id })
+        let repeater_history = load_all_repeater_history_conn(&conn)?;
+        let organizer_payloads = load_all_organizer_payloads_conn(&conn)?;
+        Ok(StoredProject { meta, websocket_messages, max_entry_id, repeater_history, organizer_payloads })
     };
     read().map_err(|e| format!("{} is not a ForgeProxy project: {e}", path.display()))
 }
@@ -2445,13 +2822,25 @@ impl ProjectWriter {
     }
 
     /// Save the project's JSON and WebSocket messages, and put the file in place.
-    pub fn finish(mut self, meta: &str, websocket_messages: &[(usize, String)]) -> Result<(), String> {
+    pub fn finish(self, meta: &str, websocket_messages: &[(usize, String)]) -> Result<(), String> {
+        self.finish_with_payloads(meta, websocket_messages, None, None)
+    }
+
+    /// Save the project's JSON, WebSocket messages, and offloaded Repeater/Organizer payloads,
+    /// and put the file in place.
+    pub fn finish_with_payloads(
+        mut self,
+        meta: &str,
+        websocket_messages: &[(usize, String)],
+        repeater_history: Option<&[StoredRepeaterExchange]>,
+        organizer_payloads: Option<&[StoredOrganizerPayload]>,
+    ) -> Result<(), String> {
         let Some(conn) = self.conn.take() else {
             return Err(self.fail("writer already finished"));
         };
         let written = (|| -> rusqlite::Result<()> {
             conn.execute_batch("COMMIT")?;
-            write_project_into(&conn, meta, websocket_messages)?;
+            write_project_full_into(&conn, meta, websocket_messages, repeater_history, organizer_payloads)?;
             // fold the write-ahead log back in, so the file is whole on its own when it moves
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
             Ok(())
@@ -3313,5 +3702,124 @@ mod tests {
         store.flush();
         let loaded = store.load(1).unwrap();
         assert_eq!(loaded.request.bytes(), raw_req.as_slice());
+    }
+
+    #[test]
+    fn migrate_v2_inline_payloads_to_v4_tables_and_enforce_bounds() {
+        let dir = std::env::temp_dir().join(format!("fp_v4_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy_v2.forge");
+
+        // Create a realistic v2 database with inline Repeater history and Organizer bodies.
+        let oversized = "A".repeat(MAX_REPEATER_HISTORY_TEXT_BYTES + 128);
+        let legacy_meta = serde_json::json!({
+            "version": 2,
+            "name": "legacy",
+            "repeater_tabs": [{
+                "id": 7,
+                "history": [
+                    {
+                        "method": "GET",
+                        "url": "https://example.test/1",
+                        "request": "GET /1 HTTP/1.1\r\nHost: example.test\r\n\r\n",
+                        "response": oversized,
+                        "response_status": 200,
+                        "response_time_ms": 12,
+                        "response_bytes": 100,
+                        "status_text": "200 OK",
+                        "time_ms": 1000
+                    }
+                ]
+            }],
+            "organizer": [{
+                "id": 3,
+                "request": "POST /org HTTP/1.1\r\n\r\nhello",
+                "response": "HTTP/1.1 201 Created\r\n\r\nworld"
+            }]
+        });
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE entries (
+                     id INTEGER PRIMARY KEY, row TEXT NOT NULL, request BLOB NOT NULL, response BLOB NOT NULL,
+                     host TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+                     tool TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL DEFAULT 0, mime TEXT NOT NULL DEFAULT ''
+                 );
+                 CREATE TABLE websocket_messages (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
+                 CREATE TABLE tool_runs (
+                     id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, label TEXT NOT NULL,
+                     tool_name TEXT NOT NULL, target_url TEXT NOT NULL, command_line TEXT NOT NULL,
+                     status TEXT NOT NULL, exit_code INTEGER, elapsed_ms INTEGER NOT NULL,
+                     imported_count INTEGER NOT NULL, output_segments_json TEXT NOT NULL
+                 );
+                 CREATE TABLE intruder_results (
+                     attack_id INTEGER NOT NULL, request_idx INTEGER NOT NULL, payload TEXT NOT NULL,
+                     status TEXT NOT NULL, status_code INTEGER, length INTEGER NOT NULL, elapsed_ms INTEGER NOT NULL,
+                     differs_from_baseline INTEGER NOT NULL DEFAULT 0, grep_matches_json TEXT NOT NULL DEFAULT '[]',
+                     extracts_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '',
+                     history_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (attack_id, request_idx)
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                params![PROJECT_KEY, legacy_meta.to_string()],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 2u32).unwrap();
+        }
+
+        // Read-only read_project handles missing v4 tables cleanly.
+        let ro = read_project(&db_path).unwrap();
+        assert!(ro.meta.is_some());
+        assert!(ro.repeater_history.is_empty());
+        assert!(ro.organizer_payloads.is_empty());
+
+        // Opening read-write migrates schema to v4 and backfills both tables with bounded sizes.
+        let store = Store::at(&db_path).unwrap();
+        let rep = store.load_repeater_history(7);
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].url, "https://example.test/1");
+        let resp = rep[0].response.as_deref().unwrap();
+        assert!(resp.contains("[truncated in tab history:"));
+
+        let org = store.load_organizer_payload(3).unwrap();
+        assert!(org.request.contains("POST /org"));
+        assert!(org.response.contains("201 Created"));
+        drop(store);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+        drop(conn);
+
+        // Verify per-tab history count cap on write_project_with_payloads.
+        let store = Store::at(&db_path).unwrap();
+        let many: Vec<StoredRepeaterExchange> = (0..MAX_REPEATER_HISTORY_PER_TAB + 10)
+            .map(|i| StoredRepeaterExchange {
+                tab_id: 9,
+                seq: i,
+                method: "GET".into(),
+                url: format!("https://example.test/{i}"),
+                request: "GET / HTTP/1.1".into(),
+                response: None,
+                response_status: None,
+                response_time_ms: None,
+                response_bytes: None,
+                status_text: String::new(),
+                time_ms: i as u64,
+            })
+            .collect();
+        store
+            .write_project_with_payloads(&db_path, r#"{"version":2}"#, &[], Some(&many), Some(&[]))
+            .unwrap();
+        let kept = store.load_repeater_history(9);
+        assert_eq!(kept.len(), MAX_REPEATER_HISTORY_PER_TAB);
+        assert_eq!(kept.first().unwrap().url, "https://example.test/10");
+        drop(store);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
