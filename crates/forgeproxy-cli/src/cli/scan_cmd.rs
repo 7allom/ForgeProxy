@@ -22,6 +22,8 @@ Options:
                          --login-password-file instead to keep it out of argv/shell history.
   --login-password-file <p> Read the login password from this file (trailing newline trimmed).
   --login-url <url>      Optional explicit login page URL to authenticate at before crawling.
+  --login-in-indicator <s> Substring expected in the response after a successful login.
+  --login-out-indicator <s> Substring indicating the session expired and needs re-login.
   --header \"Name: value\" Send this header with every request (repeatable), e.g. an API token.
   --cookie <cookies>     Start the scan with these cookies (\"a=1; b=2\"), e.g. a session.
   --include <prefix>     Add a scope include prefix rule (repeatable), e.g. https://api.test.
@@ -141,7 +143,8 @@ pub(super) fn sub_scan_until(
         &[
             "--depth", "--max-pages", "--max-duration", "--project", "--report", "--config", "--interactor",
             "--interactor-token", "--oast-settle-ms", "--intensity", "--login-user",
-            "--login-password", "--login-password-file", "--login-url", "--fail-on", "--min-confidence",
+            "--login-password", "--login-password-file", "--login-url", "--login-in-indicator",
+            "--login-out-indicator", "--fail-on", "--min-confidence",
             "--profile", "--baseline", "--proxy", "--timeout", "--cookie", "--delay-ms",
             "--retries", "--req", "--session-file", "--compare-cookie", "--compare-auth",
             "--from-openapi", "--from-postman", "--from-har", "--from-graphql", "--jwt-keys",
@@ -408,6 +411,7 @@ pub(super) fn sub_scan_until(
         });
         (pair, handle)
     });
+    let proj_file = project.as_ref().map(|(_, f)| f);
     let password = match parsed.value("--login-password") {
         Some(p) => p.to_string(),
         None => match parsed.value("--login-password-file") {
@@ -415,14 +419,35 @@ pub(super) fn sub_scan_until(
                 Ok(s) => s.trim_end_matches(['\r', '\n']).to_string(),
                 Err(e) => return refuse(err, &format!("Couldn't read --login-password-file {path}: {e}")),
             },
-            None => std::env::var("FORGEPROXY_LOGIN_PASSWORD").unwrap_or_default(),
+            None => std::env::var("FORGEPROXY_LOGIN_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| proj_file.map(|f| f.scan_login_password.clone()))
+                .unwrap_or_default(),
         },
     };
     let login = crate::scan::Login {
-        username: parsed.value("--login-user").unwrap_or("").to_string(),
+        username: parsed
+            .value("--login-user")
+            .map(str::to_string)
+            .or_else(|| proj_file.map(|f| f.scan_login_user.clone()))
+            .unwrap_or_default(),
         password,
-        login_url: parsed.value("--login-url").unwrap_or("").to_string(),
-        ..Default::default()
+        login_url: parsed
+            .value("--login-url")
+            .map(str::to_string)
+            .or_else(|| proj_file.map(|f| f.scan_login_url.clone()))
+            .unwrap_or_default(),
+        logged_in_indicator: parsed
+            .value("--login-in-indicator")
+            .map(str::to_string)
+            .or_else(|| proj_file.map(|f| f.scan_login_in_indicator.clone()))
+            .unwrap_or_default(),
+        logged_out_indicator: parsed
+            .value("--login-out-indicator")
+            .map(str::to_string)
+            .or_else(|| proj_file.map(|f| f.scan_login_out_indicator.clone()))
+            .unwrap_or_default(),
     };
     let mut headers: Vec<(String, String)> = Vec::new();
     for h in parsed.multi.get("--header").into_iter().flatten() {

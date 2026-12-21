@@ -475,18 +475,18 @@ pub(super) fn client_certs(app: &mut App, ui: &mut Ui, p: &Palette) {
             // filesystem and X.509 parser on every 60 Hz frame.
             let cache_id = egui::Id::new("client_cert_validation_cache");
             let key = (c.cert_path.clone(), c.key_path.clone());
-            let cached: Option<(String, String, Result<String, String>)> = ui.ctx().data(|d| d.get_temp(cache_id));
+            let cached: Option<(String, String, Option<Result<String, String>>)> = ui.ctx().data(|d| d.get_temp(cache_id));
             let result = match cached {
-                Some((cp, kp, res)) if !revalidate && cp == key.0 && kp == key.1 => res,
+                Some((cp, kp, Some(res))) if !revalidate && cp == key.0 && kp == key.1 => res,
                 _ => {
                     let res = crate::auth::validate_client_cert(c);
-                    ui.ctx().data_mut(|d| d.insert_temp(cache_id, (key.0, key.1, res.clone())));
+                    ui.ctx().data_mut(|d| d.insert_temp(cache_id, (key.0, key.1, Some(res.clone()))));
                     res
                 }
             };
             ui.horizontal_wrapped(|ui| {
                 if theme::compact_button(ui, p, "Re-check", true).clicked() {
-                    ui.ctx().data_mut(|d| d.remove::<(String, String, Result<String, String>)>(cache_id));
+                    ui.ctx().data_mut(|d| d.remove_temp::<(String, String, Option<Result<String, String>>)>(cache_id));
                 }
                 match &result {
                     Ok(msg) => { ui.add(egui::Label::new(RichText::new(msg).size(theme::FONT_CAPTION).color(p.success)).wrap()); }

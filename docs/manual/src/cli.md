@@ -54,6 +54,8 @@ forgeproxy scan [<url>] [options]
 | `--login-password <pw>` | Password for form login (prefer `FORGEPROXY_LOGIN_PASSWORD` or `--login-password-file`). |
 | `--login-password-file <p>` | Read the login password from a file (trailing newline trimmed). |
 | `--login-url <url>` | Explicit login page URL to authenticate at before crawling. |
+| `--login-in-indicator <s>` | Substring expected in the response after a successful login. |
+| `--login-out-indicator <s>` | Substring indicating the session expired and needs re-login. |
 | `--header "Name: value"` | Send an extra header with every request (repeatable). |
 | `--cookie <cookies>` | Seed cookies (`"a=1; b=2"`) for the scan. |
 | `--include <prefix>` | Add a scope include prefix rule (repeatable). |
