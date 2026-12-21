@@ -23,6 +23,7 @@ pub enum BrowserLoginStep {
     Fill { selector: String, value: String },
     Click { selector: String },
     WaitForSelector { selector: String, #[serde(default = "default_wait_ms")] timeout_ms: u64 },
+    WaitForUrl { pattern: String, #[serde(default = "default_wait_ms")] timeout_ms: u64 },
     WaitMs { ms: u64 },
 }
 
@@ -895,12 +896,18 @@ pub struct InteractiveAuthCapture {
     pub storage_tokens: Vec<CapturedStorageToken>,
     /// Most recent observed auth headers per origin: `(origin, header_name, header_value)`.
     pub observed_headers: Vec<(String, String, String)>,
+    /// Recorded browser login steps captured during the session when `record_steps` was enabled.
+    /// Password inputs are redacted to `{{secret:password}}` and OTP/TOTP inputs to `{{totp}}`.
+    pub recorded_steps: Vec<BrowserLoginStep>,
 }
 
 impl InteractiveAuthCapture {
-    /// True when no cookies, storage tokens, or auth headers were captured.
+    /// True when no cookies, storage tokens, auth headers, or recorded steps were captured.
     pub fn is_empty(&self) -> bool {
-        self.cookies.is_empty() && self.storage_tokens.is_empty() && self.observed_headers.is_empty()
+        self.cookies.is_empty()
+            && self.storage_tokens.is_empty()
+            && self.observed_headers.is_empty()
+            && self.recorded_steps.is_empty()
     }
 
     /// Convert selected cookies and headers into [`crate::session_capture::CapturedSessionArtifacts`]
@@ -1125,6 +1132,8 @@ pub struct InteractiveSignInConfig {
     pub upstream: crate::upstream::UpstreamProxyConfig,
     pub verify_tls: bool,
     pub launch_timeout: Duration,
+    /// When true, injects the minimal DOM action recorder and captures redacted `BrowserLoginStep`s.
+    pub record_steps: bool,
 }
 
 impl Default for InteractiveSignInConfig {
@@ -1136,6 +1145,7 @@ impl Default for InteractiveSignInConfig {
             upstream: crate::upstream::UpstreamProxyConfig::default(),
             verify_tls: true,
             launch_timeout: Duration::from_secs(20),
+            record_steps: false,
         }
     }
 }
@@ -1247,6 +1257,15 @@ fn run_interactive_sign_in(
     )?;
     let client = CdpClient::connect_with_stop(&browser.ws_url, Duration::from_secs(10), cancel)?;
     let _ = client.call_with_stop("Network.enable", json!({}), cancel);
+    let mut recorded_steps: Vec<BrowserLoginStep> = Vec::new();
+    let mut last_top_url: Option<String> = if config.start_url.trim().is_empty() {
+        None
+    } else {
+        Some(config.start_url.trim().to_string())
+    };
+    if config.record_steps {
+        install_login_recorder(&client, cancel);
+    }
 
     let mut observed_headers: Vec<(String, String, String)> = Vec::new();
     loop {
@@ -1256,11 +1275,55 @@ fn run_interactive_sign_in(
             return Err("Browser sign-in cancelled".into());
         }
         let events = client.drain_events();
-        if !events.is_empty() && observe_auth_headers_from_events(&events, &mut observed_headers) > 0 {
-            observed_header_count.store(observed_headers.len(), Ordering::Relaxed);
+        if !events.is_empty() {
+            if observe_auth_headers_from_events(&events, &mut observed_headers) > 0 {
+                observed_header_count.store(observed_headers.len(), Ordering::Relaxed);
+            }
+            if config.record_steps {
+                for ev in &events {
+                    if ev.method == "Page.frameNavigated" {
+                        let is_top = ev
+                            .params
+                            .get("frame")
+                            .and_then(|f| f.get("parentId"))
+                            .is_none();
+                        if is_top {
+                            if let Some(url) = ev
+                                .params
+                                .get("frame")
+                                .and_then(|f| f.get("url"))
+                                .and_then(Value::as_str)
+                                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            {
+                                last_top_url = Some(url.to_string());
+                                ingest_recorded_event(
+                                    &json!({ "kind": "navigate", "url": url }),
+                                    &mut recorded_steps,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if config.record_steps {
+            for ev in drain_recorded_events(&client, cancel) {
+                ingest_recorded_event(&ev, &mut recorded_steps);
+            }
         }
         if capture_requested.load(Ordering::Relaxed) {
             let never_stop = AtomicBool::new(false);
+            if config.record_steps {
+                for ev in drain_recorded_events(&client, &never_stop) {
+                    ingest_recorded_event(&ev, &mut recorded_steps);
+                }
+                if let Ok(val) = client.eval_value_with_stop("window.location.href", &never_stop) {
+                    if let Some(u) = val.as_str().filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+                        last_top_url = Some(u.to_string());
+                    }
+                }
+                finalize_recorded_steps(config.start_url.trim(), last_top_url.as_deref(), &mut recorded_steps);
+            }
             let cookies = extract_all_cookie_entries(&client, &never_stop)?;
             let mut storage_tokens = extract_web_storage_tokens(&client, &never_stop);
             if let Some(active_ws) = find_active_page_ws_url(browser.port) {
@@ -1287,6 +1350,7 @@ fn run_interactive_sign_in(
                 cookies,
                 storage_tokens,
                 observed_headers,
+                recorded_steps,
             });
         }
         if let Ok(Some(_status)) = browser.child.try_wait() {
@@ -1355,13 +1419,364 @@ pub fn parse_cookie_header(header: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Error returned by headless browser login replay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserReplayError {
+    /// Headless replay hit a condition requiring human interaction (timeout, MFA/WebAuthn/CAPTCHA,
+    /// or missing runtime secret).
+    InteractiveRequired(String),
+    /// Non-interactive transport/DOM/launch error.
+    Failed(String),
+}
+
+impl std::fmt::Display for BrowserReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InteractiveRequired(r) => write!(f, "Interactive sign-in required: {r}"),
+            Self::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Pure-Rust RFC 6238 SHA-1 TOTP generator using workspace `sha1` and `forgeproxy-net` Base32.
+pub fn generate_totp_sha1(
+    base32_secret: &str,
+    unix_secs: u64,
+    period_secs: u64,
+    digits: u32,
+) -> Result<String, String> {
+    use sha1::{Digest, Sha1};
+
+    let cleaned: String = base32_secret
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if cleaned.is_empty() {
+        return Err("TOTP secret is empty".into());
+    }
+    let key = crate::decoder_ops::decode(crate::decoder_ops::Codec::Base32, cleaned.as_bytes())
+        .ok_or_else(|| "TOTP secret is not valid Base32".to_string())?;
+    let period = period_secs.max(1);
+    let counter = unix_secs / period;
+    let msg = counter.to_be_bytes();
+
+    // RFC 2104 HMAC-SHA1 (block size 64 bytes).
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha1::digest(&key);
+        k_pad[..20].copy_from_slice(&hashed);
+    } else {
+        k_pad[..key.len()].copy_from_slice(&key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_pad[i];
+        opad[i] ^= k_pad[i];
+    }
+
+    let mut inner = Sha1::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha1::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let mac = outer.finalize();
+
+    // RFC 4226 dynamic truncation.
+    let offset = (mac[19] & 0x0f) as usize;
+    let code = u32::from_be_bytes([mac[offset] & 0x7f, mac[offset + 1], mac[offset + 2], mac[offset + 3]]);
+    let d = digits.clamp(6, 10);
+    let modulus = 10u64.pow(d);
+    let otp = (code as u64) % modulus;
+    Ok(format!("{otp:0width$}", width = d as usize))
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Expand `{{secret:NAME}}`, `{{totp}}`, and `{totp}` placeholders in a browser `Fill` value.
+pub fn expand_login_value(
+    raw: &str,
+    resolve_secret: &dyn Fn(&str) -> Option<String>,
+    unix_secs: u64,
+) -> Result<String, BrowserReplayError> {
+    let mut out = raw.to_string();
+
+    // Expand {{totp}} and {totp}.
+    if out.contains("{{totp}}") || out.contains("{totp}") {
+        let secret = resolve_secret("totp").ok_or_else(|| {
+            BrowserReplayError::InteractiveRequired(
+                "Missing TOTP secret (set runtime secret 'totp' or FORGEPROXY_SECRET_TOTP)".into(),
+            )
+        })?;
+        let code = generate_totp_sha1(&secret, unix_secs, 30, 6)
+            .map_err(|e| BrowserReplayError::InteractiveRequired(format!("Invalid TOTP secret: {e}")))?;
+        out = out.replace("{{totp}}", &code).replace("{totp}", &code);
+    }
+
+    // Expand {{secret:NAME}}.
+    while let Some(start) = out.find("{{secret:") {
+        let rest = &out[start + 9..];
+        let Some(end_rel) = rest.find("}}") else {
+            break;
+        };
+        let key = rest[..end_rel].trim();
+        let val = resolve_secret(key).ok_or_else(|| {
+            BrowserReplayError::InteractiveRequired(format!(
+                "Missing runtime secret '{{{{secret:{key}}}}}' (set in Login macros or FORGEPROXY_SECRET_{})",
+                key.to_ascii_uppercase().replace('-', "_")
+            ))
+        })?;
+        out.replace_range(start..start + 9 + end_rel + 2, &val);
+    }
+
+    Ok(out)
+}
+
+/// Redact any sensitive input placeholder convention when inspecting recorded steps.
+pub fn is_secret_placeholder(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed == "{{totp}}"
+        || trimmed == "{totp}"
+        || (trimmed.starts_with("{{secret:") && trimmed.ends_with("}}"))
+}
+
+/// Minimal JS event recorder injected via `Page.addScriptToEvaluateOnNewDocument` when
+/// "Record login steps" is enabled during interactive browser sign-in.
+pub const LOGIN_RECORDER_JS: &str = r#"(() => {
+  if (window.__fpRecInstalled) return;
+  window.__fpRecInstalled = true;
+  window.__fpRec = window.__fpRec || [];
+
+  const isUuidLike = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(s) || /[0-9a-f]{12,}/i.test(s);
+  const esc = (s) => (window.CSS && CSS.escape) ? CSS.escape(s) : s.replace(/["\\]/g, '\\$&');
+
+  const stableSelector = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
+    if (testId) return `[data-testid="${esc(testId)}"]`;
+    if (el.id && !isUuidLike(el.id)) {
+      const sel = `#${esc(el.id)}`;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    const tag = el.tagName.toLowerCase();
+    const name = el.getAttribute('name');
+    if (name && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
+      const sel = `${tag}[name="${esc(name)}"]`;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    const type = el.getAttribute('type');
+    if (tag === 'button' && type === 'submit') {
+      const sel = 'button[type="submit"]';
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    const aria = el.getAttribute('aria-label');
+    if (aria) {
+      const sel = `${tag}[aria-label="${esc(aria)}"]`;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; depth < 4 && cur && cur.nodeType === 1; depth++) {
+      const t = cur.tagName.toLowerCase();
+      if (t === 'body' || t === 'html') break;
+      let idx = 1;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === cur.tagName) idx++;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(`${t}:nth-of-type(${idx})`);
+      cur = cur.parentElement;
+    }
+    return parts.join(' > ') || tag;
+  };
+
+  const looksTotp = (el) => {
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    if (ac === 'one-time-code') return true;
+    const meta = [el.getAttribute('name'), el.id, el.getAttribute('aria-label'), el.getAttribute('placeholder')]
+      .filter(Boolean).join(' ').toLowerCase();
+    return /\b(totp|otp|2fa|mfa|passcode|verification.?code|auth.?code)\b/.test(meta);
+  };
+
+  const pushFill = (el) => {
+    if (!el || el.nodeType !== 1) return;
+    const tag = el.tagName.toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') return;
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (type === 'submit' || type === 'button' || type === 'checkbox' || type === 'radio' || type === 'hidden') return;
+    const sel = stableSelector(el);
+    if (!sel) return;
+    const isSecret = type === 'password';
+    const isTotp = !isSecret && looksTotp(el);
+    window.__fpRec.push({
+      kind: 'fill',
+      selector: sel,
+      value: isSecret ? '{{secret:password}}' : (isTotp ? '{{totp}}' : String(el.value ?? '')),
+      is_secret: isSecret,
+      is_totp: isTotp
+    });
+  };
+
+  document.addEventListener('change', (e) => pushFill(e.target), true);
+  document.addEventListener('blur', (e) => pushFill(e.target), true);
+  document.addEventListener('click', (e) => {
+    const el = e.target && e.target.closest
+      ? e.target.closest('button, a, [role="button"], input[type="submit"], input[type="button"]')
+      : null;
+    if (!el) return;
+    const sel = stableSelector(el);
+    if (!sel) return;
+    window.__fpRec.push({ kind: 'click', selector: sel });
+  }, true);
+})();"#;
+
+fn install_login_recorder(client: &CdpClient, stop: &AtomicBool) {
+    let _ = client.call_with_stop("Page.enable", json!({}), stop);
+    let _ = client.call_with_stop(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": LOGIN_RECORDER_JS }),
+        stop,
+    );
+    let _ = client.eval_value_with_stop(LOGIN_RECORDER_JS, stop);
+}
+
+/// Drain any queued DOM recorder events from `window.__fpRec`.
+pub fn drain_recorded_events(client: &CdpClient, stop: &AtomicBool) -> Vec<Value> {
+    let expr = "(() => { const q = window.__fpRec; if (!Array.isArray(q) || q.length === 0) return []; window.__fpRec = []; return q; })()";
+    client
+        .eval_value_with_stop(expr, stop)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// Ingest a single recorder JSON event into `steps`, coalescing consecutive edits to the same
+/// selector and enforcing redaction for password/TOTP fields.
+pub fn ingest_recorded_event(event: &Value, steps: &mut Vec<BrowserLoginStep>) {
+    let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "navigate" => {
+            let url = event.get("url").and_then(Value::as_str).unwrap_or("").trim();
+            if url.is_empty() {
+                return;
+            }
+            if matches!(steps.last(), Some(BrowserLoginStep::Navigate { url: prev }) if prev == url) {
+                return;
+            }
+            steps.push(BrowserLoginStep::Navigate { url: url.to_string() });
+        }
+        "fill" => {
+            let selector = event.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+            if selector.is_empty() {
+                return;
+            }
+            let is_secret = event.get("is_secret").and_then(Value::as_bool).unwrap_or(false);
+            let is_totp = event.get("is_totp").and_then(Value::as_bool).unwrap_or(false);
+            let value = if is_secret {
+                "{{secret:password}}".to_string()
+            } else if is_totp {
+                "{{totp}}".to_string()
+            } else {
+                event.get("value").and_then(Value::as_str).unwrap_or("").to_string()
+            };
+            if let Some(BrowserLoginStep::Fill { selector: prev_sel, value: prev_val }) = steps.last_mut() {
+                if prev_sel == selector {
+                    *prev_val = value;
+                    return;
+                }
+            }
+            steps.push(BrowserLoginStep::Fill {
+                selector: selector.to_string(),
+                value,
+            });
+        }
+        "click" => {
+            let selector = event.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+            if selector.is_empty() {
+                return;
+            }
+            steps.push(BrowserLoginStep::Click {
+                selector: selector.to_string(),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Ensure recorded login steps start with `Navigate { url: start_url }` and end with a
+/// `WaitForUrl` when navigation ended on a different URL.
+pub fn finalize_recorded_steps(start_url: &str, final_url: Option<&str>, steps: &mut Vec<BrowserLoginStep>) {
+    let start = start_url.trim();
+    if !start.is_empty() && !matches!(steps.first(), Some(BrowserLoginStep::Navigate { .. })) {
+        steps.insert(0, BrowserLoginStep::Navigate { url: start.to_string() });
+    }
+    if let Some(final_u) = final_url.map(str::trim).filter(|u| !u.is_empty() && *u != start) {
+        if !matches!(steps.last(), Some(BrowserLoginStep::WaitForUrl { pattern, .. }) if pattern == final_u) {
+            steps.push(BrowserLoginStep::WaitForUrl {
+                pattern: final_u.to_string(),
+                timeout_ms: default_wait_ms(),
+            });
+        }
+    }
+}
+
+/// Detect common interactive challenges (CAPTCHA iframes or WebAuthn/passkey prompts) on the page.
+pub fn detect_interactive_challenge(client: &CdpClient, stop: &AtomicBool) -> Option<String> {
+    let expr = r#"(() => {
+      const iframes = Array.from(document.querySelectorAll('iframe[src]'));
+      for (const f of iframes) {
+        const src = (f.getAttribute('src') || '').toLowerCase();
+        if (src.includes('recaptcha')) return 'reCAPTCHA detected';
+        if (src.includes('hcaptcha')) return 'hCaptcha detected';
+        if (src.includes('challenges.cloudflare.com/turnstile') || src.includes('turnstile')) return 'Cloudflare Turnstile detected';
+      }
+      if (document.querySelector('[data-sitekey]')) return 'CAPTCHA challenge detected';
+      const bodyText = (document.body && document.body.innerText ? document.body.innerText : '').toLowerCase();
+      if (bodyText.includes('verify you are human') || bodyText.includes('passkey') || bodyText.includes('security key')) {
+        return 'Human verification or WebAuthn challenge detected';
+      }
+      return '';
+    })()"#;
+    client
+        .eval_value_with_stop(expr, stop)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+fn url_matches_pattern(current: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return true;
+    }
+    if let Some(re_src) = pat.strip_prefix('/').and_then(|s| s.strip_suffix('/')) {
+        if let Ok(re) = regex::Regex::new(re_src) {
+            return re.is_match(current);
+        }
+    }
+    if current.contains(pat) {
+        return true;
+    }
+    regex::Regex::new(pat).is_ok_and(|re| re.is_match(current))
+}
+
 /// Play back a sequence of recorded browser login steps over CDP.
 pub fn replay_browser_login(
     client: &CdpClient,
     steps: &[BrowserLoginStep],
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    replay_browser_login_pausable(client, steps, None, stop)
+    replay_browser_login_with_secrets(client, steps, &|_| None, None, stop)
+        .map_err(|e| e.to_string())
 }
 
 fn replay_browser_login_pausable(
@@ -1370,6 +1785,19 @@ fn replay_browser_login_pausable(
     pause: Option<&Arc<AtomicBool>>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    replay_browser_login_with_secrets(client, steps, &|_| None, pause, stop)
+        .map_err(|e| e.to_string())
+}
+
+/// Play back recorded browser login steps with Option B runtime secret + RFC 6238 TOTP expansion
+/// and typed [`BrowserReplayError`] signaling when interactive sign-in is required.
+pub fn replay_browser_login_with_secrets(
+    client: &CdpClient,
+    steps: &[BrowserLoginStep],
+    resolve_secret: &dyn Fn(&str) -> Option<String>,
+    pause: Option<&Arc<AtomicBool>>,
+    stop: &AtomicBool,
+) -> Result<(), BrowserReplayError> {
     for step in steps {
         crate::scan::wait_if_paused(pause, stop);
         if stop.load(Ordering::Relaxed) {
@@ -1378,12 +1806,15 @@ fn replay_browser_login_pausable(
         match step {
             BrowserLoginStep::Navigate { url } => {
                 let _ = client.drain_events();
-                client.call_with_stop("Page.navigate", json!({ "url": url }), stop)?;
+                client
+                    .call_with_stop("Page.navigate", json!({ "url": url }), stop)
+                    .map_err(BrowserReplayError::Failed)?;
                 let _ = client.wait_for_event("Page.loadEventFired", Duration::from_secs(8), stop);
             }
             BrowserLoginStep::Fill { selector, value } => {
+                let expanded = expand_login_value(value, resolve_secret, current_unix_secs())?;
                 let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
-                let val_json = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
+                let val_json = serde_json::to_string(&expanded).unwrap_or_else(|_| "\"\"".into());
                 let expr = format!(
                     "(() => {{\
                         const el = document.querySelector({sel_json});\
@@ -1397,9 +1828,18 @@ fn replay_browser_login_pausable(
                         return true;\
                     }})()"
                 );
-                let ok = client.eval_value_with_stop(&expr, stop)?.as_bool().unwrap_or(false);
+                let ok = client
+                    .eval_value_with_stop(&expr, stop)
+                    .map_err(BrowserReplayError::Failed)?
+                    .as_bool()
+                    .unwrap_or(false);
                 if !ok {
-                    return Err(format!("Browser login step failed: selector not found ({selector})"));
+                    if let Some(challenge) = detect_interactive_challenge(client, stop) {
+                        return Err(BrowserReplayError::InteractiveRequired(challenge));
+                    }
+                    return Err(BrowserReplayError::Failed(format!(
+                        "Browser login step failed: selector not found ({selector})"
+                    )));
                 }
             }
             BrowserLoginStep::Click { selector } => {
@@ -1412,9 +1852,18 @@ fn replay_browser_login_pausable(
                         return true;\
                     }})()"
                 );
-                let ok = client.eval_value_with_stop(&expr, stop)?.as_bool().unwrap_or(false);
+                let ok = client
+                    .eval_value_with_stop(&expr, stop)
+                    .map_err(BrowserReplayError::Failed)?
+                    .as_bool()
+                    .unwrap_or(false);
                 if !ok {
-                    return Err(format!("Browser login step failed: click target not found ({selector})"));
+                    if let Some(challenge) = detect_interactive_challenge(client, stop) {
+                        return Err(BrowserReplayError::InteractiveRequired(challenge));
+                    }
+                    return Err(BrowserReplayError::Failed(format!(
+                        "Browser login step failed: click target not found ({selector})"
+                    )));
                 }
                 let _ = client.wait_for_event("Page.loadEventFired", Duration::from_millis(1200), stop);
             }
@@ -1435,7 +1884,36 @@ fn replay_browser_login_pausable(
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 if !found && !stop.load(Ordering::Relaxed) {
-                    return Err(format!("Browser login step timed out waiting for selector ({selector})"));
+                    let reason = detect_interactive_challenge(client, stop)
+                        .unwrap_or_else(|| format!("timed out waiting for selector ({selector})"));
+                    return Err(BrowserReplayError::InteractiveRequired(reason));
+                }
+            }
+            BrowserLoginStep::WaitForUrl { pattern, timeout_ms } => {
+                let deadline = Instant::now() + Duration::from_millis((*timeout_ms).max(100));
+                let mut matched = false;
+                let mut last_url = String::new();
+                while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                    crate::scan::wait_if_paused(pause, stop);
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(val) = client.eval_value_with_stop("window.location.href", stop) {
+                        if let Some(u) = val.as_str() {
+                            last_url = u.to_string();
+                            if url_matches_pattern(u, pattern) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !matched && !stop.load(Ordering::Relaxed) {
+                    let reason = detect_interactive_challenge(client, stop).unwrap_or_else(|| {
+                        format!("timed out waiting for URL matching '{pattern}' (last URL: '{last_url}')")
+                    });
+                    return Err(BrowserReplayError::InteractiveRequired(reason));
                 }
             }
             BrowserLoginStep::WaitMs { ms } => {
@@ -2820,5 +3298,196 @@ mod tests {
         assert_eq!(observed.len(), 6);
         assert!(observed.iter().any(|(o, k, v)| o == "https://api.example.com" && k == "X-API-Key" && v == "k_1"));
         assert!(observed.iter().any(|(o, k, v)| o == "https://other.example.org" && k == "Authorization" && v == "Bearer other_tok"));
+    }
+
+    #[test]
+    fn totp_rfc6238_official_sha1_vectors() {
+        // RFC 6238 Appendix B test seed "12345678901234567890" encoded in Base32.
+        const SECRET_B32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let vectors: &[(u64, &str)] = &[
+            (59, "94287082"),
+            (1_111_111_109, "07081804"),
+            (1_111_111_111, "14050471"),
+            (1_234_567_890, "89005924"),
+            (2_000_000_000, "69279037"),
+            (20_000_000_000, "65353130"),
+        ];
+        for (ts, expected) in vectors {
+            let code = generate_totp_sha1(SECRET_B32, *ts, 30, 8).expect("valid Base32 secret");
+            assert_eq!(code, *expected, "mismatch for unix_secs={ts}");
+        }
+        // Lowercase + whitespace formatting is normalized cleanly.
+        assert_eq!(
+            generate_totp_sha1("gezdgnbv gy3tqojq gezdgnbv gy3tqojq", 59, 30, 6).unwrap(),
+            "287082"
+        );
+    }
+
+    #[test]
+    fn browser_login_step_wait_for_url_round_trip() {
+        let steps = vec![
+            BrowserLoginStep::Navigate { url: "https://app.test/login".into() },
+            BrowserLoginStep::Fill { selector: "input[name='pw']".into(), value: "{{secret:password}}".into() },
+            BrowserLoginStep::WaitForUrl { pattern: "/dashboard".into(), timeout_ms: 2500 },
+        ];
+        let json = serde_json::to_string(&steps).unwrap();
+        let back: Vec<BrowserLoginStep> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, steps);
+
+        // Omitting timeout_ms uses default_wait_ms().
+        let minimal: BrowserLoginStep =
+            serde_json::from_str(r#"{"action":"wait_for_url","pattern":"/home"}"#).unwrap();
+        assert_eq!(
+            minimal,
+            BrowserLoginStep::WaitForUrl {
+                pattern: "/home".into(),
+                timeout_ms: default_wait_ms(),
+            }
+        );
+    }
+
+    #[test]
+    fn mock_cdp_recorder_redaction_and_interactive_required_timeout() {
+        // 1. Recorder redacts password & OTP inputs, coalesces repeated fills, and finalizes WaitForUrl.
+        let mut steps = Vec::new();
+        ingest_recorded_event(
+            &json!({ "kind": "fill", "selector": "#user", "value": "al", "is_secret": false, "is_totp": false }),
+            &mut steps,
+        );
+        ingest_recorded_event(
+            &json!({ "kind": "fill", "selector": "#user", "value": "alice", "is_secret": false, "is_totp": false }),
+            &mut steps,
+        );
+        ingest_recorded_event(
+            &json!({ "kind": "fill", "selector": "#pass", "value": "hunter2", "is_secret": true, "is_totp": false }),
+            &mut steps,
+        );
+        ingest_recorded_event(
+            &json!({ "kind": "fill", "selector": "#otp", "value": "123456", "is_secret": false, "is_totp": true }),
+            &mut steps,
+        );
+        ingest_recorded_event(&json!({ "kind": "click", "selector": "button[type=\"submit\"]" }), &mut steps);
+        finalize_recorded_steps("https://app.test/login", Some("https://app.test/dashboard"), &mut steps);
+
+        assert_eq!(steps.len(), 6);
+        assert_eq!(steps[0], BrowserLoginStep::Navigate { url: "https://app.test/login".into() });
+        assert_eq!(steps[1], BrowserLoginStep::Fill { selector: "#user".into(), value: "alice".into() });
+        assert_eq!(steps[2], BrowserLoginStep::Fill { selector: "#pass".into(), value: "{{secret:password}}".into() });
+        assert_eq!(steps[3], BrowserLoginStep::Fill { selector: "#otp".into(), value: "{{totp}}".into() });
+        assert_eq!(steps[4], BrowserLoginStep::Click { selector: "button[type=\"submit\"]".into() });
+        assert_eq!(
+            steps[5],
+            BrowserLoginStep::WaitForUrl {
+                pattern: "https://app.test/dashboard".into(),
+                timeout_ms: default_wait_ms(),
+            }
+        );
+
+        // 2. Missing runtime secret returns InteractiveRequired before DOM interaction.
+        let missing_res = expand_login_value("{{secret:password}}", &|_| None, 59);
+        assert!(matches!(missing_res, Err(BrowserReplayError::InteractiveRequired(_))));
+
+        // 3. Mock WebSocket CDP server: WaitForUrl timeout returns InteractiveRequired.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hdr_buf = [0u8; 2048];
+            let n = stream.read(&mut hdr_buf).unwrap();
+            let req = String::from_utf8_lossy(&hdr_buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").or_else(|| l.strip_prefix("sec-websocket-key: ")))
+                .unwrap()
+                .trim();
+            use sha1::{Digest, Sha1};
+            let mut h = Sha1::new();
+            h.update(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+            let accept = crate::codec::base64_encode(&h.finalize(), false, true);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+
+            loop {
+                let mut hdr = [0u8; 2];
+                if stream.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let opcode = hdr[0] & 0x0f;
+                if opcode == 0x08 {
+                    break;
+                }
+                let masked = (hdr[1] & 0x80) != 0;
+                let mut len = (hdr[1] & 0x7f) as usize;
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext).unwrap();
+                    len = u16::from_be_bytes(ext) as usize;
+                }
+                let mut mask = [0u8; 4];
+                if masked {
+                    stream.read_exact(&mut mask).unwrap();
+                }
+                let mut payload = vec![0u8; len];
+                stream.read_exact(&mut payload).unwrap();
+                if masked {
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= mask[i % 4];
+                    }
+                }
+                let msg: Value = serde_json::from_slice(&payload).unwrap();
+                let id = msg["id"].as_u64().unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let result = if method == "Runtime.evaluate" {
+                    let expr = msg["params"]["expression"].as_str().unwrap_or("");
+                    if expr.contains("recaptcha") {
+                        json!({ "result": { "value": "reCAPTCHA detected" } })
+                    } else {
+                        json!({ "result": { "value": "https://app.test/login?step=mfa" } })
+                    }
+                } else {
+                    json!({})
+                };
+                let body = json!({ "id": id, "result": result }).to_string();
+                let b = body.as_bytes();
+                let mut frame = Vec::with_capacity(4 + b.len());
+                frame.push(0x81);
+                if b.len() < 126 {
+                    frame.push(b.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(b);
+                if stream.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let ws_url = format!("ws://{addr}/devtools/page/test");
+        let stop = AtomicBool::new(false);
+        let client = CdpClient::connect_with_stop(&ws_url, Duration::from_secs(3), &stop).unwrap();
+        let replay = replay_browser_login_with_secrets(
+            &client,
+            &[BrowserLoginStep::WaitForUrl {
+                pattern: "/dashboard".into(),
+                timeout_ms: 150,
+            }],
+            &|_| None,
+            None,
+            &stop,
+        );
+        client.close();
+        let _ = srv.join();
+
+        match replay {
+            Err(BrowserReplayError::InteractiveRequired(reason)) => {
+                assert!(reason.contains("reCAPTCHA"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected InteractiveRequired, got {other:?}"),
+        }
     }
 }

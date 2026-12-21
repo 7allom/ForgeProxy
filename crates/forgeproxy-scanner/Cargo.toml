@@ -12,6 +12,7 @@ regex.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 similar.workspace = true
 ureq.workspace = true
 x509-parser.workspace = true
@@ -19,4 +20,3 @@ x509-parser.workspace = true
 [dev-dependencies]
 forgeproxy-net = { path = "../forgeproxy-net", features = ["test-support"] }
 rcgen.workspace = true
-sha1.workspace = true

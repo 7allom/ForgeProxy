@@ -1936,8 +1936,15 @@ pub fn run_scan(
                     Some(stop),
                 ) {
                     Ok(v) => v,
+                    Err(crate::session::SessionRefreshError::InteractiveRequired(reason)) => {
+                        if let Some(p) = limits.pause.as_ref() {
+                            p.store(true, Ordering::SeqCst);
+                        }
+                        push_warning(format!("Interactive sign-in required: {reason}"));
+                        false
+                    }
                     Err(e) => {
-                        push_warning(e);
+                        push_warning(e.to_string());
                         false
                     }
                 };
@@ -2276,9 +2283,20 @@ pub fn run_scan(
                         Some(stop),
                     ) {
                         Ok(v) => v,
+                        Err(crate::session::SessionRefreshError::InteractiveRequired(reason)) => {
+                            if let Some(p) = limits.pause.as_ref() {
+                                p.store(true, Ordering::SeqCst);
+                            }
+                            let msg = format!("Interactive sign-in required: {reason}");
+                            if !session_warnings.contains(&msg) {
+                                session_warnings.push(msg);
+                            }
+                            false
+                        }
                         Err(e) => {
-                            if !session_warnings.contains(&e) {
-                                session_warnings.push(e);
+                            let msg = e.to_string();
+                            if !session_warnings.contains(&msg) {
+                                session_warnings.push(msg);
                             }
                             false
                         }
@@ -2515,10 +2533,22 @@ pub fn run_scan(
                                     Some(&stop_cb),
                                 ) {
                                     Ok(v) => v,
-                                    Err(e) => {
+                                    Err(crate::session::SessionRefreshError::InteractiveRequired(reason)) => {
+                                        if let Some(p) = pause_cb.as_ref() {
+                                            p.store(true, Ordering::SeqCst);
+                                        }
+                                        let msg = format!("Interactive sign-in required: {reason}");
                                         let mut ws = script_warnings_cb.lock().unwrap_or_else(|e| e.into_inner());
-                                        if !ws.contains(&e) {
-                                            ws.push(e);
+                                        if !ws.contains(&msg) {
+                                            ws.push(msg);
+                                        }
+                                        false
+                                    }
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        let mut ws = script_warnings_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                        if !ws.contains(&msg) {
+                                            ws.push(msg);
                                         }
                                         false
                                     }

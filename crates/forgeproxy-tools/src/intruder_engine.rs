@@ -238,6 +238,11 @@ pub fn run_attack(
                             Some(&stop),
                         ) {
                             Ok(v) => v,
+                            Err(session::SessionRefreshError::InteractiveRequired(reason)) => {
+                                pause.store(true, Ordering::SeqCst);
+                                on_warning(format!("Interactive sign-in required: {reason}"));
+                                false
+                            }
                             Err(e) => {
                                 on_warning(format!("Session rule: {e}"));
                                 false

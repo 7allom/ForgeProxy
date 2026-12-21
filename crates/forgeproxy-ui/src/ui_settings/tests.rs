@@ -473,14 +473,14 @@ mod tests {
         {
             let mut mgr = app.session.lock().unwrap();
             mgr.vars.insert("access_token".into(), expired_jwt);
-            mgr.macros.push(crate::session::LoginMacro {
-                name: "DemoLogin".into(),
-                steps: vec![crate::session::MacroStep {
+            mgr.macros.push(crate::session::LoginMacro::new_http(
+                "DemoLogin",
+                vec![crate::session::MacroStep {
                     method: "POST".into(),
                     url: "https://app.test/login".into(),
                     ..Default::default()
                 }],
-            });
+            ));
         }
         app.project.sess_msg = "Macro 'DemoLogin' succeeded.".into();
         app.project.sess_macro_trace = Some(crate::session::MacroRunTrace {
@@ -582,6 +582,7 @@ mod tests {
                     "Authorization".into(),
                     "Bearer bob_jwt".into(),
                 )],
+                recorded_steps: vec![],
             })))
             .unwrap();
         // Run update-equivalent drain directly to verify Job::BrowserSignInDone.

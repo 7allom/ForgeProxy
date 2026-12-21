@@ -191,6 +191,7 @@ fn session_refresh_and_multi_identity_comparison_end_to_end() {
         },
         "macros": [{
             "name": "AliceLogin",
+            "kind": "http",
             "steps": [
                 {
                     "method": "GET",

@@ -364,31 +364,148 @@ pub struct MacroStep {
     pub extractors: Vec<MacroExtractor>,
 }
 
-/// A recorded multi-step sequence of HTTP requests (for example: GET `/login` to extract a CSRF
-/// token, then POST `/login` with credentials and `{{csrf}}`, extracting `{{access_token}}`).
+/// Execution backend for a [`LoginMacro`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MacroKind {
+    Http {
+        #[serde(default)]
+        steps: Vec<MacroStep>,
+    },
+    Browser {
+        #[serde(default)]
+        steps: Vec<crate::cdp::BrowserLoginStep>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture_url: Option<String>,
+    },
+}
+
+impl Default for MacroKind {
+    fn default() -> Self {
+        MacroKind::Http { steps: Vec::new() }
+    }
+}
+
+/// A recorded multi-step sequence of HTTP requests or headless CDP browser login actions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
 pub struct LoginMacro {
     pub name: String,
-    pub steps: Vec<MacroStep>,
+    #[serde(flatten)]
+    pub kind: MacroKind,
 }
 
-/// Substitute `{{var}}` placeholders in `input` using `vars`.
-pub fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> String {
-    if !input.contains("{{") || vars.is_empty() {
-        return input.to_string();
-    }
-    let mut out = input.to_string();
-    for (k, v) in vars {
-        let needle = format!("{{{{{k}}}}}");
-        if out.contains(&needle) {
-            out = out.replace(&needle, v);
+/// Typed error returned by [`on_response_shared`] and browser macro execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionRefreshError {
+    /// Headless browser replay hit MFA/WebAuthn/CAPTCHA, a timeout, or a missing runtime secret
+    /// and needs the user to re-authenticate in a visible browser window.
+    InteractiveRequired(String),
+    /// Standard network, config, or HTTP macro failure.
+    Failed(String),
+}
+
+impl std::fmt::Display for SessionRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InteractiveRequired(reason) => write!(f, "Interactive sign-in required: {reason}"),
+            Self::Failed(err) => write!(f, "{err}"),
         }
     }
-    out
 }
 
+impl std::error::Error for SessionRefreshError {}
+
 impl LoginMacro {
+    /// Construct an HTTP-backed login macro.
+    pub fn new_http(name: impl Into<String>, steps: Vec<MacroStep>) -> Self {
+        Self {
+            name: name.into(),
+            kind: MacroKind::Http { steps },
+        }
+    }
+
+    /// Construct a browser/CDP-backed login macro.
+    pub fn new_browser(
+        name: impl Into<String>,
+        steps: Vec<crate::cdp::BrowserLoginStep>,
+        capture_url: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind: MacroKind::Browser { steps, capture_url },
+        }
+    }
+
+    pub fn is_browser(&self) -> bool {
+        matches!(self.kind, MacroKind::Browser { .. })
+    }
+
+    pub fn step_count(&self) -> usize {
+        match &self.kind {
+            MacroKind::Http { steps } => steps.len(),
+            MacroKind::Browser { steps, .. } => steps.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.step_count() == 0
+    }
+
+    pub fn http_steps(&self) -> &[MacroStep] {
+        match &self.kind {
+            MacroKind::Http { steps } => steps.as_slice(),
+            MacroKind::Browser { .. } => &[],
+        }
+    }
+
+    pub fn http_steps_mut(&mut self) -> Option<&mut Vec<MacroStep>> {
+        match &mut self.kind {
+            MacroKind::Http { steps } => Some(steps),
+            MacroKind::Browser { .. } => None,
+        }
+    }
+
+    pub fn browser_steps(&self) -> &[crate::cdp::BrowserLoginStep] {
+        match &self.kind {
+            MacroKind::Browser { steps, .. } => steps.as_slice(),
+            MacroKind::Http { .. } => &[],
+        }
+    }
+
+    pub fn browser_steps_mut(&mut self) -> Option<&mut Vec<crate::cdp::BrowserLoginStep>> {
+        match &mut self.kind {
+            MacroKind::Browser { steps, .. } => Some(steps),
+            MacroKind::Http { .. } => None,
+        }
+    }
+
+    /// Return unique runtime secret slot names referenced by `Browser` steps
+    /// (`"password"` for `{{secret:password}}`, `"totp"` for `{{totp}}` / `{totp}`).
+    pub fn referenced_secrets(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for step in self.browser_steps() {
+            if let crate::cdp::BrowserLoginStep::Fill { value, .. } = step {
+                if (value.contains("{{totp}}") || value.contains("{totp}"))
+                    && !out.iter().any(|k| k == "totp")
+                {
+                    out.push("totp".to_string());
+                }
+                let mut rest = value.as_str();
+                while let Some(start) = rest.find("{{secret:") {
+                    let after = &rest[start + 9..];
+                    let Some(end) = after.find("}}") else {
+                        break;
+                    };
+                    let key = after[..end].trim();
+                    if !key.is_empty() && !out.iter().any(|k| k == key) {
+                        out.push(key.to_string());
+                    }
+                    rest = &after[end + 2..];
+                }
+            }
+        }
+        out
+    }
     /// Execute every step in order using `jar` and `opts`, updating `jar` with every `Set-Cookie`
     /// and returning all extracted variables.
     pub fn run(
@@ -448,15 +565,26 @@ impl LoginMacro {
         let run_start = std::time::Instant::now();
         let mut working_vars: HashMap<String, String> = initial_vars.clone();
         let mut extracted: HashMap<String, String> = HashMap::new();
+        let http_steps = self.http_steps();
         let mut trace = MacroRunTrace {
             macro_name: self.name.clone(),
-            steps: Vec::with_capacity(self.steps.len()),
+            steps: Vec::with_capacity(http_steps.len()),
             total_elapsed_ms: 0,
             succeeded: false,
             error: None,
         };
 
-        for (idx, step) in self.steps.iter().enumerate() {
+        if self.is_browser() {
+            let err = format!(
+                "Browser macro '{}' requires headless CDP replay; run via SessionManager::run_macro_by_name or on_response_shared.",
+                self.name
+            );
+            trace.total_elapsed_ms = run_start.elapsed().as_millis() as u64;
+            trace.error = Some(err.clone());
+            return (Err(err), trace);
+        }
+
+        for (idx, step) in http_steps.iter().enumerate() {
             if let Some(p) = pause {
                 while p.load(Ordering::Relaxed) && !stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -925,12 +1053,27 @@ pub fn format_header_lines(headers: &[(String, String)]) -> String {
 
 // ---- Project-level session manager & thread-safe runtime -----------------------------------
 
+/// Substitute `{{var}}` placeholders in `input` using `vars`.
+pub fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> String {
+    if !input.contains("{{") || vars.is_empty() {
+        return input.to_string();
+    }
+    let mut out = input.to_string();
+    for (k, v) in vars {
+        let needle = format!("{{{{{k}}}}}");
+        if out.contains(&needle) {
+            out = out.replace(&needle, v);
+        }
+    }
+    out
+}
+
 /// Coordination state for an in-flight login macro refresh so concurrent workers can deduplicate
 /// refreshes without holding the `SessionManager` mutex across blocking network I/O.
 #[derive(Debug)]
 struct RefreshState {
     done: bool,
-    result: Result<(), String>,
+    result: Result<(), SessionRefreshError>,
 }
 
 type RefreshWaiter = Arc<(Mutex<RefreshState>, Condvar)>;
@@ -1086,6 +1229,10 @@ pub struct SessionManager {
     pub identities: Vec<UserIdentity>,
     pub vars: HashMap<String, String>,
     pub proxy_sync: ProxySyncConfig,
+    /// Option B runtime-only secret storage (`password`, `totp`, etc.) held strictly in memory
+    /// and never serialized into `.forge` project files. CLI falls back to `FORGEPROXY_SECRET_*` env vars.
+    #[serde(skip)]
+    pub runtime_secrets: HashMap<String, String>,
     /// Monotonic refresh counter so concurrent workers that observe expiry for the same stale
     /// session do not trigger duplicate login macro runs.
     #[serde(skip)]
@@ -1124,6 +1271,25 @@ impl SessionManager {
     /// True when at least one secondary or anonymous [`UserIdentity`] is enabled.
     pub fn has_enabled_identities(&self) -> bool {
         self.identities.iter().any(|id| id.enabled)
+    }
+
+    /// Store a runtime-only secret in memory (Option B: never persisted to `.forge`).
+    pub fn set_runtime_secret(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let k = key.into().trim().to_string();
+        if !k.is_empty() {
+            self.runtime_secrets.insert(k, value.into());
+        }
+    }
+
+    /// Resolve a runtime secret from memory first, falling back to `FORGEPROXY_SECRET_<KEY>` env var.
+    pub fn resolve_secret(&self, key: &str) -> Option<String> {
+        let trimmed = key.trim();
+        if let Some(v) = self.runtime_secrets.get(trimmed) {
+            if !v.is_empty() {
+                return Some(v.clone());
+            }
+        }
+        resolve_secret_from_env(trimmed)
     }
 
     /// Passively ingest `Set-Cookie` headers and configured Bearer/CSRF/custom header tokens from
@@ -1218,7 +1384,16 @@ impl SessionManager {
         let Some(m) = self.macros.iter().find(|m| m.name == name).cloned() else {
             return Err(format!("Session rule referenced missing login macro '{name}'"));
         };
-        let new_vars = m.run_with_vars_stop_and_pause(&mut self.cookie_jar, &self.vars, opts, None, None)?;
+        let secrets = self.runtime_secrets.clone();
+        let new_vars = match &m.kind {
+            MacroKind::Http { .. } => {
+                m.run_with_vars_stop_and_pause(&mut self.cookie_jar, &self.vars, opts, None, None)?
+            }
+            MacroKind::Browser { steps, .. } => {
+                run_browser_macro_steps(&m.name, steps, &mut self.cookie_jar, &secrets, opts, None)
+                    .map_err(|e| e.to_string())?
+            }
+        };
         let extracted = new_vars.len();
         self.vars.extend(new_vars);
         self.generation = self.generation.wrapping_add(1);
@@ -1328,6 +1503,118 @@ impl SessionManager {
 /// cookie-jar updates and macro re-authentication safely.
 pub type SharedSession = Arc<Mutex<SessionManager>>;
 
+fn resolve_secret_from_env(key: &str) -> Option<String> {
+    let env_name = format!("FORGEPROXY_SECRET_{}", key.to_ascii_uppercase().replace('-', "_"));
+    std::env::var(env_name).ok().filter(|v| !v.is_empty())
+}
+
+fn run_browser_macro_steps(
+    macro_name: &str,
+    steps: &[crate::cdp::BrowserLoginStep],
+    jar: &mut CookieJar,
+    runtime_secrets: &HashMap<String, String>,
+    opts: &crate::http::SendOptions,
+    stop: Option<&AtomicBool>,
+) -> Result<HashMap<String, String>, SessionRefreshError> {
+    let default_stop = AtomicBool::new(false);
+    let stop_ref = stop.unwrap_or(&default_stop);
+
+    // Pre-check missing runtime secrets before spawning Chromium.
+    for step in steps {
+        if let crate::cdp::BrowserLoginStep::Fill { value, .. } = step {
+            let resolver = |k: &str| {
+                runtime_secrets
+                    .get(k)
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+                    .or_else(|| resolve_secret_from_env(k))
+            };
+            if let Err(crate::cdp::BrowserReplayError::InteractiveRequired(r)) =
+                crate::cdp::expand_login_value(value, &resolver, 0)
+            {
+                return Err(SessionRefreshError::InteractiveRequired(format!(
+                    "Browser macro '{macro_name}': {r}"
+                )));
+            }
+        }
+    }
+
+    let browser = crate::cdp::CdpBrowser::launch_with_mode(
+        crate::cdp::CdpLaunchMode::Headless,
+        None,
+        "",
+        &opts.net.upstream,
+        opts.net.verify_tls,
+        Duration::from_secs(20),
+        Some(stop_ref),
+    )
+    .map_err(SessionRefreshError::Failed)?;
+
+    let client = crate::cdp::CdpClient::connect_with_stop(&browser.ws_url, Duration::from_secs(10), stop_ref)
+        .map_err(SessionRefreshError::Failed)?;
+    let _ = client.call_with_stop("Network.enable", serde_json::json!({}), stop_ref);
+    let _ = client.call_with_stop("Page.enable", serde_json::json!({}), stop_ref);
+
+    let resolver = |k: &str| {
+        runtime_secrets
+            .get(k)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .or_else(|| resolve_secret_from_env(k))
+    };
+    let replay_res = crate::cdp::replay_browser_login_with_secrets(&client, steps, &resolver, None, stop_ref);
+    if let Err(err) = replay_res {
+        client.close();
+        drop(browser);
+        return Err(match err {
+            crate::cdp::BrowserReplayError::InteractiveRequired(r) => {
+                SessionRefreshError::InteractiveRequired(format!("Browser macro '{macro_name}': {r}"))
+            }
+            crate::cdp::BrowserReplayError::Failed(e) => {
+                SessionRefreshError::Failed(format!("Browser macro '{macro_name}' failed: {e}"))
+            }
+        });
+    }
+
+    let mut observed_headers = Vec::new();
+    let events = client.drain_events();
+    let _ = crate::cdp::observe_auth_headers_from_events(&events, &mut observed_headers);
+
+    let cookies = crate::cdp::extract_all_cookie_entries(&client, stop_ref)
+        .map_err(SessionRefreshError::Failed)?;
+    let storage_tokens = crate::cdp::extract_web_storage_tokens(&client, stop_ref);
+    client.close();
+    drop(browser);
+
+    for entry in cookies {
+        if let Some(pos) = jar
+            .entries
+            .iter()
+            .position(|e| e.name == entry.name && e.domain == entry.domain && e.path == entry.path)
+        {
+            jar.entries[pos] = entry;
+        } else {
+            jar.entries.push(entry);
+        }
+    }
+
+    let mut extracted = HashMap::new();
+    for (_origin, name, value) in observed_headers {
+        if name.eq_ignore_ascii_case("authorization") {
+            let low = value.to_ascii_lowercase();
+            if let Some(tok) = value.get(7..).filter(|_| low.starts_with("bearer ")) {
+                extracted.insert("access_token".to_string(), tok.trim().to_string());
+            }
+        }
+    }
+    if !extracted.contains_key("access_token") {
+        if let Some(jwt) = storage_tokens.into_iter().find(|t| t.is_jwt) {
+            extracted.insert("access_token".to_string(), jwt.value);
+        }
+    }
+    Ok(extracted)
+}
+
 enum RefreshDecision {
     NoRetry,
     AlreadyRefreshed,
@@ -1336,6 +1623,7 @@ enum RefreshDecision {
         login_macro: LoginMacro,
         before_jar: CookieJar,
         initial_vars: HashMap<String, String>,
+        runtime_secrets: HashMap<String, String>,
         waiter: RefreshWaiter,
     },
 }
@@ -1360,7 +1648,7 @@ impl Drop for RefreshGuard<'_> {
         let (lock, cvar) = &*self.waiter;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.done = true;
-        st.result = Err("Session refresh aborted.".into());
+        st.result = Err(SessionRefreshError::Failed("Session refresh aborted.".into()));
         cvar.notify_all();
     }
 }
@@ -1381,7 +1669,7 @@ pub fn on_response_shared(
     sent_gen: u64,
     opts: &crate::http::SendOptions,
     stop: Option<&AtomicBool>,
-) -> Result<bool, String> {
+) -> Result<bool, SessionRefreshError> {
     let decision = {
         let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
         let mgr = &mut *guard;
@@ -1406,7 +1694,9 @@ pub fn on_response_shared(
                     RefreshDecision::Wait(Arc::clone(waiter))
                 } else {
                     let Some(login_macro) = mgr.macros.iter().find(|m| m.name == mname).cloned() else {
-                        return Err(format!("Session rule referenced missing login macro '{mname}'"));
+                        return Err(SessionRefreshError::Failed(format!(
+                            "Session rule referenced missing login macro '{mname}'"
+                        )));
                     };
                     let waiter: RefreshWaiter = Arc::new((
                         Mutex::new(RefreshState { done: false, result: Ok(()) }),
@@ -1417,6 +1707,7 @@ pub fn on_response_shared(
                         login_macro,
                         before_jar: mgr.cookie_jar.clone(),
                         initial_vars: mgr.vars.clone(),
+                        runtime_secrets: mgr.runtime_secrets.clone(),
                         waiter,
                     }
                 }
@@ -1449,14 +1740,26 @@ pub fn on_response_shared(
                 st = next_st;
             }
         }
-        RefreshDecision::Run { login_macro, before_jar, initial_vars, waiter } => {
+        RefreshDecision::Run { login_macro, before_jar, initial_vars, runtime_secrets, waiter } => {
             let mut guard = RefreshGuard {
                 session,
                 waiter: Arc::clone(&waiter),
                 completed: false,
             };
             let mut working_jar = before_jar.clone();
-            let run_res = login_macro.run_with_vars_stop_and_pause(&mut working_jar, &initial_vars, opts, stop, None);
+            let run_res = match &login_macro.kind {
+                MacroKind::Http { .. } => login_macro
+                    .run_with_vars_stop_and_pause(&mut working_jar, &initial_vars, opts, stop, None)
+                    .map_err(SessionRefreshError::Failed),
+                MacroKind::Browser { steps, .. } => run_browser_macro_steps(
+                    &login_macro.name,
+                    steps,
+                    &mut working_jar,
+                    &runtime_secrets,
+                    opts,
+                    stop,
+                ),
+            };
             let notify_res = {
                 let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
                 if mgr.refresh_in_flight.0.as_ref().is_some_and(|(_, w)| Arc::ptr_eq(w, &waiter)) {
@@ -1578,9 +1881,9 @@ mod tests {
 
         let base = format!("http://{addr}");
         let mut mgr = SessionManager::default();
-        mgr.macros.push(LoginMacro {
-            name: "StandardLogin".into(),
-            steps: vec![
+        mgr.macros.push(LoginMacro::new_http(
+            "StandardLogin",
+            vec![
                 MacroStep {
                     method: "GET".into(),
                     url: format!("{base}/login-form"),
@@ -1604,7 +1907,7 @@ mod tests {
                     }],
                 },
             ],
-        });
+        ));
         mgr.rules.push(SessionRule {
             name: "Auto relogin".into(),
             enabled: true,
@@ -1788,9 +2091,9 @@ mod tests {
         let base = format!("http://{addr}");
         let mut mgr = SessionManager::default();
         mgr.cookie_jar.ingest_set_cookie(&format!("{base}/"), "Set-Cookie: sid=alice_primary; Path=/\n");
-        mgr.macros.push(LoginMacro {
-            name: "BobLogin".into(),
-            steps: vec![MacroStep {
+        mgr.macros.push(LoginMacro::new_http(
+            "BobLogin",
+            vec![MacroStep {
                 method: "POST".into(),
                 url: format!("{base}/login-bob"),
                 headers: Vec::new(),
@@ -1801,7 +2104,7 @@ mod tests {
                     pattern: "/token".into(),
                 }],
             }],
-        });
+        ));
         mgr.identities.push(UserIdentity {
             name: "Bob".into(),
             enabled: true,
@@ -1876,9 +2179,9 @@ mod tests {
         let base = format!("http://{addr}");
         let mut mgr = SessionManager::default();
         mgr.cookie_jar.ingest_set_cookie(&format!("{base}/"), "Set-Cookie: sid=stale_sid; Path=/\n");
-        mgr.macros.push(LoginMacro {
-            name: "ReAuth".into(),
-            steps: vec![MacroStep {
+        mgr.macros.push(LoginMacro::new_http(
+            "ReAuth",
+            vec![MacroStep {
                 method: "POST".into(),
                 url: format!("{base}/login"),
                 headers: Vec::new(),
@@ -1889,7 +2192,7 @@ mod tests {
                     pattern: "/token".into(),
                 }],
             }],
-        });
+        ));
         mgr.rules.push(SessionRule {
             name: "Auth".into(),
             enabled: true,
@@ -2021,16 +2324,16 @@ mod tests {
 
         let base = format!("http://{addr}");
         let mut mgr = SessionManager::default();
-        mgr.macros.push(LoginMacro {
-            name: "SlowLogin".into(),
-            steps: vec![MacroStep {
+        mgr.macros.push(LoginMacro::new_http(
+            "SlowLogin",
+            vec![MacroStep {
                 method: "GET".into(),
                 url: format!("{base}/slow-login"),
                 headers: Vec::new(),
                 body: String::new(),
                 extractors: Vec::new(),
             }],
-        });
+        ));
         mgr.rules.push(SessionRule {
             name: "Auth".into(),
             enabled: true,
@@ -2092,16 +2395,16 @@ mod tests {
     #[test]
     fn resolve_identities_with_stop_honors_stop_and_pause() {
         let mut mgr = SessionManager::default();
-        mgr.macros.push(LoginMacro {
-            name: "UserLogin".into(),
-            steps: vec![MacroStep {
+        mgr.macros.push(LoginMacro::new_http(
+            "UserLogin",
+            vec![MacroStep {
                 method: "GET".into(),
                 url: "http://127.0.0.1:1/unreachable".into(),
                 headers: Vec::new(),
                 body: String::new(),
                 extractors: Vec::new(),
             }],
-        });
+        ));
         mgr.identities.push(UserIdentity {
             name: "UserA".into(),
             enabled: true,
@@ -2157,9 +2460,9 @@ mod tests {
             }
         });
 
-        let m = LoginMacro {
-            name: "TraceTest".into(),
-            steps: vec![MacroStep {
+        let m = LoginMacro::new_http(
+            "TraceTest",
+            vec![MacroStep {
                 method: "GET".into(),
                 url: format!("http://{addr}/step1"),
                 headers: Vec::new(),
@@ -2182,7 +2485,7 @@ mod tests {
                     },
                 ],
             }],
-        };
+        );
 
         let mut jar = CookieJar::default();
         let (res, trace) = m.run_traced(&mut jar, &HashMap::new(), &crate::http::SendOptions::default(), None, None);
@@ -2373,5 +2676,44 @@ mod tests {
         assert_eq!(upd.vars_updated, 2);
         assert_eq!(mgr.vars.get("access_token").map(String::as_str), Some("ok_jwt"));
         assert_eq!(mgr.vars.get("csrf_token").map(String::as_str), Some("ok_csrf"));
+    }
+
+    #[test]
+    fn macro_kind_browser_round_trip_and_runtime_secrets_never_serialized() {
+        let mut mgr = SessionManager::default();
+        let macro_def = LoginMacro::new_browser(
+            "RecordedSso",
+            vec![
+                crate::cdp::BrowserLoginStep::Navigate { url: "https://sso.test/login".into() },
+                crate::cdp::BrowserLoginStep::Fill {
+                    selector: "input[type='password']".into(),
+                    value: "{{secret:password}}".into(),
+                },
+                crate::cdp::BrowserLoginStep::Fill {
+                    selector: "#otp".into(),
+                    value: "{{totp}}".into(),
+                },
+                crate::cdp::BrowserLoginStep::WaitForUrl {
+                    pattern: "/home".into(),
+                    timeout_ms: 3000,
+                },
+            ],
+            Some("https://sso.test/login".into()),
+        );
+        assert_eq!(macro_def.referenced_secrets(), vec!["password", "totp"]);
+        mgr.macros.push(macro_def);
+        mgr.set_runtime_secret("password", "super-secret-pw-99");
+        mgr.set_runtime_secret("totp", "GEZDGNBVGY3TQOJQ");
+
+        let json = serde_json::to_string(&mgr).unwrap();
+        assert!(!json.contains("super-secret-pw-99"), "runtime password leaked into JSON");
+        assert!(!json.contains("GEZDGNBVGY3TQOJQ"), "runtime TOTP seed leaked into JSON");
+
+        let back: SessionManager = serde_json::from_str(&json).unwrap();
+        assert!(back.runtime_secrets.is_empty());
+        assert_eq!(back.macros.len(), 1);
+        assert!(back.macros[0].is_browser());
+        assert_eq!(back.macros[0].browser_steps().len(), 4);
+        assert_eq!(back, mgr);
     }
 }

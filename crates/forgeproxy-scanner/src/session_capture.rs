@@ -744,10 +744,7 @@ pub fn build_login_macro_from_exchanges(
     };
 
     MacroBuildResult {
-        login_macro: LoginMacro {
-            name: macro_name,
-            steps,
-        },
+        login_macro: LoginMacro::new_http(macro_name, steps),
         notes,
         suggested_rule,
     }
@@ -831,16 +828,16 @@ pub fn oauth2_token_macro_preset(
         ),
     };
 
-    let login_macro = LoginMacro {
-        name: name.clone(),
-        steps: vec![MacroStep {
+    let login_macro = LoginMacro::new_http(
+        name.clone(),
+        vec![MacroStep {
             method: "POST".into(),
             url,
             headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
             body,
             extractors,
         }],
-    };
+    );
 
     let rule = SessionRule {
         name: format!("{name} Bearer rule"),
@@ -1027,11 +1024,11 @@ mod tests {
             ],
         );
 
-        assert_eq!(built.login_macro.steps.len(), 2);
-        assert!(!built.login_macro.steps[0].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")));
-        assert!(!built.login_macro.steps[1].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")));
-        assert_eq!(built.login_macro.steps[0].extractors[0].target, ExtractorTarget::BodyRegex);
-        assert!(built.login_macro.steps[1].body.contains("{{csrf}}"));
+        assert_eq!(built.login_macro.http_steps().len(), 2);
+        assert!(!built.login_macro.http_steps()[0].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")));
+        assert!(!built.login_macro.http_steps()[1].headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")));
+        assert_eq!(built.login_macro.http_steps()[0].extractors[0].target, ExtractorTarget::BodyRegex);
+        assert!(built.login_macro.http_steps()[1].body.contains("{{csrf}}"));
         assert!(built.suggested_rule.inject_headers.iter().any(|(k, _)| k == "Authorization"));
         assert!(built.suggested_rule.inject_headers.iter().any(|(k, _)| k == "X-CSRF-Token"));
 
@@ -1051,7 +1048,7 @@ mod tests {
             "api.test",
             OAuth2GrantPreset::ClientCredentials,
         );
-        assert!(cc_macro.steps[0].body.contains("grant_type=client_credentials"));
+        assert!(cc_macro.http_steps()[0].body.contains("grant_type=client_credentials"));
         assert_eq!(cc_rule.inject_headers, vec![("Authorization".into(), "Bearer {{access_token}}".into())]);
         assert!(cc_vars.iter().any(|(k, _)| k == "client_secret"));
 
