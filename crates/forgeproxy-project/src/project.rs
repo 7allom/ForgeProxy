@@ -16,6 +16,51 @@ use crate::scope::{ScopeRule, TargetScope};
 use crate::settings::Task;
 use serde::{Deserialize, Serialize};
 
+/// Serializable Decoder pipeline stage saved in `.forge` projects.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecoderBlock {
+    pub text: String,
+    pub hex: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+fn default_seq_target_samples() -> usize {
+    1000
+}
+
+fn default_disc_base_url() -> String {
+    "https://example.com/".into()
+}
+
+fn default_disc_extensions() -> String {
+    ", .json, .txt".into()
+}
+
+fn default_disc_max_depth() -> usize {
+    2
+}
+
+fn default_disc_max_requests() -> usize {
+    2_000
+}
+
+fn default_disc_concurrency() -> usize {
+    8
+}
+
+fn default_ws_rep_url() -> String {
+    "ws://127.0.0.1:8080/ws".into()
+}
+
+fn default_ws_iter_delay_ms() -> u64 {
+    50
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct ProjectFile {
     pub version: u32,
@@ -133,9 +178,93 @@ pub struct ProjectFile {
     /// Named scan profiles saved in this project (intensity, crawl limits, per-check toggles).
     #[serde(default = "crate::scan::ScanProfile::builtins")]
     pub scan_profiles: Vec<crate::scan::ScanProfile>,
+    /// Index of the currently selected scan profile.
+    #[serde(default)]
+    pub active_scan_profile: usize,
     /// Project-scoped session handling (cookie jar, login macros, session rules, user identities).
     #[serde(default)]
     pub session: crate::session::SessionManager,
+    /// Sequencer configuration, collected samples, and last analysis snapshot.
+    #[serde(default)]
+    pub seq_template: String,
+    #[serde(default)]
+    pub seq_origin: String,
+    #[serde(default)]
+    pub seq_location: crate::sequencer::TokenLocation,
+    #[serde(default)]
+    pub seq_format: crate::sequencer::TokenFormat,
+    #[serde(default = "default_seq_target_samples")]
+    pub seq_target_samples: usize,
+    #[serde(default)]
+    pub seq_samples: Vec<String>,
+    #[serde(default)]
+    pub seq_paste: String,
+    #[serde(default)]
+    pub seq_analysis: Option<crate::sequencer::SequencerAnalysis>,
+    /// Comparer items and selected comparison pair.
+    #[serde(default)]
+    pub comparer_items: Vec<crate::comparer::ComparerItem>,
+    #[serde(default)]
+    pub comparer_sel_a: Option<usize>,
+    #[serde(default)]
+    pub comparer_sel_b: Option<usize>,
+    #[serde(default)]
+    pub comparer_next_id: usize,
+    /// Decoder pipeline blocks, exact raw byte stages, and JWT workbench state.
+    #[serde(default)]
+    pub dec_blocks: Vec<DecoderBlock>,
+    #[serde(default)]
+    pub dec_raw: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub dec_hex_input: String,
+    #[serde(default)]
+    pub dec_view: u8,
+    #[serde(default)]
+    pub dec_hmac_key: String,
+    #[serde(default)]
+    pub jwt_input: String,
+    /// Target > Discovery configuration and discovered hits.
+    #[serde(default = "default_disc_base_url")]
+    pub disc_base_url: String,
+    #[serde(default)]
+    pub disc_source: crate::intruder::InputSource,
+    #[serde(default)]
+    pub disc_list: String,
+    #[serde(default = "default_true")]
+    pub disc_include_sitemap: bool,
+    #[serde(default = "default_disc_extensions")]
+    pub disc_extensions: String,
+    #[serde(default = "default_disc_max_depth")]
+    pub disc_max_depth: usize,
+    #[serde(default = "default_disc_max_requests")]
+    pub disc_max_requests: usize,
+    #[serde(default = "default_disc_concurrency")]
+    pub disc_concurrency: usize,
+    #[serde(default)]
+    pub disc_delay_ms: u64,
+    #[serde(default)]
+    pub disc_respect_scope: bool,
+    #[serde(default)]
+    pub disc_hits: Vec<crate::discovery::DiscoveryHit>,
+    /// WebSocket Replay & WS Iterator state.
+    #[serde(default)]
+    pub rep_ws_mode: bool,
+    #[serde(default = "default_ws_rep_url")]
+    pub ws_rep_url: String,
+    #[serde(default)]
+    pub ws_rep_headers: String,
+    #[serde(default)]
+    pub ws_rep_messages: Vec<crate::websocket::WsReplayMsg>,
+    #[serde(default)]
+    pub ws_rep_draft: String,
+    #[serde(default)]
+    pub ws_rep_binary: bool,
+    #[serde(default)]
+    pub ws_iter_source: crate::intruder::InputSource,
+    #[serde(default)]
+    pub ws_iter_list: String,
+    #[serde(default = "default_ws_iter_delay_ms")]
+    pub ws_iter_delay_ms: u64,
     /// WebSocket messages captured by the proxy. Absent from projects saved before they were
     /// captured, which open with none. Kept in a table of their own in a format-2 file.
     #[serde(default, skip_serializing)]
@@ -153,15 +282,25 @@ pub const FORMAT: u32 = 2;
 /// entry is written to the project file as it is recorded.
 pub const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Autosave's bookkeeping: when it last looked, and a fingerprint of what it last wrote.
+/// Autosave's bookkeeping: when it last looked, a fingerprint of what it last wrote, and
+/// serialization primitives so overlapping background autosave threads cannot commit out of order.
 pub struct Autosave {
     pub last: std::time::Instant,
     pub written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub write_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    pub seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub committed_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for Autosave {
     fn default() -> Self {
-        Autosave { last: std::time::Instant::now(), written: Default::default() }
+        Autosave {
+            last: std::time::Instant::now(),
+            written: Default::default(),
+            write_lock: Default::default(),
+            seq: Default::default(),
+            committed_seq: Default::default(),
+        }
     }
 }
 
@@ -169,36 +308,138 @@ impl Default for Autosave {
 /// the fingerprint of the last write. Returns whether anything was written.
 pub fn autosave_now(file: &ProjectFile, store: &crate::store::Store, path: &str, written: &std::sync::atomic::AtomicU64) -> Result<bool, String> {
     use std::hash::{Hash, Hasher};
-    let (meta, ws) = meta_parts(file)?;
+    let parts = meta_parts(file)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (path, &meta, &ws).hash(&mut h);
+    (path, &parts.meta, &parts.ws, &parts.repeater_history, &parts.organizer_payloads).hash(&mut h);
     let fingerprint = h.finish();
     if written.load(std::sync::atomic::Ordering::Relaxed) == fingerprint {
         return Ok(false);
     }
-    store.write_project(std::path::Path::new(path), &meta, &ws)?;
+    store.write_project_with_payloads(
+        std::path::Path::new(path),
+        &parts.meta,
+        &parts.ws,
+        Some(&parts.repeater_history),
+        Some(&parts.organizer_payloads),
+    )?;
     written.store(fingerprint, std::sync::atomic::Ordering::Relaxed);
     Ok(true)
 }
 
-/// Save `file` into the project file `store` has open at `path`, beside the traffic in it.
-pub fn save_into(file: &ProjectFile, store: &crate::store::Store, path: &str) -> Result<(), String> {
-    let (meta, ws) = meta_parts(file)?;
-    store.write_project(std::path::Path::new(path), &meta, &ws)
+/// Serialized autosave entry point for background worker threads. Drops stale snapshots whose
+/// generation `gen` is older than a snapshot already committed.
+pub fn autosave_serialized(
+    file: &ProjectFile,
+    store: &crate::store::Store,
+    path: &str,
+    written: &std::sync::atomic::AtomicU64,
+    write_lock: &std::sync::Mutex<()>,
+    committed_seq: &std::sync::atomic::AtomicU64,
+    gen: u64,
+) -> Result<bool, String> {
+    let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if gen < committed_seq.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(false);
+    }
+    let wrote = autosave_now(file, store, path, written)?;
+    committed_seq.fetch_max(gen, std::sync::atomic::Ordering::Release);
+    Ok(wrote)
 }
 
-/// The project's JSON (without its traffic or WebSocket messages, which have tables of their
-/// own) and its WebSocket messages, as a format-2 file keeps them.
-fn meta_parts(file: &ProjectFile) -> Result<(String, Vec<(usize, String)>), String> {
+/// Save `file` into the project file `store` has open at `path`, beside the traffic in it.
+pub fn save_into(file: &ProjectFile, store: &crate::store::Store, path: &str) -> Result<(), String> {
+    let parts = meta_parts(file)?;
+    store.write_project_with_payloads(
+        std::path::Path::new(path),
+        &parts.meta,
+        &parts.ws,
+        Some(&parts.repeater_history),
+        Some(&parts.organizer_payloads),
+    )
+}
+
+struct ProjectParts {
+    meta: String,
+    ws: Vec<(usize, String)>,
+    repeater_history: Vec<crate::store::StoredRepeaterExchange>,
+    organizer_payloads: Vec<crate::store::StoredOrganizerPayload>,
+}
+
+/// The project's JSON (without its traffic, WebSocket messages, Repeater history, or Organizer
+/// payloads, which have tables of their own in SQLite schema v4).
+fn meta_parts(file: &ProjectFile) -> Result<ProjectParts, String> {
+    let mut repeater_history = Vec::new();
+    for tab in &file.repeater_tabs {
+        let start = tab.history.len().saturating_sub(crate::store::MAX_REPEATER_HISTORY_PER_TAB);
+        for (seq, ex) in tab.history[start..].iter().enumerate() {
+            repeater_history.push(crate::store::StoredRepeaterExchange {
+                tab_id: tab.id,
+                seq,
+                method: ex.method.clone(),
+                url: ex.url.clone(),
+                request: crate::store::cap_utf8(&ex.request, crate::store::MAX_REPEATER_HISTORY_TEXT_BYTES, "tab history"),
+                response: ex.response.as_deref().map(|s| {
+                    crate::store::cap_utf8(s, crate::store::MAX_REPEATER_HISTORY_TEXT_BYTES, "tab history")
+                }),
+                response_status: ex.response_status,
+                response_time_ms: ex.response_time_ms.map(|n| n.min(u64::MAX as u128) as u64),
+                response_bytes: ex.response_bytes,
+                status_text: ex.status_text.clone(),
+                time_ms: ex.time_ms,
+            });
+        }
+    }
+
+    let mut organizer_payloads = Vec::new();
+    for (idx, item) in file.organizer.iter().enumerate() {
+        let item_id = if item.id > 0 { item.id } else { idx + 1 };
+        if item.request.is_empty() && item.response.is_empty() {
+            continue;
+        }
+        organizer_payloads.push(crate::store::StoredOrganizerPayload {
+            item_id,
+            request: crate::store::cap_utf8(&item.request, crate::store::MAX_ORGANIZER_PAYLOAD_BYTES, "organizer"),
+            response: crate::store::cap_utf8(&item.response, crate::store::MAX_ORGANIZER_PAYLOAD_BYTES, "organizer"),
+        });
+    }
+
     let mut meta = serde_json::to_value(file).map_err(|e| e.to_string())?;
     meta["version"] = serde_json::json!(FORMAT);
+    // Strip offloaded Repeater history entries from meta JSON.
+    if let Some(tabs) = meta.get_mut("repeater_tabs").and_then(|v| v.as_array_mut()) {
+        for tab in tabs {
+            if let Some(obj) = tab.as_object_mut() {
+                obj.insert("history".into(), serde_json::Value::Array(Vec::new()));
+            }
+        }
+    }
+    // Strip offloaded Organizer request/response payloads from meta JSON, ensuring ids match.
+    if let Some(items) = meta.get_mut("organizer").and_then(|v| v.as_array_mut()) {
+        for (idx, item) in items.iter_mut().enumerate() {
+            if let Some(obj) = item.as_object_mut() {
+                let raw_id = obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                if raw_id == 0 {
+                    obj.insert("id".into(), serde_json::json!(idx + 1));
+                }
+                obj.insert("request".into(), serde_json::Value::String(String::new()));
+                obj.insert("response".into(), serde_json::Value::String(String::new()));
+            }
+        }
+    }
+    // Bound Sequencer sample count written to metadata.
+    if let Some(samples) = meta.get_mut("seq_samples").and_then(|v| v.as_array_mut()) {
+        if samples.len() > crate::sequencer::MAX_TOKENS {
+            let start = samples.len() - crate::sequencer::MAX_TOKENS;
+            samples.drain(..start);
+        }
+    }
     let ws = file
         .websocket_messages
         .iter()
         .map(|m| serde_json::to_string(&**m).map(|j| (m.id, j)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    Ok((meta.to_string(), ws))
+    Ok(ProjectParts { meta: meta.to_string(), ws, repeater_history, organizer_payloads })
 }
 
 pub fn make_parent(p: &std::path::Path) -> Result<(), String> {
@@ -224,7 +465,7 @@ pub fn create(file: &ProjectFile, path: &str) -> Result<(), String> {
 fn write_with(file: &ProjectFile, path: &str, fresh: bool) -> Result<(), String> {
     let p = std::path::Path::new(path);
     make_parent(p)?;
-    let (meta, ws) = meta_parts(file)?;
+    let parts = meta_parts(file)?;
     let mut w = crate::store::ProjectWriter::create(p, fresh)?;
     for e in &file.history {
         w.add(e)?;
@@ -232,7 +473,12 @@ fn write_with(file: &ProjectFile, path: &str, fresh: bool) -> Result<(), String>
     for run in &file.tool_runs {
         w.add_tool_run(run)?;
     }
-    w.finish(&meta, &ws)
+    w.finish_with_payloads(
+        &parts.meta,
+        &parts.ws,
+        Some(&parts.repeater_history),
+        Some(&parts.organizer_payloads),
+    )
 }
 
 /// The largest format-1 (JSON) file read (4 GiB): a sanity bound on what is surely not a
@@ -293,6 +539,51 @@ fn read_database(p: &std::path::Path) -> Result<ProjectFile, String> {
         .map(|j| serde_json::from_str(j).map(std::sync::Arc::new))
         .collect::<Result<_, _>>()
         .map_err(|e| format!("Not a project file: {e}"))?;
+    // Hydrate offloaded Repeater history from SQLite v4 table without overwriting legacy inline data.
+    if !stored.repeater_history.is_empty() {
+        let mut by_tab: std::collections::HashMap<usize, Vec<crate::repeater::RepeaterExchange>> =
+            std::collections::HashMap::new();
+        for row in stored.repeater_history {
+            by_tab.entry(row.tab_id).or_default().push(crate::repeater::RepeaterExchange {
+                method: row.method,
+                url: row.url,
+                request: row.request,
+                response: row.response,
+                response_status: row.response_status,
+                response_time_ms: row.response_time_ms.map(|n| n as u128),
+                response_bytes: row.response_bytes,
+                status_text: row.status_text,
+                time_ms: row.time_ms,
+            });
+        }
+        for tab in &mut f.repeater_tabs {
+            if tab.history.is_empty() {
+                if let Some(hist) = by_tab.remove(&tab.id) {
+                    tab.history = hist;
+                    if let Some(pos) = tab.history_pos {
+                        tab.history_pos = (!tab.history.is_empty()).then(|| pos.min(tab.history.len() - 1));
+                    }
+                }
+            }
+        }
+    }
+    // Hydrate offloaded Organizer payloads from SQLite v4 table without overwriting legacy inline data.
+    if !stored.organizer_payloads.is_empty() {
+        let by_id: std::collections::HashMap<usize, crate::store::StoredOrganizerPayload> = stored
+            .organizer_payloads
+            .into_iter()
+            .map(|p| (p.item_id, p))
+            .collect();
+        for (idx, item) in f.organizer.iter_mut().enumerate() {
+            if item.request.is_empty() && item.response.is_empty() {
+                let key = if item.id > 0 { item.id } else { idx + 1 };
+                if let Some(payload) = by_id.get(&key) {
+                    item.request = payload.request.clone();
+                    item.response = payload.response.clone();
+                }
+            }
+        }
+    }
     f.next_entry_id = f.next_entry_id.max(stored.max_entry_id);
     Ok(f)
 }
@@ -324,8 +615,13 @@ pub fn migrate(path: &str) -> Result<(), String> {
     let mut file: ProjectFile = serde_json::from_value(serde_json::Value::Object(rest)).map_err(|e| format!("Not a project file: {e}"))?;
     check_version(file.version, p)?;
     file.next_entry_id = file.next_entry_id.max(max_id);
-    let (meta, ws) = meta_parts(&file)?;
-    writer.finish(&meta, &ws)
+    let parts = meta_parts(&file)?;
+    writer.finish_with_payloads(
+        &parts.meta,
+        &parts.ws,
+        Some(&parts.repeater_history),
+        Some(&parts.organizer_payloads),
+    )
 }
 
 /// A format-1 project as it is parsed: the `history` array is handed to `sink` entry by entry,
@@ -395,6 +691,15 @@ impl ProjectFile {
             name: name.to_string(),
             org_collections: crate::organizer::default_collections(),
             skip_extensions: crate::rules::default_skip_extensions(),
+            seq_target_samples: default_seq_target_samples(),
+            disc_base_url: default_disc_base_url(),
+            disc_include_sitemap: true,
+            disc_extensions: default_disc_extensions(),
+            disc_max_depth: default_disc_max_depth(),
+            disc_max_requests: default_disc_max_requests(),
+            disc_concurrency: default_disc_concurrency(),
+            ws_rep_url: default_ws_rep_url(),
+            ws_iter_delay_ms: default_ws_iter_delay_ms(),
             ..Default::default()
         }
     }
@@ -471,6 +776,96 @@ mod tests {
             .expect_err("future JSON project migrate must be rejected");
         assert!(err_mig.contains(&format!("version {}", FORMAT + 1)), "{err_mig}");
         assert_eq!(std::fs::read_to_string(&json_path).unwrap(), raw, "file is left untouched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeater_history_and_organizer_payloads_offload_out_of_meta_json() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-offload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("offloaded.forge");
+
+        let mut f = ProjectFile::fresh("offload");
+        let mut tab = crate::repeater::RepeaterTab::new(
+            1,
+            "Tab 1".into(),
+            "GET",
+            "https://example.test/a",
+            "GET /a HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        );
+        tab.record_exchange(crate::repeater::RepeaterExchange {
+            method: "GET".into(),
+            url: "https://example.test/a".into(),
+            request: "GET /a HTTP/1.1\r\nHost: example.test\r\n\r\n".into(),
+            response: Some("HTTP/1.1 200 OK\r\n\r\noffloaded-rep-body".into()),
+            response_status: Some(200),
+            response_time_ms: Some(15),
+            response_bytes: Some(18),
+            status_text: "200 OK".into(),
+            time_ms: 1234,
+        });
+        f.repeater_tabs = vec![tab];
+        f.organizer.push(OrgItem {
+            id: 5,
+            collection: crate::organizer::INBOX,
+            method: "POST".into(),
+            host: "example.test".into(),
+            path: "/submit".into(),
+            note: "check".into(),
+            highlight: None,
+            status: crate::organizer::OrgStatus::New,
+            request: "POST /submit HTTP/1.1\r\n\r\noffloaded-org-req".into(),
+            response: "HTTP/1.1 200 OK\r\n\r\noffloaded-org-resp".into(),
+            url: "https://example.test/submit".into(),
+        });
+
+        write(&f, &db_path.display().to_string()).unwrap();
+
+        // Raw meta JSON must not contain the offloaded payload bodies.
+        let raw = crate::store::read_project(&db_path).unwrap();
+        let meta_str = raw.meta.as_deref().unwrap();
+        assert!(!meta_str.contains("offloaded-rep-body"), "repeater history leaked into meta JSON");
+        assert!(!meta_str.contains("offloaded-org-req"), "organizer request leaked into meta JSON");
+        assert!(!meta_str.contains("offloaded-org-resp"), "organizer response leaked into meta JSON");
+
+        // read() hydrates them back from SQLite v4 tables.
+        let loaded = read(&db_path.display().to_string()).unwrap();
+        assert_eq!(loaded.repeater_tabs[0].history.len(), 1);
+        assert!(loaded.repeater_tabs[0].history[0]
+            .response
+            .as_deref()
+            .unwrap()
+            .contains("offloaded-rep-body"));
+        assert!(loaded.organizer[0].request.contains("offloaded-org-req"));
+        assert!(loaded.organizer[0].response.contains("offloaded-org-resp"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_serialized_skips_stale_generations() {
+        let dir = std::env::temp_dir().join(format!("forgeproxy-autosave-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("seq.forge");
+        let path_str = db_path.display().to_string();
+
+        let store = crate::store::Store::at(&db_path).unwrap();
+        let written = std::sync::atomic::AtomicU64::new(0);
+        let lock = std::sync::Mutex::new(());
+        let committed = std::sync::atomic::AtomicU64::new(0);
+
+        let f_new = ProjectFile::fresh("newest");
+        let f_old = ProjectFile::fresh("stale");
+
+        assert!(autosave_serialized(&f_new, &store, &path_str, &written, &lock, &committed, 2).unwrap());
+        assert!(!autosave_serialized(&f_old, &store, &path_str, &written, &lock, &committed, 1).unwrap());
+        drop(store);
+
+        let loaded = read(&path_str).unwrap();
+        assert_eq!(loaded.name, "newest");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
