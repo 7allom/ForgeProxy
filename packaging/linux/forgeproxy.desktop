@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=ForgeProxy
+GenericName=HTTP Testing Workbench
+Comment=Intercepting HTTP/HTTPS/H2/WebSocket proxy and web-testing workbench
+Exec=forgeproxy %f
+TryExec=forgeproxy
+Icon=forgeproxy
+Terminal=false
+Categories=Development;Security;Network;
+MimeType=application/x-forgeproxy-project;
+StartupNotify=true
+StartupWMClass=ForgeProxy
+Keywords=proxy;http;https;websocket;security;testing;

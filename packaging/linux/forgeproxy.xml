@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-forgeproxy-project">
+    <comment>ForgeProxy Project</comment>
+    <sub-class-of type="application/x-sqlite3"/>
+    <icon name="application-x-forgeproxy-project"/>
+    <glob pattern="*.forge"/>
+  </mime-type>
+</mime-info>
