@@ -237,6 +237,24 @@ impl Compiler {
         out
     }
 
+    /// Translate a glob pattern (`*` -> `%`, `?` -> `_`) into a SQL `LIKE` pattern
+    /// escaped with `\` so literal `\`, `%`, and `_` never act as SQL wildcards.
+    fn glob_to_like(glob: &str) -> String {
+        let mut out = String::with_capacity(glob.len() + 4);
+        for ch in glob.chars() {
+            match ch {
+                '*' => out.push('%'),
+                '?' => out.push('_'),
+                '\\' | '%' | '_' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
     /// Sound over-approximation: matches a superset of rows matching `node`.
     /// Returns `(sql, is_exact)`.
     fn compile_approx(&mut self, node: &QueryNode) -> (String, bool) {
@@ -352,7 +370,10 @@ impl Compiler {
                 (sql, false)
             }
             Predicate::Header(HeaderSpec { scope, name, .. }) => {
-                if !has_fts_indexable_char(name) {
+                let TextMatch::Pattern(TextOp::Eq, ref exact_name) = name else {
+                    return ("1=1".into(), false);
+                };
+                if !has_fts_indexable_char(exact_name) {
                     return ("1=1".into(), false);
                 }
                 let fts_scope = match scope {
@@ -360,7 +381,7 @@ impl Compiler {
                     HeaderScope::Req => FtsScope::Req,
                     HeaderScope::Res => FtsScope::Res,
                 };
-                let match_str = fts_match_expr(fts_scope, name);
+                let match_str = fts_match_expr(fts_scope, exact_name);
                 let p = self.push_param(SqlValue::Text(match_str));
                 let sql = format!(
                     "(entries.id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH {p}) \
@@ -372,9 +393,10 @@ impl Compiler {
             }
             Predicate::Host(tm) => self.compile_text_col("entries.host", tm, false),
             Predicate::Path(tm) => self.compile_text_col("entries.path", tm, true),
-            Predicate::Method(vals) => self.compile_exact_list("entries.method", vals),
+            Predicate::Method(vals) => self.compile_text_match_list("entries.method", vals),
             Predicate::Source(vals) => self.compile_exact_list("entries.tool", vals),
-            Predicate::Mime(vals) => self.compile_contains_list("entries.mime", vals),
+            Predicate::Mime(vals) => self.compile_text_match_list("entries.mime", vals),
+            Predicate::Json(_) => ("1=1".into(), false),
             Predicate::Status(atoms) => {
                 let mut parts = Vec::with_capacity(atoms.len());
                 for atom in atoms {
@@ -441,6 +463,10 @@ impl Compiler {
                     let p = self.push_param(SqlValue::Text(format!("%{}", Self::escape_like(val))));
                     format!("LOWER({col}) LIKE LOWER({p}) ESCAPE '\\'")
                 }
+                TextOp::Glob => {
+                    let p = self.push_param(SqlValue::Text(Self::glob_to_like(val)));
+                    format!("LOWER({col}) LIKE LOWER({p}) ESCAPE '\\'")
+                }
             },
         };
         if needs_v5_guard {
@@ -450,20 +476,27 @@ impl Compiler {
         }
     }
 
+    fn compile_text_match_list(&mut self, col: &str, vals: &[TextMatch]) -> (String, bool) {
+        let checkpoint = self.params.len();
+        let mut parts = Vec::with_capacity(vals.len());
+        let mut all_exact = true;
+        for tm in vals {
+            let (s, exact) = self.compile_text_col(col, tm, false);
+            if s == "1=1" {
+                self.params.truncate(checkpoint);
+                return ("1=1".into(), false);
+            }
+            all_exact &= exact;
+            parts.push(s);
+        }
+        (format!("({})", parts.join(" OR ")), all_exact)
+    }
+
     fn compile_exact_list(&mut self, col: &str, vals: &[String]) -> (String, bool) {
         let mut parts = Vec::with_capacity(vals.len());
         for v in vals {
             let p = self.push_param(SqlValue::Text(v.clone()));
             parts.push(format!("LOWER({col}) = LOWER({p})"));
-        }
-        (format!("({})", parts.join(" OR ")), true)
-    }
-
-    fn compile_contains_list(&mut self, col: &str, vals: &[String]) -> (String, bool) {
-        let mut parts = Vec::with_capacity(vals.len());
-        for v in vals {
-            let p = self.push_param(SqlValue::Text(format!("%{}%", Self::escape_like(v))));
-            parts.push(format!("LOWER({col}) LIKE LOWER({p}) ESCAPE '\\'"));
         }
         (format!("({})", parts.join(" OR ")), true)
     }

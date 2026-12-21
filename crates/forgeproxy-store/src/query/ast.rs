@@ -23,13 +23,14 @@ pub enum HeaderScope {
     Res,
 }
 
-/// Text comparison operator for metadata predicates (`host:`, `path:`, etc.).
+/// Text comparison operator for metadata predicates (`host:`, `path:`, `method:`, `mime:`, etc.).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextOp {
     Contains,
     Eq,
     Prefix,
     Suffix,
+    Glob,
 }
 
 /// Compiled regular expression with source metadata.
@@ -149,7 +150,30 @@ impl HasFlag {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeaderSpec {
     pub scope: HeaderScope,
-    pub name: String,
+    pub name: TextMatch,
+    pub value: Option<TextMatch>,
+}
+
+/// Comparison operator for `json:` path filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonOp {
+    Exists,
+    Eq,
+    Ne,
+}
+
+/// One path segment inside a `json:` dotted/bracket expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsonSegment {
+    Key(String),
+    Index(usize),
+}
+
+/// JSON path existence or scalar comparison predicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonSpec {
+    pub path: Vec<JsonSegment>,
+    pub op: JsonOp,
     pub value: Option<String>,
 }
 
@@ -160,10 +184,10 @@ pub enum Predicate {
     Regex { scope: FtsScope, spec: RegexSpec },
     Host(TextMatch),
     Path(TextMatch),
-    Method(Vec<String>),
+    Method(Vec<TextMatch>),
     Status(Vec<StatusAtom>),
     Header(HeaderSpec),
-    Mime(Vec<String>),
+    Mime(Vec<TextMatch>),
     Ext(Vec<String>),
     Size(Vec<NumOp>),
     Time(Vec<NumOp>),
@@ -175,13 +199,17 @@ pub enum Predicate {
     Highlight(TextMatch),
     Op(TextMatch),
     Proto(TextMatch),
+    Json(JsonSpec),
 }
 
 impl Predicate {
     /// Whether this predicate requires SQL/FTS5/raw message access (cannot run purely in RAM).
     pub fn needs_messages(&self) -> bool {
         match self {
-            Predicate::FtsText { .. } | Predicate::Regex { .. } | Predicate::Header(_) => true,
+            Predicate::FtsText { .. }
+            | Predicate::Regex { .. }
+            | Predicate::Header(_)
+            | Predicate::Json(_) => true,
             Predicate::Has(flags) => flags.iter().any(|f| !f.is_row_only()),
             _ => false,
         }

@@ -1,8 +1,8 @@
 //! Recursive-descent parser and preset expander for the ForgeProxy query DSL.
 
 use super::ast::{
-    FtsScope, HasFlag, HeaderScope, HeaderSpec, NumOp, Predicate, QueryNode, RegexSpec, StatusAtom,
-    TextMatch, TextOp,
+    FtsScope, HasFlag, HeaderScope, HeaderSpec, JsonOp, JsonSegment, JsonSpec, NumOp, Predicate,
+    QueryNode, RegexSpec, StatusAtom, TextMatch, TextOp,
 };
 use super::lexer::{self, Token, TokenKind, ValueTok};
 use super::{resolve_preset, FilterPreset, QueryError, QueryErrorKind};
@@ -289,6 +289,7 @@ impl<'a> Parser<'a> {
                 | "protocol"
                 | "preset"
                 | "p"
+                | "json"
         );
         if !is_known {
             return Err(self.err(
@@ -331,7 +332,7 @@ impl<'a> Parser<'a> {
             "req.header" => self.parse_header(HeaderScope::Req, value, full_span),
             "res.header" | "resp.header" => self.parse_header(HeaderScope::Res, value, full_span),
             "method" | "m" => {
-                let items = split_csv(val_str.unwrap_or(""));
+                let items = self.parse_text_list(value, full_span, TextOp::Eq)?;
                 if items.is_empty() {
                     return Err(self.err(QueryErrorKind::InvalidValue, "Expected a method name", full_span));
                 }
@@ -345,12 +346,13 @@ impl<'a> Parser<'a> {
                 Ok(QueryNode::Pred(Predicate::Source(items)))
             }
             "mime" => {
-                let items = split_csv(val_str.unwrap_or(""));
+                let items = self.parse_text_list(value, full_span, TextOp::Contains)?;
                 if items.is_empty() {
                     return Err(self.err(QueryErrorKind::InvalidValue, "Expected a MIME substring", full_span));
                 }
                 Ok(QueryNode::Pred(Predicate::Mime(items)))
             }
+            "json" => self.parse_json(value, full_span),
             "ext" => {
                 let items: Vec<String> = split_csv(val_str.unwrap_or(""))
                     .into_iter()
@@ -518,6 +520,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_text_match(&self, value: ValueTok, span: (usize, usize)) -> Result<TextMatch, QueryError> {
+        self.parse_text_match_default(value, span, TextOp::Contains)
+    }
+
+    fn parse_text_match_default(
+        &self,
+        value: ValueTok,
+        span: (usize, usize),
+        default_op: TextOp,
+    ) -> Result<TextMatch, QueryError> {
         match value {
             ValueTok::Regex {
                 pattern,
@@ -528,20 +539,60 @@ impl<'a> Parser<'a> {
                 span,
                 self.caller_span,
             )?)),
-            ValueTok::Quoted(s) => Ok(TextMatch::Pattern(TextOp::Contains, s)),
-            ValueTok::Plain(s) => {
-                if let Some(rest) = s.strip_prefix('=') {
-                    Ok(TextMatch::Pattern(TextOp::Eq, rest.to_string()))
-                } else if let Some(rest) = s.strip_prefix('^') {
-                    Ok(TextMatch::Pattern(TextOp::Prefix, rest.to_string()))
-                } else if let Some(rest) = s.strip_prefix('$') {
-                    Ok(TextMatch::Pattern(TextOp::Suffix, rest.to_string()))
-                } else {
-                    Ok(TextMatch::Pattern(TextOp::Contains, s))
-                }
-            }
+            ValueTok::Quoted(s) => Ok(TextMatch::Pattern(default_op, s)),
+            ValueTok::Plain(s) => Ok(parse_plain_text_match(&s, default_op)),
             ValueTok::Empty => Err(self.err(QueryErrorKind::Syntax, "Expected a value", span)),
         }
+    }
+
+    fn parse_text_list(
+        &self,
+        value: ValueTok,
+        span: (usize, usize),
+        default_op: TextOp,
+    ) -> Result<Vec<TextMatch>, QueryError> {
+        match value {
+            ValueTok::Regex { .. } | ValueTok::Quoted(_) => {
+                Ok(vec![self.parse_text_match_default(value, span, default_op)?])
+            }
+            ValueTok::Plain(s) => Ok(split_csv(&s)
+                .into_iter()
+                .map(|item| parse_plain_text_match(&item, default_op))
+                .collect()),
+            ValueTok::Empty => Err(self.err(QueryErrorKind::Syntax, "Expected a value", span)),
+        }
+    }
+
+    fn parse_json(&self, value: ValueTok, span: (usize, usize)) -> Result<QueryNode, QueryError> {
+        let raw = match value {
+            ValueTok::Plain(s) | ValueTok::Quoted(s) => s,
+            ValueTok::Regex { .. } => {
+                return Err(self.err(
+                    QueryErrorKind::InvalidValue,
+                    "json: expects path, path=value, path:=value, or path!=value",
+                    span,
+                ));
+            }
+            ValueTok::Empty => {
+                return Err(self.err(QueryErrorKind::Syntax, "Expected a JSON path", span));
+            }
+        };
+        let (path_str, op, val) = if let Some((p, v)) = raw.split_once("!=") {
+            (p, JsonOp::Ne, Some(v.to_string()))
+        } else if let Some((p, v)) = raw.split_once(":=") {
+            (p, JsonOp::Eq, Some(v.to_string()))
+        } else if let Some((p, v)) = raw.split_once('=') {
+            (p, JsonOp::Eq, Some(v.to_string()))
+        } else {
+            (raw.as_str(), JsonOp::Exists, None)
+        };
+        let path = parse_json_path(path_str)
+            .map_err(|msg| self.err(QueryErrorKind::InvalidValue, msg, span))?;
+        Ok(QueryNode::Pred(Predicate::Json(JsonSpec {
+            path,
+            op,
+            value: val,
+        })))
     }
 
     fn parse_scoped_message(
@@ -588,21 +639,27 @@ impl<'a> Parser<'a> {
                 return Err(self.err(QueryErrorKind::Syntax, "Expected a header name", span));
             }
         };
-        let (name, val) = match raw.split_once('=') {
-            Some((n, v)) => (n.trim().to_string(), Some(v.to_string())),
-            None => (raw.trim().to_string(), None),
+        let (name_raw, val_match) = if let Some((n, v)) = raw.split_once(":=") {
+            (n.trim(), Some(TextMatch::Pattern(TextOp::Eq, v.to_string())))
+        } else if let Some((n, v)) = raw.split_once(":~") {
+            (n.trim(), Some(TextMatch::Pattern(TextOp::Contains, v.to_string())))
+        } else if let Some((n, v)) = raw.split_once('=') {
+            (n.trim(), Some(parse_plain_text_match(v, TextOp::Contains)))
+        } else {
+            (raw.trim(), None)
         };
-        if name.is_empty() {
+        if name_raw.is_empty() {
             return Err(self.err(
                 QueryErrorKind::InvalidValue,
                 "Header name cannot be empty",
                 span,
             ));
         }
+        let name = parse_plain_text_match(name_raw, TextOp::Eq);
         Ok(QueryNode::Pred(Predicate::Header(HeaderSpec {
             scope,
             name,
-            value: val,
+            value: val_match,
         })))
     }
 }
@@ -642,6 +699,74 @@ fn describe_tok(kind: &TokenKind) -> String {
         TokenKind::Phrase(s) => format!("\"{s}\""),
         TokenKind::Word(s) => format!("\"{s}\""),
     }
+}
+
+fn parse_plain_text_match(s: &str, default_op: TextOp) -> TextMatch {
+    if let Some(rest) = s.strip_prefix('=') {
+        TextMatch::Pattern(TextOp::Eq, rest.to_string())
+    } else if let Some(rest) = s.strip_prefix('~') {
+        TextMatch::Pattern(TextOp::Contains, rest.to_string())
+    } else if let Some(rest) = s.strip_prefix('^') {
+        TextMatch::Pattern(TextOp::Prefix, rest.to_string())
+    } else if let Some(rest) = s.strip_prefix('$') {
+        TextMatch::Pattern(TextOp::Suffix, rest.to_string())
+    } else if s.contains('*') || s.contains('?') {
+        TextMatch::Pattern(TextOp::Glob, s.to_string())
+    } else {
+        TextMatch::Pattern(default_op, s.to_string())
+    }
+}
+
+fn parse_json_path(raw: &str) -> Result<Vec<JsonSegment>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("JSON path cannot be empty".into());
+    }
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '.' => {
+                if !cur.is_empty() {
+                    segs.push(JsonSegment::Key(std::mem::take(&mut cur)));
+                }
+                i += 1;
+            }
+            '[' => {
+                if !cur.is_empty() {
+                    segs.push(JsonSegment::Key(std::mem::take(&mut cur)));
+                }
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return Err(format!("Unclosed '[' in JSON path \"{trimmed}\""));
+                }
+                let inner: String = chars[start..i].iter().collect();
+                let idx = inner
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid array index \"{inner}\" in JSON path \"{trimmed}\""))?;
+                segs.push(JsonSegment::Index(idx));
+                i += 1;
+            }
+            ch => {
+                cur.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        segs.push(JsonSegment::Key(cur));
+    }
+    if segs.is_empty() {
+        return Err(format!("Invalid JSON path \"{trimmed}\""));
+    }
+    Ok(segs)
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
