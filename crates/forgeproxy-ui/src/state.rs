@@ -137,6 +137,15 @@ pub struct DecBlock {
 }
 
 /// Messages from background worker threads.
+/// Pending prompt shown when a Scanner or Intruder task pauses on
+/// `SessionRefreshError::InteractiveRequired`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReauthPrompt {
+    pub reason: String,
+    pub scan_task_id: Option<u64>,
+    pub intruder_attack_id: Option<u64>,
+}
+
 pub enum Job {
     /// A Repeater response, for the tab with this id (which may have been closed since).
     Repeater {
@@ -167,6 +176,12 @@ pub enum Job {
     },
     /// Result of an interactive "Sign in with Browser" capture.
     BrowserSignInDone(Result<crate::cdp::InteractiveAuthCapture, String>),
+    /// A background Scanner or Intruder task paused because headless browser replay needs human auth.
+    InteractiveReauthRequired {
+        reason: String,
+        scan_task_id: Option<u64>,
+        intruder_attack_id: Option<u64>,
+    },
     PlatformAuthTestDone(String),
     ScanLoginTestDone(String),
     /// Event from a standalone WebSocket Replay client connection (C12).
@@ -781,6 +796,7 @@ pub struct ProjectWorkspaceState {
     pub oauth2_preset_modal: Option<crate::ui_auth_modals::OAuth2PresetDraft>,
     pub browser_signin_modal: Option<crate::ui_auth_modals::BrowserSignInDraft>,
     pub browser_signin_handle: Option<crate::cdp::InteractiveSignInHandle>,
+    pub reauth_prompt: Option<ReauthPrompt>,
     pub scan_login_user: String,
     pub scan_login_password: String,
     pub scan_login_url: String,
@@ -1039,6 +1055,7 @@ impl ProjectWorkspaceState {
             oauth2_preset_modal: None,
             browser_signin_modal: None,
             browser_signin_handle: None,
+            reauth_prompt: None,
             scan_login_user: String::new(),
             scan_login_password: String::new(),
             scan_login_url: String::new(),
@@ -1962,6 +1979,14 @@ impl eframe::App for App {
                     }
                 }
                 Job::ScanProgress { task, requests, line } => {
+                    if line.contains("Interactive sign-in required:") {
+                        self.project.reauth_prompt = Some(ReauthPrompt {
+                            reason: line.clone(),
+                            scan_task_id: Some(task),
+                            intruder_attack_id: None,
+                        });
+                        self.toast(crate::theme::NoticeKind::Error, line.clone());
+                    }
                     if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task) {
                         t.requests = requests;
                         const MAX_TASK_LOG: usize = 5_000;
@@ -1971,6 +1996,14 @@ impl eframe::App for App {
                         }
                         t.log.push(line);
                     }
+                }
+                Job::InteractiveReauthRequired { reason, scan_task_id, intruder_attack_id } => {
+                    self.project.reauth_prompt = Some(ReauthPrompt {
+                        reason: reason.clone(),
+                        scan_task_id,
+                        intruder_attack_id,
+                    });
+                    self.toast(crate::theme::NoticeKind::Error, reason);
                 }
                 Job::SeqToken(run, t) => {
                     if run == self.seq_run_id {

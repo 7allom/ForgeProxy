@@ -704,6 +704,7 @@ pub fn start_attack(app: &mut App) {
         pause,
     };
     let tx = app.global.tx.clone();
+    let tx_warn = app.global.tx.clone();
     let tx_done = app.global.tx.clone();
     let events = app.global.proxy.events.clone();
     std::thread::spawn(move || {
@@ -713,6 +714,13 @@ pub fn start_attack(app: &mut App) {
                 let _ = tx.send(Job::Intruder { attack, result });
             },
             move |warn| {
+                if warn.starts_with("Interactive sign-in required:") {
+                    let _ = tx_warn.send(Job::InteractiveReauthRequired {
+                        reason: warn.clone(),
+                        scan_task_id: None,
+                        intruder_attack_id: Some(attack),
+                    });
+                }
                 crate::proxy::log_error(&events, warn);
             },
         );
@@ -732,26 +740,41 @@ pub fn test_login_macro(app: &mut App, macro_def: crate::session::LoginMacro) {
     let session = app.session.clone();
     let tx = app.global.tx.clone();
     std::thread::spawn(move || {
-        let (before_jar, initial_vars) = {
-            let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
-            (mgr.cookie_jar.clone(), mgr.vars.clone())
+        let (msg, trace) = if macro_def.is_browser() {
+            let res = {
+                let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.run_macro_by_name(&macro_def.name, &opts)
+            };
+            let m = match res {
+                Ok((cookies, extracted)) => {
+                    format!("Browser macro '{}' succeeded ({cookies} jar cookies, {extracted} vars extracted).", macro_def.name)
+                }
+                Err(e) => e,
+            };
+            (m, None)
+        } else {
+            let (before_jar, initial_vars) = {
+                let mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                (mgr.cookie_jar.clone(), mgr.vars.clone())
+            };
+            let mut working_jar = before_jar.clone();
+            let (res, trace) = macro_def.run_traced(&mut working_jar, &initial_vars, &opts, None, None);
+            let m = match res {
+                Ok(vars) => {
+                    let extracted = vars.len();
+                    let cookies = {
+                        let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
+                        mgr.cookie_jar.merge_diff(&before_jar, &working_jar);
+                        mgr.vars.extend(vars);
+                        mgr.cookie_jar.entries.len()
+                    };
+                    format!("Macro '{}' succeeded ({cookies} jar cookies, {extracted} vars extracted).", macro_def.name)
+                }
+                Err(e) => e,
+            };
+            (m, Some(trace))
         };
-        let mut working_jar = before_jar.clone();
-        let (res, trace) = macro_def.run_traced(&mut working_jar, &initial_vars, &opts, None, None);
-        let msg = match res {
-            Ok(vars) => {
-                let extracted = vars.len();
-                let cookies = {
-                    let mut mgr = session.lock().unwrap_or_else(|e| e.into_inner());
-                    mgr.cookie_jar.merge_diff(&before_jar, &working_jar);
-                    mgr.vars.extend(vars);
-                    mgr.cookie_jar.entries.len()
-                };
-                format!("Macro '{}' succeeded ({cookies} jar cookies, {extracted} vars extracted).", macro_def.name)
-            }
-            Err(e) => e,
-        };
-        let _ = tx.send(Job::SessionMacroDone { msg, trace: Some(trace) });
+        let _ = tx.send(Job::SessionMacroDone { msg, trace });
     });
 }
 

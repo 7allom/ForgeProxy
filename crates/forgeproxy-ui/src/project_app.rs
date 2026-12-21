@@ -260,6 +260,7 @@ pub fn stop_running_work(app: &mut App) {
         handle.cancel();
     }
     app.project.browser_signin_modal = None;
+    app.project.reauth_prompt = None;
     crate::ui_proxy::drop_all(app);
     crate::actions::ws_replay_disconnect(app);
     crate::actions::stop_discovery(app);
@@ -1341,9 +1342,9 @@ mod tests {
         {
             let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
             mgr.cookie_jar.ingest_set_cookie("https://app.test/login", "Set-Cookie: sid=tok123; Path=/; HttpOnly; Secure\n");
-            mgr.macros.push(crate::session::LoginMacro {
-                name: "PrimaryLogin".into(),
-                steps: vec![crate::session::MacroStep {
+            mgr.macros.push(crate::session::LoginMacro::new_http(
+                "PrimaryLogin",
+                vec![crate::session::MacroStep {
                     method: "POST".into(),
                     url: "https://app.test/login".into(),
                     headers: vec![("Content-Type".into(), "application/json".into())],
@@ -1354,7 +1355,7 @@ mod tests {
                         pattern: "/token".into(),
                     }],
                 }],
-            });
+            ));
             mgr.rules.push(crate::session::SessionRule {
                 name: "KeepAlive".into(),
                 macro_name: "PrimaryLogin".into(),
@@ -1566,10 +1567,7 @@ mod tests {
         assert!(app.session.lock().is_err());
 
         let mut f = ProjectFile::default();
-        f.session.macros.push(crate::session::LoginMacro {
-            name: "restored".into(),
-            steps: Vec::new(),
-        });
+        f.session.macros.push(crate::session::LoginMacro::new_http("restored", Vec::new()));
         apply_settings(&mut app, &f);
         let restored = app.session.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(restored.macros.len(), 1);
@@ -1748,6 +1746,52 @@ mod tests {
         assert!(app.organizer[0].response.contains("org-body"));
 
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forge_v5_round_trip_never_writes_runtime_secrets_to_disk() {
+        let dir = std::env::temp_dir().join(format!("fp_v5_secrets_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("browser_auth.forge");
+        let path_str = path.display().to_string();
+
+        let mut f = ProjectFile::fresh("browser-auth");
+        assert_eq!(f.version, 5);
+        f.session.proxy_sync.enabled = true;
+        f.session.proxy_sync.bearer_var = "access_token".into();
+        f.session.macros.push(crate::session::LoginMacro::new_browser(
+            "RecordedLogin",
+            vec![
+                crate::cdp::BrowserLoginStep::Fill {
+                    selector: "input[type='password']".into(),
+                    value: "{{secret:password}}".into(),
+                },
+                crate::cdp::BrowserLoginStep::WaitForUrl {
+                    pattern: "/app".into(),
+                    timeout_ms: 4000,
+                },
+            ],
+            Some("https://app.test/login".into()),
+        ));
+        f.session.set_runtime_secret("password", "never-write-me-to-disk");
+        f.session.set_runtime_secret("totp", "JBSWY3DPEHPK3PXP");
+
+        crate::project::write(&f, &path_str).unwrap();
+
+        let raw = crate::store::read_project(&path).unwrap();
+        let meta = raw.meta.as_deref().unwrap();
+        assert!(!meta.contains("never-write-me-to-disk"), "password leaked into .forge meta");
+        assert!(!meta.contains("JBSWY3DPEHPK3PXP"), "totp seed leaked into .forge meta");
+
+        let loaded = crate::project::read(&path_str).unwrap();
+        assert_eq!(loaded.version, 5);
+        assert!(loaded.session.proxy_sync.enabled);
+        assert!(loaded.session.runtime_secrets.is_empty());
+        assert_eq!(loaded.session.macros.len(), 1);
+        assert!(loaded.session.macros[0].is_browser());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

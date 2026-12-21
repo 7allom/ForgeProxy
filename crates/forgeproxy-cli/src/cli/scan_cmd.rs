@@ -548,6 +548,13 @@ pub(super) fn sub_scan_until(
     for w in &outcome.warnings {
         let _ = writeln!(err, "Warning: {w}");
     }
+    if let Some(msg) = outcome.warnings.iter().find(|w| w.starts_with("Interactive sign-in required:")) {
+        let _ = writeln!(
+            err,
+            "Error: {msg}. Headless CLI cannot complete interactive MFA/CAPTCHA/missing-secret prompts; re-authenticate in the GUI or provide FORGEPROXY_SECRET_* env vars."
+        );
+        return 2;
+    }
 
     // Preserve scan-local entry_ids for --report hydration when --project is omitted.
     let local_entry_by_fp: std::collections::HashMap<String, usize> =

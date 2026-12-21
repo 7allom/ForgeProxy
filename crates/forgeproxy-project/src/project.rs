@@ -276,7 +276,7 @@ pub struct ProjectFile {
 }
 
 /// The format a project is written in: a SQLite database with the project's JSON in it.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 /// How often the open project's state is saved on its own. Its traffic needs no saving: each
 /// entry is written to the project file as it is recorded.

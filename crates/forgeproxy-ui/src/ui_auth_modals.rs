@@ -242,7 +242,7 @@ pub fn apply_macro_builder(app: &mut App, draft: &MacroBuilderDraft, open_in_set
         app.global.settings_page = SettingsPage::Authentication;
         app.global.show_settings = true;
     }
-    format!("Created login macro '{name}' ({} steps).", draft.built.login_macro.steps.len())
+    format!("Created login macro '{name}' ({} steps).", draft.built.login_macro.step_count())
 }
 
 /// Commit an [`OAuth2PresetDraft`] into `SessionManager.macros`, `rules`, and `vars`.
@@ -289,6 +289,10 @@ pub struct BrowserSignInDraft {
     pub phase: BrowserSignInPhase,
     pub start_url: String,
     pub verify_tls: bool,
+    pub record_steps: bool,
+    pub save_recorded_macro: bool,
+    pub recorded_macro_name: String,
+    pub resume_reauth: Option<crate::state::ReauthPrompt>,
     pub error: String,
     pub capture: Option<crate::cdp::InteractiveAuthCapture>,
     /// Cookies grouped by normalized domain with checkboxes so unrelated SSO/CDN domains can be excluded.
@@ -325,6 +329,10 @@ impl BrowserSignInDraft {
             phase: BrowserSignInPhase::Prompt,
             start_url,
             verify_tls: true,
+            record_steps: false,
+            save_recorded_macro: true,
+            recorded_macro_name: format!("BrowserLogin ({host_pattern})"),
+            resume_reauth: None,
             error: String::new(),
             capture: None,
             domain_enabled: std::collections::BTreeMap::new(),
@@ -456,20 +464,123 @@ pub fn suggested_signin_url(app: &App) -> String {
     String::new()
 }
 
-/// Commit a reviewed [`BrowserSignInDraft`] by reusing [`apply_auth_capture`].
+/// Commit a reviewed [`BrowserSignInDraft`] by reusing [`apply_auth_capture`], saving any
+/// recorded browser login steps as a `MacroKind::Browser` macro, and resuming a paused task if
+/// triggered by `SessionRefreshError::InteractiveRequired`.
 pub fn apply_browser_signin(app: &mut App, draft: &BrowserSignInDraft) -> String {
     let Some(cap_draft) = draft.to_auth_capture_draft() else {
         return "No captured browser session to apply.".into();
     };
-    apply_auth_capture(app, &cap_draft)
+    let mut msg = apply_auth_capture(app, &cap_draft);
+    if draft.save_recorded_macro {
+        if let Some(capture) = &draft.capture {
+            if !capture.recorded_steps.is_empty() {
+                let mname = if draft.recorded_macro_name.trim().is_empty() {
+                    "BrowserLogin".to_string()
+                } else {
+                    draft.recorded_macro_name.trim().to_string()
+                };
+                let login_macro = crate::session::LoginMacro::new_browser(
+                    mname.clone(),
+                    capture.recorded_steps.clone(),
+                    Some(draft.start_url.trim().to_string()),
+                );
+                let mut mgr = app.session.lock().unwrap_or_else(|e| e.into_inner());
+                let idx = if let Some(pos) = mgr.macros.iter().position(|m| m.name == mname) {
+                    mgr.macros[pos] = login_macro;
+                    pos
+                } else {
+                    mgr.macros.push(login_macro);
+                    mgr.macros.len() - 1
+                };
+                if let Some(rule) = mgr
+                    .rules
+                    .iter_mut()
+                    .find(|r| r.name == draft.rule_name || r.macro_name == mname)
+                {
+                    rule.macro_name = mname.clone();
+                }
+                drop(mgr);
+                app.sess_macro_sel = idx;
+                msg.push_str(&format!(
+                    " Saved {} recorded browser step(s) to macro '{mname}'.",
+                    capture.recorded_steps.len()
+                ));
+            }
+        }
+    }
+    if let Some(reauth) = &draft.resume_reauth {
+        if let Some(task_id) = reauth.scan_task_id {
+            if let Some(task) = app.tasks.iter().find(|t| t.id == task_id) {
+                if let Some(p) = &task.pause {
+                    p.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        if reauth.intruder_attack_id == Some(app.int_attack_id) {
+            app.int_pause.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        app.project.reauth_prompt = None;
+        msg.push_str(" Resumed paused task.");
+    }
+    msg
 }
 
-/// Render active auth capture / macro builder / OAuth2 preset / browser sign-in modals.
+/// Render active auth capture / macro builder / OAuth2 preset / browser sign-in modals and the
+/// non-modal re-authentication banner when a Scanner or Intruder task pauses on
+/// `SessionRefreshError::InteractiveRequired`.
 pub fn windows(app: &mut App, ctx: &egui::Context, p: &Palette) {
+    reauth_banner(app, ctx, p);
     auth_capture_modal(app, ctx, p);
     macro_builder_modal(app, ctx, p);
     oauth2_preset_modal(app, ctx, p);
     browser_signin_modal(app, ctx, p);
+}
+
+fn reauth_banner(app: &mut App, ctx: &egui::Context, p: &Palette) {
+    let Some(prompt) = app.project.reauth_prompt.clone() else {
+        return;
+    };
+    let mut reopen = false;
+    let mut dismiss = false;
+    egui::Area::new(egui::Id::new("interactive_reauth_banner"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.panel)
+                .stroke(egui::Stroke::new(1.5_f32, p.error))
+                .corner_radius(egui::CornerRadius::same(p.corner))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(bold(&prompt.reason, theme::FONT_UI).color(p.error));
+                        ui.add_space(8.0);
+                        if theme::action_button(
+                            ui,
+                            p,
+                            "Re-authenticate in Browser",
+                            true,
+                            egui::vec2(176.0, 24.0),
+                        )
+                        .clicked()
+                        {
+                            reopen = true;
+                        }
+                        if theme::plain_button(ui, p, "Dismiss", true).clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+        });
+    if reopen {
+        let url = suggested_signin_url(app);
+        let mut draft = BrowserSignInDraft::for_session(url);
+        draft.resume_reauth = Some(prompt);
+        app.project.browser_signin_modal = Some(draft);
+    } else if dismiss {
+        app.project.reauth_prompt = None;
+    }
 }
 
 fn auth_capture_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
@@ -636,11 +747,11 @@ fn macro_builder_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
         });
 
         ui.add_space(6.0);
-        ui.label(bold(format!("Steps ({})", draft.built.login_macro.steps.len()), theme::FONT_UI).color(p.strong));
+        ui.label(bold(format!("Steps ({})", draft.built.login_macro.step_count()), theme::FONT_UI).color(p.strong));
         theme::input_frame(p).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().id_salt("macro_builder_steps").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-                for (i, st) in draft.built.login_macro.steps.iter().enumerate() {
+                for (i, st) in draft.built.login_macro.http_steps().iter().enumerate() {
                     ui.label(
                         RichText::new(format!(
                             "{}. {} {} ({} extractors)",
@@ -669,10 +780,10 @@ fn macro_builder_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
 
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::action_button(ui, p, "Create & Open in Settings", !draft.built.login_macro.steps.is_empty(), egui::vec2(170.0, 26.0)).clicked() {
+            if theme::action_button(ui, p, "Create & Open in Settings", !draft.built.login_macro.is_empty(), egui::vec2(170.0, 26.0)).clicked() {
                 create_and_open = true;
             }
-            if theme::plain_button(ui, p, "Create", !draft.built.login_macro.steps.is_empty()).clicked() {
+            if theme::plain_button(ui, p, "Create", !draft.built.login_macro.is_empty()).clicked() {
                 create = true;
             }
             if theme::plain_button(ui, p, "Cancel", true).clicked() {
@@ -802,6 +913,12 @@ fn browser_signin_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
                     theme::grid_label(ui, p, "TLS verification:");
                     ui.checkbox(&mut draft.verify_tls, "Verify TLS certificates (recommended for SSO / IdP)");
                     ui.end_row();
+                    theme::grid_label(ui, p, "Macro recording:");
+                    ui.checkbox(
+                        &mut draft.record_steps,
+                        "Record login steps (passwords redacted to {{secret:password}}, OTP to {{totp}})",
+                    );
+                    ui.end_row();
                 });
                 ui.add_space(4.0);
                 ui.label(
@@ -929,6 +1046,24 @@ fn browser_signin_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
                             });
                         });
                     }
+
+                    if !capture.recorded_steps.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            bold(
+                                format!("Recorded login steps ({})", capture.recorded_steps.len()),
+                                theme::FONT_UI,
+                            )
+                            .color(p.strong),
+                        );
+                        ui.checkbox(&mut draft.save_recorded_macro, "Save recorded steps as Browser login macro");
+                        if draft.save_recorded_macro {
+                            ui.horizontal(|ui| {
+                                theme::grid_label(ui, p, "Macro name:");
+                                ui.add(egui::TextEdit::singleline(&mut draft.recorded_macro_name).desired_width(240.0));
+                            });
+                        }
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -1025,6 +1160,7 @@ fn browser_signin_modal(app: &mut App, ctx: &egui::Context, p: &Palette) {
             upstream: eff.upstream_proxy.clone(),
             verify_tls: draft.verify_tls,
             launch_timeout: std::time::Duration::from_secs(20),
+            record_steps: draft.record_steps,
         };
         let tx = app.global.tx.clone();
         let handle = crate::cdp::InteractiveSignInHandle::spawn(cfg, move |res| {
@@ -1160,6 +1296,7 @@ mod tests {
                     "xtok_2".into(),
                 ),
             ],
+            recorded_steps: vec![],
         };
         draft.set_capture(capture);
         assert_eq!(draft.phase, BrowserSignInPhase::Review);

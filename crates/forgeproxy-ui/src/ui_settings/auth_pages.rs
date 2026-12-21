@@ -424,7 +424,7 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
             ui.add(egui::TextEdit::singleline(&mut app.project.sess_new_macro_name).desired_width(130.0).hint_text("New macro name"));
             if theme::plain_button(ui, p, "Add", !app.project.sess_new_macro_name.trim().is_empty()).clicked() {
-                mgr.macros.push(crate::session::LoginMacro { name: app.project.sess_new_macro_name.trim().to_string(), steps: Vec::new() });
+                mgr.macros.push(crate::session::LoginMacro::new_http(app.project.sess_new_macro_name.trim(), Vec::new()));
                 app.project.sess_macro_sel = mgr.macros.len() - 1;
                 app.project.sess_new_macro_name.clear();
             }
@@ -433,7 +433,7 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
             if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Delete", true).clicked() {
                 let removed_idx = app.project.sess_macro_sel;
-                let max_steps = mgr.macros.iter().map(|m| m.steps.len()).max().unwrap_or(0);
+                let max_steps = mgr.macros.iter().map(|m| m.step_count()).max().unwrap_or(0);
                 let old_macros = mgr.macros.len();
                 mgr.macros.remove(removed_idx);
                 ui.data_mut(|d| {
@@ -445,7 +445,10 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                 });
                 app.project.sess_macro_sel = app.project.sess_macro_sel.min(mgr.macros.len().saturating_sub(1));
             }
-            if !mgr.macros.is_empty() && theme::plain_button(ui, p, "Add last Proxy req", true).clicked() {
+            if !mgr.macros.is_empty()
+                && !mgr.macros[app.project.sess_macro_sel].is_browser()
+                && theme::plain_button(ui, p, "Add last Proxy req", true).clicked()
+            {
                 record_from_history = true;
             }
             if !mgr.macros.is_empty()
@@ -453,7 +456,7 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                     ui,
                     p,
                     if app.project.sess_macro_running { "Running..." } else { "Test macro" },
-                    !app.project.sess_macro_running && !mgr.macros[app.project.sess_macro_sel].steps.is_empty(),
+                    !app.project.sess_macro_running && !mgr.macros[app.project.sess_macro_sel].is_empty(),
                 )
                 .clicked()
             {
@@ -511,13 +514,126 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                 }
             });
         }
-        if let Some(m) = mgr.macros.get_mut(app.project.sess_macro_sel) {
+        let macro_idx = app.project.sess_macro_sel;
+        let is_browser_macro = mgr.macros.get(macro_idx).is_some_and(|m| m.is_browser());
+        let referenced_secrets = mgr
+            .macros
+            .get(macro_idx)
+            .map(|m| m.referenced_secrets())
+            .unwrap_or_default();
+        if is_browser_macro {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                theme::status_pill(ui, p, "Browser (CDP)", p.badge_info);
+                ui.label(
+                    RichText::new("Replayed headlessly on session expiry. Secrets below stay in RAM only (never written to .forge).")
+                        .size(theme::FONT_CAPTION)
+                        .color(p.disabled),
+                );
+            });
+            if !referenced_secrets.is_empty() {
+                ui.add_space(4.0);
+                ui.label(bold("Runtime secrets (Option B — memory only)", theme::FONT_CAPTION).color(p.strong));
+                egui::Grid::new(("browser_macro_secrets", macro_idx)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    for key in &referenced_secrets {
+                        let label = if key == "totp" {
+                            "{{totp}} Base32 seed:".to_string()
+                        } else {
+                            format!("{{{{secret:{key}}}}}:")
+                        };
+                        theme::grid_label(ui, p, &label);
+                        let mut val = mgr.runtime_secrets.get(key).cloned().unwrap_or_default();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut val).password(true).desired_width(220.0).hint_text("Memory only (or FORGEPROXY_SECRET_*)"))
+                            .changed()
+                        {
+                            if val.is_empty() {
+                                mgr.runtime_secrets.remove(key);
+                            } else {
+                                mgr.runtime_secrets.insert(key.clone(), val);
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+            if let Some(m) = mgr.macros.get_mut(macro_idx) {
+                if let Some(steps) = m.browser_steps_mut() {
+                    let mut rem_step = None;
+                    for (si, step) in steps.iter_mut().enumerate() {
+                        ui.add_space(4.0);
+                        ui.push_id(("browser_step_card", macro_idx, si), |ui| {
+                            egui::Frame::new()
+                                .fill(p.deep)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+                                .corner_radius(egui::CornerRadius::same(p.corner))
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let kind_lbl = match step {
+                                            crate::cdp::BrowserLoginStep::Navigate { .. } => "Navigate",
+                                            crate::cdp::BrowserLoginStep::Fill { .. } => "Fill",
+                                            crate::cdp::BrowserLoginStep::Click { .. } => "Click",
+                                            crate::cdp::BrowserLoginStep::WaitForSelector { .. } => "WaitForSelector",
+                                            crate::cdp::BrowserLoginStep::WaitForUrl { .. } => "WaitForUrl",
+                                            crate::cdp::BrowserLoginStep::WaitMs { .. } => "WaitMs",
+                                        };
+                                        ui.label(bold(format!("{}. {kind_lbl}", si + 1), theme::FONT_CAPTION).color(p.strong));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if theme::plain_button(ui, p, "×", true).on_hover_text("Remove step").clicked() {
+                                                rem_step = Some(si);
+                                            }
+                                            match step {
+                                                crate::cdp::BrowserLoginStep::Navigate { url } => {
+                                                    let w = (ui.available_width() - 4.0).max(80.0);
+                                                    ui.add(egui::TextEdit::singleline(url).desired_width(w));
+                                                }
+                                                crate::cdp::BrowserLoginStep::Fill { selector, value } => {
+                                                    let is_secret = crate::cdp::is_secret_placeholder(value);
+                                                    let half = ((ui.available_width() - 10.0) * 0.5).max(60.0);
+                                                    if is_secret {
+                                                        ui.label(RichText::new(value.as_str()).size(theme::FONT_CAPTION).monospace().color(p.medium));
+                                                    } else {
+                                                        ui.add(egui::TextEdit::singleline(value).desired_width(half).hint_text("value or {{secret:password}}"));
+                                                    }
+                                                    ui.add(egui::TextEdit::singleline(selector).desired_width(half).hint_text("CSS selector"));
+                                                }
+                                                crate::cdp::BrowserLoginStep::Click { selector } => {
+                                                    let w = (ui.available_width() - 4.0).max(80.0);
+                                                    ui.add(egui::TextEdit::singleline(selector).desired_width(w));
+                                                }
+                                                crate::cdp::BrowserLoginStep::WaitForSelector { selector, timeout_ms } => {
+                                                    ui.add(egui::DragValue::new(timeout_ms).range(100..=60000).suffix(" ms"));
+                                                    let w = (ui.available_width() - 4.0).max(80.0);
+                                                    ui.add(egui::TextEdit::singleline(selector).desired_width(w));
+                                                }
+                                                crate::cdp::BrowserLoginStep::WaitForUrl { pattern, timeout_ms } => {
+                                                    ui.add(egui::DragValue::new(timeout_ms).range(100..=60000).suffix(" ms"));
+                                                    let w = (ui.available_width() - 4.0).max(80.0);
+                                                    ui.add(egui::TextEdit::singleline(pattern).desired_width(w).hint_text("substring or /regex/"));
+                                                }
+                                                crate::cdp::BrowserLoginStep::WaitMs { ms } => {
+                                                    ui.add(egui::DragValue::new(ms).range(0..=30000).suffix(" ms"));
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                        });
+                    }
+                    if let Some(si) = rem_step {
+                        steps.remove(si);
+                    }
+                }
+            }
+        } else if let Some(steps) = mgr.macros.get_mut(macro_idx).and_then(|m| m.http_steps_mut()) {
             ui.add_space(6.0);
             if theme::plain_button(ui, p, "Add step", true).clicked() {
-                m.steps.push(crate::session::MacroStep { method: "POST".into(), ..Default::default() });
+                steps.push(crate::session::MacroStep { method: "POST".into(), ..Default::default() });
             }
             let mut rem_step = None;
-            for (si, step) in m.steps.iter_mut().enumerate() {
+            for (si, step) in steps.iter_mut().enumerate() {
                 ui.add_space(4.0);
                 ui.push_id(("macro_step_card", app.sess_macro_sel, si), |ui| {
                     egui::Frame::new()
@@ -601,8 +717,8 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                 });
             }
             if let Some(si) = rem_step {
-                let old_len = m.steps.len();
-                m.steps.remove(si);
+                let old_len = steps.len();
+                steps.remove(si);
                 ui.data_mut(|d| {
                     for k in si..old_len {
                         d.remove_temp::<(String, String)>(egui::Id::new(("macro_step_hdr_draft", app.sess_macro_sel, k)));
@@ -617,8 +733,8 @@ pub(super) fn login_macros(app: &mut App, ui: &mut Ui, p: &Palette) {
                 let raw = entry.request.text();
                 let base = crate::insertion::BaseRequest::from_raw(&entry.url, &raw);
                 let mut mgr = app.project.session.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(m) = mgr.macros.get_mut(app.project.sess_macro_sel) {
-                    m.steps.push(crate::session::MacroStep {
+                if let Some(steps) = mgr.macros.get_mut(app.project.sess_macro_sel).and_then(|m| m.http_steps_mut()) {
+                    steps.push(crate::session::MacroStep {
                         method: base.method,
                         url: base.url,
                         headers: base.headers,
