@@ -517,19 +517,6 @@ fn open_or_new_project(path: &str, name: &str) -> Result<crate::project::Project
     }
 }
 
-/// Add captured exchanges to a project, numbering them after the ones already in it (those in
-/// the file, which `read` does not load, and any carried in `file` itself).
-fn append_history(file: &mut crate::project::ProjectFile, entries: Vec<crate::http::HttpEntry>) {
-    let mut next = file.history.iter().map(|e| e.id).max().unwrap_or(0).max(file.next_entry_id);
-    for mut e in entries {
-        next += 1;
-        e.id = next;
-        file.history.push(std::sync::Arc::new(e));
-    }
-    file.next_entry_id = next;
-}
-
-
 mod decode_cmd;
 mod docs_cmd;
 mod intruder_cmd;

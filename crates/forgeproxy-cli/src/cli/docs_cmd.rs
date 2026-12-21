@@ -46,7 +46,7 @@ pub(super) fn sub_docs_with(
                 let valid = forgeproxy_manual::slugs().join(", ");
                 let _ = writeln!(err, "Unknown manual page: {p}");
                 let _ = writeln!(err, "Available pages: {valid}");
-                return 2;
+                return EXIT_FAILED;
             }
             p.as_str()
         }

@@ -40,10 +40,27 @@ fn fallback_icon() -> egui::IconData {
     egui::IconData { rgba, width: N as u32, height: N as u32 }
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    // SAFETY: AttachConsole is a standard kernel32 call with no pointer arguments or
+    // aliasing preconditions; failing when launched without a parent console is benign.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(all(windows, not(debug_assertions)))]
+    if !raw_args.is_empty() {
+        attach_parent_console();
+    }
     let _ = tooling::sweep_stale_temp_files();
     let _ = forgeproxy_ui::project_app::sweep_orphaned_temporary_stores();
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
     // a subcommand (scan, intruder, repeat, proxy, sequence, decode) runs its own engine and
     // ends the process; anything else is the flat flags, exactly as before
     {

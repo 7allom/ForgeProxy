@@ -290,7 +290,7 @@ pub(super) fn sub_tool_run_until(
             }
         } else {
             let _ = writeln!(
-                out,
+                err,
                 "{path} is not there yet; it will be written when the run ends."
             );
             project = Some((path.to_string(), crate::project::ProjectFile::fresh(&target)));
@@ -311,12 +311,11 @@ pub(super) fn sub_tool_run_until(
         Some(flag) => flag,
         None => interrupt_flag(err),
     };
-    let _ = writeln!(out, "{} on {}.", tool.display_name(), setup.target);
+    let _ = writeln!(err, "{} on {}.", tool.display_name(), setup.target);
     let outcome = crate::tooling::run_tool_streaming_cancellable(&tool, &setup.ctx, &stop, out);
     settle_tool_run(
         parsed.value("--report").map(Path::new),
         parsed.has("--fail-on-findings"),
-        out,
         err,
         outcome,
         setup,
@@ -330,7 +329,6 @@ fn finding_line(f: &crate::scan::Finding) -> String {
 fn settle_tool_run(
     report_path: Option<&Path>,
     fail_on_findings: bool,
-    out: &mut dyn Write,
     err: &mut dyn Write,
     outcome: HeadlessOutcome,
     mut setup: ToolRunSetup,
@@ -340,16 +338,16 @@ fn settle_tool_run(
         (status, Some(code)) => format!("{} (exit status {code})", status.label()),
         (status, None) => status.label().to_string(),
     };
-    let _ = writeln!(out, "\n{ended} after {} ms.", outcome.elapsed_ms);
+    let _ = writeln!(err, "\n{ended} after {} ms.", outcome.elapsed_ms);
 
     let reported = outcome.findings.len();
     let before = setup.prior.len();
     let kept = crate::scan::merge_findings(&setup.prior, outcome.findings.clone());
     let added = kept.len().saturating_sub(before);
     for f in &outcome.findings {
-        let _ = writeln!(out, "{}", finding_line(f));
+        let _ = writeln!(err, "{}", finding_line(f));
     }
-    let _ = writeln!(out, "{reported} reported, {added} new.");
+    let _ = writeln!(err, "{reported} reported, {added} new.");
 
     if let Some((ref path, ref mut file)) = setup.project {
         file.imported_findings = kept.clone();
@@ -359,7 +357,7 @@ fn settle_tool_run(
         }
         match crate::project::write(file, path) {
             Ok(()) => {
-                let _ = writeln!(out, "Saved {path}.");
+                let _ = writeln!(err, "Saved {path}.");
             }
             Err(e) => {
                 let _ = writeln!(err, "Couldn't save {path}: {e}");
@@ -382,7 +380,7 @@ fn settle_tool_run(
         match report_res {
             Ok(fmt) => {
                 let _ = writeln!(
-                    out,
+                    err,
                     "Wrote the {} report to {}.",
                     fmt.extension().to_ascii_uppercase(),
                     path.display()
