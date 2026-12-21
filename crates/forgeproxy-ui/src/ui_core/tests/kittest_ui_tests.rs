@@ -842,7 +842,7 @@ mod kittest_ui_tests {
             .with_response("200 OK", r#"{"ok":true}"#)
             .into_history_entry(1, "Proxy");
 
-        // 1. Proxy > HTTP history exposes a single unified query input with Presets and `?` help
+        // 1. Proxy > HTTP history exposes a single unified query input with Presets dropdown
         let mut harness = build_harness(Tab::Proxy, ThemeMode::DarkWorkstation, WIDE);
         harness.state_mut().proxy_sub = 1;
         harness.state_mut().global.history.push(entry.clone());
@@ -850,7 +850,7 @@ mod kittest_ui_tests {
         let history_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
         assert_eq!(history_inputs, 1, "HTTP history should expose a single search input, found {history_inputs}");
         assert!(harness.query_by_label("Presets").is_some(), "HTTP history should show Presets dropdown");
-        assert!(harness.query_by_label("?").is_some(), "HTTP history should show ? cheat-sheet button");
+        assert!(harness.query_by_label("?").is_none(), "HTTP history should not show ? cheat-sheet button");
         assert!(harness.query_by_role_and_label(egui::accesskit::Role::Button, "Expr").is_none());
         assert!(harness.query_by_role_and_label(egui::accesskit::Role::Button, ".* Regex").is_none());
         assert!(harness.query_by_role_and_label(egui::accesskit::Role::Button, "In messages").is_none());
@@ -864,7 +864,7 @@ mod kittest_ui_tests {
         let sm_inputs = harness.query_all_by_role(egui::accesskit::Role::TextInput).count();
         assert_eq!(sm_inputs, 1, "Site Map should expose a single search input, found {sm_inputs}");
         assert!(harness.query_by_label("Presets").is_some(), "Site Map should show Presets dropdown");
-        assert!(harness.query_by_label("?").is_some(), "Site Map should show ? cheat-sheet button");
+        assert!(harness.query_by_label("?").is_none(), "Site Map should not show ? cheat-sheet button");
         assert!(harness.query_by_role_and_label(egui::accesskit::Role::Button, "Expr").is_none());
         assert!(harness.query_by_role_and_label(egui::accesskit::Role::Button, "In messages").is_none());
     }
@@ -1164,7 +1164,6 @@ mod kittest_ui_tests {
                     }
                     "Proxy" => {
                         harness.query_by_label("Presets").is_some()
-                            && harness.query_by_label("?").is_some()
                             && harness.query_by_label("Showing 1 of 1 requests").is_some()
                     }
                     "Target" => {
