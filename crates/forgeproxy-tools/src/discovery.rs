@@ -33,6 +33,8 @@ pub struct DiscoveryConfig {
     pub concurrency: usize,
     pub delay_ms: u64,
     pub respect_scope: bool,
+    /// Extra headers sent with every discovery request (including soft-404 baseline probes).
+    pub extra_headers: Vec<(String, String)>,
     pub scripts: Vec<crate::script::UserScript>,
 }
 
@@ -49,6 +51,7 @@ impl Default for DiscoveryConfig {
             concurrency: 8,
             delay_ms: 0,
             respect_scope: true,
+            extra_headers: Vec::new(),
             scripts: Vec::new(),
         }
     }
@@ -281,7 +284,7 @@ where
         // Probe one random nonexistent path in `dir_url` to build this directory's soft-404 baseline
         let probe_url = format!("{dir_url}/{}.txt", crate::insertion::nonce());
         let baseline = {
-            let mut hdrs = Vec::new();
+            let mut hdrs = cfg.extra_headers.clone();
             if let Some(s) = &session {
                 let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
                 if mgr.has_active_rule(SessionTool::Scanner, &probe_url) {
@@ -324,6 +327,7 @@ where
             let discovered_dirs = discovered_dirs.clone();
             let seen_in_dir = seen_in_dir.clone();
             let max_depth = cfg.max_depth;
+            let extra_headers = cfg.extra_headers.clone();
 
             handles.push(std::thread::spawn(move || {
                 let agent = http::agent_for_url(false, &send_opts, &dir_url).ok();
@@ -361,7 +365,7 @@ where
                         break;
                     }
 
-                    let mut headers = Vec::new();
+                    let mut headers = extra_headers.clone();
                     let (sess_active, sent_gen) = session.as_ref().map_or((false, 0u64), |s| {
                         let mgr = s.lock().unwrap_or_else(|e| e.into_inner());
                         if mgr.has_active_rule(SessionTool::Scanner, &url) {
@@ -558,6 +562,7 @@ mod tests {
             concurrency: 2,
             delay_ms: 0,
             respect_scope: false,
+            extra_headers: Vec::new(),
             scripts: Vec::new(),
         };
         let rec = crate::store::Recorder::new(100);

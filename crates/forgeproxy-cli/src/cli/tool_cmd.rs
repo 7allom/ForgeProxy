@@ -25,7 +25,9 @@ Options for `tool run`:
   --proxy <url>          Proxy URL for {proxy} and route_via_proxy env vars.
   --project <path.forge> Save consolidated findings and the completed run to this project.
   --report <path>        Write findings to this report (.html, .md, .sarif, .json, .xml).
-  --fail-on-findings     Exit 2 when the run finishes having reported one or more findings.
+  --fail-on-findings     Exit 2 when the run finishes having reported one or more non-FP findings.
+  --fail-on <severity>   Exit 2 only for non-FP findings of this severity or worse:
+                         info, low, medium, high or critical.
   --config <dir>         Read settings.json from this directory.
 
 Options for `tool import`:
@@ -179,11 +181,11 @@ fn sub_tool_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
     EXIT_OK
 }
 
-struct ToolRunSetup {
-    target: String,
-    ctx: ToolContext,
-    project: Option<(String, crate::project::ProjectFile)>,
-    prior: Vec<crate::scan::Finding>,
+pub(super) struct ToolRunSetup {
+    pub(super) target: String,
+    pub(super) ctx: ToolContext,
+    pub(super) project: Option<(String, crate::project::ProjectFile)>,
+    pub(super) prior: Vec<crate::scan::Finding>,
 }
 
 fn sub_tool_run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -206,6 +208,7 @@ pub(super) fn sub_tool_run_until(
             "--proxy",
             "--project",
             "--report",
+            "--fail-on",
             "--config",
         ],
         &["--fail-on-findings"],
@@ -311,11 +314,24 @@ pub(super) fn sub_tool_run_until(
         Some(flag) => flag,
         None => interrupt_flag(err),
     };
+    let fail_on = match parsed.value("--fail-on") {
+        None => None,
+        Some(v) => match crate::scan::Severity::parse(v) {
+            Some(sev) => Some(sev),
+            None => {
+                return refuse(
+                    err,
+                    &format!("--fail-on wants info, low, medium, high or critical, not {v:?}."),
+                );
+            }
+        },
+    };
     let _ = writeln!(err, "{} on {}.", tool.display_name(), setup.target);
     let outcome = crate::tooling::run_tool_streaming_cancellable(&tool, &setup.ctx, &stop, out);
     settle_tool_run(
         parsed.value("--report").map(Path::new),
         parsed.has("--fail-on-findings"),
+        fail_on,
         err,
         outcome,
         setup,
@@ -326,9 +342,10 @@ fn finding_line(f: &crate::scan::Finding) -> String {
     format!("[{}] {} — {}{}", f.severity.label(), f.name, f.host, f.path)
 }
 
-fn settle_tool_run(
+pub(super) fn settle_tool_run(
     report_path: Option<&Path>,
     fail_on_findings: bool,
+    fail_on: Option<crate::scan::Severity>,
     err: &mut dyn Write,
     outcome: HeadlessOutcome,
     mut setup: ToolRunSetup,
@@ -393,9 +410,16 @@ fn settle_tool_run(
         }
     }
 
+    let has_finding_at = |threshold: crate::scan::Severity| -> bool {
+        outcome
+            .findings
+            .iter()
+            .any(|f| !f.is_false_positive() && f.severity >= threshold)
+    };
     match outcome.status {
         RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled => EXIT_FAILED,
-        _ if fail_on_findings && reported >= 1 => EXIT_FINDINGS,
+        _ if fail_on_findings && has_finding_at(crate::scan::Severity::Info) => EXIT_FINDINGS,
+        _ if fail_on.is_some_and(has_finding_at) => EXIT_FINDINGS,
         _ => EXIT_OK,
     }
 }
