@@ -134,13 +134,26 @@ pub fn sweep_orphaned_temporary_stores() -> usize {
 }
 
 /// Save the open project to `path`.
+///
+/// Serializes with background [`autosave`] using `write_lock` and advances `seq`/`committed_seq`
+/// so an in-flight autosave with an older snapshot cannot overwrite this save.
 pub fn save(app: &App, path: &str) -> Result<(), String> {
     let p = std::path::Path::new(path);
     project::make_parent(p)?;
+    let _guard = app.autosave.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let gen = app
+        .autosave
+        .seq
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
     if app.global.history.path().as_deref() != Some(p) {
         app.global.history.save_as(p)?;
     }
-    project::save_into(&snapshot(app), &app.global.history, path)
+    project::save_into(&snapshot(app), &app.global.history, path)?;
+    app.autosave
+        .committed_seq
+        .fetch_max(gen, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 /// Save the open project's state, off the window's thread, when [`AUTOSAVE_EVERY`] has passed
@@ -1791,6 +1804,46 @@ mod tests {
         assert!(loaded.session.runtime_secrets.is_empty());
         assert_eq!(loaded.session.macros.len(), 1);
         assert!(loaded.session.macros[0].is_browser());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_save_advances_autosave_seq_so_stale_autosave_is_dropped() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgeproxy-save-vs-autosave-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("race.forge");
+        let path_str = path.display().to_string();
+
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+        app.project_name = "stale-autosave-name".into();
+        let stale_gen = app
+            .autosave
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let stale_file = snapshot(&app);
+
+        app.project_name = "newer-manual-save-name".into();
+        save(&app, &path_str).unwrap();
+
+        let wrote = autosave_serialized(
+            &stale_file,
+            &app.global.history,
+            &path_str,
+            &app.autosave.written,
+            &app.autosave.write_lock,
+            &app.autosave.committed_seq,
+            stale_gen,
+        )
+        .unwrap();
+        assert!(!wrote, "stale autosave must not overwrite newer manual save");
+        assert_eq!(read(&path_str).unwrap().name, "newer-manual-save-name");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

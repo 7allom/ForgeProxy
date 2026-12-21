@@ -552,6 +552,81 @@ mod repeater_tests {
     }
 
     #[test]
+    fn has_project_data_detects_session_tools_and_settings() {
+        let base = app();
+        assert!(!base.has_project_data());
+
+        let mut a = app();
+        a.comparer_items.push(crate::comparer::ComparerItem {
+            id: 1,
+            label: "a".into(),
+            data: b"hi".to_vec(),
+            length: 2,
+            is_text: true,
+        });
+        assert!(a.has_project_data(), "comparer_items");
+
+        let mut a = app();
+        a.seq_samples.push("tok1".into());
+        assert!(a.has_project_data(), "seq_samples");
+
+        let mut a = app();
+        a.seq_template = "GET /tok HTTP/1.1\r\n\r\n".into();
+        assert!(a.has_project_data(), "seq_template");
+
+        let mut a = app();
+        a.disc_hits.push(crate::discovery::DiscoveryHit {
+            url: "https://example.com/admin".into(),
+            status: "200 OK".into(),
+            status_code: 200,
+            length: 42,
+            mime: "text/html".into(),
+            is_dir: false,
+            depth: 1,
+            history_id: 1,
+        });
+        assert!(a.has_project_data(), "disc_hits");
+
+        let mut a = app();
+        a.ws_rep_messages.push(crate::websocket::WsReplayMsg {
+            id: 1,
+            direction: crate::websocket::Direction::ClientToServer,
+            opcode: crate::websocket::Opcode::Text,
+            payload: "ping".into(),
+            length: 4,
+            time_ms: 1,
+            note: String::new(),
+        });
+        assert!(a.has_project_data(), "ws_rep_messages");
+
+        let mut a = app();
+        let mut p = crate::scan::ScanProfile::builtins()[0].clone();
+        p.name = "Custom".into();
+        a.scan_profiles.push(p);
+        assert!(a.has_project_data(), "custom scan_profiles");
+
+        let mut a = app();
+        a.tls_passthrough.push("pin.example.com".into());
+        assert!(a.has_project_data(), "tls_passthrough");
+
+        let mut a = app();
+        a.skip_extensions.push(".custom".into());
+        assert!(a.has_project_data(), "skip_extensions");
+
+        let mut a = app();
+        a.dec_blocks[0].text = "hello".into();
+        assert!(a.has_project_data(), "dec_blocks");
+
+        let mut a = app();
+        a.jwt_input = "a.b.c".into();
+        assert!(a.has_project_data(), "jwt_input");
+
+        let a = app();
+        a.session.lock().unwrap().vars.insert("k".into(), "v".into());
+        assert!(a.has_project_data(), "session");
+    }
+
+    #[test]
     fn titles_fill_the_first_free_number() {
         let mut tabs = default_tabs();
         assert_eq!(next_title(&tabs), "2");

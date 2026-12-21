@@ -567,7 +567,7 @@ pub struct StoredProject {
 pub struct Store(Arc<Inner>);
 
 enum WriteOp {
-    Insert(Arc<HttpEntry>),
+    Insert(u64, Arc<HttpEntry>),
     Delete(Vec<usize>),
     UpdateRow(EntryRow),
     InsertIntruderResult(StoredIntruderResult),
@@ -576,13 +576,15 @@ enum WriteOp {
     Shutdown,
 }
 
+type PendingMap = HashMap<usize, (u64, Arc<HttpEntry>)>;
+
 struct WriterHandle {
     tx: mpsc::Sender<WriteOp>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WriterHandle {
-    fn spawn(db: Arc<Mutex<Db>>, pending: Arc<Mutex<HashMap<usize, Arc<HttpEntry>>>>) -> Self {
+    fn spawn(db: Arc<Mutex<Db>>, pending: Arc<Mutex<PendingMap>>) -> Self {
         let (tx, rx) = mpsc::channel::<WriteOp>();
         let thread = std::thread::Builder::new()
             .name("forgeproxy-store-writer".into())
@@ -618,7 +620,7 @@ impl Drop for WriterHandle {
 fn run_writer(
     rx: mpsc::Receiver<WriteOp>,
     db: Arc<Mutex<Db>>,
-    pending: Arc<Mutex<HashMap<usize, Arc<HttpEntry>>>>,
+    pending: Arc<Mutex<PendingMap>>,
 ) {
     let mut batch: Vec<WriteOp> = Vec::with_capacity(WRITE_BATCH_MAX_OPS);
     let mut flushes: Vec<mpsc::Sender<()>> = Vec::new();
@@ -695,14 +697,14 @@ fn run_writer(
         }
 
         if !batch.is_empty() {
-            let mut committed_inserts: Vec<(usize, Arc<HttpEntry>)> = Vec::new();
+            let mut committed_inserts: Vec<(usize, u64)> = Vec::new();
             let mut db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
             db_guard.apply_batch(&batch, &mut committed_inserts);
             drop(db_guard);
             if !committed_inserts.is_empty() {
                 let mut pend = pending.lock().unwrap_or_else(|e| e.into_inner());
-                for (id, entry) in committed_inserts {
-                    if pend.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &entry)) {
+                for (id, seq) in committed_inserts {
+                    if pend.get(&id).is_some_and(|(cur_seq, _)| *cur_seq == seq) {
                         pend.remove(&id);
                     }
                 }
@@ -729,11 +731,18 @@ struct Inner {
     cache: Mutex<Cache>,
     /// Entries queued for the background writer and not yet committed to SQLite, so `load(id)`
     /// can serve them even if they leave the bounded LRU cache before the batch commits.
-    pending: Arc<Mutex<HashMap<usize, Arc<HttpEntry>>>>,
+    /// Keyed by entry id with a monotonic insert sequence so `update_row` can refresh row
+    /// metadata without preventing commit cleanup.
+    pending: Arc<Mutex<PendingMap>>,
+    /// Monotonic sequence assigned to each queued `WriteOp::Insert`.
+    pending_seq: AtomicU64,
     /// Bumped whenever rows are added, evicted, replaced, or annotated, so table caches
     /// notice in-place annotation edits as well as new traffic.
     revision: AtomicU64,
-    /// Bumped whenever SQLite-backed Intruder results are added or cleared.
+    /// Bumped whenever the logical store is replaced or cleared (`open`, `reset_temporary`,
+    /// `clear`), so derived caches reset even when the new project has `last_id >= cursor`.
+    epoch: AtomicU64,
+    /// Bumped whenever SQLite-backed Intruder results are added, cleared, or the store resets.
     intruder_revision: AtomicU64,
     /// Optional UI wake callback invoked when traffic or Intruder rows change.
     on_change: std::sync::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -980,13 +989,13 @@ impl Db {
 
     /// Execute a coalesced batch of inserts, deletes, and row updates inside one SQLite
     /// transaction so recording throughput is decoupled from per-request fsync latency.
-    fn apply_batch(&mut self, ops: &[WriteOp], committed_inserts: &mut Vec<(usize, Arc<HttpEntry>)>) {
+    fn apply_batch(&mut self, ops: &[WriteOp], committed_inserts: &mut Vec<(usize, u64)>) {
         if self.conn.is_none() {
             for op in ops {
                 match op {
-                    WriteOp::Insert(e) => {
+                    WriteOp::Insert(seq, e) => {
                         self.fallback.insert(e.id, (e.request.clone(), e.response.clone()));
-                        committed_inserts.push((e.id, e.clone()));
+                        committed_inserts.push((e.id, *seq));
                     }
                     WriteOp::Delete(ids) => {
                         for id in ids {
@@ -1011,7 +1020,7 @@ impl Db {
                 let tx = conn.unchecked_transaction()?;
                 for op in ops {
                     match op {
-                        WriteOp::Insert(e) => insert_entry(&tx, e)?,
+                        WriteOp::Insert(_, e) => insert_entry(&tx, e)?,
                         WriteOp::Delete(ids) => {
                             let mut st = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
                             for id in ids {
@@ -1041,7 +1050,7 @@ impl Db {
             Ok(()) => {
                 for op in ops {
                     match op {
-                        WriteOp::Insert(e) => committed_inserts.push((e.id, e.clone())),
+                        WriteOp::Insert(seq, e) => committed_inserts.push((e.id, *seq)),
                         WriteOp::Delete(ids) => {
                             for id in ids {
                                 self.fallback.remove(id);
@@ -1063,9 +1072,9 @@ impl Db {
                 // `self.fallback` with an actionable error instead of losing the whole batch.
                 for op in ops {
                     match op {
-                        WriteOp::Insert(e) => {
+                        WriteOp::Insert(seq, e) => {
                             self.insert(e);
-                            committed_inserts.push((e.id, e.clone()));
+                            committed_inserts.push((e.id, *seq));
                         }
                         WriteOp::Delete(ids) => self.delete(ids),
                         WriteOp::UpdateRow(row) => self.update_row(row),
@@ -1465,7 +1474,9 @@ impl Store {
             db,
             cache: Mutex::new(Cache::default()),
             pending,
+            pending_seq: AtomicU64::new(0),
             revision: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             intruder_revision: AtomicU64::new(0),
             on_change: std::sync::RwLock::new(None),
         }))
@@ -1496,6 +1507,11 @@ impl Store {
     /// Monotonic counter bumped whenever rows are added, evicted, replaced, or annotated.
     pub fn revision(&self) -> u64 {
         self.0.revision.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter bumped whenever the logical store is replaced or cleared.
+    pub fn epoch(&self) -> u64 {
+        self.0.epoch.load(Ordering::Acquire)
     }
 
     /// Register (or clear) a callback invoked whenever rows or Intruder results change.
@@ -1546,6 +1562,8 @@ impl Store {
         rows.clear();
         self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
+        self.0.epoch.fetch_add(1, Ordering::Release);
+        self.0.intruder_revision.fetch_add(1, Ordering::Release);
         self.bump_revision();
     }
 
@@ -1583,16 +1601,17 @@ impl Store {
     }
 
     fn push_locked(&self, rows: &mut VecDeque<Arc<EntryRow>>, entry: HttpEntry) {
+        let seq = self.0.pending_seq.fetch_add(1, Ordering::Relaxed);
         let arc_entry = Arc::new(entry);
         rows.push_back(Arc::new(arc_entry.row.clone()));
         self.0
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(arc_entry.id, arc_entry.clone());
+            .insert(arc_entry.id, (seq, arc_entry.clone()));
         // the newest entry is the one most likely to be opened next
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).put(arc_entry.clone());
-        self.0.writer.send(WriteOp::Insert(arc_entry));
+        self.0.writer.send(WriteOp::Insert(seq, arc_entry));
         self.bump_revision();
     }
 
@@ -1659,7 +1678,7 @@ impl Store {
         rows[idx] = Arc::new(updated.clone());
         {
             let mut pend = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = pend.get_mut(&id) {
+            if let Some((_, slot)) = pend.get_mut(&id) {
                 *slot = Arc::new(HttpEntry {
                     row: updated.clone(),
                     request: slot.request.clone(),
@@ -1730,6 +1749,7 @@ impl Store {
         drop(db);
         self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget(&ids);
+        self.0.epoch.fetch_add(1, Ordering::Release);
         self.bump_revision();
         self.0.intruder_revision.fetch_add(1, Ordering::Release);
     }
@@ -1739,7 +1759,8 @@ impl Store {
         if let Some(e) = self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
             return Some(e);
         }
-        if let Some(e) = self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned() {
+        if let Some((_, e)) = self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            let e = e.clone();
             self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).put(e.clone());
             return Some(e);
         }
@@ -1905,6 +1926,8 @@ impl Store {
         drop(kept);
         self.0.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).forget_all();
+        self.0.epoch.fetch_add(1, Ordering::Release);
+        self.0.intruder_revision.fetch_add(1, Ordering::Release);
         self.bump_revision();
         Ok(())
     }
@@ -1931,7 +1954,7 @@ impl Store {
                 Some(conn) => {
                     conn.execute("VACUUM INTO ?1", params![saving.to_string_lossy()])
                         .map_err(|e| e.to_string())?;
-                    if !db.fallback.is_empty() {
+                    if !db.fallback.is_empty() || !db.intruder_fallback.is_empty() {
                         let out = open_db(&saving)?;
                         let tx = out.unchecked_transaction().map_err(|e| e.to_string())?;
                         for row in rows.iter() {
@@ -1943,6 +1966,9 @@ impl Store {
                                 };
                                 insert_entry(&tx, &entry).map_err(|e| e.to_string())?;
                             }
+                        }
+                        for row in db.intruder_fallback.values() {
+                            insert_intruder_result_conn(&tx, row).map_err(|e| e.to_string())?;
                         }
                         tx.commit().map_err(|e| e.to_string())?;
                         out.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
@@ -1962,6 +1988,9 @@ impl Store {
                             response,
                         };
                         insert_entry(&tx, &entry).map_err(|e| e.to_string())?;
+                    }
+                    for row in db.intruder_fallback.values() {
+                        insert_intruder_result_conn(&tx, row).map_err(|e| e.to_string())?;
                     }
                     tx.commit().map_err(|e| e.to_string())?;
                     out.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
@@ -2736,17 +2765,19 @@ fn remove_database(path: &Path) {
     }
 }
 
-/// Move a finished database over `to`. The journal files of whatever was at `to` go first: a
-/// stale write-ahead log beside the new file would be read as part of it.
+/// Move a finished database over `to`. Rename first so a failed rename (for example a
+/// sharing violation while a reader is open) leaves `to`'s uncheckpointed journal intact,
+/// then remove any stale journal files left beside the replaced file.
 fn replace_database(from: &Path, to: &Path) -> Result<(), String> {
     crate::paths::refuse_symlink(to).map_err(|e| e.to_string())?;
-    for p in &side_files(to)[1..] {
-        let _ = std::fs::remove_file(p);
-    }
     std::fs::rename(from, to).map_err(|e| {
         remove_database(from);
         format!("Couldn't write {}: {e}", to.display())
-    })
+    })?;
+    for p in &side_files(to)[1..] {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(())
 }
 
 /// Is the file at `path` a database (a format-2 project), by its first bytes?
@@ -3820,6 +3851,122 @@ mod tests {
         assert_eq!(kept.first().unwrap().url, "https://example.test/10");
         drop(store);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_cleared_after_pre_commit_update_row() {
+        let store = Store::temporary();
+        store.push(entry(1, "GET /scan HTTP/1.1\n\n", "body"));
+        assert!(store.set_site_map_eligible(1, Some(true)));
+        store.flush();
+        assert!(
+            store.0.pending.lock().unwrap().is_empty(),
+            "update_row before commit must not pin entries in Store::pending"
+        );
+        assert_eq!(store.row(1).unwrap().site_map_eligible, Some(true));
+        store.0.cache.lock().unwrap().forget_all();
+        let loaded = store.load(1).unwrap();
+        assert_eq!(loaded.site_map_eligible, Some(true));
+        assert_eq!(loaded.response.text(), "body");
+    }
+
+    #[test]
+    fn save_as_preserves_intruder_fallback_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgeproxy-intruder-fallback-saveas-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = dir.join("saved.forge");
+
+        let store = Store::temporary();
+        store.db().close();
+        store.push(entry(1, "GET /a HTTP/1.1\n\n", "ok"));
+        store.insert_intruder_result(StoredIntruderResult {
+            attack_id: 42,
+            request: 1,
+            payload: "admin".into(),
+            status: "200 OK".into(),
+            status_code: Some(200),
+            length: 12,
+            elapsed_ms: 5,
+            history_id: 1,
+            error: String::new(),
+            grep_matches: vec!["ok".into()],
+            extracts: vec!["val".into()],
+            differs_from_baseline: true,
+        });
+        store.flush();
+        store.save_as(&saved).unwrap();
+        drop(store);
+
+        let reopened = Store::at(&saved).unwrap();
+        let results = reopened.load_intruder_results(42);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].payload, "admin");
+        assert_eq!(results[0].grep_matches, vec!["ok"]);
+        assert_eq!(results[0].extracts, vec!["val"]);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_database_preserves_existing_wal_on_rename_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgeproxy-replace-wal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("existing.forge");
+        let from = dir.join("missing.saving");
+        std::fs::write(&to, b"db").unwrap();
+        let wal = side_files(&to)[1].clone();
+        std::fs::write(&wal, b"uncheckpointed-wal").unwrap();
+
+        assert!(replace_database(&from, &to).is_err());
+        assert!(wal.exists(), "WAL file must remain intact when rename fails");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"uncheckpointed-wal");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_and_reset_temporary_bump_epoch_and_intruder_revision() {
+        let dir = std::env::temp_dir().join(format!(
+            "forgeproxy-epoch-rev-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("proj.forge");
+        {
+            let s = Store::at(&db).unwrap();
+            s.push(entry(1, "GET / HTTP/1.1\n\n", "hi"));
+            s.flush();
+        }
+
+        let store = Store::temporary();
+        let e0 = store.epoch();
+        let i0 = store.intruder_revision();
+        store.open(&db).unwrap();
+        assert!(store.epoch() > e0, "open must bump store epoch");
+        assert!(
+            store.intruder_revision() > i0,
+            "open must bump intruder_revision"
+        );
+        let e1 = store.epoch();
+        let i1 = store.intruder_revision();
+        store.reset_temporary();
+        assert!(store.epoch() > e1, "reset_temporary must bump store epoch");
+        assert!(
+            store.intruder_revision() > i1,
+            "reset_temporary must bump intruder_revision"
+        );
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

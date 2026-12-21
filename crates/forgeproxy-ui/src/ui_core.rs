@@ -997,6 +997,7 @@ fn project_dialog(app: &mut App, ctx: &egui::Context, p: &Palette) {
     if modal.should_close() || cancel {
         app.global.project_dialog = None;
         app.global.project_msg.clear();
+        app.global.exit_after_save = false;
     }
 }
 

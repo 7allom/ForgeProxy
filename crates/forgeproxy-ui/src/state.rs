@@ -1659,6 +1659,7 @@ impl App {
             || self.project.repeater_tabs.len() > 1
             || self.project.repeater_tabs.iter().any(|t| t.has_data())
             || !self.project.organizer.is_empty()
+            || !self.project.comparer_items.is_empty()
             || !self.project.findings.is_empty()
             || self.project.tasks.iter().any(|t| !t.findings.is_empty())
             || self.project.target_scope != crate::scope::TargetScope::default()
@@ -1671,6 +1672,22 @@ impl App {
             || !self.project.int_extra_sets.is_empty()
             || !self.project.int_grep_match.is_empty()
             || !self.project.int_grep_extract.is_empty()
+            || !self.project.seq_samples.is_empty()
+            || !self.project.seq_template.trim().is_empty()
+            || !self.project.disc_hits.is_empty()
+            || !self.project.ws_rep_messages.is_empty()
+            || self.project.scan_profiles != crate::scan::ScanProfile::builtins()
+            || !self.project.tls_passthrough.is_empty()
+            || self.project.skip_extensions != rules::default_skip_extensions()
+            || self.project.dec_blocks.len() > 1
+            || self
+                .project
+                .dec_blocks
+                .iter()
+                .any(|b| !b.text.is_empty() || b.hex || b.label.is_some())
+            || !self.project.jwt_input.trim().is_empty()
+            || *self.project.session.lock().unwrap_or_else(|e| e.into_inner())
+                != crate::session::SessionManager::default()
             || !self.project.interactor_interactions.is_empty()
             || !self.project.interactor_payloads.is_empty()
             || self.project.overrides != Overrides::default()
