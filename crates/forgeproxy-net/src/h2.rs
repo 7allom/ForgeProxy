@@ -1729,11 +1729,12 @@ fn send_http2_once(
     }
     let (host, port_opt) = crate::http::split_authority(&authority);
     let port = port_opt.unwrap_or(443);
-    let route = match opts.net.upstream.route_for(host) {
+    let match_target = crate::upstream::authority(host, port);
+    let route = match opts.net.upstream.route_for(&match_target) {
         Ok(r) => r,
         Err(e) => return crate::http::SendResult::transport_error(&e),
     };
-    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, host, &path);
+    let auth_rule = crate::auth::matching_auth_for(&opts.net.platform_auth, &match_target, &path);
 
     let first_res = send_h2_or_alpn_fallback(
         method,
@@ -1817,7 +1818,9 @@ fn send_http2_once(
                 crate::http::run_ntlm_for_url_bytes(method, url, headers, body, rule, cfg, opts)
                     .unwrap_or(first_res)
             } else {
-                first_res
+                crate::http::SendResult::transport_error(
+                    "NTLM authentication is connection-oriented and cannot be completed over strict HTTP/2; switch to Auto or HTTP/1.1 mode.",
+                )
             }
         }
         _ => first_res,
@@ -1854,10 +1857,11 @@ fn send_h2_or_alpn_fallback(
     let deadline = std::time::Instant::now() + opts.timeout;
 
     let alpn: &[&[u8]] = if allow_h1_fallback { &[b"h2", b"http/1.1"] } else { &[b"h2"] };
+    let match_target = crate::upstream::authority(host, port);
     let tls_cfg = match crate::upstream::client_tls_config_with_alpn(
         opts.net.verify_tls,
         &opts.net.client_certs,
-        host,
+        &match_target,
         alpn,
     ) {
         Ok(c) => c,

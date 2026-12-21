@@ -57,7 +57,11 @@ impl CookieJar {
     /// Parse all `Set-Cookie` lines from `response_headers` for `request_url` and update the jar.
     pub fn ingest_set_cookie(&mut self, request_url: &str, response_headers: &str) {
         let (host_port, req_path) = crate::http::split_url(request_url);
-        let req_host = host_port.split(':').next().unwrap_or(&host_port).to_ascii_lowercase();
+        let req_host = crate::http::split_host_port(&host_port)
+            .0
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
         if req_host.is_empty() {
             return;
         }
@@ -127,7 +131,11 @@ impl CookieJar {
     pub fn cookie_header_for(&self, url: &str) -> Option<String> {
         let is_https = url.trim().to_ascii_lowercase().starts_with("https://");
         let (host_port, path) = crate::http::split_url(url);
-        let host = host_port.split(':').next().unwrap_or(&host_port).to_ascii_lowercase();
+        let host = crate::http::split_host_port(&host_port)
+            .0
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
         let path_only = path.split(['?', '#']).next().unwrap_or("/");
         let mut matched: Vec<&CookieEntry> = self
             .entries
@@ -421,8 +429,12 @@ impl SessionRule {
             return false;
         }
         let (host_port, _) = crate::http::split_url(url);
-        let host = host_port.split(':').next().unwrap_or(&host_port);
-        crate::upstream::host_matches_pattern(host, &self.host_pattern)
+        let (raw_host, port_opt) = crate::http::split_host_port(&host_port);
+        let host = raw_host.trim_start_matches('[').trim_end_matches(']');
+        let default_port = if url.trim().to_ascii_lowercase().starts_with("https://") { 443 } else { 80 };
+        let port = port_opt.and_then(|p| p.parse::<u16>().ok()).unwrap_or(default_port);
+        let target = crate::upstream::authority(host, port);
+        crate::upstream::host_matches_pattern(&target, &self.host_pattern)
     }
 
     /// True when `resp` matches this rule's logged-out detection criteria.
@@ -748,7 +760,7 @@ impl Clone for RefreshSlot {
 impl CookieJar {
     /// Merge the delta between `before` and `after` into `self` without clobbering unrelated
     /// cookies added concurrently while a login macro ran outside the session mutex.
-    fn merge_diff(&mut self, before: &CookieJar, after: &CookieJar) {
+    pub fn merge_diff(&mut self, before: &CookieJar, after: &CookieJar) {
         let same_key = |a: &CookieEntry, b: &CookieEntry| {
             a.domain.eq_ignore_ascii_case(&b.domain) && a.path == b.path && a.name == b.name
         };

@@ -172,7 +172,8 @@ fn read_response(mut r: impl Read + Send + 'static, at: &Target, idle: Duration,
 /// Send `wire` upstream, applying any matching per-host platform authentication (Basic,
 /// Bearer, Digest, or NTLMv2).
 pub(super) fn send_upstream_authed(sh: &Shared, cfg: &ProxyConfig, at: &Target, wire: &[u8], method: &str, path: &str, head_request: bool) -> Result<Upstream, String> {
-    let auth_rule = crate::auth::matching_auth_for(&cfg.platform_auth, &at.host, path).cloned();
+    let match_target = crate::upstream::authority(&at.host, at.port);
+    let auth_rule = crate::auth::matching_auth_for(&cfg.platform_auth, &match_target, path).cloned();
     let wire_owned;
     let first_wire: &[u8] = if let Some((hdr_name, hdr_val)) = auth_rule.as_ref().and_then(crate::auth::preemptive_header_entry) {
         let only_if_absent = auth_rule.as_ref().is_none_or(|r| !r.overwrite_existing);
@@ -249,7 +250,7 @@ fn send_upstream_ntlm(sh: &Shared, cfg: &ProxyConfig, at: &Target, wire: &[u8], 
     let _ = tcp.set_read_timeout(Some(idle));
     let _ = tcp.set_write_timeout(Some(idle));
     if at.https {
-        let tls_cfg = sh.target_tls_for(cfg, &at.host)?;
+        let tls_cfg = sh.target_tls_for(cfg, &at.host, at.port)?;
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
         let conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
         let tls = rustls::StreamOwned::new(conn, tcp);
@@ -310,7 +311,7 @@ pub(super) fn send_upstream(sh: &Shared, cfg: &ProxyConfig, at: &Target, wire: &
     }
     let tcp = sh.connect_target(cfg, &at.host, at.port).map_err(|e| format!("Could not connect to {}:{}: {e}", at.host, at.port))?;
     if at.https {
-        let tls_cfg = sh.target_tls_for(cfg, &at.host)?;
+        let tls_cfg = sh.target_tls_for(cfg, &at.host, at.port)?;
         let name = rustls_pki_types::ServerName::try_from(at.host.clone()).map_err(|_| format!("{} isn't a valid server name", at.host))?;
         let mut conn = rustls::ClientConnection::new(tls_cfg, name).map_err(|e| e.to_string())?;
         let mut tcp = tcp;
