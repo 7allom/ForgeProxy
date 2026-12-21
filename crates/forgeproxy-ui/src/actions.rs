@@ -155,6 +155,7 @@ pub fn start_discovery(app: &mut App) {
         concurrency: app.disc_concurrency.clamp(1, 32),
         delay_ms: app.disc_delay_ms,
         respect_scope: app.disc_respect_scope,
+        extra_headers: Vec::new(),
         scripts: app.global.settings.scripts.clone(),
     };
     if let Err(e) = crate::discovery::normalize_dir_url(&cfg.base_url) {

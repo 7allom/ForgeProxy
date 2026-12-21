@@ -2278,4 +2278,221 @@ mod subcommand_tests {
         assert!(!out_text.contains("Cancelled"), "status summary must not leak to stdout: {out_text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn discover_accepts_header_cookie_proxy_insecure_and_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = seen_headers.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = std::io::Read::read(&mut stream, &mut buf) {
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen_bg.lock().unwrap().push(req.to_ascii_lowercase());
+                }
+                let body = "ok";
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+        let dir = work_dir("discover-flags");
+        let wl = dir.join("wl.txt");
+        std::fs::write(&wl, "secret\n").unwrap();
+        let url = format!("http://127.0.0.1:{port}/");
+        let (code, _, err) = run(
+            sub_discover,
+            &[
+                &url,
+                "--wordlist", wl.to_str().unwrap(),
+                "--depth", "0",
+                "--threads", "1",
+                "--header", "X-Test: alpha",
+                "--cookie", "sid=123",
+                "--insecure",
+                "--timeout", "5",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        let reqs = seen_headers.lock().unwrap();
+        assert!(!reqs.is_empty());
+        assert!(reqs.iter().all(|r| r.contains("x-test: alpha") && r.contains("cookie: sid=123")), "{reqs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeat_accepts_identity_proxy_insecure_and_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_bg = seen.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = std::io::Read::read(&mut stream, &mut buf) {
+                    *seen_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                }
+                let _ = std::io::Write::write_all(&mut stream, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        let dir = work_dir("repeat-flags");
+        let proj_path = dir.join("p.forge");
+        let mut pf = crate::project::ProjectFile::fresh("Repeat Test");
+        pf.session.identities.push(crate::session::UserIdentity {
+            name: "Alice".into(),
+            enabled: true,
+            role: "user".into(),
+            cookie_header: "tok=alice".into(),
+            headers: vec![("X-Role".into(), "alice".into())],
+            macro_name: String::new(),
+        });
+        crate::project::write(&pf, proj_path.to_str().unwrap()).unwrap();
+        let req_path = dir.join("req.txt");
+        std::fs::write(&req_path, "GET /me HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let (code, _, err) = run(
+            sub_repeat,
+            &[
+                "--req", req_path.to_str().unwrap(),
+                "--target", &origin,
+                "--project", proj_path.to_str().unwrap(),
+                "--identity", "Alice",
+                "--insecure",
+                "--timeout", "5",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        let captured = seen.lock().unwrap();
+        assert!(captured.contains("cookie: tok=alice"), "{captured}");
+        assert!(captured.contains("x-role: alice"), "{captured}");
+
+        // Bad --proxy is refused cleanly.
+        let (code, _, err) = run(
+            sub_repeat,
+            &["--req", req_path.to_str().unwrap(), "--target", &origin, "--proxy", "ftp://bad"],
+        );
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("--proxy"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_accepts_invisible_and_no_decrypt_flags() {
+        let dir = work_dir("proxy-flags");
+        let proj = dir.join("p.forge");
+        let stop = Arc::new(AtomicBool::new(true));
+        let argv: Vec<String> = [
+            "--project", proj.to_str().unwrap(),
+            "--bind", "127.0.0.1",
+            "--port", "0",
+            "--invisible",
+            "--redirect-host", "127.0.0.1",
+            "--redirect-port", "9000",
+            "--force-tls",
+            "--no-decrypt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        // --port 0 is refused before listening; verify flag parsing accepts the new flags
+        // and refuses invalid --redirect-port with a clear message.
+        let code = sub_proxy_until(&argv, &mut out, &mut err, Some(stop));
+        let err_text = String::from_utf8_lossy(&err);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err_text.contains("--port"), "{err_text}");
+
+        let (code, _, err) = run(
+            sub_proxy,
+            &["--project", proj.to_str().unwrap(), "--redirect-port", "notanumber"],
+        );
+        assert_eq!(code, EXIT_FAILED);
+        assert!(err.contains("--redirect-port"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_run_fail_on_excludes_false_positives_and_checks_severity() {
+        let dir = work_dir("tool-fail-on");
+        let mut fp = crate::scan::Finding::new(
+            (0, "FP Finding", crate::scan::Severity::Critical),
+            crate::scan::Confidence::Certain,
+            "https://host/",
+            "",
+            "",
+        );
+        fp.status = crate::scan::FindingStatus::FalsePositive;
+        let low = crate::scan::Finding::new(
+            (0, "Low Finding", crate::scan::Severity::Low),
+            crate::scan::Confidence::Certain,
+            "https://host/",
+            "",
+            "",
+        );
+        let outcome_fp = crate::tooling::HeadlessOutcome {
+            status: crate::tooling::RunStatus::Succeeded,
+            exit_code: Some(0),
+            elapsed_ms: 1,
+            findings: vec![fp],
+            stored_run: None,
+        };
+        let setup_fp = super::tool_cmd::ToolRunSetup {
+            target: "https://host".into(),
+            ctx: crate::tooling::tool_context("https://host", "", ""),
+            project: None,
+            prior: Vec::new(),
+        };
+        let mut err = Vec::new();
+        assert_eq!(
+            super::tool_cmd::settle_tool_run(None, true, None, &mut err, outcome_fp, setup_fp),
+            EXIT_OK,
+            "FalsePositive findings must not trigger --fail-on-findings"
+        );
+
+        let outcome_low = crate::tooling::HeadlessOutcome {
+            status: crate::tooling::RunStatus::Succeeded,
+            exit_code: Some(0),
+            elapsed_ms: 1,
+            findings: vec![low],
+            stored_run: None,
+        };
+        let setup_low_ok = super::tool_cmd::ToolRunSetup {
+            target: "https://host".into(),
+            ctx: crate::tooling::tool_context("https://host", "", ""),
+            project: None,
+            prior: Vec::new(),
+        };
+        assert_eq!(
+            super::tool_cmd::settle_tool_run(
+                None,
+                false,
+                Some(crate::scan::Severity::High),
+                &mut err,
+                outcome_low.clone(),
+                setup_low_ok,
+            ),
+            EXIT_OK
+        );
+        let setup_low_fail = super::tool_cmd::ToolRunSetup {
+            target: "https://host".into(),
+            ctx: crate::tooling::tool_context("https://host", "", ""),
+            project: None,
+            prior: Vec::new(),
+        };
+        assert_eq!(
+            super::tool_cmd::settle_tool_run(
+                None,
+                false,
+                Some(crate::scan::Severity::Low),
+                &mut err,
+                outcome_low,
+                setup_low_fail,
+            ),
+            EXIT_FINDINGS
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

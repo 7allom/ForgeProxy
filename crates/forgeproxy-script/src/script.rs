@@ -899,6 +899,15 @@ fn build_pooled_engine() -> Engine {
         h.update(s.as_bytes());
         Ok(crate::codec::hex_encode(&h.finalize()))
     });
+    engine.register_fn("hmac_sha256", |key: &str, data: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        let digest = forgeproxy_net::decoder_ops::hmac(
+            forgeproxy_net::decoder_ops::Hash::Sha256,
+            key.as_bytes(),
+            data.as_bytes(),
+        );
+        Ok(String::from_utf8_lossy(&digest).into_owned())
+    });
 
     // Header & text manipulation helpers.
     engine.register_fn("header_get", |headers: &str, name: &str| header_get(headers, name));
@@ -912,11 +921,29 @@ fn build_pooled_engine() -> Engine {
         check_cancelled()?;
         Ok(matched)
     });
+    engine.register_fn(
+        "regex_replace",
+        |pattern: &str, text: &str, replacement: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+            check_cancelled()?;
+            let out = match crate::regex_cache::get(pattern) {
+                Some(re) => re.replace_all(text, replacement).into_owned(),
+                None => text.to_string(),
+            };
+            check_cancelled()?;
+            Ok(truncate_utf8(out, MAX_STRING_SIZE))
+        },
+    );
     engine.register_fn("json_parse", |text: &str| -> Result<Dynamic, Box<rhai::EvalAltResult>> {
         check_cancelled()?;
         Ok(serde_json::from_str::<serde_json::Value>(text)
             .map(json_to_dynamic)
             .unwrap_or(Dynamic::UNIT))
+    });
+    engine.register_fn("json_stringify", |val: Dynamic| -> Result<String, Box<rhai::EvalAltResult>> {
+        check_cancelled()?;
+        let json = dynamic_to_json(val, 0);
+        let out = serde_json::to_string(&json).unwrap_or_default();
+        Ok(truncate_utf8(out, MAX_STRING_SIZE))
     });
 
     // Reporting helpers (gated by active thread-local ExecContext).
@@ -1145,6 +1172,42 @@ fn json_to_dynamic(v: serde_json::Value) -> Dynamic {
             Dynamic::from(map)
         }
     }
+}
+
+fn dynamic_to_json(v: Dynamic, depth: usize) -> serde_json::Value {
+    if depth > 64 || v.is_unit() {
+        return serde_json::Value::Null;
+    }
+    if let Some(b) = v.clone().try_cast::<bool>() {
+        return serde_json::Value::Bool(b);
+    }
+    if let Some(i) = v.clone().try_cast::<i64>() {
+        return serde_json::Value::Number(i.into());
+    }
+    if let Some(f) = v.clone().try_cast::<f64>() {
+        return serde_json::Number::from_f64(f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(s) = v.clone().try_cast::<String>() {
+        return serde_json::Value::String(s);
+    }
+    if let Some(arr) = v.clone().try_cast::<rhai::Array>() {
+        let items: Vec<serde_json::Value> = arr
+            .into_iter()
+            .take(MAX_ARRAY_SIZE)
+            .map(|item| dynamic_to_json(item, depth + 1))
+            .collect();
+        return serde_json::Value::Array(items);
+    }
+    if let Some(map) = v.try_cast::<Map>() {
+        let mut obj = serde_json::Map::new();
+        for (k, val) in map.into_iter().take(MAX_MAP_SIZE) {
+            obj.insert(k.to_string(), dynamic_to_json(val, depth + 1));
+        }
+        return serde_json::Value::Object(obj);
+    }
+    serde_json::Value::Null
 }
 
 fn strip_crlf(s: &str) -> String {
@@ -3020,5 +3083,38 @@ mod tests {
         let map = dyn_val.try_cast::<Map>().unwrap();
         let s = map.get("big").unwrap().clone().into_string().unwrap();
         assert_eq!(s.len(), MAX_STRING_SIZE);
+    }
+
+    #[test]
+    fn rhai_helpers_json_stringify_hmac_sha256_and_regex_replace() {
+        let mut s = UserScript::blank(1, ScriptKind::TrafficHook);
+        s.enabled = true;
+        s.source = r##"
+            fn on_request(req) {
+                let obj = json_parse(req.body);
+                obj.sig = hmac_sha256("key", "The quick brown fox jumps over the lazy dog");
+                obj.clean = regex_replace("\\d+", "a1b23c", "#");
+                req.body = json_stringify(obj);
+                req
+            }
+        "##
+        .into();
+        let (_headers, body, logs) = run_request_hooks(
+            &[s],
+            "https://example.test/api",
+            true,
+            "POST",
+            "/api",
+            "Content-Type: application/json",
+            r#"{"n":1}"#,
+        );
+        assert!(logs.is_empty(), "unexpected logs: {logs:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["n"], 1);
+        assert_eq!(
+            parsed["sig"],
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
+        assert_eq!(parsed["clean"], "a#b#c");
     }
 }

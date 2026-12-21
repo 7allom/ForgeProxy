@@ -144,8 +144,12 @@ forgeproxy repeat --req <file> [options]
 
 | Flag | Description |
 | --- | --- |
-| `--req <path>` | Raw request file to send (required). |
+| `--req <path>` | Raw request file to send (use `-` to read from stdin; required). |
 | `--target <url>` | Destination URL (defaults to `Host` header over plain HTTP). |
+| `--identity <name>` | Apply a named session identity from `--project`. |
+| `--proxy <url>` | Route this request through an upstream proxy (`http://` or `socks5://`). |
+| `--insecure` | Skip upstream TLS certificate verification for this run. |
+| `--timeout <secs>` | Per-request timeout in seconds (defaults to `settings.json`). |
 | `--follow-redirects` | Follow `3xx` redirects. |
 | `--http2` | Require HTTP/2 (`h2` ALPN over HTTPS). |
 | `--http1` | Force HTTP/1.1 instead of automatic HTTP/2 ALPN negotiation. |
@@ -169,6 +173,11 @@ forgeproxy proxy --project <file> [options]
 | `--project <path>` | Destination `.forge` project file (required). |
 | `--bind <host>` | Listener bind address (defaults to `settings.json`). |
 | `--port <n>` | Listener port (defaults to `settings.json`). |
+| `--invisible` | Enable invisible/transparent proxy mode (for DNS/hosts redirects). |
+| `--redirect-host <host>` | With `--invisible`, forward all traffic to `<host>`. |
+| `--redirect-port <n>` | With `--invisible`, forward all traffic to port `<n>`. |
+| `--force-tls` | With `--invisible`, assume TLS on incoming connections. |
+| `--no-decrypt` | Tunnel HTTPS connections opaque without TLS interception. |
 | `--duration <secs>` | Stop automatically after `<secs>` seconds (otherwise runs until Ctrl+C / SIGTERM). |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
 
@@ -245,6 +254,11 @@ forgeproxy discover <base-url> (--wordlist <file> | --numbers <range> | --charse
 | `--no-backoff` | Disable automatic `429`/`503` pause backoff. |
 | `--no-sitemap` | Do not seed extra candidate names from the project's Site Map. |
 | `--ignore-scope` | Probe routes even when they fall outside the project's Target Scope. |
+| `--header "Name: value"` | Send this header with every request (repeatable). |
+| `--cookie <cookies>` | Send these cookies with every request (`"a=1; b=2"`). |
+| `--proxy <url>` | Route discovery traffic through an upstream proxy (`http://` or `socks5://`). |
+| `--insecure` | Skip upstream TLS certificate verification for this run. |
+| `--timeout <secs>` | Per-request timeout in seconds (defaults to `settings.json`). |
 | `--project <path>` | Use site-map names, scope, and session rules from this `.forge` file and stream exchanges into it. |
 | `--json` | Print discovered routes as JSON. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
@@ -271,7 +285,8 @@ forgeproxy tool export [<name>] --out <file.json> [--config <dir>]
 | `--proxy <url>` | Proxy URL for `{proxy}` and `route_via_proxy` environment variables. |
 | `--project <path>` | Save consolidated findings and the completed run record into this `.forge` project. |
 | `--report <path>` | Write findings to `<path>` (`.html`, `.md`, `.sarif`, `.json`, or `.xml`). |
-| `--fail-on-findings` | Exit `2` when `tool run` finishes having reported one or more findings. |
+| `--fail-on-findings` | Exit `2` when `tool run` finishes having reported one or more non-false-positive findings. |
+| `--fail-on <severity>` | Exit `2` only for non-false-positive findings of this severity or worse (`info`, `low`, `medium`, `high`, `critical`). |
 | `--out <file.json>` | Destination JSON file path for `tool export` (required). |
 | `--config <dir>` | Read and write `settings.json` in `<dir>` instead of the default config directory. |
 

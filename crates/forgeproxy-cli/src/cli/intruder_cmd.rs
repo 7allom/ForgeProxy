@@ -576,6 +576,11 @@ Options:
   --no-backoff           Disable automatic 429/503 pause backoff.
   --no-sitemap           Don't seed additional names from the project's Site Map.
   --ignore-scope         Probe routes even if they fall outside the project's Target Scope.
+  --header \"Name: value\" Send this header with every request (repeatable).
+  --cookie <cookies>     Send these cookies with every request (\"a=1; b=2\").
+  --proxy <url>          Route discovery traffic through an upstream proxy (http:// or socks5://).
+  --insecure             Skip upstream TLS certificate verification for this run.
+  --timeout <secs>       Per-request timeout in seconds (default from settings).
   --project <path>       Use site-map names, scope, and session rules from this .forge file,
                          and stream discovered exchanges into it.
   --json                 Print discovered routes as JSON.
@@ -594,9 +599,9 @@ pub(super) fn sub_discover_until(
 ) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--wordlist", "--numbers", "--charset", "--length", "--prefix", "--ext", "--depth", "--max-requests", "--threads", "--delay-ms", "--retries", "--project", "--config"],
-        &["--json", "--no-backoff", "--no-sitemap", "--ignore-scope"],
-        &[],
+        &["--wordlist", "--numbers", "--charset", "--length", "--prefix", "--ext", "--depth", "--max-requests", "--threads", "--delay-ms", "--retries", "--cookie", "--proxy", "--timeout", "--project", "--config"],
+        &["--json", "--no-backoff", "--no-sitemap", "--ignore-scope", "--insecure"],
+        &["--header"],
     ) {
         Ok(p) => p,
         Err(e) => return refuse(err, &e),
@@ -653,6 +658,18 @@ pub(super) fn sub_discover_until(
         }
         None => (crate::scope::TargetScope::default(), None, Vec::new()),
     };
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    for h in parsed.multi.get("--header").into_iter().flatten() {
+        match h.split_once(':') {
+            Some((k, v)) if !k.trim().is_empty() && !k.contains(char::is_whitespace) && !v.contains(['\r', '\n']) => {
+                extra_headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+            _ => return refuse(err, &format!("--header wants \"Name: value\", not {h:?}.")),
+        }
+    }
+    if let Some(c) = parsed.value("--cookie") {
+        extra_headers.push(("Cookie".to_string(), c.trim().to_string()));
+    }
     let respect_scope = !parsed.has("--ignore-scope") && (!scope.include.is_empty() || !scope.exclude.is_empty());
     let cfg = crate::discovery::DiscoveryConfig {
         base_url: base_url.clone(),
@@ -665,13 +682,30 @@ pub(super) fn sub_discover_until(
         concurrency: threads,
         delay_ms: pool_opts.delay_ms,
         respect_scope,
+        extra_headers,
         scripts: settings.scripts.clone(),
     };
     let effective_settings = proj
         .as_ref()
         .map(|p| settings.with_overrides(&p.file.overrides))
         .unwrap_or_else(|| settings.clone());
-    let opts = effective_settings.send_options();
+    let mut opts = effective_settings.send_options();
+    if let Some(proxy_str) = parsed.value("--proxy") {
+        match super::scan_cmd::parse_cli_proxy(proxy_str) {
+            Ok(p) => opts.net.upstream = p,
+            Err(e) => return refuse(err, &e),
+        }
+    }
+    if parsed.has("--insecure") {
+        opts.net.verify_tls = false;
+    }
+    if parsed.value("--timeout").is_some() {
+        let secs = match parsed.number("--timeout", 15) {
+            Ok(n) => n.clamp(1, 300),
+            Err(e) => return refuse(err, &e),
+        };
+        opts.timeout = std::time::Duration::from_secs(secs as u64);
+    }
     let stop = match shutdown {
         Some(flag) => flag,
         None => interrupt_flag(err),

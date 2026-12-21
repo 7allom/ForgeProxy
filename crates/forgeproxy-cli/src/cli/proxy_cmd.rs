@@ -11,6 +11,11 @@ Options:
   --project <path>       The .forge file the captured traffic is written to. Required.
   --bind <host>          The address to listen on (default from settings).
   --port <n>             The port to listen on (default from settings).
+  --invisible            Enable invisible/transparent proxy mode (for DNS/hosts redirects).
+  --redirect-host <host> With --invisible: forward all traffic to this host.
+  --redirect-port <n>    With --invisible: forward all traffic to this port.
+  --force-tls            With --invisible: assume TLS on incoming connections.
+  --no-decrypt           Tunnel HTTPS connections opaque without TLS interception.
   --duration <secs>      Stop after this many seconds. Without it, runs until interrupted.
 
 Ctrl+C or a termination request stops the listener, writes the project one last time and
@@ -63,8 +68,8 @@ pub(super) fn sub_proxy_until(
 ) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--project", "--bind", "--port", "--duration", "--config"],
-        &[],
+        &["--project", "--bind", "--port", "--redirect-host", "--redirect-port", "--duration", "--config"],
+        &["--invisible", "--force-tls", "--no-decrypt"],
         &[],
     ) {
         Ok(p) => p,
@@ -87,6 +92,24 @@ pub(super) fn sub_proxy_until(
             None => return refuse(err, &format!("--port wants a number from 1 to 65535, not {v:?}.")),
         },
     };
+    let redirect_port = match parsed.value("--redirect-port") {
+        None => 0u16,
+        Some(v) => match v.trim().parse::<u16>().ok().filter(|p| *p > 0) {
+            Some(p) => p,
+            None => return refuse(err, &format!("--redirect-port wants a number from 1 to 65535, not {v:?}.")),
+        },
+    };
+    let listener_opts = crate::proxy::ListenerOptions {
+        invisible: parsed.has("--invisible"),
+        redirect_host: parsed
+            .value("--redirect-host")
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
+        redirect_port,
+        force_tls: parsed.has("--force-tls"),
+    };
+    let no_decrypt = parsed.has("--no-decrypt");
     let duration = match parsed.value("--duration") {
         None => None,
         Some(v) => match v.trim().parse::<u64>() {
@@ -129,6 +152,9 @@ pub(super) fn sub_proxy_until(
     shared.update_config(|c| {
         c.scope = file.scope();
         c.tls_passthrough = file.tls_passthrough.clone();
+        if no_decrypt {
+            c.decrypt_https = false;
+        }
     });
     if !crate::proxy::is_loopback_interface(host) {
         let _ = writeln!(err, "Warning: {}", crate::proxy::exposed_listener_warning(host));
@@ -139,7 +165,9 @@ pub(super) fn sub_proxy_until(
         Some(flag) => flag,
         None => interrupt_flag(err),
     };
-    let listener = match crate::proxy::listen(shared, addr.clone()) {
+    let running = shared.running.clone();
+    let listener_stop = shared.stop.clone();
+    let listener = match crate::proxy::listen_with(shared, addr.clone(), listener_opts, running, listener_stop) {
         Ok(l) => l,
         Err(e) => return refuse(err, &e),
     };

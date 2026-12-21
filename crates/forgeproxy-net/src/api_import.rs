@@ -74,6 +74,25 @@ pub fn detect_format(doc: &Value) -> Result<ImportFormat, String> {
     Err("Unrecognised JSON format: expected OpenAPI/Swagger, Postman v2, HAR 1.2, or GraphQL introspection schema".into())
 }
 
+fn import_value(
+    doc: &Value,
+    format: ImportFormat,
+    base_url_override: Option<&str>,
+) -> Result<ImportOutcome, String> {
+    let detected = match format {
+        ImportFormat::Auto => detect_format(doc)?,
+        explicit => explicit,
+    };
+    let requests = match detected {
+        ImportFormat::OpenApi => import_openapi(doc, base_url_override)?,
+        ImportFormat::Postman => import_postman(doc, base_url_override)?,
+        ImportFormat::Har => import_har(doc)?,
+        ImportFormat::GraphQlSchema => import_graphql_schema(doc, base_url_override)?,
+        ImportFormat::Auto => unreachable!(),
+    };
+    Ok(ImportOutcome { format: detected, requests })
+}
+
 /// Parse JSON text into [`ImportOutcome`] using `format` (or auto-detecting when `Auto`).
 /// `base_url_override` supplies the target origin/endpoint when the document does not specify one
 /// (always recommended for GraphQL schemas and relative OpenAPI server URLs).
@@ -83,21 +102,34 @@ pub fn import_json(
     base_url_override: Option<&str>,
 ) -> Result<ImportOutcome, String> {
     let doc: Value = serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))?;
-    let detected = match format {
-        ImportFormat::Auto => detect_format(&doc)?,
-        explicit => explicit,
-    };
-    let requests = match detected {
-        ImportFormat::OpenApi => import_openapi(&doc, base_url_override)?,
-        ImportFormat::Postman => import_postman(&doc, base_url_override)?,
-        ImportFormat::Har => import_har(&doc)?,
-        ImportFormat::GraphQlSchema => import_graphql_schema(&doc, base_url_override)?,
-        ImportFormat::Auto => unreachable!(),
-    };
-    Ok(ImportOutcome { format: detected, requests })
+    import_value(&doc, format, base_url_override)
 }
 
-/// Read a file from disk and import it.
+/// Parse YAML text into [`ImportOutcome`] using `format` (or auto-detecting when `Auto`).
+pub fn import_yaml(
+    text: &str,
+    format: ImportFormat,
+    base_url_override: Option<&str>,
+) -> Result<ImportOutcome, String> {
+    let doc: Value = crate::yaml::parse_yaml(text).map_err(|e| format!("Invalid YAML: {e}"))?;
+    import_value(&doc, format, base_url_override)
+}
+
+/// Parse JSON or YAML text into [`ImportOutcome`] using `format` (or auto-detecting when `Auto`).
+pub fn import_text(
+    text: &str,
+    format: ImportFormat,
+    base_url_override: Option<&str>,
+) -> Result<ImportOutcome, String> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        import_json(text, format, base_url_override)
+    } else {
+        import_yaml(text, format, base_url_override)
+    }
+}
+
+/// Read a file from disk (JSON or YAML) and import it.
 pub fn import_file(
     path: &std::path::Path,
     format: ImportFormat,
@@ -109,7 +141,15 @@ pub fn import_file(
         return Err(format!("Import file exceeds 64 MiB limit ({} bytes)", meta.len()));
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-    import_json(&text, format, base_url_override)
+    let is_yaml = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+    if is_yaml {
+        import_yaml(&text, format, base_url_override)
+    } else {
+        import_text(&text, format, base_url_override)
+    }
 }
 
 // ---- OpenAPI 3.x / Swagger 2.0 --------------------------------------------
@@ -363,6 +403,13 @@ fn import_openapi(doc: &Value, base_override: Option<&str>) -> Result<Vec<Import
                     .join("&");
                 content_type.get_or_insert_with(|| "application/x-www-form-urlencoded".into());
             }
+            apply_openapi_security(
+                doc,
+                op,
+                &mut headers,
+                &mut query_pairs,
+                &mut cookies,
+            );
             if !cookies.is_empty() {
                 headers.push(("Cookie".into(), cookies.join("; ")));
             }
@@ -405,6 +452,94 @@ fn import_openapi(doc: &Value, base_override: Option<&str>) -> Result<Vec<Import
         }
     }
     Ok(out)
+}
+
+fn apply_openapi_security(
+    doc: &Value,
+    op: &serde_json::Map<String, Value>,
+    headers: &mut Vec<(String, String)>,
+    query_pairs: &mut Vec<(String, String)>,
+    cookies: &mut Vec<String>,
+) {
+    let Some(reqs) = op.get("security").or_else(|| doc.get("security")).and_then(Value::as_array) else {
+        return;
+    };
+    // Empty `security: []` explicitly opts out of inherited document-level auth.
+    let Some(first_req) = reqs.first().and_then(Value::as_object) else {
+        return;
+    };
+    let schemes = doc
+        .pointer("/components/securitySchemes")
+        .or_else(|| doc.get("securityDefinitions"))
+        .and_then(Value::as_object);
+    let Some(schemes) = schemes else {
+        return;
+    };
+    for scheme_name in first_req.keys() {
+        let Some(raw_scheme) = schemes.get(scheme_name) else {
+            continue;
+        };
+        let scheme = resolve_ref(doc, raw_scheme);
+        let Some(kind) = scheme.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        match kind.to_ascii_lowercase().as_str() {
+            "http" => {
+                let auth_scheme = scheme
+                    .get("scheme")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+                    continue;
+                }
+                match auth_scheme.as_str() {
+                    "bearer" => headers.push(("Authorization".into(), "Bearer YOUR_TOKEN".into())),
+                    "basic" => {
+                        let enc = crate::codec::base64_encode(b"user:pass", false, true);
+                        headers.push(("Authorization".into(), format!("Basic {enc}")));
+                    }
+                    _ => {}
+                }
+            }
+            "basic" => {
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+                    let enc = crate::codec::base64_encode(b"user:pass", false, true);
+                    headers.push(("Authorization".into(), format!("Basic {enc}")));
+                }
+            }
+            "oauth2" | "openidconnect" => {
+                if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+                    headers.push(("Authorization".into(), "Bearer YOUR_TOKEN".into()));
+                }
+            }
+            "apikey" => {
+                let Some(name) = scheme.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                match scheme.get("in").and_then(Value::as_str).unwrap_or("header") {
+                    "header" => {
+                        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                            headers.push((name.to_string(), "YOUR_API_KEY".into()));
+                        }
+                    }
+                    "query" => {
+                        if !query_pairs.iter().any(|(k, _)| k == name) {
+                            query_pairs.push((name.to_string(), "YOUR_API_KEY".into()));
+                        }
+                    }
+                    "cookie" => {
+                        let prefix = format!("{name}=");
+                        if !cookies.iter().any(|c| c.starts_with(&prefix)) {
+                            cookies.push(format!("{name}=YOUR_API_KEY"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---- Postman Collection v2.0 / v2.1 ---------------------------------------
@@ -702,7 +837,11 @@ fn import_har(doc: &Value) -> Result<Vec<ImportedRequest>, String> {
             if let Some(rh) = resp.get("headers").and_then(Value::as_array) {
                 for h in rh {
                     if let (Some(k), Some(v)) = (h.get("name").and_then(Value::as_str), h.get("value").and_then(Value::as_str)) {
-                        if !k.starts_with(':') {
+                        // HAR `content.text` is already decompressed/unchunked, so drop stale framing headers.
+                        if !k.starts_with(':')
+                            && !k.eq_ignore_ascii_case("content-encoding")
+                            && !k.eq_ignore_ascii_case("transfer-encoding")
+                        {
                             raw.push_str(&format!("{k}: {v}\r\n"));
                         }
                     }
@@ -1098,5 +1237,125 @@ mod tests {
         let m = &out.requests[1].base;
         assert!(m.body.contains("mutation cancelOrder($input: CancelInput)"));
         assert!(m.body.contains("\"reason\":\"sample\""));
+    }
+
+    #[test]
+    fn imports_openapi_3_yaml_with_security_schemes_and_opt_out() {
+        let yaml = r#"
+openapi: "3.0.3"
+servers:
+  - url: https://api.shop.test/v2
+security:
+  - BearerAuth: []
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    ApiKeyQuery:
+      type: apiKey
+      in: query
+      name: api_key
+    ApiKeyCookie:
+      type: apiKey
+      in: cookie
+      name: session_key
+paths:
+  /orders:
+    get:
+      summary: List orders
+  /public:
+    get:
+      summary: Public health
+      security: []
+  /partner:
+    get:
+      summary: Partner data
+      security:
+        - ApiKeyHeader: []
+          ApiKeyQuery: []
+          ApiKeyCookie: []
+"#;
+        let out = import_yaml(yaml, ImportFormat::Auto, None).unwrap();
+        assert_eq!(out.format, ImportFormat::OpenApi);
+        assert_eq!(out.requests.len(), 3);
+
+        let orders = out.requests.iter().find(|r| r.name == "List orders").unwrap();
+        assert_eq!(orders.base.url, "https://api.shop.test/v2/orders");
+        assert!(orders.base.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer YOUR_TOKEN"));
+
+        let public = out.requests.iter().find(|r| r.name == "Public health").unwrap();
+        assert!(!public.base.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+
+        let partner = out.requests.iter().find(|r| r.name == "Partner data").unwrap();
+        assert!(partner.base.url.contains("api_key=YOUR_API_KEY"));
+        assert!(partner.base.headers.iter().any(|(k, v)| k == "X-API-Key" && v == "YOUR_API_KEY"));
+        assert!(partner.base.headers.iter().any(|(k, v)| k == "Cookie" && v.contains("session_key=YOUR_API_KEY")));
+    }
+
+    #[test]
+    fn import_file_handles_yaml_extension_and_swagger_basic_security() {
+        let dir = std::env::temp_dir().join(format!("fp-yaml-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("api.yaml");
+        let yaml = r#"
+swagger: "2.0"
+host: legacy.shop.test
+basePath: /api
+schemes:
+  - https
+securityDefinitions:
+  BasicAuth:
+    type: basic
+security:
+  - BasicAuth: []
+paths:
+  /items:
+    get:
+      operationId: getItems
+"#;
+        std::fs::write(&path, yaml).unwrap();
+        let out = import_file(&path, ImportFormat::Auto, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.format, ImportFormat::OpenApi);
+        assert_eq!(out.requests.len(), 1);
+        assert_eq!(out.requests[0].base.url, "https://legacy.shop.test/api/items");
+        assert!(out.requests[0]
+            .base
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v.starts_with("Basic ")));
+    }
+
+    #[test]
+    fn har_import_strips_stale_encoding_headers_from_response_raw() {
+        let har = r#"{
+            "log": {
+                "version": "1.2",
+                "entries": [{
+                    "request": { "method": "GET", "url": "https://api.shop.test/data", "headers": [] },
+                    "response": {
+                        "status": 200,
+                        "statusText": "OK",
+                        "headers": [
+                            {"name": "Content-Type", "value": "application/json"},
+                            {"name": "Content-Encoding", "value": "gzip"},
+                            {"name": "Transfer-Encoding", "value": "chunked"}
+                        ],
+                        "content": {"mimeType": "application/json", "text": "{\"ok\":true}"}
+                    }
+                }]
+            }
+        }"#;
+        let out = import_json(har, ImportFormat::Auto, None).unwrap();
+        let raw = out.requests[0].response_raw.as_deref().unwrap();
+        assert!(!raw.to_ascii_lowercase().contains("content-encoding:"));
+        assert!(!raw.to_ascii_lowercase().contains("transfer-encoding:"));
+        assert!(raw.contains("Content-Type: application/json"));
+        assert!(raw.contains("{\"ok\":true}"));
     }
 }

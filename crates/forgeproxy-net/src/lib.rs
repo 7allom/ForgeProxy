@@ -15,6 +15,7 @@ pub mod interactor;
 pub mod pool;
 pub mod upstream;
 pub mod websocket;
+pub(crate) mod yaml;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

@@ -8,9 +8,14 @@ forgeproxy repeat --req <file> [options]
 Send one raw HTTP request and show the response.
 
 Options:
-  --req <path>              The file holding the raw request to send (binary-safe). Required.
+  --req <path>              The file holding the raw request to send (binary-safe). Use `-` to
+                            read from stdin. Required.
   --target <url>            Where to send it; its path comes from the request line. Without
                             this the request's Host header is used, over plain HTTP.
+  --identity <name>         Apply a named session identity from --project.
+  --proxy <url>             Route this request through an upstream proxy (http:// or socks5://).
+  --insecure                Skip upstream TLS certificate verification for this run.
+  --timeout <secs>          Per-request timeout in seconds (default from settings).
   --follow-redirects        Follow 3xx responses to where they point.
   --http2                   Require HTTP/2 (ALPN h2 over HTTPS).
   --http1                   Force HTTP/1.1 instead of Auto ALPN negotiation.
@@ -34,8 +39,8 @@ pub(super) fn sub_repeat_until(
 ) -> i32 {
     let parsed = match SubArgs::parse(
         argv,
-        &["--req", "--target", "--project", "--config"],
-        &["--follow-redirects", "--http2", "--http1", "--update-content-length", "--json"],
+        &["--req", "--target", "--identity", "--proxy", "--timeout", "--project", "--config"],
+        &["--follow-redirects", "--http2", "--http1", "--update-content-length", "--insecure", "--json"],
         &[],
     ) {
         Ok(p) => p,
@@ -52,9 +57,17 @@ pub(super) fn sub_repeat_until(
         let _ = writeln!(err, "repeat needs --req <file>: the raw request to send.");
         return EXIT_FAILED;
     };
-    let raw_bytes = match read_request_bytes(req_path) {
-        Ok(b) => b,
-        Err(e) => return refuse(err, &e),
+    let raw_bytes = if req_path == "-" {
+        let mut buf = Vec::new();
+        if let Err(e) = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf) {
+            return refuse(err, &format!("Couldn't read request from stdin: {e}"));
+        }
+        buf
+    } else {
+        match read_request_bytes(req_path) {
+            Ok(b) => b,
+            Err(e) => return refuse(err, &e),
+        }
     };
     let head_preview = String::from_utf8_lossy(crate::http::split_head_body_bytes(&raw_bytes).0).into_owned();
     let target_url = match request_url(&head_preview, parsed.value("--target")) {
@@ -86,6 +99,28 @@ pub(super) fn sub_repeat_until(
     };
     let parts = crate::http::parse_raw_request_bytes(&raw_bytes);
     let preserve_content_length = !parsed.has("--update-content-length") && parts.content_length.is_some();
+    let mut send_options = effective_settings.send_options();
+    if let Some(proxy_str) = parsed.value("--proxy") {
+        match super::scan_cmd::parse_cli_proxy(proxy_str) {
+            Ok(p) => send_options.net.upstream = p,
+            Err(e) => return refuse(err, &e),
+        }
+    }
+    if parsed.has("--insecure") {
+        send_options.net.verify_tls = false;
+    }
+    if parsed.value("--timeout").is_some() {
+        let secs = match parsed.number("--timeout", 15) {
+            Ok(n) => n.clamp(1, 300),
+            Err(e) => return refuse(err, &e),
+        };
+        send_options.timeout = std::time::Duration::from_secs(secs as u64);
+    }
+    let identity_name = parsed
+        .value("--identity")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let req = crate::repeater::RepeaterSendRequest {
         raw_bytes,
         target_url,
@@ -93,7 +128,7 @@ pub(super) fn sub_repeat_until(
         follow_redirects: parsed.has("--follow-redirects"),
         unpack_response: true,
         preserve_content_length,
-        identity_name: None,
+        identity_name,
     };
     let env = crate::repeater::RepeaterEnv {
         match_replace: proj
@@ -104,7 +139,7 @@ pub(super) fn sub_repeat_until(
             .as_ref()
             .map(|p| p.file.scope())
             .unwrap_or_default(),
-        send_options: effective_settings.send_options(),
+        send_options,
         session: shared_session.clone(),
         recorder: proj.as_ref().map(|p| p.recorder(effective_settings.max_entries)),
     };
