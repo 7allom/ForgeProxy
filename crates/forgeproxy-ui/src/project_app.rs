@@ -73,11 +73,58 @@ pub fn snapshot(app: &App) -> ProjectFile {
         overrides: app.overrides.clone(),
         imported_findings: app.findings.clone(),
         scan_profiles: app.scan_profiles.clone(),
+        active_scan_profile: app.active_scan_profile,
         session: app
             .session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
+        seq_template: app.seq_template.clone(),
+        seq_origin: app.seq_origin.clone(),
+        seq_location: app.seq_location.clone(),
+        seq_format: app.seq_format,
+        seq_target_samples: app.seq_target_samples,
+        seq_samples: app.seq_samples.clone(),
+        seq_paste: app.seq_paste.clone(),
+        seq_analysis: app.seq_analysis.clone(),
+        comparer_items: app.comparer_items.clone(),
+        comparer_sel_a: app.comparer_sel_a,
+        comparer_sel_b: app.comparer_sel_b,
+        comparer_next_id: app.comparer_next_id,
+        dec_blocks: app
+            .dec_blocks
+            .iter()
+            .map(|b| project::DecoderBlock {
+                text: b.text.clone(),
+                hex: b.hex,
+                label: b.label.clone(),
+            })
+            .collect(),
+        dec_raw: app.dec_raw.clone(),
+        dec_hex_input: app.dec_hex_input.clone(),
+        dec_view: app.dec_view,
+        dec_hmac_key: app.dec_hmac_key.clone(),
+        jwt_input: app.jwt_input.clone(),
+        disc_base_url: app.disc_base_url.clone(),
+        disc_source: app.disc_source.clone(),
+        disc_list: app.disc_list.clone(),
+        disc_include_sitemap: app.disc_include_sitemap,
+        disc_extensions: app.disc_extensions.clone(),
+        disc_max_depth: app.disc_max_depth,
+        disc_max_requests: app.disc_max_requests,
+        disc_concurrency: app.disc_concurrency,
+        disc_delay_ms: app.disc_delay_ms,
+        disc_respect_scope: app.disc_respect_scope,
+        disc_hits: app.disc_hits.clone(),
+        rep_ws_mode: app.rep_ws_mode,
+        ws_rep_url: app.ws_rep_url.clone(),
+        ws_rep_headers: app.ws_rep_headers.clone(),
+        ws_rep_messages: app.ws_rep_messages.clone(),
+        ws_rep_draft: app.ws_rep_draft.clone(),
+        ws_rep_binary: app.ws_rep_binary,
+        ws_iter_source: app.ws_iter_source.clone(),
+        ws_iter_list: app.ws_iter_list.clone(),
+        ws_iter_delay_ms: app.ws_iter_delay_ms,
     }
 }
 
@@ -106,14 +153,29 @@ pub fn autosave(app: &mut App) {
         return;
     }
     app.autosave.last = std::time::Instant::now();
+    let gen = app
+        .autosave
+        .seq
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
     let file = snapshot(app);
-    let (store, written, events) = (
+    let (store, written, write_lock, committed_seq, events) = (
         app.global.history.clone(),
         app.autosave.written.clone(),
+        app.autosave.write_lock.clone(),
+        app.autosave.committed_seq.clone(),
         app.global.proxy.events.clone(),
     );
     std::thread::spawn(move || {
-        if let Err(e) = project::autosave_now(&file, &store, &path, &written) {
+        if let Err(e) = project::autosave_serialized(
+            &file,
+            &store,
+            &path,
+            &written,
+            &write_lock,
+            &committed_seq,
+            gen,
+        ) {
             crate::events::log_error(&events, format!("Autosave: {e}"));
         }
     });
@@ -296,7 +358,77 @@ pub fn apply_all(app: &mut App, f: ProjectFile) {
     } else {
         f.scan_profiles
     };
+    app.active_scan_profile = f
+        .active_scan_profile
+        .min(app.scan_profiles.len().saturating_sub(1));
     *app.session.lock().unwrap_or_else(|e| e.into_inner()) = f.session;
+    // Sequencer
+    app.seq_template = f.seq_template;
+    app.seq_origin = f.seq_origin;
+    app.seq_location = f.seq_location;
+    app.seq_format = f.seq_format;
+    app.seq_target_samples = f.seq_target_samples.max(1);
+    app.seq_samples = f.seq_samples;
+    app.seq_paste = f.seq_paste;
+    app.seq_analysis = f.seq_analysis;
+    // Comparer
+    let cmp_max = f.comparer_items.iter().map(|it| it.id).max().unwrap_or(0);
+    app.comparer_items = f.comparer_items;
+    app.comparer_sel_a = f
+        .comparer_sel_a
+        .filter(|id| app.comparer_items.iter().any(|it| it.id == *id));
+    app.comparer_sel_b = f
+        .comparer_sel_b
+        .filter(|id| app.comparer_items.iter().any(|it| it.id == *id));
+    app.comparer_next_id = f.comparer_next_id.max(cmp_max);
+    // Decoder & JWT
+    if !f.dec_blocks.is_empty() {
+        let blocks: Vec<crate::state::DecBlock> = f
+            .dec_blocks
+            .into_iter()
+            .map(|b| crate::state::DecBlock {
+                text: b.text,
+                hex: b.hex,
+                label: b.label,
+            })
+            .collect();
+        let mut raw = f.dec_raw;
+        if raw.len() < blocks.len() {
+            for b in blocks.iter().skip(raw.len()) {
+                raw.push(b.text.as_bytes().to_vec());
+            }
+        } else if raw.len() > blocks.len() {
+            raw.truncate(blocks.len());
+        }
+        app.dec_blocks = blocks;
+        app.dec_raw = raw;
+    }
+    app.dec_hex_input = f.dec_hex_input;
+    app.dec_view = f.dec_view;
+    app.dec_hmac_key = f.dec_hmac_key;
+    app.jwt_input = f.jwt_input;
+    // Discovery
+    app.disc_base_url = f.disc_base_url;
+    app.disc_source = f.disc_source;
+    app.disc_list = f.disc_list;
+    app.disc_include_sitemap = f.disc_include_sitemap;
+    app.disc_extensions = f.disc_extensions;
+    app.disc_max_depth = f.disc_max_depth;
+    app.disc_max_requests = f.disc_max_requests;
+    app.disc_concurrency = f.disc_concurrency.max(1);
+    app.disc_delay_ms = f.disc_delay_ms;
+    app.disc_respect_scope = f.disc_respect_scope;
+    app.disc_hits = f.disc_hits;
+    // WebSocket Replay & WS Iterator
+    app.rep_ws_mode = f.rep_ws_mode;
+    app.ws_rep_url = f.ws_rep_url;
+    app.ws_rep_headers = f.ws_rep_headers;
+    app.ws_rep_messages = f.ws_rep_messages;
+    app.ws_rep_draft = f.ws_rep_draft;
+    app.ws_rep_binary = f.ws_rep_binary;
+    app.ws_iter_source = f.ws_iter_source;
+    app.ws_iter_list = f.ws_iter_list;
+    app.ws_iter_delay_ms = f.ws_iter_delay_ms;
     app.org_collections = f.org_collections;
     app.organizer = f.organizer;
     crate::organizer::renumber(&mut app.project.organizer);
@@ -1438,5 +1570,180 @@ mod tests {
         let restored = app.session.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(restored.macros.len(), 1);
         assert_eq!(restored.macros[0].name, "restored");
+    }
+
+    #[test]
+    fn full_workspace_state_round_trips_across_save_reset_and_open() {
+        let dir = std::env::temp_dir().join(format!("fp_ws_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("workspace.forge").display().to_string();
+
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = App::new(&cc, Some("/dev/null".into()), None, false);
+
+        // Scan profile index.
+        app.scan_profiles = crate::scan::ScanProfile::builtins();
+        app.active_scan_profile = app.scan_profiles.len().saturating_sub(1);
+
+        // Sequencer config, samples, and analysis.
+        app.seq_template = "GET /tok HTTP/1.1\r\nHost: seq.test\r\n\r\n".into();
+        app.seq_origin = "https://seq.test".into();
+        app.seq_location = crate::sequencer::TokenLocation::Header("X-Token".into());
+        app.seq_format = crate::sequencer::TokenFormat::Hex;
+        app.seq_target_samples = 250;
+        app.seq_samples = vec!["aabb".into(), "ccdd".into()];
+        app.seq_paste = "aabb\nccdd".into();
+        app.seq_analysis = Some(crate::sequencer::SequencerAnalysis {
+            sample_count: 2,
+            min_len: 4,
+            max_len: 4,
+            overall_entropy: 2.0,
+            max_possible_entropy: 2.0,
+            per_char_entropy: vec![1.0, 1.0, 1.0, 1.0],
+            char_distribution: [('a', 2), ('b', 2)].into_iter().collect(),
+            monobit_ratio: 0.5,
+            fips_monobit_passed: true,
+            fips_applicable: true,
+            detected_format: crate::sequencer::TokenFormat::Hex,
+            compression_ratio: 0.9,
+            correlation_warning: None,
+        });
+
+        // Comparer items & selection.
+        app.comparer_items = vec![
+            crate::comparer::ComparerItem::from_text(1, "Item A", "hello"),
+            crate::comparer::ComparerItem::from_text(2, "Item B", "world"),
+        ];
+        app.comparer_sel_a = Some(1);
+        app.comparer_sel_b = Some(2);
+        app.comparer_next_id = 2;
+
+        // Decoder pipeline (including binary raw stage) & JWT.
+        app.dec_blocks = vec![
+            crate::state::DecBlock { text: "raw".into(), hex: true, label: None },
+            crate::state::DecBlock { text: "out".into(), hex: false, label: Some("Base64".into()) },
+        ];
+        app.dec_raw = vec![vec![0x00, 0xff, 0x41], b"AP9B".to_vec()];
+        app.dec_hex_input = "00 ff 41".into();
+        app.dec_view = 1;
+        app.dec_hmac_key = "test-hmac-key".into();
+        app.jwt_input = "hdr.pay.sig".into();
+
+        // Discovery config & hits.
+        app.disc_base_url = "https://disc.test/".into();
+        app.disc_source = crate::intruder::InputSource::List;
+        app.disc_list = "admin\napi".into();
+        app.disc_include_sitemap = false;
+        app.disc_extensions = ".json".into();
+        app.disc_max_depth = 3;
+        app.disc_max_requests = 500;
+        app.disc_concurrency = 4;
+        app.disc_delay_ms = 25;
+        app.disc_respect_scope = true;
+        app.disc_hits = vec![crate::discovery::DiscoveryHit {
+            url: "https://disc.test/admin".into(),
+            status: "200 OK".into(),
+            status_code: 200,
+            length: 42,
+            mime: "text/html".into(),
+            is_dir: false,
+            depth: 1,
+            history_id: 1,
+        }];
+
+        // WebSocket Replay & Iterator state.
+        app.rep_ws_mode = true;
+        app.ws_rep_url = "wss://ws.test/socket".into();
+        app.ws_rep_headers = "Origin: https://ws.test".into();
+        app.ws_rep_messages = vec![crate::websocket::WsReplayMsg {
+            id: 1,
+            direction: crate::websocket::Direction::ClientToServer,
+            opcode: crate::websocket::Opcode::Text,
+            payload: "ping".into(),
+            length: 4,
+            time_ms: 99,
+            note: "greeting".into(),
+        }];
+        app.ws_rep_draft = "next".into();
+        app.ws_rep_binary = true;
+        app.ws_iter_list = "m1\nm2".into();
+        app.ws_iter_delay_ms = 75;
+
+        // Repeater tab history & Organizer payload (offloaded to SQLite v4).
+        app.repeater_tabs[0].record_exchange(crate::repeater::RepeaterExchange {
+            method: "GET".into(),
+            url: "https://rep.test/1".into(),
+            request: "GET /1 HTTP/1.1\r\nHost: rep.test\r\n\r\n".into(),
+            response: Some("HTTP/1.1 200 OK\r\n\r\nrep-body".into()),
+            response_status: Some(200),
+            response_time_ms: Some(10),
+            response_bytes: Some(8),
+            status_text: "200 OK".into(),
+            time_ms: 111,
+        });
+        app.organizer.push(crate::organizer::OrgItem {
+            id: 1,
+            collection: crate::organizer::INBOX,
+            method: "GET".into(),
+            host: "org.test".into(),
+            path: "/item".into(),
+            note: "kept".into(),
+            highlight: None,
+            status: crate::organizer::OrgStatus::New,
+            request: "GET /item HTTP/1.1\r\nHost: org.test\r\n\r\n".into(),
+            response: "HTTP/1.1 200 OK\r\n\r\norg-body".into(),
+            url: "https://org.test/item".into(),
+        });
+
+        save(&app, &path).unwrap();
+        reset(&mut app);
+        assert!(app.comparer_items.is_empty());
+        assert!(app.seq_samples.is_empty());
+        assert!(app.disc_hits.is_empty());
+
+        open(&mut app, &path).unwrap();
+
+        assert_eq!(app.active_scan_profile, app.scan_profiles.len().saturating_sub(1));
+        assert_eq!(app.seq_origin, "https://seq.test");
+        assert_eq!(app.seq_location, crate::sequencer::TokenLocation::Header("X-Token".into()));
+        assert_eq!(app.seq_format, crate::sequencer::TokenFormat::Hex);
+        assert_eq!(app.seq_target_samples, 250);
+        assert_eq!(app.seq_samples, vec!["aabb", "ccdd"]);
+        assert_eq!(app.seq_analysis.as_ref().unwrap().sample_count, 2);
+
+        assert_eq!(app.comparer_items.len(), 2);
+        assert_eq!(app.comparer_sel_a, Some(1));
+        assert_eq!(app.comparer_sel_b, Some(2));
+        assert_eq!(app.comparer_next_id, 2);
+
+        assert_eq!(app.dec_blocks.len(), 2);
+        assert_eq!(app.dec_raw[0], vec![0x00, 0xff, 0x41]);
+        assert_eq!(app.dec_hex_input, "00 ff 41");
+        assert_eq!(app.dec_view, 1);
+        assert_eq!(app.dec_hmac_key, "test-hmac-key");
+        assert_eq!(app.jwt_input, "hdr.pay.sig");
+
+        assert_eq!(app.disc_base_url, "https://disc.test/");
+        assert!(!app.disc_include_sitemap);
+        assert_eq!(app.disc_max_depth, 3);
+        assert_eq!(app.disc_hits.len(), 1);
+        assert_eq!(app.disc_hits[0].url, "https://disc.test/admin");
+
+        assert!(app.rep_ws_mode);
+        assert_eq!(app.ws_rep_url, "wss://ws.test/socket");
+        assert_eq!(app.ws_rep_messages.len(), 1);
+        assert_eq!(app.ws_rep_draft, "next");
+        assert!(app.ws_rep_binary);
+        assert_eq!(app.ws_iter_list, "m1\nm2");
+        assert_eq!(app.ws_iter_delay_ms, 75);
+
+        assert_eq!(app.repeater_tabs[0].history.len(), 1);
+        assert!(app.repeater_tabs[0].history[0].response.as_deref().unwrap().contains("rep-body"));
+        assert!(app.organizer[0].response.contains("org-body"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
