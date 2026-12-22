@@ -48,6 +48,7 @@ Opening:
 Other:
   --tab <name>           Open on this tab.
   --light                Open in the light theme.
+  --query <expr>         Filter traffic in --project using the query language and exit.
   --screenshot <path>    Draw a few frames, save a picture of the window, and exit.
   -h, --help             Print this and exit.
   -V, --version          Print the version and exit.
@@ -71,6 +72,7 @@ pub struct Options {
     pub bind: Option<String>,
     pub port: Option<u16>,
     pub target: Option<String>,
+    pub query: Option<String>,
     pub screenshot: Option<String>,
     pub tab: Option<String>,
     pub light: bool,
@@ -184,6 +186,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 o.target = Some(value("an address")?);
                 step = with_value;
             }
+            "--query" => {
+                o.query = Some(value("a query expression")?);
+                step = with_value;
+            }
             "--screenshot" => {
                 o.screenshot = Some(value("a file path")?);
                 step = with_value;
@@ -238,7 +244,7 @@ fn tool_list(tools: &[ExternalTool]) -> String {
 
 /// Carry out whatever the command line asked for that opens no window, and give back the exit
 /// code for it. `None` means there is nothing to do out here and the app should open as usual.
-pub fn run(opts: &Options, out: &mut dyn Write, _err: &mut dyn Write) -> Option<i32> {
+pub fn run(opts: &Options, out: &mut dyn Write, err: &mut dyn Write) -> Option<i32> {
     if opts.help {
         let _ = write!(out, "{USAGE}");
         return Some(EXIT_OK);
@@ -247,7 +253,61 @@ pub fn run(opts: &Options, out: &mut dyn Write, _err: &mut dyn Write) -> Option<
         let _ = writeln!(out, "{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return Some(EXIT_OK);
     }
+    if let Some(query_str) = opts.query.as_deref() {
+        return Some(run_query(opts, query_str, out, err));
+    }
     None
+}
+
+fn run_query(opts: &Options, query_str: &str, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(project_path) = opts.project.as_deref() else {
+        return refuse(err, "--query needs --project <path.forge>.");
+    };
+    let path = Path::new(project_path);
+    if !path.exists() {
+        return refuse(err, &format!("Couldn't find project {project_path}."));
+    }
+    let settings = match crate::settings::UserSettings::load(&opts.config_dir()) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            crate::settings::UserSettings::default()
+        }
+    };
+    let file = match crate::project::read(project_path) {
+        Ok(f) => f,
+        Err(e) => return refuse(err, &e),
+    };
+    let compiled = match forgeproxy_store::query::CompiledQuery::compile(
+        query_str,
+        &file.filter_presets,
+        &settings.filter_presets,
+    ) {
+        Ok(q) => q,
+        Err(e) => return refuse(err, &e.message),
+    };
+    let store = match crate::store::Store::at(path) {
+        Ok(s) => s,
+        Err(e) => return refuse(err, &e),
+    };
+    let ids: std::collections::HashSet<usize> = store.query_entries(&compiled).into_iter().collect();
+    for row in store.rows().iter() {
+        if ids.contains(&row.id) {
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                row.id,
+                row.method,
+                row.status,
+                row.host,
+                row.path,
+                row.tool,
+                row.length,
+                row.elapsed_ms,
+            );
+        }
+    }
+    EXIT_OK
 }
 
 // ======================================================================

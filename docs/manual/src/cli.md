@@ -33,6 +33,7 @@ Valued flags accept either `--flag value` or `--flag=value`. Pass `--` to treat 
 | `--target <url>` | Pre-fill the **Automation > External tools** target bar on startup. |
 | `--tab <name>` | Open directly on the named workspace tab (`dashboard`, `proxy`, `target`, `repeater`, `intruder`, `interactor`, `sequencer`, `decoder`, `comparer`, `organizer`, `automation`). |
 | `--light` | Start in the Light Workstation theme. |
+| `--query <expr>` | Filter traffic in `--project` using the search query language, print matching entries as tab-separated rows, and exit without opening the GUI. |
 | `--screenshot <path>` | Render a few frames, write a PNG screenshot of the window to `<path>`, and exit. |
 | `-h`, `--help` | Print top-level usage text and exit. |
 | `-V`, `--version` | Print the binary version and exit. |

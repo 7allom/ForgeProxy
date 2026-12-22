@@ -2783,10 +2783,10 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].protocol_label(), "HTTP/2");
         assert_eq!(entries[0].protocol_short(), "H2");
-        // Filter expression matches `protocol == HTTP/2`
-        let expr = crate::filter::Expr::parse("protocol == HTTP/2").unwrap();
+        // Filter expression matches `proto:HTTP/2`
+        let expr = crate::query::CompiledQuery::compile("proto:HTTP/2", &[], &[]).unwrap();
         assert!(expr.matches_row(&entries[0]));
-        let expr_h1 = crate::filter::Expr::parse("protocol == HTTP/1.1").unwrap();
+        let expr_h1 = crate::query::CompiledQuery::compile("proto:HTTP/1.1", &[], &[]).unwrap();
         assert!(!expr_h1.matches_row(&entries[0]));
 
         // 2. Direct client (`h2::send_http2_request`, used by Repeater HTTP/2 & CLI --http2)
