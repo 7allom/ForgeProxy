@@ -11,8 +11,8 @@ All global shortcuts can be customized under **Settings > Hotkeys** (persisted u
 | Send to Organizer | `Ctrl+O` | `send_to_organizer` |
 | Send request (Repeater) | `Ctrl+Space` | `send_request` |
 | Toggle Proxy interception | `Ctrl+T` | `toggle_intercept` |
-| Forward intercepted message | `Ctrl+F` | `forward_held` |
-| Drop intercepted message | `Ctrl+D` | `drop_held` |
+| Forward intercepted message *(or Find in message when nothing is held)* | `Ctrl+F` | `forward_held` |
+| Drop intercepted message *(on Proxy > Intercept only)* | `Ctrl+D` | `drop_held` |
 | Open command palette | `Ctrl+K` | `command_palette` |
 | Toggle Inspector panel | `Ctrl+Shift+N` | `toggle_inspector` |
 | Find in message | `Ctrl+Shift+F` | `find_in_message` |
@@ -55,8 +55,8 @@ These built-in interactions work inside tables, editors, and popups without sepa
 In **Settings > Hotkeys**:
 
 - Click a shortcut row to capture a new key chord, or reset individual / all bindings back to defaults.
-- **Reserved keys**: single non-function keys (without `Ctrl`/`Cmd` or `Alt`), standard text-editing chords (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z`, `Ctrl+Y`, `Ctrl+A`), and dialog navigation keys (`Backspace`, `Delete`, `Enter`, `Escape`, `Tab`) are refused so text editors and forms always remain usable.
-- **Conflict detection**: if two actions share the same binding, both rows are highlighted in **Settings > Hotkeys**. Invalid hand-edited entries in `settings.json` fall back cleanly to that action's default binding.
+- **Reserved keys**: single non-function keys (without `Ctrl`/`Cmd` or `Alt`; `F1`–`F20` are allowed bare), plain text-editing chords (`Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z`, `Ctrl+Y`, `Ctrl+A` — adding `Shift` or `Alt` unlocks them, e.g., `Ctrl+Shift+C`), and dialog navigation keys (`Backspace`, `Delete`, `Enter`, `Escape`, `Tab`, even with modifiers) are refused so text editors and forms always remain usable.
+- **Conflict detection**: if two actions share the same binding, both rows are highlighted in **Settings > Hotkeys**. Hand-edited `settings.json` entries accept `Ctrl`/`Control`/`Cmd`/`Command`, `Alt`/`Option`, and `Shift`; invalid entries fall back cleanly to that action's default binding.
 
 ## Command Palette (`Ctrl+K`)
 

@@ -32,7 +32,7 @@ Every project is a SQLite database (WAL mode, current schema version `5`, `Proje
 - **SQLite tables** (disk-backed, streamed on demand):
   - `entries` + `entries_fts`: HTTP/HTTPS request/response metadata, raw bodies, and FTS5 full-text index.
   - `websocket_messages`: captured WebSocket frames.
-  - `tool_runs`: bounded history of completed external tool runs (up to 200 runs, 64 KiB output cap per run).
+  - `tool_runs`: bounded history of completed external tool runs (up to `200` runs; keeps `32 KiB` per stream for `stdout`/`stderr` in the console record, while reading up to `4 MiB` for findings parsing).
   - `intruder_results`: streamed Intruder attack rows.
   - `repeater_history`: per-tab Repeater send history (up to 50 entries per tab).
   - `organizer_payloads`: raw request/response bodies for Organizer items.

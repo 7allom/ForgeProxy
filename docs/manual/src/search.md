@@ -15,12 +15,12 @@ Both **Proxy > HTTP history** and **Target > Site map** share a unified query ba
 
 ## Operators
 
-All text comparisons are **case-insensitive** (except `/regex/c`). Quoting a value (`host:"^cdn."` or `path:"?id=1"`) disables prefix operators (`=`, `~`, `^`, `$`) and `*`/`?` globbing, matching the literal string using the key's default match mode.
+All text comparisons are **case-insensitive** (except `/regex/c`). Quoting a value (`host:"^cdn."` or `path:"?id=1"`) disables prefix operators (`=`, `~`, `^`, `$`), `*`/`?` globbing, and CSV splitting on general text keys (`host:`, `path:`, `method:`, `mime:`, `tag:`, `comment:`, `highlight:`, `op:`, `proto:`). It does **not** disable splitting inside `header:`/`req.header:`/`res.header:` (use `:=` or `:~` for literal header values), `json:`, `ext:`, `source:`, `has:`, or numeric keys.
 
 | Operator | Meaning | Supported Keys | Examples |
 | :--- | :--- | :--- | :--- |
 | `=` | Exact match (single `=`, not `==`; optional on numeric keys) | `host:`, `path:`, `mime:`, `method:`, `tag:`, `comment:`, `highlight:`, `op:`, `proto:`, `header:` (name & `name=value`), `status:`, `size:`, `time:`, `row:`/`id:`, `json:` (`path=val`) | `host:=app.test`, `highlight:=none`, `status:=200`, `json:user.role=admin` |
-| `:=` | Exact literal value match (does not interpret `^`, `$`, `*`, `?`) | `header:` / `req.header:` / `res.header:` (`name:=val`), `json:` (`path:=val`) | `header:x-env:=prod`, `json:ok:=true` |
+| `:=` | Exact literal value match (does not interpret `^`, `$`, `*`, `?`; alias for `=` on `json:`) | `header:` / `req.header:` / `res.header:` (`name:=val`), `json:` (`path:=val`) | `header:x-env:=prod`, `json:ok:=true` |
 | `~` | Explicit substring match (overrides exact-match default) | `host:`, `path:`, `mime:`, `method:`, `tag:`, `comment:`, `highlight:`, `op:`, `proto:`, `header:` (name & `name=value`) | `header:~x-custom`, `method:~PO` |
 | `:~` | Literal substring value match (does not interpret `^`, `$`, `*`, `?`) | `header:` / `req.header:` / `res.header:` (`name:~val`) | `res.header:set-cookie:~httponly` |
 | `^` | Starts-with (prefix) match | `host:`, `path:`, `mime:`, `method:`, `tag:`, `comment:`, `highlight:`, `op:`, `proto:`, `header:` (name & `name=value`) | `host:^cdn.`, `path:^/admin`, `header:^x-rate`, `header:authorization=^bearer`, `tag:^auth-` |
@@ -39,18 +39,18 @@ All text comparisons are **case-insensitive** (except `/regex/c`). Quoting a val
 | *(bare word / `"phrase"`)* | FTS5 match across all indexed fields | `csrf_token`, `"stack trace"` |
 | `/regex/` | Full-message regex (`/pat/i` default, `/pat/c` case-sensitive) | `/bearer\s+[a-z0-9._-]+/` |
 | `host:` | Substring default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/`, CSV | `host:api`, `host:=app.test`, `host:^cdn.`, `host:$.internal` |
-| `path:` | Substring default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/`, CSV (simple `/v1/` matches literal substring) | `path:/v1/`, `path:^/admin`, `path:$.json`, `path:/\d+$/` |
+| `path:` | Substring default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/`, CSV (simple `/v1/` with only letters, digits, `_`, `-`, `/` and no `/c` matches literal substring) | `path:/v1/`, `path:^/admin`, `path:$.json`, `path:/\d+$/` |
 | `method:` (`m:`) | Exact default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/`, CSV | `method:POST`, `m:PUT,PATCH,DELETE` |
 | `status:` (`s:`) | Exact, `Nxx` class, range `..`, `=`/`<`/`<=`/`>`/`>=`, CSV | `status:403`, `s:4xx`, `status:400..499`, `status:>=500` |
 | `req:` | FTS5 on request headers & body, or `/regex/[i\|c]` | `req:grant_type`, `req:/user=\d+/` |
 | `res:` (`resp:`) | FTS5 on response headers & body, or `/regex/[i\|c]` | `res:"role"`, `res:/"admin"\s*:\s*true/` |
-| `header:` (`h:`) | Header presence (`name`) or same-line match (`name=val`, `name:=val`, `name:~val`); name defaults to exact, `=val` defaults to substring; both support `=`, `~`, `^`, `$`, `*`/`?` glob | `header:set-cookie`, `header:^x-rate`, `header:authorization=^bearer` |
+| `header:` (`h:`) | Header presence (`name`) or same-line match (`name=val`, `name:=val`, `name:~val`; checked in order `:=`, `:~`, `=`). Name defaults to exact, `=val` defaults to substring; both support `=`, `~`, `^`, `$`, `*`/`?` glob. Does not accept `/regex/`. | `header:set-cookie`, `header:^x-rate`, `header:authorization=^bearer` |
 | `req.header:` / `res.header:` (`resp.header:`) | Same as `header:`, scoped to request or response headers | `res.header:set-cookie:~httponly`, `req.header:x-api-key` |
 | `mime:` | Substring default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/`, CSV | `mime:json`, `mime:$+json`, `mime:html,xml` |
 | `ext:` | Path file extension (leading `.` stripped automatically, case-insensitive, CSV) | `-ext:js,css,png,jpg,svg,woff2,ico` |
 | `size:` (`len:`) | Response bytes; units `b` (default), `kb`/`kib` (1,024 B), `mb`/`mib` (1,048,576 B); decimals, range/cmp, CSV | `size:>10kb`, `size:0.5mb..2mb`, `size:0,>4096` |
 | `time:` (`ms:`) | Round-trip time; units `ms` (default), `s` (1,000 ms); decimals, range/cmp, CSV | `time:>500ms`, `time:100ms..1.5s` |
-| `has:` | Presence flags (CSV is `OR`; space-separate for `AND`): `cookie` (`cookies`), `auth` (`authorization`), `body`, `json`, `graphql` (`gql`, `op`), `highlight` (`highlighted`), `comment` (`note`), `tag` (`tags`) | `has:cookie,auth`, `has:json has:comment`, `has:gql` |
+| `has:` | Presence flags (CSV is `OR`; space-separate for `AND`): `cookie` (`cookies`: `Cookie`/`Set-Cookie`), `auth` (`authorization`: `Authorization`/`Proxy-Authorization`/`X-Api-Key`), `body` (non-empty), `json` (non-binary body starting with `{` or `[`), `graphql` (`gql`, `op`), `highlight` (`highlighted`), `comment` (`note`), `tag` (`tags`) | `has:cookie,auth`, `has:json has:comment`, `has:gql` |
 | `source:` (`tool:`) | Exact originating tool name (case-insensitive, CSV) | `source:Proxy`, `tool:Repeater,Scanner` |
 | `row:` (`id:`) | Numeric history ID, range/cmp, CSV | `id:42`, `row:100..200`, `id:1,5,>50` |
 | `tag:` (`tags:`) | User tag substring default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/` (single value, no CSV) | `tag:idor`, `tag:^auth-`, `tag:=confirmed` |
@@ -58,7 +58,7 @@ All text comparisons are **case-insensitive** (except `/regex/c`). Quoting a val
 | `highlight:` | Highlight color name substring default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/`; special exact values `=none` and `=any` | `highlight:red`, `highlight:=any`, `highlight:=none` |
 | `op:` (`graphql:`) | GraphQL operation name/kind substring default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/` | `op:mutation`, `graphql:^Get`, `op:$User` |
 | `proto:` (`protocol:`) | HTTP protocol label (`HTTP/1.1`, `HTTP/2`, `h1`, `h2`) substring default; supports `=`, `~`, `^`, `$`, `*`/`?` glob, `/re/` | `proto:h2`, `protocol:^HTTP/1` |
-| `json:` | JSON body path/value across response then request (`path`, `path=val`, `path:=val`, `path!=val`; dotted keys + `[i]` or `.i` array indices; scalar comparisons) | `json:user.role=admin`, `json:items[0].id!=0`, `json:meta.next` |
+| `json:` | JSON body path/value across response then request (`path`, `path=val`, `path:=val`, `path!=val`; dotted keys + `[i]` or `.i` array indices). Strings, `true`/`false`, and `null` compare case-insensitively; numbers match exact text or float within `f64::EPSILON`; `!=` requires the path to exist and hold a scalar. | `json:user.role=admin`, `json:items[0].id!=0`, `json:meta.next` |
 | `preset:` (`p:`) | Expand a saved or built-in preset (case-insensitive) | `preset:no-static`, `-p:errors-only` |
 
 ## Saved & Built-in Presets
@@ -82,6 +82,6 @@ Open the **Presets** dropdown next to the query bar to apply (`preset:<name>`), 
 
 ## Indexing Limits & Backfill
 
-- **FTS5 limits**: text queries index up to **16 KiB** of headers and **64 KiB** of text body per message. Binary MIME types (images, audio, video, fonts, archives, PDFs, Wasm) and bodies with NUL or >30% control bytes skip body indexing while still indexing headers.
+- **FTS5 limits**: text queries index up to **16 KiB** of headers and **64 KiB** of text body per message. Binary MIME types (`image/*`, `audio/*`, `video/*`, `font/*`, `application/octet-stream`, `application/pdf`, `application/zip`, `application/gzip`, `application/wasm`, `application/vnd.ms-fontobject`) and bodies whose first **512 bytes** contain NUL or >30% non-whitespace ASCII control bytes (`< 0x20`, excluding `\t`, `\n`, `\r`) skip body indexing while still indexing headers.
 - **Full-body queries**: `/regex/` and `json:` inspect the full captured message up to `max_body_kib`.
 - **Upgrading older `.forge` files**: projects with <= 2,000 entries backfill synchronously on open; larger projects backfill in background chunks of 250 entries (resumable across restarts) with an `Indexing history (X / Y)…` status indicator.
