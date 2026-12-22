@@ -253,6 +253,7 @@ fn presets_dropdown(
     let mut delete_target: Option<(PresetScope, String)> = None;
     let mut commit_rename: Option<(PresetScope, String, String)> = None;
     let mut do_save = false;
+    let mut open_search_docs = false;
 
     theme::menu_button(ui, p, (salt, "presets_menu"), &label, |ui| {
         ui.set_min_width(270.0);
@@ -321,7 +322,18 @@ fn presets_dropdown(
             });
 
         ui.separator();
-        ui.label(RichText::new("Save current filter").size(theme::FONT_CAPTION).color(p.disabled));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Save current filter").size(theme::FONT_CAPTION).color(p.disabled));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::icon_help(ui, p)
+                    .on_hover_text("Open Traffic Search & Query Language documentation")
+                    .clicked()
+                {
+                    open_search_docs = true;
+                    theme::close_bar_popup(ui);
+                }
+            });
+        });
         let can_save = !query.trim().is_empty() && query_valid;
         ui.add(
             egui::TextEdit::singleline(&mut qb.save_name)
@@ -347,6 +359,10 @@ fn presets_dropdown(
         }
     })
     .on_hover_text("Toggle multiple filter presets or save the current query");
+
+    if open_search_docs {
+        crate::actions::open_docs_page(app, "search");
+    }
 
     if let Some((name, checked)) = toggle_preset {
         if checked {

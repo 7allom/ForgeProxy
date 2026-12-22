@@ -1,271 +1,309 @@
-# CLI Reference
+# Command-Line Interface
 
-Every ForgeProxy subcommand runs headlessly without a display server and supports `--help`.
+Every ForgeProxy subcommand runs headlessly without a display server and accepts `-h` / `--help`. When invoked without a subcommand, `forgeproxy` launches the desktop GUI.
 
 ```text
 forgeproxy [<subcommand>] [options] [<project.forge>]
 ```
 
-Flags that take a value accept either `--flag value` or `--flag=value`.
+Valued flags accept either `--flag value` or `--flag=value`. Pass `--` to treat remaining positional arguments literally.
 
-## Exit Codes
+## Exit Codes & Environment Variables
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Success (everything asked for completed). |
-| `1` | Invalid command line, I/O error, or an unfinished run. |
-| `2` | `--fail-on-findings` / `--fail-on` triggered on reported issues, or `forgeproxy docs` was given an unknown page slug. |
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Requested command completed cleanly. |
+| `1` | Invalid command-line arguments, file/network I/O failure, or aborted run. |
+| `2` | `--fail-on-findings` or `--fail-on` matched reported findings, or `forgeproxy docs` was given an unknown page slug. |
 
-## Top-Level Options (No Subcommand)
+| Environment Variable | Purpose |
+| :--- | :--- |
+| `FORGEPROXY_CONFIG_DIR` | Override the configuration directory (`settings.json`, `ca.crt`, `ca.key`), equivalent to `--config <dir>`. |
+| `FORGEPROXY_LOGIN_PASSWORD` | Supply the login password for `forgeproxy scan --login-user` without exposing it in `argv` or shell history. |
+| `FORGEPROXY_SECRET_<KEY>` | Supply runtime macro secrets (`{{secret:<key>}}`) in memory during headless session/macro replay. |
 
-### Opening
+## Desktop Launch Options (No Subcommand)
 
-- `<project.forge>` / `--project <path>`: Open or create this `.forge` project file.
-- `--config <dir>`: Read and write `settings.json` and CA files in `<dir>` instead of the default config directory.
-- `--bind <host>`: Override the proxy listener bind address.
-- `--port <1-65535>`: Override the proxy listener port.
-- `--target <url>`: Pre-fill the Automation tab's target bar on startup.
-
-### Other Top-Level Flags
-
-- `--tab <name>`: Open the GUI on the named tab.
-- `--light`: Launch the GUI in the Light Workstation theme.
-- `--screenshot <path>`: Render a few frames, save a PNG screenshot of the window, and exit.
-- `-h`, `--help`: Print usage text and exit.
-- `-V`, `--version`: Print version and exit.
+| Flag | Description |
+| :--- | :--- |
+| `<project.forge>` / `--project <path>` | Open or create this `.forge` project file at startup. |
+| `--config <dir>` | Read and write `settings.json` and Root CA files in `<dir>` instead of the default config folder. |
+| `--bind <host>` | Listen for proxy traffic on `<host>` instead of the saved bind address. |
+| `--port <1-65535>` | Listen on `<port>` instead of the saved proxy port. |
+| `--target <url>` | Pre-fill the **Automation > External tools** target bar on startup. |
+| `--tab <name>` | Open directly on the named workspace tab (`dashboard`, `proxy`, `target`, `repeater`, `intruder`, `interactor`, `sequencer`, `decoder`, `comparer`, `organizer`, `automation`). |
+| `--light` | Start in the Light Workstation theme. |
+| `--screenshot <path>` | Render a few frames, write a PNG screenshot of the window to `<path>`, and exit. |
+| `-h`, `--help` | Print top-level usage text and exit. |
+| `-V`, `--version` | Print the binary version and exit. |
 
 ---
 
-## scan {#cli-scan}
+## `scan` {#cli-scan}
 
-Crawl and audit a URL or a single raw request for issues.
+Crawl and audit a target URL—or audit a single raw HTTP request—and optionally gate CI pipelines on newly introduced findings.
 
 ```bash
-forgeproxy scan [<url>] [options]
+forgeproxy scan <url> [options]
+forgeproxy scan --req <file> [<url>] [options]
 ```
 
 | Flag | Description |
-| --- | --- |
-| `--req <path>` | Audit this raw HTTP request instead of a `GET` of `<url>`. |
-| `--crawl` | Follow same-site links rather than auditing only the entry page. |
-| `--profile <name>` | Apply a named scan profile (`Standard`, `Quick Passive`, `Thorough Audit`, or project profile). |
-| `--intensity <level>` | Probe intensity: `passive`, `light`, `standard` (default), or `thorough`. |
-| `--login-user <name>` | Username submitted to the first discovered login form. |
-| `--login-password <pw>` | Password for form login (prefer `FORGEPROXY_LOGIN_PASSWORD` or `--login-password-file`). |
-| `--login-password-file <p>` | Read the login password from a file (trailing newline trimmed). |
-| `--login-url <url>` | Explicit login page URL to authenticate at before crawling. |
-| `--login-in-indicator <s>` | Substring expected in the response after a successful login. |
-| `--login-out-indicator <s>` | Substring indicating the session expired and needs re-login. |
-| `--header "Name: value"` | Send an extra header with every request (repeatable). |
-| `--cookie <cookies>` | Seed cookies (`"a=1; b=2"`) for the scan. |
-| `--include <prefix>` | Add a scope include prefix rule (repeatable). |
-| `--exclude <prefix>` | Add a scope exclude prefix rule (repeatable). |
-| `--proxy <url>` | Route scan traffic through an `http://` or `socks5://` upstream proxy. |
+| :--- | :--- |
+| `--req <path>` | Audit this raw HTTP request file instead of sending `GET <url>`. |
+| `--crawl` | Follow same-site links rather than auditing only the entry URL. |
+| `--profile <name>` | Apply a named scan profile (`Standard`, `Quick Passive`, `Thorough Audit`, or a custom profile from `--project`). Explicit flags override profile fields. |
+| `--intensity <level>` | Audit intensity: `passive`, `light`, `standard` (default), or `thorough`. |
+| `--login-user <name>` | Submit credentials to the first discovered login form and verify session rotation. |
+| `--login-password <pw>` | Password for `--login-user` (prefer `FORGEPROXY_LOGIN_PASSWORD` or `--login-password-file`). |
+| `--login-password-file <p>` | Read the form-login password from `<p>` (trailing newline trimmed). |
+| `--login-url <url>` | Explicit login page URL to authenticate against before crawling. |
+| `--login-in-indicator <s>` | Substring expected in responses when authenticated. |
+| `--login-out-indicator <s>` | Substring indicating session expiry and triggering automatic re-login. |
+| `--header "Name: value"` | Attach an extra HTTP header to every scan request (repeatable). |
+| `--cookie <cookies>` | Seed initial cookies (`"a=1; b=2"`). |
+| `--include <prefix>` | Add a scope include URL prefix rule (repeatable). |
+| `--exclude <prefix>` | Add a scope exclude URL prefix rule (repeatable). |
+| `--proxy <url>` | Route scan traffic through an upstream `http://` or `socks5://` proxy. |
 | `--insecure` | Skip upstream TLS certificate verification for this run. |
 | `--timeout <secs>` | Per-request timeout in seconds (default `15`). |
-| `--session-file <path>` | Load a JSON `SessionManager` (cookie jar, login macros, session rules, identities). |
-| `--compare-cookie <c>` | Replay authenticated endpoints with a secondary `Cookie` header. |
+| `--session-file <path>` | Load a JSON `SessionManager` (cookie jar, login macros, session rules, user identities). |
+| `--compare-cookie <c>` | Replay authenticated endpoints with a secondary `Cookie` header for access-control comparison. |
 | `--compare-auth <hdr>` | Replay authenticated endpoints with a secondary `Authorization` value. |
 | `--compare-anonymous` | Replay authenticated endpoints with credentials stripped. |
-| `--depth <n>` | Maximum crawl depth (default `4`). |
+| `--depth <n>` | Maximum crawl link depth (default `4`). |
 | `--max-pages <n>` | Maximum crawled pages (default `1500`). |
-| `--max-duration <secs>` | Stop the scan after this many seconds and flush partial results. |
-| `--project <path>` | Save findings and captured traffic into a `.forge` file. |
-| `--report <path>` | Write findings (`.sarif`, `.md`, `.json`, `.xml`, else HTML). |
-| `--baseline <path>` | Compare against a prior JSON/SARIF report and gate only new findings. |
-| `--fail-on-findings` | Exit `2` when one or more issues are reported. |
-| `--fail-on <severity>` | Exit `2` only for issues of `info`, `low`, `medium`, `high`, or `critical` severity or worse. |
-| `--min-confidence <c>` | Minimum confidence (`tentative`, `firm`, `certain`) for output, `--report`, and `--fail-on`. |
-| `--json` | Print findings as JSON instead of a table. |
-| `--interactor <server>` | Interactor relay URL for out-of-band checks. |
-| `--interactor-token <t>` | Authorization token for the Interactor relay. |
-| `--oast-settle-ms <n>` | Wait time in milliseconds before polling the relay (default `2000`). |
+| `--max-duration <secs>` | Stop after `<secs>` seconds and flush partial results cleanly. |
+| `--project <path>` | Persist captured traffic and findings into this `.forge` project file. |
+| `--report <path>` | Write findings report (`.sarif`, `.md`, `.json`, `.xml`, or HTML by default). |
+| `--baseline <path>` | Diff against a prior JSON or SARIF report so only new findings are surfaced and gated. |
+| `--fail-on-findings` | Exit `2` when one or more findings are reported. |
+| `--fail-on <severity>` | Exit `2` for findings at or above `info`, `low`, `medium`, `high`, or `critical`. |
+| `--min-confidence <c>` | Minimum confidence (`tentative`, `firm`, `certain`) for stdout, `--report`, and `--fail-on`. |
+| `--json` | Emit findings as JSON on stdout instead of a summary table. |
+| `--interactor <server>` | Interactsh relay URL (or comma-separated list) for out-of-band checks. |
+| `--interactor-token <t>` | Authorization token for a private Interactsh relay. |
+| `--oast-settle-ms <n>` | Delay in milliseconds before polling the relay after probes finish (default `2000`). |
 | `--delay-ms <n>` | Minimum delay between requests in milliseconds (default `0`). |
-| `--retries <n>` | Retries after a network failure (default `2`). |
-| `--no-backoff` | Disable automatic pause/retry on HTTP `429` or `503`. |
-| `--from-openapi <path>` | Seed endpoints from OpenAPI/Swagger JSON. |
-| `--from-postman <path>` | Seed requests from a Postman Collection JSON. |
-| `--from-har <path>` | Seed requests from a HAR 1.2 archive. |
-| `--from-graphql <path>` | Seed operations from a GraphQL introspection JSON schema. |
-| `--jwt-keys <path>` | Candidate HMAC keys (one per line) for offline JWT key verification. |
-| `--browser-crawl` | Drive headless Chromium over CDP for JS-rendered SPAs and DOM sinks. |
+| `--retries <n>` | Retries on transient network failure (default `2`). |
+| `--no-backoff` | Disable automatic pause and retry on HTTP `429` or `503`. |
+| `--from-openapi <path>` | Seed scan endpoints from an OpenAPI / Swagger file. |
+| `--from-postman <path>` | Seed scan requests from a Postman Collection JSON file. |
+| `--from-har <path>` | Seed scan requests from a HAR 1.2 archive. |
+| `--from-graphql <path>` | Seed operations from a GraphQL introspection JSON file. |
+| `--jwt-keys <path>` | Candidate HMAC secrets (one per line) for offline JWT signature checks. |
+| `--browser-crawl` | Drive headless Chromium over CDP for client-rendered SPAs and DOM analysis. |
 | `--browser-binary <p>` | Explicit Chromium/Chrome binary path for `--browser-crawl`. |
-| `--browser-login <path>` | JSON file of browser login steps (`navigate`/`fill`/`click`/`wait`) replayed over CDP. |
+| `--browser-login <path>` | JSON array of CDP login steps (`navigate`, `fill`, `click`, `wait_for_selector`, `wait_ms`). |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
+
+```bash
+# Seed endpoints from OpenAPI, audit http://localhost:3000, and write SARIF
+forgeproxy scan http://localhost:3000 \
+  --from-openapi openapi.json \
+  --intensity light \
+  --report api-qa.sarif \
+  --fail-on medium
+```
 
 ---
 
-## intruder {#cli-intruder}
+## `intruder` {#cli-intruder}
 
-Replay a request with an input iteration set substituted into `§`-marked positions.
+Replay a raw HTTP request template across one or more input iteration sets substituted into `§...§` positions.
 
 ```bash
 forgeproxy intruder --req <file> (--wordlist <file> | --numbers <range> | --charset <chars>) [options]
+forgeproxy intruder --attack-config <file.json> [options]
 ```
 
 | Flag | Description |
-| --- | --- |
-| `--req <path>` | Raw request file containing `§§` markers (required). |
-| `--wordlist <path>` | Stream one value per line from `<path>`. |
-| `--numbers <range>` | Numeric range `FROM:TO[:STEP[:PAD]]` (for example `1:500` or `0:1000:10:4`). |
-| `--charset <chars>` | Character set for generated combinations of lengths `--length`. |
-| `--length <min[:max]>` | Lengths to generate with `--charset` (default `1`). |
-| `--prefix <text>` | Prefix prepended to each generated value with `--numbers` or `--charset`. |
-| `--target <url>` | Destination URL (defaults to the request's `Host` header). |
-| `--attack-type <kind>` | Attack mode: `sniper` (default), `battering-ram`, `pitchfork`, or `cluster-bomb`. |
-| `--battering-ram` | Shortcut for `--attack-type battering-ram`: place the same value in every marked position at once. |
-| `--pitchfork` | Shortcut for `--attack-type pitchfork`: pair multiple input sets side by side (one per position). |
-| `--cluster-bomb` | Shortcut for `--attack-type cluster-bomb`: Cartesian product across multiple input sets. |
-| `--threads <n>` | Concurrent in-flight requests (default `10`). |
-| `--delay-ms <n>` | Minimum delay between requests across all threads. |
-| `--retries <n>` | Retries after a network failure (default `2`). |
-| `--no-backoff` | Disable automatic pause/retry on HTTP `429`/`503`. |
-| `--match-status <csv>` | Keep only matching status codes or classes (for example `200,3xx`). |
-| `--hide-length <csv>` | Drop results matching these response body lengths. |
-| `--grep <pattern>` | Flag responses matching a substring or `re:<regex>` (repeatable). |
-| `--extract <name=re>` | Extract capture group 1 into a named column (repeatable). |
-| `--baseline` | Compare each response against an unmodified baseline request. |
-| `--only-diff` | With `--baseline`, show only responses differing from the baseline. |
-| `--attack-config <path>` | Load a saved JSON Intruder configuration. |
-| `--raw-payloads` | Substitute values byte-for-byte without percent-encoding delimiter characters. |
-| `--project <path>` | Persist captured exchanges into a `.forge` file. |
-| `--json` | Print results as JSON instead of a table. |
+| :--- | :--- |
+| `--req <path>` | Raw HTTP request file with `§...§` markers (required unless `--attack-config` supplies the template). |
+| `--wordlist <path>` | Stream one candidate per line from `<path>` (repeatable for `--pitchfork` / `--cluster-bomb`). |
+| `--numbers <range>` | Lazy numeric sequence `FROM:TO[:STEP[:PAD]]` (for example `1:50` or `1:100:1:4`; repeatable). |
+| `--charset <chars>` | Lazy character combinations of `--length` from `<chars>` (repeatable). |
+| `--length <min[:max]>` | Character lengths for `--charset` (`1`–`16`, default `1`). |
+| `--prefix <text>` | Prefix prepended to values generated by `--numbers` or `--charset`. |
+| `--target <url>` | Target origin URL (defaults to the request's `Host` header). |
+| `--attack-type <kind>` | Matrix mode: `sniper` (default), `battering-ram`, `pitchfork`, or `cluster-bomb`. |
+| `--battering-ram` | Shorthand for `--attack-type battering-ram`. |
+| `--pitchfork` | Shorthand for `--attack-type pitchfork` (pairs one input set per position). |
+| `--cluster-bomb` | Shorthand for `--attack-type cluster-bomb` (Cartesian product across input sets). |
+| `--threads <n>` | Concurrent in-flight worker threads (`1`–`50`, default `10`). |
+| `--delay-ms <n>` | Minimum delay in milliseconds between requests across all threads. |
+| `--retries <n>` | Retries on transient network error (default `2`). |
+| `--no-backoff` | Disable automatic `429` / `503` backoff. |
+| `--match-status <csv>` | Keep only matching status codes or classes (for example `200,4xx`). |
+| `--hide-length <csv>` | Hide responses matching exact byte lengths. |
+| `--grep <pattern>` | Flag responses containing a substring or `re:<regex>` (repeatable). |
+| `--extract <name=re>` | Extract regex capture group `1` into a named output column (repeatable). |
+| `--baseline` | Send one unmodified baseline request first and mark differing responses (`DIFF`). |
+| `--only-diff` | Implies `--baseline`; output only rows that differ from the baseline response. |
+| `--attack-config <path>` | Load a saved `AttackConfig` JSON file exported from the GUI. |
+| `--raw-payloads` | Substitute values verbatim without position-aware encoding. |
+| `--project <path>` | Stream exchanges and Intruder rows directly into this `.forge` database. |
+| `--json` | Emit `{ "results": [...] }` JSON instead of tab-separated rows. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
+
+```bash
+# Test how GET /api/items?page=§1§ handles pages 1..20 against localhost:3000
+forgeproxy intruder \
+  --req page-check.http \
+  --target http://localhost:3000 \
+  --numbers 1:20 \
+  --baseline --only-diff
+```
 
 ---
 
-## repeat {#cli-repeat}
+## `repeat` {#cli-repeat}
 
-Send one raw HTTP request and print the response.
+Send a single raw HTTP request and print the response headers and body (or a JSON envelope).
 
 ```bash
-forgeproxy repeat --req <file> [options]
+forgeproxy repeat --req <file|-> [options]
 ```
 
 | Flag | Description |
-| --- | --- |
-| `--req <path>` | Raw request file to send (use `-` to read from stdin; required). |
-| `--target <url>` | Destination URL (defaults to `Host` header over plain HTTP). |
-| `--identity <name>` | Apply a named session identity from `--project`. |
-| `--proxy <url>` | Route this request through an upstream proxy (`http://` or `socks5://`). |
-| `--insecure` | Skip upstream TLS certificate verification for this run. |
-| `--timeout <secs>` | Per-request timeout in seconds (defaults to `settings.json`). |
-| `--follow-redirects` | Follow `3xx` redirects. |
+| :--- | :--- |
+| `--req <path>` | Raw HTTP request file (binary-safe), or `-` to read from stdin (required). |
+| `--target <url>` | Destination origin URL (defaults to `http://<Host>`). |
+| `--identity <name>` | Replay using a named `UserIdentity` from `--project`. |
+| `--proxy <url>` | Route through an upstream `http://` or `socks5://` proxy. |
+| `--insecure` | Skip upstream TLS certificate verification. |
+| `--timeout <secs>` | Per-request timeout in seconds (`1`–`300`, defaults to `settings.json`). |
+| `--follow-redirects` | Follow `3xx` redirect responses. |
 | `--http2` | Require HTTP/2 (`h2` ALPN over HTTPS). |
-| `--http1` | Force HTTP/1.1 instead of automatic HTTP/2 ALPN negotiation. |
-| `--update-content-length` | Recompute `Content-Length` from body size instead of keeping the file's explicit header verbatim. |
-| `--project <path>` | Apply the project's scoped Match & Replace and session rules and stream the exchange into it. |
-| `--json` | Print a JSON envelope instead of the raw response. |
+| `--http1` | Force HTTP/1.1 instead of automatic ALPN negotiation. |
+| `--update-content-length` | Recompute `Content-Length` from body bytes instead of preserving an explicit header verbatim. |
+| `--project <path>` | Apply project Match & Replace and Session rules, and record the exchange in `<path>`. |
+| `--json` | Print a structured JSON envelope instead of the raw HTTP response. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
+
+```bash
+# Replay a modified request from stdin against http://localhost:3000
+sed 's/?page=2/?page=3/' get-items.http | forgeproxy repeat --req - --target http://localhost:3000
+```
 
 ---
 
-## proxy {#cli-proxy}
+## `proxy` {#cli-proxy}
 
-Run the intercepting proxy headlessly and write captured traffic to a `.forge` project.
+Run the intercepting proxy headlessly and stream captured HTTP/HTTPS and WebSocket traffic into a `.forge` project file (snapshotting every 2 seconds and flushing cleanly on `Ctrl+C` / `SIGTERM` or `--duration`).
 
 ```bash
-forgeproxy proxy --project <file> [options]
+forgeproxy proxy --project <file.forge> [options]
 ```
 
 | Flag | Description |
-| --- | --- |
+| :--- | :--- |
 | `--project <path>` | Destination `.forge` project file (required). |
-| `--bind <host>` | Listener bind address (defaults to `settings.json`). |
-| `--port <n>` | Listener port (defaults to `settings.json`). |
-| `--invisible` | Enable invisible/transparent proxy mode (for DNS/hosts redirects). |
-| `--redirect-host <host>` | With `--invisible`, forward all traffic to `<host>`. |
-| `--redirect-port <n>` | With `--invisible`, forward all traffic to port `<n>`. |
-| `--force-tls` | With `--invisible`, assume TLS on incoming connections. |
-| `--no-decrypt` | Tunnel HTTPS connections opaque without TLS interception. |
-| `--duration <secs>` | Stop automatically after `<secs>` seconds (otherwise runs until Ctrl+C / SIGTERM). |
-| `--config <dir>` | Read `settings.json` from `<dir>`. |
+| `--bind <host>` | Listener bind address (defaults to `settings.json`, `127.0.0.1`). |
+| `--port <n>` | Listener port (`1`–`65535`, defaults to `settings.json`, `8080`). |
+| `--invisible` | Enable invisible/transparent proxy mode for non-proxy-aware clients. |
+| `--redirect-host <host>` | With `--invisible`, forward all incoming connections to `<host>`. |
+| `--redirect-port <n>` | With `--invisible`, forward all incoming connections to port `<n>`. |
+| `--force-tls` | With `--invisible`, expect incoming TLS handshakes directly. |
+| `--no-decrypt` | Tunnel HTTPS connections opaquely without MITM TLS decryption. |
+| `--duration <secs>` | Stop automatically after `<secs>` seconds. |
+| `--config <dir>` | Read `settings.json` and Root CA files from `<dir>`. |
+
+```bash
+# Record 60 seconds of local integration-test traffic on port 8080
+forgeproxy proxy --project integration-qa.forge --port 8080 --duration 60
+```
 
 ---
 
-## sequence {#cli-sequence}
+## `sequence` {#cli-sequence}
 
-Measure the statistical randomness of a sample of tokens.
+Collect tokens from a live endpoint or read a token file and evaluate statistical randomness.
 
 ```bash
 forgeproxy sequence (--file <tokens> | (--url <url> | --req <file>) (--extract <what> | --cookie <name>) --count <n>) [options]
 ```
 
 | Flag | Description |
-| --- | --- |
-| `--file <path>` | Read tokens from `<path>`, one per line. |
-| `--url <url>` | Collect tokens by requesting `<url>` repeatedly. |
-| `--req <path>` | Collect tokens by replaying this raw HTTP request repeatedly (supports any method/body). |
-| `--target <url>` | With `--req`, override the destination origin (defaults to the `Host` header). |
-| `--extract <what>` | Header name, `cookie:<name>`, or regex with one capture group to extract each token. |
+| :--- | :--- |
+| `--file <path>` | Analyze pre-collected tokens from `<path>` (one per line). |
+| `--url <url>` | Collect tokens by sending repeated `GET` requests to `<url>`. |
+| `--req <path>` | Collect tokens by replaying a raw HTTP request file (any method/headers/body). |
+| `--target <url>` | Override target origin when using `--req`. |
+| `--extract <what>` | Response header name, `cookie:<name>`, or regex with one capture group. |
 | `--cookie <name>` | Extract the named `Set-Cookie` value from each response. |
-| `--count <n>` | Number of tokens to collect. |
-| `--threads <n>` | Concurrent capture workers (defaults to `settings.json`). |
-| `--delay-ms <n>` | Minimum delay between requests across all threads. |
-| `--retries <n>` | Retries after a network failure (defaults to `settings.json`). |
-| `--no-backoff` | Disable automatic pause/retry on HTTP `429`/`503`. |
-| `--project <path>` | Stream captured exchanges into a `.forge` project file. |
-| `--json` | Print the analysis as JSON. |
+| `--count <n>` | Number of tokens to collect (`1`–`20000`). |
+| `--threads <n>` | Concurrent capture threads (`1`–`50`, defaults to `sequencer_threads`). |
+| `--delay-ms <n>` | Minimum delay between requests across threads. |
+| `--retries <n>` | Retries on transient network failure. |
+| `--no-backoff` | Disable automatic `429` / `503` backoff. |
+| `--project <path>` | Record captured exchanges into `<path>`. |
+| `--json` | Emit randomness metrics as JSON instead of the text report. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
 
 ---
 
-## decode {#cli-decode}
+## `decode` {#cli-decode}
 
-Run text or binary data through a comma-separated chain of transforms, left to right.
+Transform text or binary bytes through a comma-separated chain of codecs, hashes, HMACs, or `jwt-decode`.
 
 ```bash
 forgeproxy decode <transforms> [options]
 ```
 
-Transforms include `<codec>-encode` / `<codec>-decode` (`url`, `html`, `base64`, `base64url`, `base32`, `ascii-hex`, `hex`, `octal`, `binary`, `unicode`, `js`, `css`, `quoted-printable`, `gzip`, `deflate`, `zlib`, `brotli`), hashes (`md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`, `sha3-224`, `sha3-256`, `sha3-384`, `sha3-512`), HMAC (`hmac-<hash>`), and `jwt-decode`.
-
 | Flag | Description |
-| --- | --- |
-| `--input <text>` | Input text (reads stdin when neither `--input` nor `--file` is given). |
+| :--- | :--- |
+| `--input <text>` | Input string (reads raw bytes from stdin when neither `--input` nor `--file` is passed). |
 | `--file <path>` | Read raw input bytes from `<path>`. |
-| `--key <text>` | Secret key for `hmac-<hash>` transforms. |
-| `--key-hex <hex>` | Secret key as even-length hexadecimal bytes for `hmac-<hash>`. |
-| `--json` | Wrap output in a JSON envelope. |
+| `--key <text>` | Shared secret string for `hmac-<hash>` transforms. |
+| `--key-hex <hex>` | Shared secret as even-length hexadecimal bytes for `hmac-<hash>` transforms. |
+| `--json` | Emit `{ "transforms", "output", "output_base64" }` JSON envelope. |
+
+See [Decoder & JWT Inspector](decoder.md) for the complete list of 17 codecs and 10 hash functions.
 
 ---
 
-## discover {#cli-discover}
+## `discover` {#cli-discover}
 
-Enumerate routes and directories under a base URL with recursion and soft-404 baseline filtering.
+Enumerate routes and nested directories under a base URL with soft-404 baseline filtering.
 
 ```bash
 forgeproxy discover <base-url> (--wordlist <file> | --numbers <range> | --charset <chars>) [options]
 ```
 
 | Flag | Description |
-| --- | --- |
-| `--wordlist <path>` | One candidate segment per line, streamed from disk. |
-| `--numbers <range>` | Numeric range `FROM:TO[:STEP[:PAD]]`. |
+| :--- | :--- |
+| `--wordlist <path>` | Stream candidate path segments (one per line) from `<path>`. |
+| `--numbers <range>` | Numeric candidate range `FROM:TO[:STEP[:PAD]]`. |
 | `--charset <chars>` | Character-set combinations of lengths `--length`. |
-| `--length <min[:max]>` | Lengths to generate with `--charset` (default `1`). |
-| `--prefix <text>` | Prefix prepended to every candidate. |
-| `--ext <csv>` | Comma-separated suffixes to try (for example `.json,.txt`). |
-| `--depth <n>` | Maximum directory recursion depth (default `2`). |
-| `--max-requests <n>` | Maximum requests to send (default `2000`). |
-| `--threads <n>` | Concurrent worker threads (default `8`). |
+| `--length <min[:max]>` | Character lengths for `--charset` (default `1`). |
+| `--prefix <text>` | Prefix prepended to each generated candidate. |
+| `--ext <csv>` | Comma-separated suffixes appended to each candidate (for example `",.json,.yaml"`). |
+| `--depth <n>` | Maximum recursive directory depth (`0`–`6`, default `2`). |
+| `--max-requests <n>` | Maximum requests to send (`1`–`50000`, default `2000`). |
+| `--threads <n>` | Concurrent worker threads (`1`–`32`, default `8`). |
 | `--delay-ms <n>` | Minimum delay between requests across threads. |
-| `--retries <n>` | Retries after a network failure (default `2`). |
-| `--no-backoff` | Disable automatic `429`/`503` pause backoff. |
-| `--no-sitemap` | Do not seed extra candidate names from the project's Site Map. |
-| `--ignore-scope` | Probe routes even when they fall outside the project's Target Scope. |
-| `--header "Name: value"` | Send this header with every request (repeatable). |
-| `--cookie <cookies>` | Send these cookies with every request (`"a=1; b=2"`). |
-| `--proxy <url>` | Route discovery traffic through an upstream proxy (`http://` or `socks5://`). |
-| `--insecure` | Skip upstream TLS certificate verification for this run. |
-| `--timeout <secs>` | Per-request timeout in seconds (defaults to `settings.json`). |
-| `--project <path>` | Use site-map names, scope, and session rules from this `.forge` file and stream exchanges into it. |
-| `--json` | Print discovered routes as JSON. |
+| `--retries <n>` | Retries on transient network failure (default `2`). |
+| `--no-backoff` | Disable automatic `429` / `503` backoff. |
+| `--no-sitemap` | Do not seed extra path segments from `--project`'s Site Map. |
+| `--ignore-scope` | Probe routes even when excluded by `--project`'s Target Scope. |
+| `--header "Name: value"` | Attach an extra header to every discovery request (repeatable). |
+| `--cookie <cookies>` | Attach cookies (`"a=1; b=2"`) to every discovery request. |
+| `--proxy <url>` | Route traffic through an upstream `http://` or `socks5://` proxy. |
+| `--insecure` | Skip upstream TLS certificate verification. |
+| `--timeout <secs>` | Per-request timeout in seconds (`1`–`300`). |
+| `--project <path>` | Reuse Site Map names, Scope, and Session rules from `<path>` and record discovered hits. |
+| `--json` | Emit `{ "hits": [...] }` JSON instead of tab-separated lines. |
 | `--config <dir>` | Read `settings.json` from `<dir>`. |
+
+```bash
+# Check documented and undocumented JSON routes under http://localhost:3000/api
+forgeproxy discover http://localhost:3000/api --wordlist routes.txt --ext ",.json" --depth 2
+```
 
 ---
 
-## tool {#cli-tool}
+## `tool` {#cli-tool}
 
 List, run, import, or export registered external tools headlessly.
 
@@ -277,33 +315,32 @@ forgeproxy tool export [<name>] --out <file.json> [--config <dir>]
 ```
 
 | Flag | Description |
-| --- | --- |
+| :--- | :--- |
 | `--target <url>` | Target URL for `tool run` (required). |
-| `--req <file>` | Raw HTTP request file for `{req_file}` and request stdin modes. |
-| `--res <file>` | Raw HTTP response file for `{res_file}` and response stdin modes. |
-| `--args <override>` | One-off argument template override for `tool run` (does not modify `settings.json`). |
-| `--proxy <url>` | Proxy URL for `{proxy}` and `route_via_proxy` environment variables. |
-| `--project <path>` | Save consolidated findings and the completed run record into this `.forge` project. |
-| `--report <path>` | Write findings to `<path>` (`.html`, `.md`, `.sarif`, `.json`, or `.xml`). |
-| `--fail-on-findings` | Exit `2` when `tool run` finishes having reported one or more non-false-positive findings. |
-| `--fail-on <severity>` | Exit `2` only for non-false-positive findings of this severity or worse (`info`, `low`, `medium`, `high`, `critical`). |
-| `--out <file.json>` | Destination JSON file path for `tool export` (required). |
-| `--config <dir>` | Read and write `settings.json` in `<dir>` instead of the default config directory. |
+| `--req <file>` | Raw HTTP request file for `{req_file}` and `Raw request` / `JSON envelope` stdin modes. |
+| `--res <file>` | Raw HTTP response file for `{res_file}` and `Raw response` / `JSON envelope` stdin modes. |
+| `--args <override>` | One-off argument template override for `tool run` (use `--args="..."` when starting with `--`). |
+| `--proxy <url>` | Proxy URL for `{proxy}` and `Route via ForgeProxy` environment variables. |
+| `--project <path>` | Merge parsed findings and persist the run record into `<path>`. |
+| `--report <path>` | Write parsed findings to `.html`, `.md`, `.sarif`, `.json`, or `.xml`. |
+| `--fail-on-findings` | Exit `2` when `tool run` finishes with one or more non-false-positive findings. |
+| `--fail-on <severity>` | Exit `2` for non-false-positive findings at or above `info`, `low`, `medium`, `high`, or `critical`. |
+| `--out <file.json>` | Destination JSON file for `tool export` (required). |
+| `--config <dir>` | Read and write `settings.json` in `<dir>`. |
 
 ---
 
-## docs {#cli-docs}
+## `docs` {#cli-docs}
 
-Install the bundled offline manual locally and open it in the default web browser.
+Extract the embedded offline manual to disk and open it in your default browser.
 
 ```bash
 forgeproxy docs [PAGE] [options]
 ```
 
 | Flag | Description |
-| --- | --- |
+| :--- | :--- |
+| `PAGE` | Optional chapter slug (for example `index`, `search`, `repeater`, `cli`). Unknown slugs exit `2` and print valid slugs. |
 | `--no-open` | Install the manual and print `Manual: <path>` without launching a browser. |
-| `--dir <path>` | Install the manual under `<path>` instead of the default application data directory. |
+| `--dir <path>` | Install under `<path>/manual/<version>-<fingerprint>/` instead of the default data directory. |
 | `-h`, `--help` | Print help text and exit. |
-
-If launching a browser fails (for example over SSH), `forgeproxy docs` prints a warning to stderr while still printing `Manual: <path>` and exiting `0`. Passing an unknown `PAGE` slug exits `2` and lists all valid page slugs.

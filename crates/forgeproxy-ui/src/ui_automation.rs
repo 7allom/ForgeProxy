@@ -292,6 +292,7 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
         [egui::pos2(row_left, y), egui::pos2(row_right, y)],
         egui::Stroke::new(1.0_f32, p.border_subtle),
     );
+    let mut open_help_slug: Option<&'static str> = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         theme::underline_tabs(
@@ -303,17 +304,26 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
         );
         ui.add_space(6.0);
         if app.global.automation_subtab == 0 {
-            theme::icon_help(ui, p).on_hover_text(
-                "Register an external program and run it on a recorded exchange. Programs run \
-                 directly with their arguments (no shell), and JSON findings written to stdout \
-                 can be imported into the issue store.",
-            );
-        } else {
-            theme::icon_help(ui, p).on_hover_text(
+            if theme::icon_help(ui, p)
+                .on_hover_text(
+                    "Register an external program and run it on a recorded exchange. Programs run \
+                     directly with their arguments (no shell), and JSON findings written to stdout \
+                     can be imported into the issue store. Click to open documentation.",
+                )
+                .clicked()
+            {
+                open_help_slug = Some("automation");
+            }
+        } else if theme::icon_help(ui, p)
+            .on_hover_text(
                 "Author sandboxed Rhai scripts for live proxy hooks, custom passive/active scanner \
                  checks, traffic filters, and lazy Intruder input generators. Scripts have no \
-                 filesystem, environment, or process access and require explicit per-script permissions.",
-            );
+                 filesystem, environment, or process access and require explicit per-script permissions. \
+                 Click to open documentation.",
+            )
+            .clicked()
+        {
+            open_help_slug = Some("scripting");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if app.global.automation_subtab == 0 {
@@ -336,6 +346,9 @@ fn header(app: &mut App, ui: &mut Ui, p: &Palette) {
             }
         });
     });
+    if let Some(slug) = open_help_slug {
+        crate::actions::open_docs_page(app, slug);
+    }
     ui.add_space(4.0);
 }
 

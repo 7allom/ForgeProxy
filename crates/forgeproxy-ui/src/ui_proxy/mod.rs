@@ -1168,12 +1168,23 @@ fn history(app: &mut App, ui: &mut Ui, p: &Palette) {
 }
 
 fn match_replace(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let mut open_proxy_docs = false;
     egui::ScrollArea::vertical().id_salt("mr_tab_scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.add_space(8.0);
-        theme::section_title(ui, p, "HTTP match and replace rules", "Use these settings to automatically replace parts of HTTP requests and responses passing through the Proxy (and sent from Repeater).");
+        if theme::section_title(
+            ui,
+            p,
+            "HTTP match and replace rules",
+            "Use these settings to automatically replace parts of HTTP requests and responses passing through the Proxy (and sent from Repeater). Click to open Proxy documentation.",
+        ) {
+            open_proxy_docs = true;
+        }
         ui.add_space(6.0);
         rules_editor(app, ui, p, "mr_tab", false);
     });
+    if open_proxy_docs {
+        crate::actions::open_docs_page(app, "proxy");
+    }
 }
 
 /// Match-and-replace rules: side buttons, the rule table and an editor for the selected
@@ -1300,8 +1311,16 @@ pub fn rules_editor(app: &mut App, ui: &mut Ui, p: &Palette, id: &str, edit_butt
 }
 
 fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
+    let mut open_proxy_docs = false;
     ui.add_space(8.0);
-    theme::section_title(ui, p, "Proxy listener", "The proxy receives requests from your browser here. \"Open browser\" starts a browser already set to use it.");
+    if theme::section_title(
+        ui,
+        p,
+        "Proxy listener",
+        "The proxy receives requests from your browser here. \"Open browser\" starts a browser already set to use it. Click to open Proxy documentation.",
+    ) {
+        open_proxy_docs = true;
+    }
     ui.add_space(8.0);
     let running = app.global.proxy.running.load(Ordering::SeqCst);
     ui.horizontal_wrapped(|ui| {
@@ -1334,7 +1353,9 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
     }
     if !app.global.settings.extra_listeners.is_empty() {
         ui.add_space(12.0);
-        theme::section_title(ui, p, "Additional listeners", "Configured in Settings > Proxy.");
+        if theme::section_title(ui, p, "Additional listeners", "Configured in Settings > Proxy. Click to open Proxy documentation.") {
+            open_proxy_docs = true;
+        }
         ui.add_space(4.0);
         let mut extra_toggle: Option<(usize, bool)> = None;
         for (idx, l) in app.global.settings.extra_listeners.iter().enumerate() {
@@ -1364,12 +1385,16 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
         }
     }
     ui.add_space(14.0);
-    theme::section_title(ui, p, "Request interception rule", "Which requests Intercept holds.");
+    if theme::section_title(ui, p, "Request interception rule", "Which requests Intercept holds. Click to open Proxy documentation.") {
+        open_proxy_docs = true;
+    }
     ui.add_space(4.0);
     let skipped = if app.skip_extensions.is_empty() { "none".to_string() } else { app.skip_extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ") };
     ui.add(egui::Label::new(RichText::new(format!("Skipped extensions: {skipped}")).size(theme::FONT_UI).color(p.text)).wrap());
     ui.add_space(12.0);
-    theme::section_title(ui, p, "HTTPS & HTTP/2", "How encrypted and multiplexed traffic is handled.");
+    if theme::section_title(ui, p, "HTTPS & HTTP/2", "How encrypted and multiplexed traffic is handled. Click to open Proxy documentation.") {
+        open_proxy_docs = true;
+    }
     ui.add_space(4.0);
     let decrypting = app.global.proxy.config().decrypt_https && app.global.tls_cache.is_some();
     let h2_state = if app.global.settings.protocol.enable_http2 { "enabled" } else { "disabled" };
@@ -1379,6 +1404,9 @@ fn settings(app: &mut App, ui: &mut Ui, p: &Palette) {
         format!("HTTPS traffic passes through as encrypted tunnels. HTTP/2 (ALPN h2) is {h2_state}. Enable Intercept HTTPS in Settings > Proxy and trust the root CA to inspect it.")
     };
     ui.add(egui::Label::new(RichText::new(text).size(theme::FONT_UI).color(p.text)).wrap());
+    if open_proxy_docs {
+        crate::actions::open_docs_page(app, "proxy");
+    }
 }
 
 // ---- Traffic filter ribbon (HTTP history, and the site map and Logger tables) ---------

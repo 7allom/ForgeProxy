@@ -1,23 +1,38 @@
 # ForgeProxy Manual
 
-ForgeProxy is a single-binary, native cross-platform desktop and headless CLI intercepting proxy and web-testing workbench. It captures, inspects, replays, and audits HTTP/1.1, HTTP/2, and WebSocket traffic while keeping captured message bodies disk-backed in `.forge` project files.
+ForgeProxy is a native, cross-platform HTTP/1.1, HTTP/2, and WebSocket intercepting proxy and web security testing workbench written in Rust. It ships as a single binary providing both an interactive desktop interface and a headless command-line interface, backed by disk-resident SQLite `.forge` project files.
 
-> **Responsible use:** Only test systems you own or have explicit written authorization to test.
+## Where to Start
 
-## How This Manual Works
+| Goal | Go to |
+| :--- | :--- |
+| Capture browser traffic and install the root CA | [Quick Start & Architecture](getting-started.md) |
+| Understand `.forge` project files and `settings.json` | [Projects, Storage & Configuration](projects.md) |
+| Filter HTTP history and Site Map with FTS5 queries | [Traffic Search & Query Language](search.md) |
+| Capture cookies, tokens, login macros, or sign in via browser | [Authentication & Sessions](authentication.md) |
+| Run passive/active scans and triage findings | [Dashboard, Findings & Scanning](dashboard.md) |
+| Intercept HTTP/WebSocket traffic or rewrite messages | [Proxy, History & WebSockets](proxy.md) |
+| Map origins, define scope, and discover routes | [Target, Scope & Discovery](target.md) |
+| Replay HTTP or WebSocket requests manually | [Repeater & WebSocket Replay](repeater.md) |
+| Run parameter substitution matrices and indexed test vectors | [Intruder](intruder.md) |
+| Detect blind out-of-band interactions (DNS/HTTP/SMTP) | [Interactor (OAST)](interactor.md) |
+| Measure token randomness and entropy | [Sequencer](sequencer.md) |
+| Encode, decode, hash, HMAC, or inspect JWTs | [Decoder & JWT Inspector](decoder.md) |
+| Diff two requests or responses by words or bytes | [Comparer](comparer.md) |
+| Bookmark and organize exchanges with notes | [Organizer](organizer.md) |
+| Launch external CLI tools or open an interactive terminal | [External Tools & Terminal Handoff](automation.md) |
+| Write sandboxed Rhai hooks, checks, filters, and generators | [Rhai Scripting](scripting.md) |
+| Automate scans, fuzzing, proxying, and tools in CI | [Command-Line Interface](cli.md) |
 
-This manual is compiled and embedded directly into the `forgeproxy` executable. It opens locally over `file://` with zero network requests and no local web server:
+## Desktop Workspace Layout
 
-- **Desktop GUI:** Press `F1`, choose **Help > Documentation** from the top-bar overflow menu (`...`), or press `Ctrl+K` (`Cmd+K` on macOS) and run **Open documentation**.
-- **CLI:** Run `forgeproxy docs` to open this page, or `forgeproxy docs <slug>` (for example `forgeproxy docs proxy` or `forgeproxy docs cli`) to open a specific chapter directly. Pass `--no-open` to extract the site and print its path without launching a browser.
-- **Navigating the manual:**
-  - Press `/` or `S` to search across every chapter and section offline.
-  - Press `←` or `→` to move to the previous or next chapter.
-  - Click the paintbrush icon in the top bar to switch between **Light** (ForgeProxy Light Workstation) and **Navy** (ForgeProxy Dark Workstation), or any of the built-in book themes.
-  - Press `?` for the manual's keyboard shortcut overlay.
+The desktop shell is organized into four areas:
 
-## What's Inside
+- **Top command bar**: project switcher (`New`, `Open`, `Save`, `Save as`, `Load configuration file`), Command Palette trigger (`Ctrl+K` / `Cmd+K`), **Open browser** launcher, **Settings** gear (`Ctrl+,`), and the `...` overflow menu (Inspector toggle, Dark/Light theme, Documentation `F1`, Keyboard shortcuts, About, Exit).
+- **Left navigation rail** (`Ctrl+B` to collapse/expand): 11 workspaces grouped into **Dashboard**, **Traffic** (`Proxy`, `Target`), **Testing** (`Repeater`, `Intruder`, `Interactor`, `Sequencer`), and **Tools** (`Decoder`, `Comparer`, `Organizer`, `Automation`).
+- **Resizable bottom drawer** (`Ctrl+J` to toggle, `Esc` to close): three tabs—**Event log**, **Findings**, and **Runs** (global external tool output console)—accessible from any workspace.
+- **Bottom status bar**: quick toggles for `Event log`, `Findings`, and `Runs`, live proxy listener state (`Listening :port` / `Intercepting :port` / `Listener off`), active `.forge` file path, status messages, and memory usage (on Linux).
 
-1. **Foundations:** [Getting Started](getting-started.md), [Projects & Configuration](projects.md), and [Message Editor & Inspector](editor-inspector.md).
-2. **Workbench Tools:** [Dashboard](dashboard.md), [Target](target.md), [Proxy](proxy.md), [Intruder](intruder.md), [Repeater](repeater.md), [Interactor](interactor.md), [Sequencer](sequencer.md), [Decoder](decoder.md), [Comparer](comparer.md), [Logger](logger.md), [Organizer](organizer.md), and [Automation](automation.md).
-3. **Extending & Reference:** [Scripting (Rhai)](scripting.md), [Settings Reference](settings.md), [CLI Reference](cli.md), [Keyboard Shortcuts](shortcuts.md), and [Troubleshooting](troubleshooting.md).
+## Offline Manual
+
+This manual is compiled into the `forgeproxy` binary and requires no internet connection. Open it anytime with `F1`, via the `...` menu, via `?` help links in the UI, or from a terminal with `forgeproxy docs [page]`.

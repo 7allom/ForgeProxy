@@ -715,13 +715,17 @@ pub fn underline_tabs<T: Copy + PartialEq>(ui: &mut Ui, p: &Palette, items: &[(T
 /// The explanation used to sit under the title as a paragraph of its own, on every tab, with a
 /// gear beside it that did nothing. A tool is used far more often than it is read about, so
 /// the words move into the tooltip and the vertical space goes to the work.
-pub fn section_title(ui: &mut Ui, p: &Palette, title: &str, description: &str) {
+pub fn section_title(ui: &mut Ui, p: &Palette, title: &str, description: &str) -> bool {
+    let mut clicked = false;
     ui.horizontal(|ui| {
         ui.label(bold(title, FONT_TITLE).color(p.strong));
-        if !description.is_empty() {
-            icon_help(ui, p).on_hover_text(description);
+        if !description.is_empty()
+            && icon_help(ui, p).on_hover_text(description).clicked()
+        {
+            clicked = true;
         }
     });
+    clicked
 }
 
 /// The round `?` that carries a tooltip: a 1px circle with the glyph dead-centre in it.
@@ -732,6 +736,7 @@ pub fn section_title(ui: &mut Ui, p: &Palette, title: &str, description: &str) {
 /// glyph actually covers, which is what the eye judges the centre by.
 pub fn icon_help(ui: &mut Ui, p: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let centre = rect.center();
     let lit = resp.hovered();
     if lit {

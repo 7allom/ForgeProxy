@@ -22,10 +22,18 @@ pub fn target(app: &mut App, ui: &mut Ui, p: &Palette) {
 
 fn target_scope(app: &mut App, ui: &mut Ui, p: &Palette) {
     let scope_before = app.target_scope.clone();
+    let mut open_target_docs = false;
     egui::ScrollArea::vertical().id_salt("scope_page").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_max_width(ui.available_width());
         ui.add_space(6.0);
-        theme::section_title(ui, p, "Target scope", "Define which hosts and URLs count as in scope across HTTP history, Site map, and Logger.");
+        if theme::section_title(
+            ui,
+            p,
+            "Target scope",
+            "Define which hosts and URLs count as in scope across HTTP history, Site map, and active tools. Click to open Target documentation.",
+        ) {
+            open_target_docs = true;
+        }
         ui.add_space(6.0);
         ui.checkbox(&mut app.target_scope.advanced, "Use advanced scope control")
             .on_hover_text("Match on protocol, host, port, and file using regular expressions");
@@ -64,6 +72,9 @@ fn target_scope(app: &mut App, ui: &mut Ui, p: &Palette) {
     });
     if app.target_scope != scope_before {
         app.mark_config_dirty();
+    }
+    if open_target_docs {
+        crate::actions::open_docs_page(app, "target");
     }
 }
 
@@ -364,14 +375,24 @@ fn target_issues(app: &mut App, ui: &mut Ui, p: &Palette) {
     // The header is registered first, before either panel, so it spans the whole tab and the
     // split starts strictly under it: the divider and its resize handle then have only the
     // table and the detail pane between them, and never the header.
+    let mut open_target_docs = false;
     egui::TopBottomPanel::top("issues_header")
         .resizable(false)
         .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 2, right: 2, top: 8, bottom: 6 }))
         .show_separator_line(false)
         .show_inside(ui, |ui| {
-            theme::section_title(ui, p, "Finding definitions",
-                "This listing contains the definitions of all findings that can be detected by the scanner.");
+            if theme::section_title(
+                ui,
+                p,
+                "Finding definitions",
+                "This listing contains the definitions of all findings that can be detected by the scanner. Click to open Target documentation.",
+            ) {
+                open_target_docs = true;
+            }
         });
+    if open_target_docs {
+        crate::actions::open_docs_page(app, "target");
+    }
     let defs = issue_defs::ISSUE_DEFS;
     // The three columns need 480px between them, plus the well's own padding. The listing is
     // fixed at a width that shows all of them, with nothing to drag: there is no reading of
