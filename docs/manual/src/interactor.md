@@ -1,41 +1,63 @@
-# Interactor (Interactsh OAST)
+# Interactor (OAST)
 
-ForgeProxy ships with a **native, pure-Rust Interactsh client** built directly into the binary — no external `interactsh-client` executable or separate runtime is required.
+**Interactor** (`Ctrl+Shift+C`) generates unique callback hostnames and polls an Interactsh-compatible relay to inspect outbound DNS, HTTP, HTTPS, SMTP, and other out-of-band network requests triggered by an application.
 
-## Why the Native Interactsh Integration Stands Out
+ForgeProxy embeds a pure-Rust Interactsh client directly in the binary—no external client binary is required, and relay registration/polling traffic never pollutes **Proxy > HTTP history** or **Target > Site map**.
 
-- **Full Interactsh protocol built in:** Handles session registration (`POST /register`), polling (`GET /poll`), and clean deregistration (`POST /deregister`) directly inside ForgeProxy.
-- **End-to-end encrypted callbacks:** Each session generates an ephemeral RSA key pair and registers its public key with the relay. Incoming callbacks are sealed by the relay with a per-poll AES-256-CTR key and decrypted locally in ForgeProxy.
-- **Built-in public relay fallback & self-hosted support:** Works out of the box with comma-separated fallback relays (`oast.pro,oast.live,oast.site,oast.online,oast.fun,oast.me`) or your own private Interactsh server with an authorization token.
-- **Clean traffic separation:** Relay registration and polling requests never pollute your project's **Proxy > HTTP history** or **Target > Site map**.
+## Toolbar & Relay Setup
 
-## Recipe: Catch Blind Callbacks in the Desktop GUI
+The top bar is organized into two rows:
 
-1. Open the **Interactor** tab (`Ctrl+Shift+C` / `Cmd+Shift+C`).
-2. Leave the default public fallback list (`oast.pro,oast.live,...`) or enter your own self-hosted Interactsh server URL (and token, if required). You can save defaults under **Settings > Interactor** (`interactor_default_server` and `interactor_poll_secs`, default `10 s`).
-3. Click **Register** (or generate a correlation payload) to mint a unique subdomain bound to your active session.
-4. Paste that hostname into any test request in **Repeater**, **Intruder**, or **Proxy > Intercept** (for example in a webhook URL, `Host`/`Referer` header, or callback parameter).
-5. Click **Poll** or enable **Auto-poll** to pull incoming **DNS**, **HTTP**, **HTTPS**, and **SMTP** interactions in real time.
-6. Use the protocol filter pills (`DNS`, `HTTP`, `HTTPS`, `SMTP`) or search box to narrow results, and click any row to inspect the full timestamp, client IP, correlation payload, and raw request/response transcript.
-7. Right-click any interaction to forward its transcript directly to [Repeater](repeater.md), [Organizer](organizer.md), or [Decoder](decoder.md).
+1. **Payload & polling controls**:
+   - **Copy to clipboard**: mints a new correlated payload (`<unique-id>.<server>`), copies it to the clipboard, and registers the session automatically if needed.
+   - **Custom data**: optional tag (up to 16 characters, sanitized as a lowercase DNS label) prepended to the hostname and displayed in the **Label** column when an interaction arrives.
+   - **Include server location**: includes the relay domain in copied values (uncheck to copy only the bare correlation identifier).
+   - **Poll now**: fetches pending callbacks immediately.
+   - **Auto-poll**: polls every `interactor_poll_secs` seconds while the Interactor tab is open (default `10 s`, configurable in **Settings > Tools > HTTP Client**).
+   - **Clear**: clears the recorded interactions table.
+2. **Relay & session controls**:
+   - **Server**: relay hostname, URL, or comma-separated fallback list. Starts empty in a new project unless a default is saved in **Settings > Tools > HTTP Client**.
+   - **Interactsh** menu:
+     - **Auto-fallback (all public relays)** (`oast.pro,oast.live,oast.site,oast.online,oast.fun,oast.me`) or any individual public relay.
+     - **Self-host interactsh-server…**: opens a setup dialog that generates a secret token, checks `PATH` for `interactsh-server`, provides copyable binary and Docker launch commands, and applies the domain and token via **Use in ForgeProxy**.
+     - **New session (deregister & reconnect)**: deregisters the current session in the background and starts a fresh key pair while retaining up to 4,096 prior payload-to-label mappings.
+   - **Token**: optional authentication token for private Interactsh servers (automatically handles both raw `Authorization` tokens and `Bearer` headers).
+   - **Session badge**: displays `Not registered`, `Registering…`, or `Session <id> on <host>`.
 
-## Recipe: Automated Blind OAST Checks in the CLI Scanner
+## End-to-End Session Encryption
 
-`forgeproxy scan` integrates directly with Interactsh to confirm blind server-side callbacks automatically:
+When talking to an Interactsh relay, ForgeProxy generates a 2048-bit RSA key pair in the background (`POST /register`), receives per-poll AES-256-CTR session keys sealed to its public key (`GET /poll`), decrypts interaction transcripts locally, and persists the session inside your `.forge` project file so you can reopen a project and continue polling active hostnames. Relays that do not support encrypted registration fall back to plain JSON polling automatically.
+
+## Filtering, Sorting & Inspecting Callbacks
+
+- **Filter bar**: click `All (N)` or any observed protocol pill (`DNS`, `HTTP`, `HTTPS`, `SMTP`, `SMTPS`, `LDAP`, `FTP`, `FTPS`, `SMB`) and narrow rows by payload, label, source IP, or comment.
+- **Interactions table**: click any column header (`#`, `Time`, `Type`, `Payload`, `Label`, `Source IP`, `Comment`) to sort, and use `Up`/`Down` arrows to step through rows.
+- **Detail pane**: selecting an HTTP or SMTP interaction opens a resizable bottom pane showing the raw **Request** (or **Transcript**), **Response**, and **Details** grid; DNS lookups display **Callback details** (`Query type`, `Client IP`, `Timestamp`, `Session ID`).
+- **Context menu**: right-click any row for **Copy payload**, **Copy raw request**, **Send to Repeater**, **Send to Organizer**, **Send to Decoder**, registered **External Tools**, or **Remove**.
+
+## Example: Debugging Outbound Webhook Delivery from `http://localhost:3000`
+
+To inspect the exact headers and JSON body your local service sends when delivering a webhook:
+
+1. Open **Interactor** (`Ctrl+Shift+C`), choose a relay from the **Interactsh** menu (or configure a local/self-hosted relay), enter `webhook-qa` in **Custom data**, and click **Copy to clipboard**.
+2. In **Repeater**, send a test webhook registration or trigger request to `http://localhost:3000`:
+   ```http
+   POST /api/webhooks/test HTTP/1.1
+   Host: localhost:3000
+   Content-Type: application/json
+
+   {"callback_url": "https://webhook-qa.<correlation-id>.oast.pro/events"}
+   ```
+3. Click **Poll now** (or enable **Auto-poll**) in **Interactor**, filter to `HTTPS`, and select the incoming row to verify the outbound `User-Agent`, signature headers, and JSON body delivered by `localhost:3000`.
+
+### Automated OAST Checks in the CLI Scanner
+
+Pass `--interactor` to [`forgeproxy scan`](cli.md#cli-scan) to enable out-of-band callback verification during automated audits:
 
 ```bash
-# Public Interactsh relay (falls back automatically if comma-separated)
-forgeproxy scan https://staging.example.test \
+forgeproxy scan http://localhost:3000 \
   --crawl \
   --interactor oast.pro,oast.live \
-  --oast-settle-ms 2500 \
-  --report oast-findings.sarif \
-  --fail-on-findings
-
-# Self-hosted Interactsh server requiring an authorization token
-forgeproxy scan https://staging.example.test \
-  --interactor https://oast.internal.example.test \
-  --interactor-token "$INTERACTSH_TOKEN"
+  --oast-settle-ms 2000 \
+  --report findings.sarif
 ```
-
-During the scan, ForgeProxy registers a fresh encrypted Interactsh session, injects unique correlated hostnames into out-of-band probes, waits `--oast-settle-ms` milliseconds (default `2000`), polls the relay, attaches any confirmed callback evidence to the resulting findings, and deregisters the session when finished.

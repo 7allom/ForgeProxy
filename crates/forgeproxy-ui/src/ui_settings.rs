@@ -262,6 +262,7 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
             && (c.title.to_ascii_lowercase().contains(&q) || c.description.to_ascii_lowercase().contains(&q))
     };
     let any_card_matches = !q.is_empty() && info.cards.iter().any(card_matches);
+    let mut open_help_slug: Option<&'static str> = None;
     ui.horizontal(|ui| {
         let crumb = match info.group { Some(g) => format!("{g}  >  {}", info.name), None => info.name.to_string() };
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -278,9 +279,22 @@ fn main_area(app: &mut App, ui: &mut Ui, p: &Palette, search: &str) {
             });
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(bold(&crumb, theme::FONT_TITLE).color(p.strong)).truncate());
+                if theme::icon_help(ui, p)
+                    .on_hover_text("Open documentation for this Settings section")
+                    .clicked()
+                {
+                    open_help_slug = Some(match info.page {
+                        SettingsPage::Authentication => "authentication",
+                        SettingsPage::Hotkeys => "shortcuts",
+                        _ => "settings",
+                    });
+                }
             });
         });
     });
+    if let Some(slug) = open_help_slug {
+        crate::actions::open_docs_page(app, slug);
+    }
     ui.separator();
     let focus = app.global.settings_focus.take();
     // vertical only: cards fit the pane's width (wide tables scroll inside their own area)

@@ -1,25 +1,26 @@
-# Repeater
+# Repeater & WebSocket Replay
 
-The **Repeater** tab is an interactive workbench for modifying, resending, and comparing individual HTTP/1.1, HTTP/2, and WebSocket messages.
+**Repeater** (`Ctrl+Shift+R`) lets you edit and resend individual HTTP requests or WebSocket frames repeatedly and inspect the exact response.
 
-## Sending & Editing Requests
+## HTTP Mode
 
-- Send any message to Repeater from [Proxy](proxy.md), [Target](target.md), [Logger](logger.md), [Organizer](organizer.md), or [Interactor](interactor.md) with `Ctrl+R` (`Cmd+R` on macOS).
-- Edit the raw HTTP request directly in the [Message Editor](editor-inspector.md) or modify parsed query/body/header/cookie fields inside the **Inspector** panel (`Ctrl+Shift+N`).
-- Press **Send** or `Ctrl+Space` (`Cmd+Space` on macOS) to transmit the request.
-- ForgeProxy automatically updates `Content-Length`, applies any active project **Match & Replace** rules, and honors active **Session Manager** rules for Repeater.
+- **Multiple tabs & groups**: open as many tabs as needed (`+` or right-click **Send to Repeater** `Ctrl+R`), rename/reorder tabs, and organize related tabs into named **Groups**.
+- **Group send**: send all tabs in a group either **Sequentially** or in **Parallel** (using a synchronized release barrier for race-condition testing).
+- **Sending**: click **Send** or press `Ctrl+Space` (`Cmd+Space` on macOS). Running requests can be cancelled mid-flight.
+- **Protocol selector**: per-tab choice of **Auto** (ALPN negotiates `h2` or `HTTP/1.1`), **HTTP/1.1**, or **HTTP/2** (requires HTTPS ALPN `h2`).
+- **Identity switcher**: when [User Identities](authentication.md#user-identities-multi-user-testing) are configured, an **Identity:** dropdown appears in the toolbar so you can replay the same request as `Primary (request as-is)`, `Anonymous (strip auth)`, or any enabled identity without duplicating the tab.
+- **Options**:
+  - **Update Content-Length**: automatically recalculates `Content-Length` on send (disable when testing smuggling or raw framing).
+  - **Follow redirects** / **Unpack compressed responses** (configurable defaults in **Settings > Tools > HTTP Client**).
+  - **Match & Replace & Session rules**: enabled project rules and matching `SessionRule`s (cookie jar, injected headers, automatic macro refresh on expiry) apply on send.
+- **Per-tab history**: navigate backward and forward through up to 50 previous sends per tab (persisted in SQLite `repeater_history`).
+- **Inline JWT Inspector**: right-click a JWT in a Repeater request/response to inspect, edit claims, and re-sign in a modal without leaving the tab.
+- **Context actions**: right-click inside the editor to encode/decode selections, **Copy as cURL**, **Add manual finding…**, **Open in Terminal**, or run **External Tools** (with `{selection}` populated from highlighted text).
 
-## Protocol & Transport Controls
+## WebSocket Replay Mode
 
-Each Repeater tab lets you control transport behavior independently:
+Toggle the **WebSocket** mode switch at the top of Repeater to test WebSocket endpoints directly:
 
-- **HTTP/1.1 vs. HTTP/2:** Switch between HTTP/1.1 and HTTP/2 (`h2` ALPN over HTTPS) per tab.
-- **Follow redirects:** Automatically follow `3xx` responses when enabled, or inspect raw redirect responses when disabled.
-- **Unpack compressed responses:** Automatically decode `gzip`, `deflate`, `br`, and `zstd` response bodies for readable inspection.
-- **Target & Host sync:** Editing the target URL updates the `Host` header (and vice versa), while allowing you to override the `Host` header independently when testing virtual hosts.
-
-## Tab Groups, History & WebSocket Replay
-
-- Organize tabs into named **Tab groups** and rename tabs to keep complex investigations tidy.
-- Step backward and forward through each tab's local request/response history to compare earlier attempts.
-- Send captured WebSocket connections from **Proxy > WebSockets** to Repeater to compose and send new text or binary frames over a live WebSocket connection.
+- **Connect / Disconnect**: establish a standalone RFC 6455 client connection (`ws://` or `wss://`, with custom handshake headers) or attach to an active proxied connection.
+- **Send frames**: compose and transmit `Text`, `Binary`, `Ping`, or `Pong` frames and view the live bidirectional frame log.
+- **Frame iterator**: iterate a frame template over an input set to test sequential WebSocket messages.

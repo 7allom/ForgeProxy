@@ -377,11 +377,17 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
     let panel_h = (ui.available_height() - 26.0 - footer_reserve).max(MIN_ANALYSIS_PANEL_H);
     let inner_pos_h = (panel_h - 4.0).max(80.0);
     let inner_chars_h = (panel_h - 24.0).max(80.0);
+    let mut open_seq_docs = false;
     theme::columns(ui, 2, |cols| {
         // per-position entropy
         cols[0].horizontal(|ui| {
             ui.label(bold("Per-position entropy", theme::FONT_UI).color(p.strong));
-            theme::icon_help(ui, p).on_hover_text("Low bars mark fixed prefixes or timestamp digits.");
+            if theme::icon_help(ui, p)
+                .on_hover_text("Low bars mark fixed prefixes or timestamp digits. Click to open Sequencer documentation.")
+                .clicked()
+            {
+                open_seq_docs = true;
+            }
         });
         cols[0].add_space(4.0);
         let max_bits = a.per_char_entropy.iter().cloned().fold(0.0_f64, f64::max).max(1.0);
@@ -486,6 +492,9 @@ fn analysis(app: &mut App, ui: &mut Ui, p: &Palette) {
             });
         });
     });
+    if open_seq_docs {
+        crate::actions::open_docs_page(app, "sequencer");
+    }
 
     // the detailed bit-level FIPS report from the original engine (cached across frames)
     if has_fips {

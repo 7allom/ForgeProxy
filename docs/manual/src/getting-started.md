@@ -1,51 +1,27 @@
-# Getting Started
+# Quick Start & Architecture
 
-This chapter walks you from zero to capturing and modifying live HTTPS traffic in under two minutes.
+## First Five Minutes
 
-## 1. Install or Build
+1. **Launch ForgeProxy** (`forgeproxy`). By default, the proxy listens on `127.0.0.1:8080` with HTTPS decryption enabled and interception off (pass-through recording).
+2. **Open the managed browser** by clicking the browser icon in the top command bar (or via Command Palette `Ctrl+K` -> `Open browser`). ForgeProxy auto-detects installed Chromium-family browsers (Chrome, Chromium, Brave, Edge, Vivaldi, Thorium) or Firefox, launches an isolated profile pre-configured for `127.0.0.1:8080`, and pins ForgeProxy's Root CA SPKI for Chromium so HTTPS works immediately without installing a system certificate.
+3. **Browse your target.** Recorded exchanges appear in **Proxy > HTTP history**, populate **Target > Site map**, and feed the **Dashboard** live passive audit.
+4. **Set Target Scope.** Right-click an origin in **Proxy > HTTP history** or **Target > Site map** and choose **Add host to scope** so active tools, filtering, and scans stay focused on authorized hosts.
+5. **Send to active tools.** Right-click any exchange and send it to **Repeater** (`Ctrl+R`), **Intruder** (`Ctrl+I`), **Organizer** (`Ctrl+O`), **Comparer**, **Decoder**, **Sequencer**, an **External Tool**, or **Open in Terminal**.
 
-Download a release archive for Linux or Windows and place `forgeproxy` (`forgeproxy.exe`) on your `PATH`, or build from source:
+## Trusting the Root CA in External Clients
 
-```bash
-# Debian/Ubuntu windowing libraries (not needed on Windows or macOS)
-sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+If you proxy a browser, mobile device, or CLI tool outside ForgeProxy's managed browser:
 
-cargo build --release
-./target/release/forgeproxy --version
-```
+- **In-browser CA portal**: while routed through ForgeProxy, visit `http://forgeproxy/` (or `http://127.0.0.1:8080/` directly) to view the SHA-256 fingerprint and download `cacert.der` or `cacert.pem`.
+- **Export from Settings**: open **Settings > Tools > Proxy > Root CA certificate** to export DER/PEM, import an existing CA certificate + private key, or regenerate the CA.
 
-## 2. First Capture in 60 Seconds
+ForgeProxy generates an ECDSA P-256 + SHA-256 root CA (`CN=ForgeProxy Root CA`, valid 10 years) stored as `ca.crt` and `ca.key` (mode `0600` on Unix) in your configuration directory, and mints 30-day leaf certificates per SNI/host on demand (cached up to 1,000 entries).
 
-1. Start ForgeProxy:
-   ```bash
-   forgeproxy
-   ```
-   On startup, ForgeProxy automatically binds the proxy listener to `127.0.0.1:8080` and creates a local root CA (`ca.crt` and `ca.key`, mode `0600` on Unix) in your configuration directory.
-2. Click the **globe icon** in the top bar (or press `Ctrl+K` / `Cmd+K` and run **Open browser**).
-   - ForgeProxy launches an isolated Chromium-based browser profile preconfigured with `--proxy-server=127.0.0.1:8080` and an SPKI pin for your local CA.
-   - Your personal browser profile and OS certificate store are untouched.
-3. Browse to your target application (for example `https://app.example.test`).
-4. Open **Target > Scope** (`Ctrl+Shift+T`, then **Scope**), click **Add** under **Include**, and enter `https://app.example.test`.
-5. Open **Proxy > HTTP history** (`Ctrl+Shift+P`, then **HTTP history**) and check **Only in scope** to hide unrelated browser traffic.
-6. Press `Ctrl+S` (`Cmd+S` on macOS) to save the session to a `.forge` project file (`engagement.forge`).
+## Workspace & Memory Architecture
 
-## 3. Proxying Another Browser or CLI Client
+ForgeProxy is designed to stay under a ~100 MB working set during large engagements:
 
-If you want to capture traffic from Firefox, a mobile device, or `curl`:
-
-1. Point the client's HTTP and HTTPS proxy to `127.0.0.1:8080`.
-2. While proxied, download your local CA certificate directly from:
-   ```text
-   http://forgeproxy/
-   ```
-   (Or export `ca.crt` from **Settings > Proxy**.)
-3. Trust `ca.crt` in your client:
-   - **curl:**
-     ```bash
-     curl --proxy http://127.0.0.1:8080 --cacert ~/.config/forgeproxy/ca.crt https://app.example.test/api/health
-     ```
-   - **Firefox:** *Settings > Privacy & Security > Certificates > View Certificates > Authorities > Import* → select `ca.crt` → check *Trust this CA to identify websites*.
-   - **macOS:** Open *Keychain Access*, drag `ca.crt` into *login*, double-click it, expand *Trust*, and set *When using this certificate* to *Always Trust*.
-   - **Windows:** Double-click `ca.crt` → *Install Certificate* → *Current User* → *Place all certificates in the following store* → *Trusted Root Certification Authorities*.
-
-> **Never share `ca.key`:** Your local CA private key can sign certificates for any host trusted by that client. You can regenerate the CA pair at any time under **Settings > Proxy**.
+- **Disk-backed SQLite `.forge` projects**: raw HTTP request and response bodies live on disk in SQLite WAL mode behind an 8 MiB in-memory LRU cache (`entries` table). Only compact metadata rows remain in RAM for instant scrolling and sorting.
+- **Background batched writes**: captured traffic is coalesced on a writer thread (up to 128 operations / 15 ms window) so high-throughput scans and proxy traffic never stall the UI.
+- **Indexed full-text search**: an embedded SQLite FTS5 virtual table (`entries_fts`) indexes headers and text bodies so traffic queries do not linearly scan every BLOB on disk.
+- **Strict crate layering**: core primitives, networking, SQLite storage, Rhai scripting, proxy, scanner, tools, and project persistence are completely decoupled from the `egui` desktop UI, allowing the headless CLI (`forgeproxy <subcommand>`) to run the exact same engines.
