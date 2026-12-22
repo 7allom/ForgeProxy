@@ -59,7 +59,7 @@ The compiled binary is written to `target/release/forgeproxy` (`target\release\f
 3. **Inspect, replay & compare** — Filter captured requests in **Proxy > HTTP history** (`host:localhost:3000 mime:json`), press `Ctrl+R` (`Cmd+R`) to tweak headers or query parameters (`?page=2` -> `?page=3`) in **Repeater**, and send responses to **Comparer** (`Ctrl+Shift+M`) with **Ignore dynamic** enabled to diff JSON payloads side by side.
 
 > [!TIP]
-> To proxy an external browser, mobile device, or CLI client, point its HTTP/HTTPS proxy to `127.0.0.1:8080` and download `cacert.der` or `cacert.pem` from `http://forgeproxy/` (or export it under **Settings > Tools > Proxy**).
+> To proxy an external browser, or CLI client, point its HTTP/HTTPS proxy to `127.0.0.1:8080` and download `cacert.der` or `cacert.pem` from `http://forgeproxy/` (or export it under **Settings > Tools > Proxy**).
 
 ---
 
