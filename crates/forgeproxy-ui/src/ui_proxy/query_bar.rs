@@ -513,6 +513,40 @@ fn draw_preset_row(
     });
 }
 
+/// Returns `true` when `query` contains a positive `source:`/`tool:` predicate (including via
+/// presets) that excludes `active_tool`, so the status line can warn why results may be empty.
+pub fn has_source_tool_conflict(
+    query: &str,
+    active_tool: &str,
+    project_presets: &[FilterPreset],
+    global_presets: &[FilterPreset],
+) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(compiled) = CompiledQuery::compile(trimmed, project_presets, global_presets) else {
+        return false;
+    };
+    node_conflicts_with_tool(&compiled.ast, active_tool)
+}
+
+fn node_conflicts_with_tool(node: &crate::query::QueryNode, active_tool: &str) -> bool {
+    use crate::query::{ast::Predicate, QueryNode};
+    match node {
+        QueryNode::Pred(Predicate::Source(names)) => {
+            !names.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(active_tool))
+        }
+        QueryNode::And(a, b) => {
+            node_conflicts_with_tool(a, active_tool) || node_conflicts_with_tool(b, active_tool)
+        }
+        QueryNode::Or(a, b) => {
+            node_conflicts_with_tool(a, active_tool) && node_conflicts_with_tool(b, active_tool)
+        }
+        QueryNode::Not(_) | QueryNode::All | QueryNode::Pred(_) => false,
+    }
+}
+
 /// Returns whether `preset:<name>` (or `p:<name>`) is present as a standalone token in `query`.
 pub fn has_preset_token(query: &str, name: &str) -> bool {
     active_preset_names(query)
@@ -927,5 +961,36 @@ mod tests {
         harness.get_by_label("header:").click();
         harness.run_steps(2);
         assert_eq!(harness.state().project.history_filter.query, "header:");
+    }
+
+    #[test]
+    fn source_tool_conflict_detects_mismatched_source_predicates() {
+        let project = vec![FilterPreset {
+            name: "only-repeater".into(),
+            query: "source:Repeater".into(),
+            description: "".into(),
+        }];
+        let cases = [
+            ("", "Proxy", false),
+            ("host:api.test", "Proxy", false),
+            ("source:Proxy", "Proxy", false),
+            ("source:proxy", "Proxy", false),
+            ("source:Repeater", "Proxy", true),
+            ("tool:Scanner", "Proxy", true),
+            ("source:Proxy,Repeater", "Proxy", false),
+            ("source:Repeater,Scanner", "Proxy", true),
+            ("-source:Repeater", "Proxy", false),
+            ("source:Proxy OR source:Repeater", "Proxy", false),
+            ("source:Repeater OR source:Scanner", "Proxy", true),
+            ("preset:only-repeater", "Proxy", true),
+            ("preset:only-repeater", "Repeater", false),
+        ];
+        for (q, tool, expected) in cases {
+            assert_eq!(
+                has_source_tool_conflict(q, tool, &project, &[]),
+                expected,
+                "query={q:?} tool={tool:?}"
+            );
+        }
     }
 }

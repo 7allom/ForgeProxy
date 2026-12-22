@@ -8,7 +8,7 @@ pub(crate) use forgeproxy_store::store;
 pub mod proxy;
 
 #[cfg(test)]
-pub(crate) use forgeproxy_store::filter;
+pub(crate) use forgeproxy_store::query;
 
 #[cfg(test)]
 pub(crate) mod test_utils {

@@ -1504,6 +1504,23 @@ pub fn filter_ribbon_with_trailing(
                             .color(p.disabled),
                     );
                 }
+                if let Some(active_tool) = app.project.history_tool_filter.as_deref() {
+                    if query_bar::has_source_tool_conflict(
+                        &f.query,
+                        active_tool,
+                        &app.project.filter_presets,
+                        &app.global.settings.filter_presets,
+                    ) {
+                        ui.label(
+                            RichText::new(format!("Tool: {active_tool} active"))
+                                .size(theme::FONT_CAPTION)
+                                .color(p.warning),
+                        )
+                        .on_hover_text(
+                            "The query specifies source: for a different tool than the Tool: dropdown.",
+                        );
+                    }
+                }
                 let tool_non_default = app.project.history_tool_filter.as_deref() != Some("Proxy");
                 if (!f.is_default_filter() || tool_non_default)
                     && theme::plain_button(ui, p, "Reset", true).on_hover_text("Reset filters").clicked()

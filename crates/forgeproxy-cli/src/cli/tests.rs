@@ -2497,4 +2497,79 @@ mod subcommand_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn query_flag_filters_project_store_and_validates_inputs() {
+        let dir = work_dir("cli-query");
+        let cfg = dir.join("cfg");
+        let _ = std::fs::create_dir_all(&cfg);
+        let proj_path = dir.join("traffic.forge");
+        let proj_str = proj_path.to_string_lossy().to_string();
+
+        // Missing --project fails cleanly.
+        let opts = parse(vec!["--query".into(), "status:200".into()]).unwrap();
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        assert_eq!(super::run(&opts, &mut out, &mut err), Some(EXIT_FAILED));
+        assert!(String::from_utf8_lossy(&err).contains("--project"));
+
+        // Seed a .forge store with two entries.
+        let mut pf = crate::project::ProjectFile::fresh("cli-query");
+        pf.history.clear();
+        let store = crate::store::Store::at(&proj_path).unwrap();
+        let mk = |id: usize, method: &str, path: &str, status: &str, tool: &str| {
+            crate::http::HttpEntry {
+                row: crate::http::EntryRow {
+                    id,
+                    tool: tool.into(),
+                    method: method.into(),
+                    host: "example.test".into(),
+                    path: path.into(),
+                    status: status.into(),
+                    url: format!("http://example.test{path}"),
+                    ..Default::default()
+                },
+                request: format!("{method} {path} HTTP/1.1\nHost: example.test\n\n").into(),
+                response: format!("HTTP/1.1 {status}\n\nok").into(),
+            }
+        };
+        store.push(mk(1, "GET", "/ok", "200 OK", "Proxy"));
+        store.push(mk(2, "POST", "/fail", "500 Error", "Repeater"));
+        store.flush();
+        crate::project::save_into(&pf, &store, &proj_str).unwrap();
+        drop(store);
+
+        // Invalid query syntax fails cleanly.
+        let opts_bad = parse(vec![
+            "--config".into(),
+            cfg.to_string_lossy().into_owned(),
+            "--project".into(),
+            proj_str.clone(),
+            "--query".into(),
+            "preset:does-not-exist".into(),
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        assert_eq!(super::run(&opts_bad, &mut out, &mut err), Some(EXIT_FAILED));
+        assert!(!err.is_empty());
+
+        // Matching query emits only matching rows as TSV.
+        let opts_ok = parse(vec![
+            "--config".into(),
+            cfg.to_string_lossy().into_owned(),
+            "--project".into(),
+            proj_str,
+            "--query".into(),
+            "method:POST status:>=500".into(),
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        assert_eq!(super::run(&opts_ok, &mut out, &mut err), Some(EXIT_OK));
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].starts_with("2\tPOST\t500 Error\texample.test\t/fail\tRepeater\t"), "{}", lines[0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
