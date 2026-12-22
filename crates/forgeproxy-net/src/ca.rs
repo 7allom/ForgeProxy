@@ -481,9 +481,30 @@ mod tests {
         let (y, _, _) = crate::codec::unix_to_date(now);
         // UTCTime "YYMMDD000000Z" for notAfter: two-digit year y+10
         let after = format!("{:02}", (y + 10) % 100);
-        let times: Vec<String> = der.windows(15).filter(|w| w[0] == 0x17 && w[1] == 13).map(|w| String::from_utf8_lossy(&w[2..15]).into_owned()).collect();
-        assert_eq!(times.len(), 2, "notBefore and notAfter");
-        assert!(times[1].starts_with(&after), "{times:?}");
+        // Match the DER Validity SEQUENCE { notBefore UTCTime, notAfter UTCTime } rather than
+        // scanning random key/signature bytes for [0x17, 13].
+        let is_utc_time = |b: &[u8]| b.len() == 13 && b[..12].iter().all(u8::is_ascii_digit) && b[12] == b'Z';
+        let times: Vec<(String, String)> = der
+            .windows(32)
+            .filter(|w| {
+                w[0] == 0x30
+                    && w[1] == 30
+                    && w[2] == 0x17
+                    && w[3] == 13
+                    && is_utc_time(&w[4..17])
+                    && w[17] == 0x17
+                    && w[18] == 13
+                    && is_utc_time(&w[19..32])
+            })
+            .map(|w| {
+                (
+                    String::from_utf8_lossy(&w[4..17]).into_owned(),
+                    String::from_utf8_lossy(&w[19..32]).into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(times.len(), 1, "expected exactly one Validity sequence (notBefore, notAfter): {times:?}");
+        assert!(times[0].1.starts_with(&after), "{times:?}");
     }
 
     #[test]
