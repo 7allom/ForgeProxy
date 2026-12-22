@@ -21,8 +21,8 @@ Each transformation adds a new stage below the previous one while preserving exa
 
 | Category | UI Labels (`forgeproxy decode` CLI Slugs) |
 | :--- | :--- |
-| **Codecs** | `URL` (`url`), `HTML` (`html`), `Base64` (`base64`), `Base64URL` (`base64url`), `Base32` (`base32`), `ASCII hex` (`ascii-hex`), `Hex` (`hex`), `Octal` (`octal`), `Binary` (`binary`), `Unicode` (`unicode`), `JavaScript` (`js` / `javascript`), `CSS` (`css`), `Quoted-printable` (`quoted-printable` / `qp`), `GZIP` (`gzip`), `Raw deflate` (`deflate` / `raw-deflate`), `Zlib` (`zlib`), `Brotli` (`brotli` / `br`) |
-| **Hashes** | `MD5` (`md5`), `SHA` (`sha1`), `SHA-224` (`sha224`), `SHA-256` (`sha256`), `SHA-384` (`sha384`), `SHA-512` (`sha512`), `SHA3-224` (`sha3-224`), `SHA3-256` (`sha3-256`), `SHA3-384` (`sha3-384`), `SHA3-512` (`sha3-512`) |
+| **Codecs** | `URL` (`url`), `HTML` (`html`), `Base64` (`base64`), `Base64URL` (`base64url`), `Base32` (`base32`), `ASCII hex` (`ascii-hex`), `Hex` (`hex`), `Octal` (`octal`), `Binary` (`binary`), `Unicode` (`unicode`), `JavaScript` (`js` / `javascript`), `CSS` (`css`), `Quoted-printable` (`quoted-printable` / `qp`), `GZIP` (`gzip`), `Raw deflate` (`deflate` / `raw-deflate`), `Zlib` (`zlib`), `Brotli` (`brotli` / `br`) — pass `<slug>-encode` or `<slug>-decode` in the CLI |
+| **Hashes** | `MD5` (`md5`), `SHA` (`sha1`), `SHA-224` (`sha224`), `SHA-256` (`sha256`), `SHA-384` (`sha384`), `SHA-512` (`sha512`), `SHA3-224` (`sha3-224`), `SHA3-256` (`sha3-256`), `SHA3-384` (`sha3-384`), `SHA3-512` (`sha3-512`) — optional `-hash` suffix accepted in the CLI |
 | **HMAC** | `HMAC-<Hash>` (`hmac-md5`, `hmac-sha1`, `hmac-sha256`, `hmac-sha3-256`, …) |
 | **JWT** | **Decode > JWT** (`jwt-decode`) |
 

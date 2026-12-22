@@ -47,4 +47,4 @@ The **Proxy** workspace (`Ctrl+Shift+P`) manages live traffic interception, unif
 
 - **Primary listener** (`127.0.0.1:8080` by default) and **Additional listeners** (each configurable with bind interface, port, **Invisible/transparent mode**, redirect host/port, and force-TLS). Non-loopback bindings display a security warning.
 - **TLS & HTTP/2**: toggle HTTPS MITM decryption, HTTP/2 ALPN (`h2`), and **TLS pass-through** host patterns (`exact`, `*.domain`, `.domain`) for pinned apps that must tunnel opaquely.
-- **Connection limits**: up to 512 concurrent connections (`503` above cap); requests up to 64 MiB body / 256 KiB headers; responses exceeding 32 MiB or streaming past 1.5 s switch to chunked streaming to keep RAM flat.
+- **Connection limits**: up to `512` concurrent connections (`503` above cap); single header lines up to `64 KiB` and total head up to `256 KiB` (`431` when exceeded); request bodies up to `64 MiB` (`413` when exceeded); responses exceeding `32 MiB` or streaming past `1.5 s` switch to chunked streaming to keep RAM flat.

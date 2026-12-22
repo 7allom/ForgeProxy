@@ -19,7 +19,7 @@ Both **Item A** and **Item B** share a single synchronized vertical scroll offse
 - **Ignore dynamic**: enable **Ignore dynamic** to normalize volatile per-request values before diffing:
   - Dynamic headers (`Date`, `Expires`, `ETag`, `Last-Modified`, `Age`, `X-Request-Id`, `X-Correlation-Id`, `X-Trace-Id`, `X-Amzn-RequestId`, `X-Amzn-Trace-Id`, `CF-Ray`, `X-Runtime`, `Server-Timing`, `Report-To`, `NEL`)
   - ISO-8601 timestamps, UUIDs, compact JWTs, 32+ character hex digests, and `csrf` / `nonce` / `state` / `token` fields
-- **Size ceiling**: items larger than `256 KB` automatically switch to **Bytes** mode (`Item exceeds 256 KB — byte diff active.`).
+- **Size ceiling**: items larger than `256 KiB` automatically switch to **Bytes** mode (`Item exceeds 256 KB — byte diff active.`).
 
 ### Bytes Mode
 
